@@ -59,14 +59,21 @@ namespace SharedMeta.Core.Random
             if (max <= 0) throw new ArgumentOutOfRangeException(nameof(max), "max must be positive");
             uint raw = NextRaw();
             ScrollId++;
-            // Unbiased: rejection sampling for uniform distribution
+            // Multiply-shift range reduction, no rejection loop: bias is at most max / 2^32
+            // (negligible for small ranges). Kept as is — a rejection loop would change the
+            // sequence and break ScrollId == call count, desyncing older clients and recorded replays.
             return (int)(((ulong)raw * (ulong)max) >> 32);
         }
 
         public int Next(int min, int max)
         {
             if (min >= max) throw new ArgumentOutOfRangeException(nameof(min), "min must be less than max");
-            return min + Next(max - min);
+            // Range in uint: max - min overflows int for wide ranges with a negative min.
+            // For ranges up to int.MaxValue this is bit-identical to min + Next(max - min).
+            uint range = (uint)((long)max - min);
+            uint raw = NextRaw();
+            ScrollId++;
+            return (int)(min + (long)(((ulong)raw * range) >> 32));
         }
 
         public float NextFloat()
@@ -83,6 +90,7 @@ namespace SharedMeta.Core.Random
         /// </summary>
         public void Skip(long count)
         {
+            if (count < 0) throw new ArgumentOutOfRangeException(nameof(count), "count must be non-negative");
             for (long i = 0; i < count; i++)
                 NextRaw();
             ScrollId += count;

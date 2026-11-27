@@ -476,9 +476,6 @@ public interface ICardGameService : IMetaService
 
     [MetaMethod(Mode = ExecutionMode.LocalQuery)]
     int CardsInHand();   // client-side read over State; client calls api.CardsInHandSync()
-
-    [MetaMethod(Mode = ExecutionMode.CrossOptimistic)]
-    Task<bool> TradeWith(string targetEntityId, Item item);
 }
 ```
 
@@ -515,10 +512,7 @@ public partial class CardGameServiceImpl : ICardGameService
         }
     }
 
-    public void SelectCardInHand(int index)
-    {
-        State.SelectedCardIndex = index; // Local only, no server call
-    }
+    public int CardsInHand() => State.CurrentPlayer.Hand.Count; // LocalQuery — client only
 }
 ```
 
@@ -863,7 +857,7 @@ public partial class Clan : ISharedState { … }
 |---|---|---|---|---|
 | `Private` | Owner only (others may cross-entity-call without subscribing) | Established on owner's first connect; survives grain's active lifetime; dropped on Orleans idle-deactivation | From pin | Safe |
 | `Shared` | First subscriber pins; subsequent joiners validated against it (patch downgrade OK; `Major.Minor` mismatch rejects via `EntityAccessDeniedException`) | First subscriber's resolved versions | From pin | Safe |
-| `Global` | Open subscribe gated on `IsClientConfigCompatible` | **Never pinned** — resolved fresh from `IConfigVersionResolver.CurrentClientVersion` on every call (throws if not configured) | Always under `CurrentClientVersion`-resolved version | **Not safe** under mid-session config rollout — use `Server` / `ServerPatch` / `ServerReplace` / `Query` / `Signal` / `Local` |
+| `Global` | Open subscribe gated on `IsClientConfigCompatible` | **Never pinned** — resolved fresh from `IConfigVersionResolver.CurrentClientVersion` on every call (throws if not configured) | Always under `CurrentClientVersion`-resolved version | **Not safe** for config-reading bodies — use `Server` / `ServerPatch` / `ServerReplace` / `Query` / `Signal` / `LocalQuery`. Build error `SHMETA_OPT_GLOBAL` on `Optimistic`/`CrossOptimistic` (incl. default mode) when the service declares a config; opt out per method with `[MetaMethod(AllowOptimisticOnGlobal = true)]` |
 
 The pin is *runtime grain state*, not persisted. Idle-deactivation drops it; next first-subscriber re-establishes from scratch (Shared session "next day" naturally picks up newer configs and migrates state forward via `[MetaStateVersion]`).
 
@@ -1668,7 +1662,6 @@ bool PlayCardV2(Card card, bool autoDefend);
 | `[SkipTransform]` | Parameter | Disable auto-transformation |
 | `[MetaMethod(ReplayEvents = ...)]` | Method | Client-side UI events around an incoming broadcast: `On{Method}_Replaying` / `On{Method}_Replayed`. Opt-in; default `None`. |
 | `[MetaMethod(Metrics = ...)]` / `[MetaService(Metrics = ...)]` | Method / Interface | Own metric series for the method (`MetaMetrics.On` / `Off`); others fold into `method="_other"`. Host `MetaTelemetryOptions` decides the default. Not in any signature hash. (0.47.0+) |
-| `[OrderedExecution]` | Interface | Broadcast ordering mode |
 | `[MetaSerializer]` | Assembly | Serializer type configuration |
 | `[MemoryPackable]` | Class | MemoryPack transport serialization |
 | `[MessagePackObject]` | Class | MessagePack transport serialization |

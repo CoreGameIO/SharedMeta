@@ -966,7 +966,7 @@ namespace SharedMeta.Generator.Generators
         private static bool IsAwaitableWithoutResult(string returnType) =>
             returnType is "Task" or "ValueTask" or TaskPrefix + "Task" or TaskPrefix + "ValueTask";
 
-        private static bool IsAwaitable(string returnType) =>
+        internal static bool IsAwaitable(string returnType) =>
             IsAwaitableWithoutResult(returnType) || ExtractAwaitableResult(returnType) != null;
 
         // "Task<T>" / "ValueTask<T>" (optionally namespace-qualified) → "T"; otherwise null.
@@ -2295,7 +2295,10 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("            }");
             sb.AppendLine("            _tracker.FlushAndNotify();");
             sb.AppendLine("            }");
-            sb.AppendLine("            catch (Exception ex) { _tracker.Discard(); SetError(ex, broadcast.MethodId); throw; }");
+            // ClearContext: a body or trigger that throws skips the ClearContext after it, and this
+            // method is synchronous — an AsyncLocal set here is not unwound on exit the way it is
+            // in the async call paths, so the replay context would outlive the broadcast.
+            sb.AppendLine("            catch (Exception ex) { ClearContext(); _tracker.Discard(); SetError(ex, broadcast.MethodId); throw; }");
             sb.AppendLine("        }");
             sb.AppendLine();
 

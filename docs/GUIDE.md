@@ -193,9 +193,6 @@ public interface ICardGameService : IMetaService
 
     [MetaMethod(Mode = ExecutionMode.LocalQuery)]
     int CardsInHand();   // client-side read over State, no RPC
-
-    [MetaMethod(Mode = ExecutionMode.CrossOptimistic)]
-    Task<bool> TradeWith(string targetEntityId, Item item);
 }
 ```
 
@@ -231,10 +228,7 @@ public partial class CardGameServiceImpl : ICardGameService
         }
     }
 
-    public void SelectCardInHand(int index)
-    {
-        State.SelectedCardIndex = index; // Local only, no server call
-    }
+    public int CardsInHand() => State.CurrentPlayer.Hand.Count; // LocalQuery — client only
 }
 ```
 
@@ -745,13 +739,22 @@ public partial class Clan : ISharedState { … }
 |---|---|---|---|---|
 | `Private` | Owner only (others may cross-entity-call without subscribing — e.g. send a gift). | Established on owner's first connect; survives grain's active lifetime; dropped on Orleans idle-deactivation. | From pin — every caller (owner, cross-entity gift, server-internal) sees the same config. | Safe. |
 | `Shared` | First subscriber establishes pin; subsequent joiners are validated against it (patch differences tolerated — joiner downgrades to pinned patch; `Major.Minor` mismatch rejects with `EntityAccessDeniedException`). | First subscriber's resolved versions. | From pin. | Safe with caveat: see Known limitations below for cross-version observer scenarios. |
-| `Global` | Open subscribe gated on `IsClientConfigCompatible`. | **Never pinned** — every call resolves freshly from `IConfigVersionResolver.CurrentClientVersion`. The provider throws if the resolver isn't configured. | Always under `CurrentClientVersion`-resolved version, regardless of the caller's own version. | **Not safe today** — see Known limitations. |
+| `Global` | Open subscribe gated on `IsClientConfigCompatible`. | **Never pinned** — every call resolves freshly from `IConfigVersionResolver.CurrentClientVersion`. The provider throws if the resolver isn't configured. | Always under `CurrentClientVersion`-resolved version, regardless of the caller's own version. | **Unsafe for config-reading bodies** — build error `SHMETA_OPT_GLOBAL` when the service declares a config (see below). |
 
 The pin is *runtime grain state*, not persisted on `EntityGrainState`. It dies with Orleans idle-deactivation — the next first-subscriber re-establishes it from scratch, naturally picking up newer configs and migrating state forward via `[MetaStateVersion]` thresholds.
 
 **Cold calls into a deactivated Private entity** (no active subscriber, no pin) fall back to project policy via `IConfigVersionResolver`. If the resolver isn't registered the framework returns `default(MetaConfigVersion)` (0.21.0 transitional behaviour); strict-throw lands in a follow-up.
 
-**Why `[EntityScope(Global)]` rejects `Optimistic`:** the server normalizes to `CurrentClientVersion` for dispatch, so the client's local-first optimistic execution runs under a different config branch than the server's — a guaranteed desync. Use `Server` / `ServerPatch` / `ServerReplace` / `Query` / `Signal` / `Local` on Global entities. (Compile-time `SHMETA_OPT_GLOBAL` diagnostic ships in a follow-up; today the mismatch is observable only at runtime via desync diagnostics.)
+**Why `Optimistic` is unsafe on `[EntityScope(Global)]`:** the server normalizes to `CurrentClientVersion` for dispatch, so a client on a different config version runs its local-first optimistic pass under a different config branch than the server — a method that reads config desyncs. Use `Server` / `ServerPatch` / `ServerReplace` / `Query` / `Signal` / `LocalQuery` on Global entities.
+
+When the service declares a config (`[ServiceConfig]`, or the legacy `ConfigType` / `DefaultConfig`), the generator fails the build on every `Optimistic` / `CrossOptimistic` method of it with **`SHMETA_OPT_GLOBAL`** — including methods with no `Mode`, since `Optimistic` is the `[MetaMethod]` default. A body that does not read config (or reads only values identical across every live config version) can opt out explicitly:
+
+```csharp
+[MetaMethod(AllowOptimisticOnGlobal = true)]   // body never reads Config
+void Wave();
+```
+
+`#pragma warning disable SHMETA_OPT_GLOBAL` around the declaration works too. Services without a declared config are not checked — a body reaching another service's config through `Context.GetServiceConfig<T>()` is outside what the generator sees.
 
 ### Server-Side Config Download Endpoint (0.26.2+)
 
@@ -3866,14 +3869,14 @@ builder.Host.UseSerilog((ctx, config) => config
 
 ```xml
 <ItemGroup>
-  <PackageReference Include="CoreGame.SharedMeta.Core" Version="0.12.3" />
-  <PackageReference Include="CoreGame.SharedMeta.Client" Version="0.12.3" />
-  <PackageReference Include="CoreGame.SharedMeta.Serialization.MemoryPack" Version="0.12.3" />
-  <PackageReference Include="CoreGame.SharedMeta.Transport.SignalR.Client" Version="0.12.3" />
-  <PackageReference Include="CoreGame.SharedMeta.Generator" Version="0.12.3"
+  <PackageReference Include="CoreGame.SharedMeta.Core" Version="0.49.0" />
+  <PackageReference Include="CoreGame.SharedMeta.Client" Version="0.49.0" />
+  <PackageReference Include="CoreGame.SharedMeta.Serialization.MemoryPack" Version="0.49.0" />
+  <PackageReference Include="CoreGame.SharedMeta.Transport.SignalR.Client" Version="0.49.0" />
+  <PackageReference Include="CoreGame.SharedMeta.Generator" Version="0.49.0"
                     PrivateAssets="all" OutputItemType="analyzer" />
   <!-- Optional: MessagePack protocol for SignalR (better performance) -->
-  <!-- <PackageReference Include="CoreGame.SharedMeta.Transport.SignalR.MessagePack" Version="0.12.3" /> -->
+  <!-- <PackageReference Include="CoreGame.SharedMeta.Transport.SignalR.MessagePack" Version="0.49.0" /> -->
 </ItemGroup>
 ```
 
@@ -4646,14 +4649,16 @@ The source generator (`SharedMeta.Generator`) scans assemblies for attributes an
 ### Dispatcher Pattern (generated)
 
 ```csharp
-// Generated switch-based routing (no reflection)
-public DispatchResult DispatchCall(string serviceName, string methodName, byte[] payload)
+// Generated switch-based routing (no reflection). Methods are addressed by a ushort id
+// from the generated GameMethodIds table — no service/method name strings on the wire.
+protected override ValueTask<DispatchResult> DispatchCall(ushort methodId, ReadOnlyMemory<byte> payload)
 {
-    return serviceName switch
+    return methodId switch
     {
-        "ICardGameService" => DispatchCardGameService(methodName, payload),
-        "IProfileService" => DispatchProfileService(methodName, payload),
-        _ => throw new InvalidOperationException($"Unknown service: {serviceName}")
+        GameMethodIds.ICardGameService_PlayCard_v0 => ICardGameServiceDispatcher.Dispatch(GetCardGameService(), methodId, payload, Context.Serializer),
+        GameMethodIds.IProfileService_SetName_v0   => IProfileServiceDispatcher.Dispatch(GetProfileService(), methodId, payload, Context.Serializer),
+        // ...one case per (service, method alias, version)
+        _ => throw new InvalidOperationException($"Unknown method id: {methodId}")
     };
 }
 ```
@@ -4706,7 +4711,7 @@ Handshake[playerX] phase-2 REGISTER: clientHash=0x... (47 methods) -> serverHash
 
 ### Method Version (`MetaMethod.Version`)
 
-The `Version` property on `[MetaMethod]` is transmitted in `RpcCall.MethodVersion`. Use it for gradual rollout when you need to support old and new clients simultaneously:
+The `Version` property on `[MetaMethod]` is part of the method's identity: each `(alias, version)` pair gets its own `GameMethodIds` entry, and the call carries only that `ushort MethodId`. Use it for gradual rollout when you need to support old and new clients simultaneously:
 
 ```csharp
 [MetaMethod(Mode = ExecutionMode.Optimistic, Version = 0)]
@@ -4717,10 +4722,10 @@ bool PlayCard(Card card);
 bool PlayCardV2(Card card, bool autoDefend);
 ```
 
-The server dispatcher receives `MethodVersion` and can route to different implementations. Combined with signature validation, this allows controlled API evolution:
+Each version is a separate dispatcher case, so the server routes an old client's id to the old body. Combined with signature negotiation, this allows controlled API evolution:
 
-1. **Signature validation** catches accidental breaking changes at connection time
-2. **MethodVersion** enables intentional coexistence of old and new method signatures
+1. **Signature negotiation** catches accidental breaking changes at connection time
+2. **Method versions** enable intentional coexistence of old and new method signatures
 
 ### `[GeneratedFromMetaMethod]` — IDE-tool linkback (0.16.0+)
 
@@ -4760,7 +4765,7 @@ The runtime ignores the attribute. It is purely a marker for downstream tooling.
 | `[MetaConfig]` | Class | Marks a class as static game configuration |
 | `[ServiceConfig(typeof(TConfig), "Name")]` | Interface | Independently-versioned config, repeatable, all symmetric (no privileged "primary") — resolves synchronously in every execution mode; replaces `[MetaService].ConfigType`/`DefaultConfig` (obsolete but functional). (0.33.0+) |
 | `[MetaConfigVersion(Client = …, Config = …)]` | Class (config) | Per-client config branch routing rule. Pattern grammar: literal / `x` capture / `N+` range / `*` wildcard. Multiple per class. (0.19.0+) |
-| `[SharedState]` | Class | Marks shared state entity |
+| `[SharedState]` | Class | Optional readability marker; no effect on generation or runtime — state classes are recognized by `ISharedState` |
 | `[Tracked]` | Field | Push-based change tracking property for UI binding (client-only) |
 | `[Trigger]` | Method | Auto-execute after condition on another method |
 | `[MetaMethod(ReplayEvents = ...)]` | Method | Client-side UI events around an incoming broadcast: `On{Method}_Replaying` (before local state changes) / `On{Method}_Replayed` (after). Opt-in; default `None`. (0.41.0+) |
@@ -4773,7 +4778,6 @@ The runtime ignores the attribute. It is purely a marker for downstream tooling.
 | `[Transformer]` | Class | Register argument transformer |
 | `[Transform]` | Parameter | Explicit transformer for parameter |
 | `[SkipTransform]` | Parameter | Disable auto-transformation |
-| `[OrderedExecution]` | Interface | Broadcast ordering mode |
 | `[MetaSerializer]` | Assembly | Serializer type configuration |
 | `[MemoryPackable]` | Class | MemoryPack transport serialization |
 | `[MessagePackObject]` | Class | MessagePack transport serialization |
@@ -4785,6 +4789,7 @@ The runtime ignores the attribute. It is purely a marker for downstream tooling.
 | Property | Type | Default | Description |
 |----------|------|---------|-------------|
 | `Mode` | ExecutionMode | Optimistic | Execution strategy |
+| `AllowOptimisticOnGlobal` | bool | false | Permit `Optimistic` / `CrossOptimistic` on an `[EntityScope(Global)]` service that declares a config (otherwise build error `SHMETA_OPT_GLOBAL`). Only for bodies that do not read config |
 | `Alias` | string | method name | RPC method identifier |
 | `Version` | int | 0 | Method version |
 | `GenerateClientApi` | bool | true | Generate API client method. When `false`: client API not generated **and** the server rejects forged client RPCs to this method (cross-entity / sibling calls still work). |
@@ -5108,7 +5113,7 @@ app.MapSharedMetaInspectorUi("/inspector", "/mcp");       // web viewer
 
 | Category | Capabilities |
 |----------|-------------|
-| **Core** | Shared state definitions, source-generated dispatchers/API clients, context injection, 6 execution modes (Local, Optimistic, Server, CrossOptimistic, ServerPatch, ServerReplace) |
+| **Core** | Shared state definitions, source-generated dispatchers/API clients, context injection, 9 execution modes (LocalQuery, Optimistic, Server, CrossOptimistic, ServerPatch, ServerReplace, Query, Signal, Notification) |
 | **Networking** | SignalR (WebSocket), HTTP Long-Polling, BestHTTP (Unity all platforms incl. WebGL), InProcess (testing). All transports implement `IConnection` — swappable at configuration time |
 | **Session** | Per-player session management, reconnection with missed packet replay, request idempotency via RequestId, session supersede (single active session per player), optional server-side RPC reordering with stall notifications (0.8.0+) |
 | **Broadcast Ordering** | Per-entity sequence ordering, RPC broadcast bundling, deferred responses for gap filling |
@@ -5127,7 +5132,6 @@ app.MapSharedMetaInspectorUi("/inspector", "/mcp");       // web viewer
 
 - Unit & integration test framework improvements
 - Multi-node cluster deployment support
-- Unity UPM package with editor tools and IL2CPP/WebGL support
 
 ---
 
@@ -5218,29 +5222,6 @@ var app = builder.Build();
 app.MapMetaHub("/meta");  // SignalR endpoint
 app.Run();
 ```
-
-#### Optional: Outgoing-payload pool (0.23.0+)
-
-`PooledPayloadRegistry` is a silo-scoped ref-counted byte-buffer pool. When enabled, broadcast and response payloads serialize into pool slots instead of fresh `byte[]` per call — fan-out reuses one buffer across N receivers. Default OFF; opt in once profiling shows the pool pays off for your workload (it favours high-fan-out broadcasts; single-receiver paths see no win).
-
-```csharp
-silo.AddStartupTask<PooledPayloadRegistryStartupTask>()   // assigns unique SiloId via cluster-singleton coordinator grain
-    .ConfigureServices(services =>
-    {
-        services.AddSingleton<IMetaSerializer>(new MemoryPackMetaSerializer());
-        services.Configure<PooledPayloadOptions>(o =>
-        {
-            o.UsePoolPath   = true;   // route broadcast/response through ref-counted slots
-            o.EnableHistory = false;  // per-slot Acquire/IncrementRef/Release stack capture (debug only)
-        });
-        services.AddSingleton<PooledPayloadRegistry>();
-        services.ConfigureMeta();
-    });
-```
-
-When OFF, `MetaProviderBase.PackBroadcastVariant` falls back to a fresh `byte[]` wrapped as `PooledPayload(bytes, 0)` — GC-managed, no pool plumbing involved at runtime. The wire shape is identical either way; the difference is just where the bytes live.
-
-> **Note.** Intermediate serializations (dispatcher result, patch tree, state pack) always route through the per-grain `GrainScopedSerializer` scratch buffer, regardless of `UsePoolPath`. The pool toggle only affects the outgoing wire payload. ADR: [docs/adr/0.23.0-meta-operation-unification.md](adr/0.23.0-meta-operation-unification.md).
 
 ### Step 5: Client Configuration
 

@@ -36,6 +36,9 @@ namespace SharedMeta.Generator
 
                 // Its own file, emitted only on failure: reported once per service, whichever of
                 // the outputs below the service ends up producing.
+                foreach (var diagnostic in GlobalScopeModeValidator.Validate(symbol))
+                    spc.ReportDiagnostic(diagnostic);
+
                 var configErrors = Utilities.TransformerAnalysis.ConfigDeclarationErrors(symbol, ctx.SemanticModel.Compilation);
                 if (configErrors.Count > 0)
                     spc.AddSource($"{interfaceName}TransformerConfigErrors.g.cs", string.Join("\n", configErrors) + "\n");

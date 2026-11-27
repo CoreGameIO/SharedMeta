@@ -6,26 +6,28 @@ Quick-start reference for projects using the SharedMeta framework.
 
 ### NuGet Packages
 
+Use one version for all `CoreGame.SharedMeta.*` packages (examples below show 0.49.0).
+
 Shared project (game logic):
 ```xml
-<PackageReference Include="CoreGame.SharedMeta.Core" Version="0.13.0" />
-<PackageReference Include="CoreGame.SharedMeta.Generator" Version="0.13.0" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
+<PackageReference Include="CoreGame.SharedMeta.Core" Version="0.49.0" />
+<PackageReference Include="CoreGame.SharedMeta.Generator" Version="0.49.0" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
 ```
 
 Server project:
 ```xml
-<PackageReference Include="CoreGame.SharedMeta.Server" Version="0.13.0" />
-<PackageReference Include="CoreGame.SharedMeta.Server.Core" Version="0.13.0" />
-<PackageReference Include="CoreGame.SharedMeta.Orleans" Version="0.13.0" />
-<PackageReference Include="CoreGame.SharedMeta.Transport.SignalR" Version="0.13.0" />
-<PackageReference Include="CoreGame.SharedMeta.Serialization.MemoryPack" Version="0.13.0" />
+<PackageReference Include="CoreGame.SharedMeta.Server" Version="0.49.0" />
+<PackageReference Include="CoreGame.SharedMeta.Server.Core" Version="0.49.0" />
+<PackageReference Include="CoreGame.SharedMeta.Orleans" Version="0.49.0" />
+<PackageReference Include="CoreGame.SharedMeta.Transport.SignalR" Version="0.49.0" />
+<PackageReference Include="CoreGame.SharedMeta.Serialization.MemoryPack" Version="0.49.0" />
 ```
 
-Client project (.NET console):
+Client project (.NET console, Godot) — client-only transport packages, no ASP.NET Core / Orleans:
 ```xml
-<PackageReference Include="CoreGame.SharedMeta.Client" Version="0.13.0" />
-<PackageReference Include="CoreGame.SharedMeta.Transport.SignalR" Version="0.13.0" />
-<PackageReference Include="CoreGame.SharedMeta.Serialization.MemoryPack" Version="0.13.0" />
+<PackageReference Include="CoreGame.SharedMeta.Client" Version="0.49.0" />
+<PackageReference Include="CoreGame.SharedMeta.Transport.SignalR.Client" Version="0.49.0" />
+<PackageReference Include="CoreGame.SharedMeta.Serialization.MemoryPack" Version="0.49.0" />
 ```
 
 ### Unity (UPM)
@@ -199,10 +201,7 @@ public partial class GameServiceImpl : IGameService
         State.Score += amount + bonus;
     }
 
-    public void SelectItem(int index)
-    {
-        // Local-only, no server call
-    }
+    public int ItemCount() => State.Items.Count;   // LocalQuery — runs on the client only
 }
 ```
 
@@ -255,6 +254,7 @@ A fresh entity gets one call targeting the highest schema its client allows; a p
 - For services with `[MetaInit]` but no `[MetaStateVersion]`, base init runs exactly once on first interaction.
 
 **Available during `[MetaInit]`:**
+- `State` — entity state to mutate
 - `Context.Random` and `Context.ServerRandom` — deterministic randomness for init
 - `Config` / `[ServiceConfig]` accessors — resolved for the client that triggered init, same as a method call from that client (never a historical branch)
 - `Context.Version` / `Context.ConfigVersion` — current schema and config version (0.19.0+)
@@ -281,7 +281,6 @@ public partial class GameState : ISharedState, IStateLoadedHook
 - Return `true` when something changed — the entity is saved on deactivation even if nobody called it.
 - Keep it idempotent and check for **absence** (`??=`), not emptiness — an empty list may be legitimate gameplay.
 - Not for caches/indexes over state (they go stale on later changes) and not for versioned migrations (use `[MetaInit]`).
-- `State` — entity state to mutate
 
 ---
 
@@ -531,7 +530,7 @@ public partial class Clan : ISharedState { … }
 |---|---|---|---|
 | `Private` | Owner only (others may cross-entity-call without subscribing) | Established on owner's first connect; lives for grain's active lifetime | Safe |
 | `Shared` | First subscriber establishes pin; joiners validated (`Major.Minor` must match; patch downgrade allowed) | First subscriber's resolved versions | Safe |
-| `Global` | Open subscribe gated on schema compatibility | **Never pinned** — always `IConfigVersionResolver.CurrentClientVersion`-resolved | Not safe under config rollout — use Server / ServerPatch |
+| `Global` | Open subscribe gated on schema compatibility | **Never pinned** — always `IConfigVersionResolver.CurrentClientVersion`-resolved | Not safe for config-reading bodies — use Server / ServerPatch. With a declared config, `Optimistic` (the default) is a build error `SHMETA_OPT_GLOBAL`; opt out with `[MetaMethod(AllowOptimisticOnGlobal = true)]` for bodies that don't read config |
 
 Set up `MetaClientOptions.ClientAppVersion` on the client so server-side resolution can route per-client config branches:
 

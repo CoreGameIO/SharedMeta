@@ -3,7 +3,7 @@
 # pack-nugets.sh — Build and pack all SharedMeta NuGet packages
 #
 # Usage:
-#   ./pack-nugets.sh          # version from Directory.Build.props (0.1.0)
+#   ./pack-nugets.sh          # version from Directory.Build.props
 #   ./pack-nugets.sh 1.2.3    # override version
 # ─────────────────────────────────────────────────────────────
 set -euo pipefail

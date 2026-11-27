@@ -171,7 +171,7 @@ namespace SharedMeta.Core
         /// <see cref="MetaConfigVersion"/> of <see cref="Config"/>:
         /// <list type="bullet">
         ///   <item>During a regular call, this is the per-caller resolved version (per <c>[MetaConfigVersion]</c> rules).</item>
-        ///   <item>During a <c>[MetaInit]</c> migration step, this is the transition version pinned by the framework.</item>
+        ///   <item>During a <c>[MetaInit]</c> / <c>[MetaStateVersion]</c> step, this is the triggering client's resolved version — steps are not pinned to their threshold config.</item>
         ///   <item>During a <c>[NoMigrate]</c> call, this is the floor version matching the entity's persisted state schema.</item>
         /// </list>
         /// </summary>

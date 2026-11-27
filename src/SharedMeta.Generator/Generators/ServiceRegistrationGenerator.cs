@@ -265,8 +265,7 @@ namespace SharedMeta.Generator.Generators
                 var alias = GetMethodAlias(method, methodName);
                 var paramCount = method.ParameterList.Parameters.Count;
                 var returnType = method.ReturnType.ToString();
-                bool isAsync = returnType.StartsWith("Task");
-                bool isVoid = returnType == "void" || returnType == "Task";
+                bool isAsync = SimplifiedApiClientGenerator.IsAwaitable(returnType);
                 var methodVersion = SimplifiedApiClientGenerator.GetMethodVersion(method);
 
                 if (group.Count > 1)
@@ -329,12 +328,14 @@ namespace SharedMeta.Generator.Generators
                     callArgs = string.Join(", ", argNames);
                 }
 
-                if (isVoid && !isAsync)
+                if (returnType == "void")
                 {
                     sb.AppendLine($"                                svc.{methodName}({callArgs});");
                 }
-                else if (isVoid && isAsync)
+                else if (isAsync)
                 {
+                    // Every awaitable, result-bearing or not: the validator observes the task, so an
+                    // exception from an async body reaches the replay error path instead of being lost.
                     sb.AppendLine($"                                SharedMeta.Core.BroadcastValidator.EnsureSyncCompletion(svc.{methodName}({callArgs}), \"{baseName}\", \"{alias}\");");
                 }
                 else

@@ -133,9 +133,8 @@ namespace SharedMeta.Generator.Generators
                 sb.AppendLine($"        }}");
             }
 
-            // 0.33.0+ [ServiceConfig] accessors — one named property per declared entry,
-            // positional (declaration order = Context.Configs index). Symmetric/independent —
-            // never merged with the legacy Config or with each other's branch.
+            // [ServiceConfig] accessors — one named property per declared entry, resolved by type.
+            // Symmetric/independent — never merged with the legacy Config or with each other's branch.
             if (serviceInterfaceSymbol != null)
             {
                 var serviceConfigs = serviceInterfaceSymbol.GetAttributes()

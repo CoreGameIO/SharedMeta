@@ -2,7 +2,9 @@ namespace SharedMeta.Core
 {
     /// <summary>
     /// Transforms complex types to/from simpler serializable types.
-    /// Stateless - can use DI for configuration via constructor.
+    /// Stateless, with a public parameterless constructor: client and server share one instance
+    /// per type and no DI container is involved. Data a transformer needs comes in through the
+    /// state- / config-aware variants below.
     /// </summary>
     /// <typeparam name="TComplex">Complex type (e.g., Character)</typeparam>
     /// <typeparam name="TSimple">Simple serializable type (e.g., int)</typeparam>

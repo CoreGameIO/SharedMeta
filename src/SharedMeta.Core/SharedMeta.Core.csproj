@@ -33,7 +33,7 @@
     <PackageReference Include="MemoryPack" />
   </ItemGroup>
 
-  <!-- Orleans + MessagePack: real packages for .NET, stubs for Unity/netstandard -->
+  <!-- Orleans + MessagePack: real packages for .NET; Orleans stubs + MessagePack.Annotations for netstandard -->
   <ItemGroup Condition="'$(TargetFramework)' != 'netstandard2.1'">
     <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" />
     <PackageReference Include="Microsoft.Orleans.Serialization.Abstractions" />
@@ -43,6 +43,8 @@
 
   <ItemGroup Condition="'$(TargetFramework)' == 'netstandard2.1'">
     <ProjectReference Include="..\Orleans.Stubs\Orleans.Stubs.csproj" PrivateAssets="all" />
+    <!-- Attributes only, no runtime: lets a consumer add the real MessagePack without CS0433. -->
+    <PackageReference Include="MessagePack.Annotations" />
     <!-- Lowest version that has the API: a NuGet floor, so clients pinned to M.E.L. 8.x
          (Unity via NuGetForUnity, Godot) restore without being forced up a major. -->
     <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" VersionOverride="8.0.3" />

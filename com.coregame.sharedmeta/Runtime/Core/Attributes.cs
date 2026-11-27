@@ -26,8 +26,9 @@ namespace SharedMeta.Core
     }
 
     /// <summary>
-    /// Attribute to mark a class as a shared state entity.
-    /// The generator will produce a partial class with serialization support.
+    /// Optional readability marker for a shared state class. Has no effect on code generation
+    /// or runtime: the framework recognizes state classes by <see cref="ISharedState"/>, and
+    /// serialization comes from the class's own MemoryPack / MessagePack / Orleans attributes.
     /// </summary>
     [AttributeUsage(AttributeTargets.Class)]
     public class SharedStateAttribute : Attribute
@@ -83,9 +84,13 @@ namespace SharedMeta.Core
         /// to active subscribers, who fetch the new configs to keep replaying broadcasts.
         ///
         /// <see cref="ExecutionMode.Optimistic"/> and <see cref="ExecutionMode.CrossOptimistic"/>
-        /// are not admissible on Global entities — the framework emits a compile-time error
-        /// (<c>SHMETA_OPT_GLOBAL</c>) because the client cannot guarantee its local config
-        /// matches the version under which the server will execute.
+        /// are unsafe on Global entities: the client cannot guarantee its local config matches
+        /// the version under which the server will execute, so a method that reads config
+        /// desyncs when the two differ. When the service declares a config, the generator
+        /// fails the build on such a method (<c>SHMETA_OPT_GLOBAL</c>; <c>Optimistic</c> is the
+        /// <see cref="MetaMethodAttribute"/> default) — use <c>Server</c> / <c>ServerPatch</c> /
+        /// <c>ServerReplace</c>, or <see cref="MetaMethodAttribute.AllowOptimisticOnGlobal"/>
+        /// for a body that does not read config.
         /// </summary>
         Global = 2,
     }
@@ -311,10 +316,11 @@ namespace SharedMeta.Core
     /// </para>
     /// <para>
     /// Generator emits a named typed accessor on the service's Context partial (e.g.
-    /// <c>protected BalanceConfig Balance =&gt; (BalanceConfig)Context.Configs![0]!;</c>).
-    /// Storage is positional (declaration order = wire/storage index) — same contract as
-    /// <see cref="NamedRandomAttribute"/>: reordering or inserting attributes reseeds/remaps the
-    /// affected slots, a deliberate code change.
+    /// <c>protected BalanceConfig Balance</c>, resolved via
+    /// <c>Context.GetServiceConfig&lt;BalanceConfig&gt;()</c>). Lookup is by config type, not by
+    /// position: <c>Context.Configs</c> is the union across every service on the state, so one
+    /// service's declaration order says nothing about that list's order, and reordering the
+    /// attributes is safe.
     /// </para>
     /// </summary>
     /// <example>
@@ -614,6 +620,17 @@ namespace SharedMeta.Core
 
         /// <summary>Execution mode. Defaults to Optimistic (client-first).</summary>
         public ExecutionMode Mode { get; set; } = ExecutionMode.Optimistic;
+
+        /// <summary>
+        /// Allows <see cref="ExecutionMode.Optimistic"/> / <see cref="ExecutionMode.CrossOptimistic"/>
+        /// on a service over an <see cref="EntityScope.Global"/> state that declares a config —
+        /// otherwise a build error (<c>SHMETA_OPT_GLOBAL</c>). Global entities run every call under
+        /// the server's current config version, so a client on another version replays a
+        /// config-reading body differently and desyncs. Set it only when the body does not read
+        /// config, or reads only values identical across every live config version.
+        /// Generator-only: not part of any signature hash, no runtime effect.
+        /// </summary>
+        public bool AllowOptimisticOnGlobal { get; set; }
 
         /// <summary>
         /// If true: when local execution returns false/default, skip server call.
@@ -950,56 +967,6 @@ namespace SharedMeta.Core
     [AttributeUsage(AttributeTargets.Parameter)]
     public class SkipTransformAttribute : Attribute
     {
-    }
-
-    /// <summary>
-    /// Ordering mode for client-side operation execution.
-    /// Controls how operations are applied relative to broadcasts from other clients.
-    /// </summary>
-    public enum OrderingMode
-    {
-        /// <summary>
-        /// Operations are queued and applied in entity sequence order.
-        /// Ensures all clients see the same order of operations.
-        /// Use for state-mutating operations where order matters.
-        /// </summary>
-        Ordered,
-
-        /// <summary>
-        /// Operations are applied immediately without waiting for sequence ordering.
-        /// Use for read-only operations or when ordering doesn't matter.
-        /// </summary>
-        Immediate
-    }
-
-    /// <summary>
-    /// Specifies the ordering mode for a service or method.
-    /// When applied to an interface, sets the default for all methods.
-    /// When applied to a method, overrides the service-level default.
-    /// Default behavior (no attribute): Ordered.
-    /// </summary>
-    /// <example>
-    /// // Service-level: all methods are immediate by default
-    /// [OrderedExecution(OrderingMode.Immediate)]
-    /// public interface IReadOnlyService { ... }
-    ///
-    /// // Method-level: override service default
-    /// [MetaMethod]
-    /// [OrderedExecution(OrderingMode.Immediate)]
-    /// void GetStatus();
-    /// </example>
-    [AttributeUsage(AttributeTargets.Interface | AttributeTargets.Method)]
-    public class OrderedExecutionAttribute : Attribute
-    {
-        /// <summary>
-        /// The ordering mode for this service or method.
-        /// </summary>
-        public OrderingMode Mode { get; }
-
-        public OrderedExecutionAttribute(OrderingMode mode)
-        {
-            Mode = mode;
-        }
     }
 
     /// <summary>

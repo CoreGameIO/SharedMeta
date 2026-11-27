@@ -69,12 +69,36 @@ namespace Microsoft.Extensions.Logging
         public static void Log(this ILogger logger, LogLevel logLevel, string? message, params object?[] args) => Write(logger, logLevel, null, message, args);
         public static void Log(this ILogger logger, LogLevel logLevel, Exception? exception, string? message, params object?[] args) => Write(logger, logLevel, exception, message, args);
 
+        public static void LogTrace(this ILogger logger, EventId eventId, string? message, params object?[] args) => Write(logger, LogLevel.Trace, eventId, null, message, args);
+        public static void LogTrace(this ILogger logger, EventId eventId, Exception? exception, string? message, params object?[] args) => Write(logger, LogLevel.Trace, eventId, exception, message, args);
+
+        public static void LogDebug(this ILogger logger, EventId eventId, string? message, params object?[] args) => Write(logger, LogLevel.Debug, eventId, null, message, args);
+        public static void LogDebug(this ILogger logger, EventId eventId, Exception? exception, string? message, params object?[] args) => Write(logger, LogLevel.Debug, eventId, exception, message, args);
+
+        public static void LogInformation(this ILogger logger, EventId eventId, string? message, params object?[] args) => Write(logger, LogLevel.Information, eventId, null, message, args);
+        public static void LogInformation(this ILogger logger, EventId eventId, Exception? exception, string? message, params object?[] args) => Write(logger, LogLevel.Information, eventId, exception, message, args);
+
+        public static void LogWarning(this ILogger logger, EventId eventId, string? message, params object?[] args) => Write(logger, LogLevel.Warning, eventId, null, message, args);
+        public static void LogWarning(this ILogger logger, EventId eventId, Exception? exception, string? message, params object?[] args) => Write(logger, LogLevel.Warning, eventId, exception, message, args);
+
+        public static void LogError(this ILogger logger, EventId eventId, string? message, params object?[] args) => Write(logger, LogLevel.Error, eventId, null, message, args);
+        public static void LogError(this ILogger logger, EventId eventId, Exception? exception, string? message, params object?[] args) => Write(logger, LogLevel.Error, eventId, exception, message, args);
+
+        public static void LogCritical(this ILogger logger, EventId eventId, string? message, params object?[] args) => Write(logger, LogLevel.Critical, eventId, null, message, args);
+        public static void LogCritical(this ILogger logger, EventId eventId, Exception? exception, string? message, params object?[] args) => Write(logger, LogLevel.Critical, eventId, exception, message, args);
+
+        public static void Log(this ILogger logger, LogLevel logLevel, EventId eventId, string? message, params object?[] args) => Write(logger, logLevel, eventId, null, message, args);
+        public static void Log(this ILogger logger, LogLevel logLevel, EventId eventId, Exception? exception, string? message, params object?[] args) => Write(logger, logLevel, eventId, exception, message, args);
+
         private static readonly Func<FormattedLogValues, Exception?, string> Formatter = (state, _) => state.ToString();
 
         private static void Write(ILogger logger, LogLevel logLevel, Exception? exception, string? message, object?[] args)
+            => Write(logger, logLevel, default, exception, message, args);
+
+        private static void Write(ILogger logger, LogLevel logLevel, EventId eventId, Exception? exception, string? message, object?[] args)
         {
             if (logger == null) throw new ArgumentNullException(nameof(logger));
-            logger.Log(logLevel, default, new FormattedLogValues(message, args), exception, Formatter);
+            logger.Log(logLevel, eventId, new FormattedLogValues(message, args), exception, Formatter);
         }
 
         // Positional message-template rendering, as the real package does: "{Name}" / "{0}" take

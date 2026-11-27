@@ -25,13 +25,20 @@
   </ItemGroup>
 
   <ItemGroup>
+    <AdditionalFiles Include="AnalyzerReleases.Shipped.md" />
+    <AdditionalFiles Include="AnalyzerReleases.Unshipped.md" />
+  </ItemGroup>
+
+  <ItemGroup>
     <!-- Pack the analyzer DLL into the correct folder for Roslyn -->
     <None Include="$(OutputPath)/SharedMeta.Generator.dll" Pack="true" PackagePath="analyzers/dotnet/cs" />
     <None Include="$(MSBuildThisFileDirectory)../../README.md" Pack="true" PackagePath="/" />
   </ItemGroup>
 
-  <!-- Copy built DLL to UPM package for Unity source generator support -->
-  <Target Name="CopyToUpmPackage" AfterTargets="Build">
+  <!-- Copy built DLL to UPM package for Unity source generator support. Release only: the
+       DLL is tracked in git, and a Debug build would otherwise overwrite it on every
+       dotnet build / dotnet test. -->
+  <Target Name="CopyToUpmPackage" AfterTargets="Build" Condition="'$(Configuration)' == 'Release'">
     <Copy SourceFiles="$(OutputPath)SharedMeta.Generator.dll"
           DestinationFolder="$(ProjectDir)../../com.coregame.sharedmeta/Runtime/Analyzers/"
           SkipUnchangedFiles="true" />

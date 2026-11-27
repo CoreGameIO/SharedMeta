@@ -3,8 +3,8 @@
 > Single source of truth for architectural decisions, chosen technologies, and their rationale.
 > Maintained alongside the codebase. Check this document when evaluating consistency of new changes.
 
-**Current version:** 0.20.1  
-**Last updated:** 2026-05-09
+**Current version:** 0.49.0  
+**Last updated:** 2026-11-27 (header, execution modes, target frameworks, PRNG sampling; sections on 0.42–0.49 changes not yet written up)
 
 ---
 
@@ -179,7 +179,7 @@ SharedMeta is a framework for **shared game meta-logic** between Client and Serv
 - Fast: 4 x uint32 state, minimal operations per sample
 - Statistically strong: passes BigCrush, no observable bias
 - Small state: serializable for persistence and wire transfer
-- Unbiased integer sampling via rejection method (no modulo bias)
+- Integer sampling via multiply-shift (`(raw * max) >> 32`), no rejection loop: bias is at most `max / 2^32` — negligible for game-sized ranges. Kept deliberately: a rejection loop would change sequences and break `ScrollId == call count`, desyncing older clients and recorded replays
 
 **Three random stream families:**
 - `Context.Random` — optimistic random. Same seed on client and server, same algorithm → identical sequences. `ScrollId` tracks call count for desync detection
@@ -215,11 +215,13 @@ SharedMeta is a framework for **shared game meta-logic** between Client and Serv
 
 | Project group | Targets | Rationale |
 |---|---|---|
-| Core/Client (shared) | `netstandard2.1; net8.0; net10.0` | Unity requires netstandard2.1; modern .NET for server and .NET clients |
-| Server projects | `net8.0; net10.0` | LTS + latest .NET for Orleans and ASP.NET Core |
+| Core/Client (shared) | `netstandard2.1; net8.0; net10.0; net11.0` | Unity requires netstandard2.1; modern .NET for server and .NET clients |
+| Server projects | `net8.0; net10.0; net11.0` | LTS + latest .NET for Orleans and ASP.NET Core |
 | Orleans.Stubs | `netstandard2.1` | Stub attributes so Unity compiles without real Orleans/MessagePack NuGet packages |
 | Source Generator | `netstandard2.0` | Roslyn analyzer requirement |
 | Unity projects | Unity 6000.0 (net4.7.1 legacy) | Unity's scripting runtime |
+
+Every `net11.0` build compiles with `runtime-async=on` (`Directory.Build.props`): the JIT generates async state machines, fewer allocations per await.
 
 ### 3.8 Observability
 
@@ -241,12 +243,15 @@ SharedMeta is a framework for **shared game meta-logic** between Client and Serv
 |---|---|---|---|
 | **Optimistic** | Execute immediately, replay server result | Execute authoritatively, record non-deterministic values | UI-responsive actions (move, buy, play card) |
 | **Server** | Wait for server response, then replay | Execute, record ServerRandom values | Hidden state (loot, matchmaking) |
-| **Local** | Execute locally, no RPC | — | UI state, previews, client-only filtering |
-| **CrossOptimistic** | Execute on cached cross-entity state | Execute with real cross-entity calls | Cross-entity interactions (trade, attack) |
+| **LocalQuery** (0.29.0) | Read-only over local `State`, no RPC; never mutates | — (body never runs on server) | Derived reads for UI over a subscribed entity |
+| **CrossOptimistic** | Execute on cached cross-entity state | Execute with real cross-entity calls | Split profile: several entities owned by the same player (not shared entities — other writers break its invariants) |
 | **ServerPatch** | Apply state diff patch | Execute, generate PatchNode diff | Hotfixes, bypassing client logic bugs |
 | **ServerReplace** | Replace full state from bytes | Execute, serialize full state | Map generation, full state reset |
 | **Query** (0.12.0) | Receive response, no state sync | Read-only, no persistence/broadcast | Get player info, check entity state |
 | **Signal** (0.12.0) | Fire-and-forget, no response | Execute void method, no replay/broadcast/persistence | Telemetry pings, low-priority hints |
+| **Notification** (0.22.0) | — (entity → entity) | Source sends one-way and continues; target executes normally and broadcasts to its own subscribers | Fire-and-forget cross-entity events |
+
+Pre-0.29.0 `Local` (client-only writes) was removed: the server never confirmed it, so clients diverged permanently.
 
 ### 4.2 Deterministic Replay Flow
 

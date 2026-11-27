@@ -33,9 +33,10 @@ namespace SharedMeta.Core
         /// the cached <c>DispatchResult</c> instances directly for primitive method returns,
         /// skipping the per-call <c>Pack(value)</c> + scratch write.
         /// <para>
-        /// Idempotent: subsequent calls with the same codec are no-ops; calling with a
-        /// different codec rebuilds the cache (host shouldn't switch codecs at runtime, but
-        /// the rebuild is safe — cached <see cref="ReadOnlyMemory{T}"/> targets owned byte[]s).
+        /// Process-wide: every call rebuilds all tables from the given codec, so one process
+        /// supports one wire codec. Repeating the call with the same codec is harmless (identical
+        /// bytes; cached <see cref="ReadOnlyMemory{T}"/> targets owned byte[]s); hosting servers
+        /// with different codecs in one process is not supported.
         /// </para>
         /// </summary>
         public static void InitializeCache(IMetaSerializer codec)
