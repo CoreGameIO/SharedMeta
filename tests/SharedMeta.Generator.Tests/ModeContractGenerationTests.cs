@@ -111,6 +111,59 @@ public class ModeContractGenerationTests
     }
 
     [Fact]
+    public void MethodWithoutMode_RunsOptimistic_OnTheClient()
+    {
+        var result = RunShared(Service(
+            "[MetaMethod(SkipServerOnFalse = true, Sync = SyncApi.Generate)] bool Bump();",
+            "public bool Bump() => ++State.Value > 0;"));
+
+        Assert.True(result.Errors.Count == 0, result.ErrorText);
+        var client = result.File("ModesApiClient.g.cs");
+        Assert.Contains("ExecutionMode.Optimistic);", client);
+        Assert.DoesNotContain("ExecutionMode.Server);", client);
+        Assert.Contains("public bool BumpSync(", client);
+    }
+
+    [Fact]
+    public void UsingStaticModesAndConstants_ReadTheSameAsQualifiedOnes()
+    {
+        var result = RunShared("""
+            using System.Threading.Tasks;
+            using SharedMeta.Core;
+            using static SharedMeta.Core.ExecutionMode;
+            [assembly: MetaSerializer(SerializerType.Generic)]
+            namespace GenTest
+            {
+                public static class Flags { public const bool ServerOnly = false; }
+
+                [MessagePack.MessagePackObject]
+                public partial class MState : ISharedState { [MessagePack.Key(0)] public int Value { get; set; } }
+
+                [MetaService(StateType = typeof(MState))]
+                public interface IModes : IMetaService
+                {
+                    [MetaMethod(Mode = Signal)] void Ping(int x);
+                    [MetaMethod(Mode = ExecutionMode.Server, GenerateClientApi = Flags.ServerOnly)] int Admin();
+                }
+
+                [MetaServiceImpl(typeof(IModes), typeof(MState))]
+                public partial class Modes : IModes { public void Ping(int x) { } public int Admin() => 1; }
+            }
+            """);
+
+        Assert.True(result.Errors.Count == 0, result.ErrorText);
+        var client = result.File("ModesApiClient.g.cs");
+        Assert.Contains("public void PingSignal(", client);
+        Assert.DoesNotContain("PingAsync(", client);
+        Assert.DoesNotContain("public Task<int> AdminAsync(", client);
+
+        var dispatcher = result.File("IModesDispatcher.g.cs");
+        var admin = dispatcher.Substring(dispatcher.IndexOf("IModes_Admin_v0:", StringComparison.Ordinal));
+        Assert.Contains("if (context.IsClientCall)", admin.Substring(0, admin.IndexOf("service.Admin()", StringComparison.Ordinal)));
+        Assert.Contains("IModesSignalDispatcher", dispatcher);
+    }
+
+    [Fact]
     public void DeepStateCheck_OnDefaultMode_IsAccepted()
     {
         var result = RunShared(Service(
@@ -136,6 +189,46 @@ public class ModeContractGenerationTests
 
         Assert.True(result.Errors.Count == 0, result.ErrorText);
         Assert.Contains("if (_handler != null) return;", result.File("ChangeTracking.g.cs"));
+    }
+
+    [Fact]
+    public void TrackedTypes_InSeveralNamespaces_WithSharedSimpleNames_Compile()
+    {
+        var result = RunShared(GenericHeader + """
+            namespace GenTest.Combat
+            {
+                [MessagePack.MessagePackObject]
+                public partial class BattleState : ISharedState { [MessagePack.Key(0), Tracked] private int _hp; }
+                [MessagePack.MessagePackObject]
+                public partial class Stats { [MessagePack.Key(0), Tracked] private int _power; }
+            }
+            namespace GenTest.Inventory
+            {
+                [MessagePack.MessagePackObject]
+                public partial class BagState : ISharedState { [MessagePack.Key(0), Tracked] private int _slots; }
+                [MessagePack.MessagePackObject]
+                public partial class Stats { [MessagePack.Key(0), Tracked] private int _weight; }
+            }
+            """);
+
+        Assert.True(result.Errors.Count == 0, result.ErrorText);
+    }
+
+    [Theory]
+    [InlineData("[MessagePack.Key(0), Tracked] public int _hp;", "must be private")]
+    [InlineData("[MessagePack.Key(0), Tracked] private int hp;", "must be named '_name'")]
+    [InlineData("[Tracked] private int _hp;", "has no [Key(n)]")]
+    public void MisdeclaredTrackedField_IsAnError(string field, string expected)
+    {
+        var result = RunShared(GenericHeader + $$"""
+            namespace GenTest
+            {
+                [MessagePack.MessagePackObject(AllowPrivate = true)]
+                public partial class TState : ISharedState { {{field}} }
+            }
+            """);
+
+        Assert.Contains(result.Errors, e => e.GetMessage().Contains(expected));
     }
 
     [Fact]

@@ -44,19 +44,26 @@ internal static class GeneratorHarness
     }
 
     public static Result RunShared(string source, string assemblyName = "GenTest.Shared")
+        => RunShared(new[] { source }, assemblyName);
+
+    /// <summary>One syntax tree per source — what partial declarations across files look like.</summary>
+    public static Result RunShared(string[] sources, string assemblyName = "GenTest.Shared")
     {
         var compilation = CSharpCompilation.Create(
             assemblyName,
-            new[] { CSharpSyntaxTree.ParseText(source, new CSharpParseOptions(LanguageVersion.Latest)) },
+            sources.Select((s, i) => CSharpSyntaxTree.ParseText(s, new CSharpParseOptions(LanguageVersion.Latest), path: $"File{i}.cs")),
             s_references.Value,
             new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, nullableContextOptions: NullableContextOptions.Enable));
         return Drive(compilation);
     }
 
     /// <summary>Compiles <paramref name="sharedSource"/>, then a server project that references it.</summary>
-    public static Result RunServer(string sharedSource)
+    public static Result RunServer(string sharedSource) => RunServer(new[] { sharedSource });
+
+    /// <summary>Compiles the shared sources, then a server project that references them.</summary>
+    public static Result RunServer(string[] sharedSources)
     {
-        var shared = RunShared(sharedSource);
+        var shared = RunShared(sharedSources);
         if (shared.Errors.Count > 0)
             throw new InvalidOperationException("Shared assembly failed to compile:" + Environment.NewLine + shared.ErrorText);
 

@@ -64,40 +64,95 @@ namespace SharedMeta.Core.Patch
             {
                 foreach (var op in collectionNode.StructuralOps)
                 {
-                    switch (op.Kind)
-                    {
-                        case PatchListOpKind.Insert:
-                            list.Insert(op.Index, unpackElement(op.ElementBytes!));
-                            break;
-                        case PatchListOpKind.RemoveAt:
-                            list.RemoveAt(op.Index);
-                            break;
-                        case PatchListOpKind.Set:
-                            list[op.Index] = unpackElement(op.ElementBytes!);
-                            break;
-                        case PatchListOpKind.Clear:
-                            list.Clear();
-                            break;
-                        case PatchListOpKind.FullReplace:
-                            ReplaceListContents(list, unpackList(op.ElementBytes!));
-                            break;
-                    }
+                    if (op.Kind == PatchListOpKind.FullReplace)
+                        ReplaceListContents(list, unpackList(op.ElementBytes!));
+                    else
+                        ApplyOp(list, op, unpackElement);
                 }
             }
 
-            // 3. Apply element subtree mutations. Sender already shifted these children's
-            //    indices in lock-step with structural ops, so the FieldId here is the
-            //    final post-op index in the now-up-to-date list.
-            if (applyElementSubtree != null && collectionNode.Children != null)
+            ApplyElementSubtrees(list, collectionNode, applyElementSubtree);
+        }
+
+        /// <summary>
+        /// Field-level form of <see cref="Apply{T}"/> for a <c>List&lt;T&gt;</c> state field, which
+        /// may be null on either side. A full replace installs a list where the receiver had none
+        /// and clears the field when the sender assigned null; the in-place form could do neither,
+        /// and the generated applier used to skip the whole patch for a null field — leaving the
+        /// receiver at null after the sender had assigned a list.
+        /// </summary>
+        /// <returns>The field's new value — assign it back.</returns>
+        public static List<T>? ApplyToField<T>(
+            List<T>? list,
+            PatchNode collectionNode,
+            IMetaSerializer serializer,
+            Func<byte[], T> unpackElement,
+            Func<byte[], List<T>?> unpackList,
+            Action<T, PatchNode>? applyElementSubtree = null)
+        {
+            if (collectionNode.Value is { Length: > 0 })
+                list = Replace(list, unpackList(collectionNode.Value));
+
+            if (collectionNode.StructuralOps != null)
             {
-                foreach (var child in collectionNode.Children)
+                foreach (var op in collectionNode.StructuralOps)
                 {
-                    if (child.Kind != PatchChildKind.ElementByIndex) continue;
-                    var idx = (int)child.FieldId;
-                    if (idx < 0 || idx >= list.Count) continue;
-                    applyElementSubtree(list[idx], child);
+                    if (op.Kind == PatchListOpKind.FullReplace)
+                    {
+                        list = Replace(list, unpackList(op.ElementBytes!));
+                        continue;
+                    }
+                    // Element ops can only follow a list the sender had; a null here means the
+                    // receiver lost track of it, and an empty list is the shape those ops built on.
+                    list ??= new List<T>();
+                    ApplyOp(list, op, unpackElement);
                 }
             }
+
+            if (list != null)
+                ApplyElementSubtrees(list, collectionNode, applyElementSubtree);
+            return list;
+        }
+
+        private static void ApplyOp<T>(IList<T> list, PatchListOp op, Func<byte[], T> unpackElement)
+        {
+            switch (op.Kind)
+            {
+                case PatchListOpKind.Insert:
+                    list.Insert(op.Index, unpackElement(op.ElementBytes!));
+                    break;
+                case PatchListOpKind.RemoveAt:
+                    list.RemoveAt(op.Index);
+                    break;
+                case PatchListOpKind.Set:
+                    list[op.Index] = unpackElement(op.ElementBytes!);
+                    break;
+                case PatchListOpKind.Clear:
+                    list.Clear();
+                    break;
+            }
+        }
+
+        // Element subtree mutations. The sender already shifted these children's indices in
+        // lock-step with structural ops, so the FieldId is the final post-op index.
+        private static void ApplyElementSubtrees<T>(IList<T> list, PatchNode collectionNode, Action<T, PatchNode>? applyElementSubtree)
+        {
+            if (applyElementSubtree == null || collectionNode.Children == null) return;
+            foreach (var child in collectionNode.Children)
+            {
+                if (child.Kind != PatchChildKind.ElementByIndex) continue;
+                var idx = (int)child.FieldId;
+                if (idx < 0 || idx >= list.Count) continue;
+                applyElementSubtree(list[idx], child);
+            }
+        }
+
+        private static List<T>? Replace<T>(List<T>? target, List<T>? source)
+        {
+            if (source == null) return null;
+            if (target == null) return new List<T>(source);
+            ReplaceListContents(target, source);
+            return target;
         }
 
         private static void ReplaceListContents<T>(IList<T> target, List<T> source)

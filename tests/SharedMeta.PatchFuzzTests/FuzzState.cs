@@ -103,4 +103,8 @@ public partial class FuzzState : ISharedState
     // ── Dictionary + HashSet ─────────────────────────────────────────
     [MemoryPackOrder(12)] public Dictionary<string, int> Counters { get; set; } = new();
     [MemoryPackOrder(13)] public HashSet<int> Flags { get; set; } = new();
+
+    // ── Nullable lists (null on either side is a value the patch must carry) ──
+    [MemoryPackOrder(14)] public List<string>? OptionalTags { get; set; }
+    [MemoryPackOrder(15)] public List<Hero>? OptionalHeroes { get; set; }
 }

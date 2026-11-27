@@ -237,8 +237,7 @@ namespace SharedMeta.Generator.Generators
                     // server-only without an explicit flag.
                     generateClientApi = !MetaMethodFacts.IsClientApiSuppressed(member);
                     // 0.26.6+: SnapshotTiming enum value comes through as int from attribute args.
-                    var deepCheckArg = metaMethodAttr.NamedArguments.FirstOrDefault(a => a.Key == "DeepStateCheck");
-                    if (!deepCheckArg.Value.IsNull && deepCheckArg.Value.Value is int dsc) deepStateCheck = dsc;
+                    deepStateCheck = MetaMethodFacts.NamedInt(metaMethodAttr, "DeepStateCheck") ?? 0;
                     var metricsArg = metaMethodAttr.NamedArguments.FirstOrDefault(a => a.Key == "Metrics");
                     if (!metricsArg.Value.IsNull && metricsArg.Value.Value is int mm && mm != 0) metrics = mm;
 
@@ -248,12 +247,10 @@ namespace SharedMeta.Generator.Generators
                 var signatureString = SignatureHashGenerator.BuildSignatureString(info.InterfaceName, methodAlias, member);
                 var signatureHash = SignatureHashGenerator.ComputeFnv1aHash(signatureString);
 
-                // ArgHash — purely the parameter+return shape, no service/method name. Used by
-                // Stage 6 compute to detect Case 4 (signature drift) even when alias matches.
-                var argShape = string.Join(",", member.Parameters.Select(p =>
-                    SignatureHashGenerator.GetCanonicalTypeName(p.Type)))
-                    + "->" + SignatureHashGenerator.GetCanonicalTypeName(member.ReturnType);
-                var argHash = SignatureHashGenerator.ComputeFnv1aHash(argShape);
+                // ArgHash — the wire shape of parameters + return, no service/method name. Detects
+                // signature drift even when (Alias, Version) match.
+                var argHash = SignatureHashGenerator.ComputeFnv1aHash(
+                    SignatureHashGenerator.BuildArgShape(member, compilation));
 
                 info.MethodSignatures.Add(new MethodSignatureInfo
                 {

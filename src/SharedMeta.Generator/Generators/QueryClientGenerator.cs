@@ -28,7 +28,10 @@ namespace SharedMeta.Generator.Generators
 
             // Collect query methods
             var queryMethods = new List<QueryMethodInfo>();
-            foreach (var member in symbol.GetMembers().OfType<IMethodSymbol>())
+            // Interface members plus contract methods declared on the impl (same surface discovery uses).
+            var surface = symbol.GetMembers().OfType<IMethodSymbol>()
+                .Concat(ImplDeclaredMethods.SymbolsForService(symbol, compilation));
+            foreach (var member in surface)
             {
                 if (member.MethodKind != MethodKind.Ordinary) continue;
 
@@ -146,22 +149,16 @@ namespace SharedMeta.Generator.Generators
         private static void GenerateQueryMethod(StringBuilder sb, QueryMethodInfo method,
             string namespaceName, string interfaceName, DetectedSerializer serializer, Compilation compilation)
         {
-            // Extract inner type from Task<T>
-            var returnTypeStr = method.ReturnType.ToDisplayString();
-            bool isVoidReturn = returnTypeStr == "System.Threading.Tasks.Task" || returnTypeStr == "void";
-            string innerType;
-            if (returnTypeStr.StartsWith("System.Threading.Tasks.Task<"))
-                innerType = returnTypeStr.Substring("System.Threading.Tasks.Task<".Length, returnTypeStr.Length - "System.Threading.Tasks.Task<".Length - 1);
-            else if (returnTypeStr.StartsWith("Task<"))
-                innerType = returnTypeStr.Substring("Task<".Length, returnTypeStr.Length - "Task<".Length - 1);
-            else
-                innerType = returnTypeStr;
+            // The wire carries the awaited value; the proxy is async whatever shell the method uses.
+            bool isAwaitable = Awaitables.TryUnwrap(method.ReturnType, out var awaited, out _);
+            bool isVoidReturn = isAwaitable ? awaited == null : method.ReturnType.SpecialType == SpecialType.System_Void;
+            string innerType = isAwaitable ? awaited?.ToDisplayString() ?? "" : method.ReturnType.ToDisplayString();
 
             var asyncReturnType = isVoidReturn ? "Task" : $"Task<{innerType}>";
 
             // Build parameter list (original method params)
             var paramList = string.Join(", ", method.Parameters.Select(p =>
-                $"{p.Type.ToDisplayString()} {p.Name}"));
+                $"{p.Type.ToDisplayString()} {Identifiers.Escape(p.Name)}"));
 
             sb.AppendLine($"        [global::SharedMeta.Core.GeneratedFromMetaMethod(typeof(global::{namespaceName}.{interfaceName}), \"{method.Name}\")]");
             sb.AppendLine($"        public async {asyncReturnType} {method.Name}Async({paramList})");
@@ -174,8 +171,8 @@ namespace SharedMeta.Generator.Generators
             // would leave it reading a length header out of member data.
             var transforms = TransformerAnalysis.Analyze(method.Parameters, compilation);
             foreach (var t in transforms.Where(t => t.Transformed))
-                sb.AppendLine($"            var {t.WireLocal} = {TransformerAnalysis.BoxExpr(t, t.Name, TransformScope.Ambient)};");
-            string Arg(ParameterTransform t) => t.Transformed ? t.WireLocal : t.Name;
+                sb.AppendLine($"            var {t.WireLocal} = {TransformerAnalysis.BoxExpr(t, Identifiers.Escape(t.Name), TransformScope.Ambient)};");
+            string Arg(ParameterTransform t) => t.Transformed ? t.WireLocal : Identifiers.Escape(t.Name);
 
             if (method.Parameters.Length == 0)
             {

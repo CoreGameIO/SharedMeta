@@ -568,5 +568,51 @@ namespace SharedMeta.Client.Network
                 (string.IsNullOrEmpty(callId) ? "" : $" (call={callId})"),
                 ex);
         }
+
+        /// <summary>
+        /// Compares what nested cross-entity calls returned in the client's CrossOptimistic pass with
+        /// what the server recorded for them, and reports each divergence. Returns the mismatch count.
+        /// </summary>
+        /// <remarks>
+        /// Pairing is by order and target entity, not by index: the client records only calls it
+        /// executed locally — a call to an entity it is not subscribed to returns default without a
+        /// record — while the server lists every call. Comparison is on serialized bytes, the form
+        /// the server shipped, so DTO results without a value <c>Equals</c> compare correctly. A null
+        /// local result is a void call and has nothing to compare.
+        /// </remarks>
+        public static int CompareCrossEntityResults(
+            string serviceName,
+            string methodAlias,
+            System.Collections.Generic.List<CrossEntityOperationInfo>? serverOps,
+            System.Collections.Generic.List<CrossEntityLocalResult>? localResults,
+            IMetaSerializer serializer,
+            SharedMeta.Core.Diagnostics.IDesyncDiagnostics? diagnostics)
+        {
+            if (serverOps == null || serverOps.Count == 0 || localResults == null) return 0;
+
+            int mismatches = 0, s = 0;
+            foreach (var local in localResults)
+            {
+                while (s < serverOps.Count && serverOps[s].EntityId != local.EntityId) s++;
+                if (s == serverOps.Count) break;
+                var server = serverOps[s++];
+
+                diagnostics?.OnCrossEntityResult(server.EntityId, server.MethodId,
+                    server.ResultBytes.IsEmpty ? null : server.ResultBytes.ToArray());
+
+                if (local.Result == null) continue;
+                var localBytes = serializer.Pack(local.Result.GetType(), local.Result);
+                if (localBytes.Span.SequenceEqual(server.ResultBytes.Span)) continue;
+
+                mismatches++;
+                var serverArray = server.ResultBytes.ToArray();
+                var localArray = localBytes.ToArray();
+                diagnostics?.OnCrossEntityResultMismatch(serviceName, methodAlias, server.EntityId, server.MethodId, serverArray, localArray);
+                SharedMeta.Core.Logging.MetaLog.Error(
+                    $"[Desync] {serviceName}.{methodAlias}: cross-entity call {local.ServiceName}.{local.MethodName} on '{local.EntityId}' " +
+                    $"returned a different value locally ({localArray.Length} bytes) than on the server ({serverArray.Length} bytes).");
+            }
+            return mismatches;
+        }
     }
 }

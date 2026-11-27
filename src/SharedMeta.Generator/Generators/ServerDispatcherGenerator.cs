@@ -29,7 +29,7 @@ namespace SharedMeta.Generator.Generators
 
         public static string Generate(string symbol, string namespaceName, InterfaceDeclarationSyntax node, INamedTypeSymbol? interfaceSymbol = null, Compilation? compilation = null)
         {
-            var methods = node.Members.OfType<MethodDeclarationSyntax>().ToList();
+            var methods = PartialDeclarations.Methods(node, interfaceSymbol);
 
             // Methods whose contract is inherited from a base interface have no declaration on this
             // node; their [MetaMethod] sits on the implementing class. Dispatch targets an
@@ -137,8 +137,8 @@ namespace SharedMeta.Generator.Generators
             // (DispatchCall excludes them too, so nothing routes here). Signals have their own
             // dispatcher class and are likewise not regular RPC targets in this switch.
             var flatMethods = methods
-                .Where(m => !IsLocalQueryMethod(m))
-                .Select(m => new { Method = m, Info = ReadMetaMethodInfo(m) })
+                .Where(m => !IsLocalQueryMethod(m, compilation))
+                .Select(m => new { Method = m, Info = ReadMetaMethodInfo(m, compilation) })
                 .ToList();
 
             sbServer.AppendLine("            switch (methodId)");
@@ -186,7 +186,7 @@ namespace SharedMeta.Generator.Generators
             System.Collections.Generic.List<MethodDeclarationSyntax> methods, DetectedSerializer serializer,
             Compilation? compilation)
         {
-            var signalMethods = methods.Where(IsSignalMethod).ToList();
+            var signalMethods = methods.Where(m => IsSignalMethod(m, compilation)).ToList();
             if (signalMethods.Count == 0) return;
 
             sb.AppendLine();
@@ -208,7 +208,7 @@ namespace SharedMeta.Generator.Generators
 
             foreach (var method in signalMethods)
             {
-                var info = ReadMetaMethodInfo(method);
+                var info = ReadMetaMethodInfo(method, compilation);
                 var idConst = "global::" + namespaceName + ".Generated.GameMethodIds." +
                     SignatureHashGenerator.MakeMethodIdConstName(symbol, info.Alias, info.Version);
                 sb.AppendLine($"                case {idConst}:");
@@ -282,46 +282,15 @@ namespace SharedMeta.Generator.Generators
         /// True if this interface method is a signal method — either <c>[MetaMethod(Mode = ExecutionMode.Signal)]</c>
         /// (canonical form) or the legacy <c>[MetaMethod(Signal = true)]</c> bool flag.
         /// </summary>
-        private static bool IsSignalMethod(MethodDeclarationSyntax method)
-        {
-            var metaMethod = method.AttributeLists.SelectMany(a => a.Attributes)
-                .FirstOrDefault(a => a.Name.ToString().Contains("MetaMethod"));
-            if (metaMethod == null) return false;
-
-            foreach (var arg in metaMethod.ArgumentList?.Arguments ?? Enumerable.Empty<AttributeArgumentSyntax>())
-            {
-                if (arg.NameEquals == null) continue;
-                var name = arg.NameEquals.Name.Identifier.Text;
-                if (name == "Signal"
-                    && arg.Expression is LiteralExpressionSyntax lit
-                    && lit.Token.Text == "true")
-                    return true;
-                if (name == "Mode"
-                    && arg.Expression is MemberAccessExpressionSyntax modeAccess
-                    && modeAccess.Name.Identifier.Text == "Signal")
-                    return true;
-            }
-            return false;
-        }
+        private static bool IsSignalMethod(MethodDeclarationSyntax method, Compilation? compilation)
+            => MetaMethodFacts.DeclaredModeName(method, compilation) == "Signal";
 
         /// <summary>
         /// True for <c>[MetaMethod(Mode = ExecutionMode.LocalQuery)]</c> — a client-only synchronous
         /// read over local state. It never reaches the server, so it gets no server dispatch case.
         /// </summary>
-        private static bool IsLocalQueryMethod(MethodDeclarationSyntax method)
-        {
-            var metaMethod = method.AttributeLists.SelectMany(a => a.Attributes)
-                .FirstOrDefault(a => a.Name.ToString().Contains("MetaMethod"));
-            if (metaMethod == null) return false;
-            foreach (var arg in metaMethod.ArgumentList?.Arguments ?? Enumerable.Empty<AttributeArgumentSyntax>())
-            {
-                if (arg.NameEquals?.Name.Identifier.Text == "Mode"
-                    && arg.Expression is MemberAccessExpressionSyntax modeAccess
-                    && modeAccess.Name.Identifier.Text == "LocalQuery")
-                    return true;
-            }
-            return false;
-        }
+        private static bool IsLocalQueryMethod(MethodDeclarationSyntax method, Compilation? compilation)
+            => MetaMethodFacts.DeclaredModeName(method, compilation) == "LocalQuery";
 
         /// <summary>
         /// Generates MemoryPack-specific argument unpacking code.
@@ -811,13 +780,25 @@ namespace SharedMeta.Generator.Generators
         /// <c>GenerateClientApi</c>. Used by the dispatcher emit to group declarations sharing
         /// an alias and route by <c>(Alias, Version)</c>.
         /// </summary>
-        private static MetaMethodInfo ReadMetaMethodInfo(MethodDeclarationSyntax method)
+        private static MetaMethodInfo ReadMetaMethodInfo(MethodDeclarationSyntax method, Compilation? compilation)
         {
             var info = new MetaMethodInfo { Alias = method.Identifier.Text };
 
             // Covers the explicit flag AND structurally server-only modes; the gate below must
             // fire for both, otherwise a forged client packet reaches the method body.
-            info.GenerateClientApi = !MetaMethodFacts.IsClientApiSuppressed(method);
+            info.GenerateClientApi = !MetaMethodFacts.IsClientApiSuppressed(method, compilation);
+
+            // Bound attribute first: constants, `using static` enums and computed aliases read the
+            // same here as in discovery, which assigns the ids this switch dispatches on.
+            var data = MetaMethodFacts.MetaMethodData(method, compilation);
+            if (data != null)
+            {
+                if (MetaMethodFacts.NamedValue(data, "Alias") is string alias && alias.Length > 0) info.Alias = alias;
+                if (MetaMethodFacts.NamedValue(data, "Version") is int version) info.Version = version;
+                info.ForcePersist = MetaMethodFacts.NamedValue(data, "ForcePersist") is true;
+                info.DeepStateCheck = (MetaMethodFacts.NamedInt(data, "DeepStateCheck") ?? 0) & 3;
+                return info;
+            }
 
             var metaMethod = method.AttributeLists.SelectMany(a => a.Attributes)
                 .FirstOrDefault(a => a.Name.ToString().Contains("MetaMethod"));

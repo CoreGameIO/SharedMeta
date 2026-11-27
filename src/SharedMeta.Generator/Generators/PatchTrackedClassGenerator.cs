@@ -52,14 +52,16 @@ namespace SharedMeta.Generator.Generators
             var originalClassName = symbol.Name;
             var patchTrackedClassName = originalClassName + "_PatchTracked";
 
-            // Collect all method bodies from the syntax tree
-            var methods = node.Members.OfType<MethodDeclarationSyntax>().ToList();
-            var fields = node.Members.OfType<FieldDeclarationSyntax>().ToList();
-            var properties = node.Members.OfType<PropertyDeclarationSyntax>().ToList();
+            // Members of every partial part: the copy is a separate class that must implement the
+            // whole interface, so a method kept in a second file has to be copied too — along with
+            // the usings of that file, which its body was written against.
+            var parts = Utilities.PartialDeclarations.Parts(node, symbol);
+            var methods = parts.SelectMany(p => p.Members.OfType<MethodDeclarationSyntax>()).ToList();
+            var fields = parts.SelectMany(p => p.Members.OfType<FieldDeclarationSyntax>()).ToList();
+            var properties = parts.SelectMany(p => p.Members.OfType<PropertyDeclarationSyntax>()).ToList();
 
-            // Collect using directives from the source file
-            var root = node.SyntaxTree.GetRoot();
-            var usings = root.DescendantNodes().OfType<UsingDirectiveSyntax>()
+            var usings = parts.Select(p => p.SyntaxTree).Distinct()
+                .SelectMany(t => t.GetRoot().DescendantNodes().OfType<UsingDirectiveSyntax>())
                 .Select(u => u.ToFullString().Trim())
                 .Distinct()
                 .ToList();

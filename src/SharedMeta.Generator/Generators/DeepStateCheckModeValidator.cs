@@ -39,10 +39,7 @@ namespace SharedMeta.Generator.Generators
                     .FirstOrDefault(a => a.AttributeClass?.ToDisplayString() == MetaMethodAttribute);
                 if (metaMethod == null) continue;
 
-                var deepStateCheck = metaMethod.NamedArguments
-                    .FirstOrDefault(a => a.Key == "DeepStateCheck").Value;
-                if (deepStateCheck.IsNull || deepStateCheck.Value is not byte and not int) continue;
-                if (System.Convert.ToInt32(deepStateCheck.Value) == 0) continue;
+                if ((MetaMethodFacts.NamedInt(metaMethod, "DeepStateCheck") ?? 0) == 0) continue;
 
                 var mode = MetaMethodFacts.EffectiveModeName(metaMethod);
                 if (mode == "Optimistic") continue;

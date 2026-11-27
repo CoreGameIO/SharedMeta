@@ -30,6 +30,10 @@ namespace SharedMeta.Generator.Generators
         public string TypeFullName { get; set; } = "";
         public string Namespace { get; set; } = "";
         public List<TrackedFieldInfo> Fields { get; set; } = new();
+        /// <summary>Misdeclared [Tracked] fields, emitted as build errors.</summary>
+        public List<string> Errors { get; set; } = new();
+        /// <summary>Prefix of this type's TrackingProperty members; the namespace is folded in when two tracked types share a name.</summary>
+        public string EnumPrefix { get; set; } = "";
         /// <summary>Base ID for this type's fields in the unified TrackingProperty enum.</summary>
         public int FieldIdBase { get; set; }
     }
@@ -58,25 +62,39 @@ namespace SharedMeta.Generator.Generators
             {
                 TypeName = typeSymbol.Name,
                 TypeFullName = typeSymbol.ToDisplayString(),
-                Namespace = typeSymbol.ContainingNamespace.ToDisplayString()
+                Namespace = typeSymbol.ContainingNamespace.IsGlobalNamespace ? "" : typeSymbol.ContainingNamespace.ToDisplayString()
             };
 
+            // A field that carries [Tracked] but breaks a rule is reported rather than skipped:
+            // skipping compiled cleanly and left the author's subscribers silently never firing.
             foreach (var member in typeSymbol.GetMembers().OfType<IFieldSymbol>())
             {
-                if (member.IsStatic) continue;
                 if (!HasTrackedAttribute(member)) continue;
 
-                // Validate: must be private
+                var where = $"[Tracked] field '{info.TypeFullName}.{member.Name}'";
+                if (member.IsStatic)
+                {
+                    info.Errors.Add($"{where} is static; only instance fields of the state are tracked.");
+                    continue;
+                }
                 if (member.DeclaredAccessibility != Accessibility.Private)
+                {
+                    info.Errors.Add($"{where} must be private — the generated public property is its only accessor.");
                     continue;
-
-                // Validate: must start with underscore
+                }
                 if (!member.Name.StartsWith("_") || member.Name.Length < 2)
+                {
+                    info.Errors.Add($"{where} must be named '_name'; the generated property is 'Name'.");
                     continue;
+                }
 
-                // Get serialization key from [Key(n)] or [MemoryPackOrder(n)]
+                // Get serialization key from [Key(n)] / [MemoryPackOrder(n)] / [Id(n)]
                 int? serKey = GetSerializationKey(member);
-                if (serKey == null) continue;
+                if (serKey == null)
+                {
+                    info.Errors.Add($"{where} has no [Key(n)], [MemoryPackOrder(n)] or [Id(n)]; a tracked field must be serialized.");
+                    continue;
+                }
 
                 // Derive property name: _health → Health
                 var propName = char.ToUpperInvariant(member.Name[1]) + member.Name.Substring(2);
@@ -90,7 +108,7 @@ namespace SharedMeta.Generator.Generators
                 });
             }
 
-            return info.Fields.Count > 0 ? info : null;
+            return info.Fields.Count > 0 || info.Errors.Count > 0 ? info : null;
         }
 
         /// <summary>
@@ -107,8 +125,17 @@ namespace SharedMeta.Generator.Generators
             }
 
             var sorted = allTypes.Values.OrderBy(t => t.TypeFullName).ToList();
-            for (int i = 0; i < sorted.Count; i++)
-                sorted[i].FieldIdBase = i * FieldsPerType;
+            var withFields = sorted.Where(t => t.Fields.Count > 0).ToList();
+            for (int i = 0; i < withFields.Count; i++)
+                withFields[i].FieldIdBase = i * FieldsPerType;
+
+            // TrackingProperty is one enum for the assembly: two tracked types with the same simple
+            // name in different namespaces would emit the same member names.
+            var duplicateNames = new HashSet<string>(withFields.GroupBy(t => t.TypeName).Where(g => g.Count() > 1).Select(g => g.Key));
+            foreach (var t in withFields)
+                t.EnumPrefix = duplicateNames.Contains(t.TypeName)
+                    ? new string(t.TypeFullName.Select(c => char.IsLetterOrDigit(c) ? c : '_').ToArray())
+                    : t.TypeName;
 
             return sorted;
         }
@@ -164,43 +191,53 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("using SharedMeta.Core.Reactive;");
             sb.AppendLine();
 
-            // Collect all unique namespaces
-            var namespaces = allTypes.Select(t => t.Namespace).Distinct().OrderBy(n => n).ToList();
-            var targetNs = allTypes[0].Namespace;
-            foreach (var ns in namespaces)
-            {
-                if (ns != targetNs)
-                    sb.AppendLine($"using {ns};");
-            }
+            foreach (var type in allTypes)
+                foreach (var error in type.Errors)
+                    sb.AppendLine($"#error SharedMeta: {error}");
 
             // Each type owns a block of FieldsPerType ids in the shared TrackingProperty enum; one
             // more field would take the next type's first id and two properties would collide.
             foreach (var type in allTypes.Where(t => t.Fields.Count > FieldsPerType))
                 sb.AppendLine($"#error SharedMeta: '{type.TypeFullName}' has {type.Fields.Count} [Tracked] fields; at most {FieldsPerType} per type are supported. Move some into a nested [Tracked] sub-object.");
 
-            sb.AppendLine($"namespace {targetNs}");
-            sb.AppendLine("{");
+            var tracked = allTypes.Where(t => t.Fields.Count > 0).ToList();
+            if (tracked.Count == 0) return sb.ToString();
 
-            // 1. Unified TrackingProperty enum
-            GenerateTrackingPropertyEnum(sb, allTypes, "    ");
-            sb.AppendLine();
+            // The enum lives in the first type's namespace; every partial class is emitted into its
+            // own namespace (a class cannot be completed from another one) and names the enum fully.
+            var enumNs = tracked[0].Namespace;
+            var enumFqn = (enumNs.Length == 0 ? "global::" : $"global::{enumNs}.") + "TrackingProperty";
 
-            // 2. Partial class with generated properties per type
-            foreach (var type in allTypes)
+            OpenNamespace(sb, enumNs);
+            GenerateTrackingPropertyEnum(sb, tracked, "    ");
+            CloseNamespace(sb, enumNs);
+
+            foreach (var group in tracked.GroupBy(t => t.Namespace))
             {
-                GeneratePartialClass(sb, type, "    ");
                 sb.AppendLine();
+                OpenNamespace(sb, group.Key);
+                foreach (var type in group)
+                {
+                    GeneratePartialClass(sb, type, "    ", enumFqn);
+                    sb.AppendLine();
+                    GenerateSubscriptionClass(sb, type, "    ");
+                    sb.AppendLine();
+                }
+                CloseNamespace(sb, group.Key);
             }
 
-            // 3. Static subscription classes
-            foreach (var type in allTypes)
-            {
-                GenerateSubscriptionClass(sb, type, "    ");
-                sb.AppendLine();
-            }
-
-            sb.AppendLine("}");
             return sb.ToString();
+        }
+
+        private static void OpenNamespace(StringBuilder sb, string ns)
+        {
+            sb.AppendLine(ns.Length == 0 ? "// global namespace" : $"namespace {ns}");
+            if (ns.Length > 0) sb.AppendLine("{");
+        }
+
+        private static void CloseNamespace(StringBuilder sb, string ns)
+        {
+            if (ns.Length > 0) sb.AppendLine("}");
         }
 
         private static void GenerateTrackingPropertyEnum(StringBuilder sb, List<TrackedTypeInfo> allTypes, string indent)
@@ -217,7 +254,7 @@ namespace SharedMeta.Generator.Generators
                 for (int i = 0; i < type.Fields.Count; i++)
                 {
                     var field = type.Fields[i];
-                    var enumName = $"{type.TypeName}_{field.PropertyName}";
+                    var enumName = $"{type.EnumPrefix}_{field.PropertyName}";
                     var value = type.FieldIdBase + i;
                     sb.AppendLine($"{indent}    {enumName} = {value},");
                 }
@@ -241,7 +278,7 @@ namespace SharedMeta.Generator.Generators
             };
         }
 
-        private static void GeneratePartialClass(StringBuilder sb, TrackedTypeInfo type, string indent)
+        private static void GeneratePartialClass(StringBuilder sb, TrackedTypeInfo type, string indent, string enumFqn)
         {
             var ii = indent + "    ";
             var iii = ii + "    ";
@@ -254,7 +291,7 @@ namespace SharedMeta.Generator.Generators
 
             foreach (var field in type.Fields)
             {
-                var enumValue = $"(int)TrackingProperty.{type.TypeName}_{field.PropertyName}";
+                var enumValue = $"(int){enumFqn}.{type.EnumPrefix}_{field.PropertyName}";
                 var factory = GetChangeValueFactory(field.TypeFullName);
 
                 sb.AppendLine($"{ii}[MemoryPack.MemoryPackIgnore, MessagePack.IgnoreMember]");

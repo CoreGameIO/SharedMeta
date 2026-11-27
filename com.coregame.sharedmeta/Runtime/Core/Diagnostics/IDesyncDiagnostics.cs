@@ -21,6 +21,14 @@ namespace SharedMeta.Core.Diagnostics
         void OnCrossEntityResult(string entityId, ushort methodId, byte[]? resultBytes);
 
         /// <summary>
+        /// Called when a nested cross-entity call returned a different value in the client's
+        /// CrossOptimistic pass than on the server. The outer method then ran on a divergent input
+        /// locally, so its state is suspect even if its own result matched.
+        /// </summary>
+        void OnCrossEntityResultMismatch(string serviceName, string methodName, string targetEntityId,
+            ushort serverMethodId, byte[] serverResultBytes, byte[] localResultBytes) { }
+
+        /// <summary>
         /// Called when the optimistic random scroll delta doesn't match between server and client.
         /// </summary>
         void OnRandomDesync(string serviceName, string methodName, long serverDelta, long localDelta);

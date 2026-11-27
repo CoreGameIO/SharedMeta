@@ -106,10 +106,11 @@ namespace SharedMeta.Generator.Generators
                         var implAttr = classSymbol.GetAttributes().FirstOrDefault(a =>
                             a.AttributeClass?.ToDisplayString() == "SharedMeta.Core.MetaServiceImplAttribute");
                         if (implAttr == null) continue;
-                        // Check interface match
+                        // Match the interface by symbol: two services with the same short name in
+                        // different namespaces must not read each other's DeepDesync flag.
                         if (implAttr.ConstructorArguments.Length >= 1 &&
                             implAttr.ConstructorArguments[0].Value is INamedTypeSymbol ifaceType &&
-                            ifaceType.Name == interfaceName)
+                            SymbolEqualityComparer.Default.Equals(ifaceType, symbol))
                         {
                             var ddArg = implAttr.NamedArguments.FirstOrDefault(a => a.Key == "DeepDesync");
                             hasDeepDesync = !ddArg.Value.IsNull && ddArg.Value.Value is true;
@@ -120,7 +121,7 @@ namespace SharedMeta.Generator.Generators
                 }
             }
 
-            var methods = node.Members.OfType<MethodDeclarationSyntax>().ToList();
+            var methods = PartialDeclarations.Methods(node, symbol);
 
             // Methods whose contract is inherited from a base interface have no declaration on this
             // node; their [MetaMethod] sits on the implementing class. The client still needs them —
@@ -134,7 +135,7 @@ namespace SharedMeta.Generator.Generators
             // emitted from that same list, and an opt-in reachable only there would otherwise
             // produce a handler nothing ever subscribes — an event that silently never fires.
             bool anyPreReplayEvent = methods.Any(m =>
-                (EffectiveReplayEvents(m) & 1) != 0);
+                (EffectiveReplayEvents(m, compilation) & 1) != 0);
 
             // Detect serializer type
             var serializer = compilation != null ? SerializerDetector.Detect(compilation) : DetectedSerializer.Generic;
@@ -323,9 +324,9 @@ namespace SharedMeta.Generator.Generators
             foreach (var method in methods)
             {
                 // Skip query / local-query methods — they don't produce broadcasts or replays
-                if (IsQueryMethod(method) || IsLocalQueryMethod(method)) continue;
+                if (IsQueryMethod(method, compilation) || IsLocalQueryMethod(method, compilation)) continue;
 
-                var replayEvents = EffectiveReplayEvents(method);
+                var replayEvents = EffectiveReplayEvents(method, compilation);
                 if (replayEvents == 0) continue;
 
                 var methodName = method.Identifier.Text;
@@ -508,7 +509,7 @@ namespace SharedMeta.Generator.Generators
             var triggersByMethod = ServerDispatcherGenerator.CollectTriggers(symbol, compilation);
             foreach (var method in methods)
             {
-                if (IsGenerateClientApiFalse(method)) continue;
+                if (IsGenerateClientApiFalse(method, compilation)) continue;
                 methodComparers.TryGetValue(method, out var comparer);
                 triggersByMethod.TryGetValue(method.Identifier.Text, out var methodTriggers);
                 GenerateMethod(sb, method, interfaceName, namespaceName, implClassName, stateTypeName, serializer, hasDeepDesync, comparer, capabilitiesEnabled, compilation, methodTriggers);
@@ -588,7 +589,11 @@ namespace SharedMeta.Generator.Generators
             // server dispatcher routes (Alias, Version) to the matching impl. Default 0 =
             // legacy/unversioned — server treats it as the lowest-versioned method under the alias.
             var methodVersion = GetMethodVersion(method);
-            var defaultMode = "Server";
+            // No Mode means the attribute's default, Optimistic — the same reading discovery, the
+            // server signature and the validators use. ("Server" here once made every method
+            // without a Mode run server-first on the client, silently disabling
+            // SkipServerOnFalse / Sync / DeepStateCheck on them.)
+            var defaultMode = "Optimistic";
             bool isQueryMethod = false;
             bool isSignalMethod = false;
             bool modeExplicit = false;
@@ -605,8 +610,33 @@ namespace SharedMeta.Generator.Generators
             // DesyncTiming on mismatch.
             int deepStateCheck = 0;
 
+            // Bound attribute first: `using static` enums and named constants read exactly as the
+            // compiler folds them. The syntax walk below is the fallback for unbindable methods.
+            var boundAttr = MetaMethodFacts.MetaMethodData(method, compilation);
+            if (boundAttr != null)
+            {
+                if (MetaMethodFacts.NamedEnumMember(boundAttr, "Mode") is string boundMode)
+                {
+                    defaultMode = boundMode;
+                    modeExplicit = true;
+                }
+                legacyQueryBool = MetaMethodFacts.NamedValue(boundAttr, "Query") is true;
+                legacySignalBool = MetaMethodFacts.NamedValue(boundAttr, "Signal") is true;
+                if (MetaMethodFacts.NamedEnumMember(boundAttr, "Sync") is string boundSync)
+                {
+                    syncApi = boundSync;
+                    syncExplicit = true;
+                }
+                if (MetaMethodFacts.NamedEnumMember(boundAttr, "SyncPolicy") is string boundPolicy)
+                    syncPolicy = boundPolicy;
+                skipServerOnFalse = MetaMethodFacts.NamedValue(boundAttr, "SkipServerOnFalse") is true;
+                deepStateCheck = (MetaMethodFacts.NamedInt(boundAttr, "DeepStateCheck") ?? 0) & 3;
+            }
+
             var attributes = method.AttributeLists.SelectMany(a => a.Attributes);
-            var metaMethod = attributes.FirstOrDefault(a => a.Name.ToString().Contains("MetaMethod"));
+            var metaMethod = boundAttr == null
+                ? attributes.FirstOrDefault(a => a.Name.ToString().Contains("MetaMethod"))
+                : null;
             if (metaMethod != null)
             {
                 foreach (var arg in metaMethod.ArgumentList?.Arguments ?? Enumerable.Empty<AttributeArgumentSyntax>())
@@ -754,10 +784,8 @@ namespace SharedMeta.Generator.Generators
             // compare against `default`, and the only execution mode that runs the impl locally
             // first (so the return value is available before the RPC) is Optimistic. Silently
             // ignoring — as pre-0.17.0 did for every Optimistic method too — is the original
-            // footgun; surface misuse loudly. Mode validation only fires when Mode is set
-            // EXPLICITLY to a non-Optimistic value: methods without an explicit Mode default to
-            // Optimistic at runtime (per MetaMethodAttribute.Mode default), so the flag is valid
-            // there even though our generator's local `defaultMode` initial value is "Server".
+            // footgun; surface misuse loudly. A method without a Mode is Optimistic (the attribute
+            // default), so the flag is valid there.
             if (skipServerOnFalse)
             {
                 if (isVoidReturn)
@@ -996,28 +1024,22 @@ namespace SharedMeta.Generator.Generators
         }
 
         /// <summary>
-        /// Resolve a method's return type to its fully-qualified display string, unwrapping
-        /// <see cref="System.Threading.Tasks.Task"/>/<c>Task&lt;T&gt;</c>. Returns <c>null</c>
-        /// for void / Task / unresolvable types — none of which can have a comparer.
+        /// Resolve a method's result type to its fully-qualified display string, unwrapping any
+        /// awaitable shell (Task / ValueTask, generic or not). Returns <c>null</c> for void and the
+        /// non-generic shells — none of which can have a comparer. Arrays and other non-named
+        /// types are results like any other.
         /// </summary>
         private static string? ResolveReturnTypeFullName(MethodDeclarationSyntax method, Compilation compilation)
         {
             var model = compilation.GetSemanticModel(method.SyntaxTree);
-            var typeInfo = model.GetTypeInfo(method.ReturnType);
-            if (typeInfo.Type is not INamedTypeSymbol symbol) return null;
+            var type = model.GetTypeInfo(method.ReturnType).Type;
+            if (type == null || type.TypeKind == TypeKind.Error) return null;
 
-            // Task / Task<T>
-            if (symbol.Name == "Task" &&
-                symbol.ContainingNamespace?.ToDisplayString() == "System.Threading.Tasks")
-            {
-                if (!symbol.IsGenericType || symbol.TypeArguments.Length == 0) return null;
-                if (symbol.TypeArguments[0] is not INamedTypeSymbol arg) return null;
-                if (arg.SpecialType == SpecialType.System_Void) return null;
-                return arg.ToDisplayString();
-            }
+            if (Utilities.Awaitables.TryUnwrap(type, out var result, out _))
+                return result?.ToDisplayString();
 
-            if (symbol.SpecialType == SpecialType.System_Void) return null;
-            return symbol.ToDisplayString();
+            if (type.SpecialType == SpecialType.System_Void) return null;
+            return type.ToDisplayString();
         }
 
         /// <summary>
@@ -1777,13 +1799,7 @@ namespace SharedMeta.Generator.Generators
                 GenerateRandomMismatchReport(sb, methodAlias, "t.Result.RandomScrollDelta", "localScrollDelta", "                            ");
                 sb.AppendLine("                        }");
                 sb.AppendLine($"                        CompareAndReportNamedScrollDesync(\"{methodAlias}\", t.Result.NamedRandomScrollDeltas, localNamedScrollDeltas);");
-                sb.AppendLine("                        if (t.Result.CrossEntityOperations is { Count: > 0 } serverCrossOps)");
-                sb.AppendLine("                        {");
-                sb.AppendLine("                            for (int i = 0; i < serverCrossOps.Count && i < localCrossResults.Count; i++)");
-                sb.AppendLine("                            {");
-                sb.AppendLine("                                // Cross-entity desync comparison is logged but not thrown for void methods");
-                sb.AppendLine("                            }");
-                sb.AppendLine("                        }");
+                sb.AppendLine($"                        global::SharedMeta.Client.Network.OptimisticSend.CompareCrossEntityResults(ServiceName, \"{methodAlias}\", t.Result.CrossEntityOperations, localCrossResults, _serializer, _diagnostics);");
                 GenerateDeepDesyncCheck(sb, methodAlias, "t.Result", "                        ", hasDeepDesync);
                 sb.AppendLine("                    }");
                 sb.AppendLine("                    }");
@@ -1803,15 +1819,7 @@ namespace SharedMeta.Generator.Generators
                 // Compare main result
                 GenerateOptimisticResultDeserialization(sb, returnType, methodAlias, serializer, resultComparer);
                 sb.AppendLine();
-                sb.AppendLine("                        // Compare cross-entity results");
-                sb.AppendLine("                        if (t.Result.CrossEntityOperations is { Count: > 0 } serverCrossOps)");
-                sb.AppendLine("                        {");
-                sb.AppendLine("                            for (int i = 0; i < serverCrossOps.Count && i < localCrossResults.Count; i++)");
-                sb.AppendLine("                            {");
-                sb.AppendLine("                                // Object-level comparison; typed comparison requires generated per-method code");
-                sb.AppendLine("                                _diagnostics?.OnCrossEntityResult(serverCrossOps[i].EntityId, serverCrossOps[i].MethodId, serverCrossOps[i].ResultBytes.IsEmpty ? null : serverCrossOps[i].ResultBytes.ToArray());");
-                sb.AppendLine("                            }");
-                sb.AppendLine("                        }");
+                sb.AppendLine($"                        global::SharedMeta.Client.Network.OptimisticSend.CompareCrossEntityResults(ServiceName, \"{methodAlias}\", t.Result.CrossEntityOperations, localCrossResults, _serializer, _diagnostics);");
                 sb.AppendLine();
                 sb.AppendLine("                        if (t.Result.RandomScrollDelta != localScrollDelta)");
                 sb.AppendLine("                        {");
@@ -2179,7 +2187,7 @@ namespace SharedMeta.Generator.Generators
             DetectedSerializer serializer, Compilation? compilation)
         {
             var preMethods = methods
-                .Where(m => (EffectiveReplayEvents(m) & 1) != 0)
+                .Where(m => (EffectiveReplayEvents(m, compilation) & 1) != 0)
                 .ToList();
             if (preMethods.Count == 0) return;
 
@@ -2249,7 +2257,7 @@ namespace SharedMeta.Generator.Generators
             // Service may consist entirely of Query/Signal methods (no broadcasts) — in that case
             // emit no switch at all rather than an empty body whose dispatch branches would be
             // unreachable / malformed.
-            var broadcastingMethods = methods.Where(m => !IsQueryMethod(m) && !IsLocalQueryMethod(m) && !IsSignalMethod(m)).ToList();
+            var broadcastingMethods = methods.Where(m => !IsQueryMethod(m, compilation) && !IsLocalQueryMethod(m, compilation) && !IsSignalMethod(m, compilation)).ToList();
             if (broadcastingMethods.Count > 0)
             {
                 sb.AppendLine("            switch (broadcast.MethodId)");
@@ -2283,7 +2291,7 @@ namespace SharedMeta.Generator.Generators
             // Compute PatchApplier full name
             var applierName = stateTypeName + "PatchApplier";
 
-            foreach (var method in methods.Where(m => !IsQueryMethod(m) && !IsLocalQueryMethod(m)))
+            foreach (var method in methods.Where(m => !IsQueryMethod(m, compilation) && !IsLocalQueryMethod(m, compilation)))
             {
                 var alias = GetMethodAlias(method, method.Identifier.Text);
                 var version = GetMethodVersion(method);
@@ -2578,7 +2586,7 @@ namespace SharedMeta.Generator.Generators
             // The "after" event fires on every broadcast of the method, including the
             // ServerPatch / ServerReplace branches above where no local body ran — from the UI's
             // side the method happened on the entity either way.
-            if ((EffectiveReplayEvents(method) & 2) != 0)
+            if ((EffectiveReplayEvents(method, compilation) & 2) != 0)
             {
                 if (paramCount == 0)
                     sb.AppendLine($"{indent}{eventName}?.Invoke();");
@@ -2759,30 +2767,10 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("        }");
         }
 
-        private static bool IsQueryMethod(MethodDeclarationSyntax method)
-        {
-            var attributes = method.AttributeLists.SelectMany(a => a.Attributes);
-            var metaMethod = attributes.FirstOrDefault(a => a.Name.ToString().Contains("MetaMethod"));
-            if (metaMethod != null)
-            {
-                foreach (var arg in metaMethod.ArgumentList?.Arguments ?? Enumerable.Empty<AttributeArgumentSyntax>())
-                {
-                    if (arg.NameEquals == null) continue;
-                    var name = arg.NameEquals.Name.Identifier.Text;
-                    // Legacy bool form
-                    if (name == "Query"
-                        && arg.Expression is LiteralExpressionSyntax lit
-                        && lit.Token.Text == "true")
-                        return true;
-                    // Canonical Mode = ExecutionMode.Query form
-                    if (name == "Mode"
-                        && arg.Expression is MemberAccessExpressionSyntax modeAccess
-                        && modeAccess.Name.Identifier.Text == "Query")
-                        return true;
-                }
-            }
-            return false;
-        }
+        // Mode checks go through the bound attribute (MetaMethodFacts), so `using static` enums and
+        // the obsolete bool flags classify a method the same way discovery and the dispatcher do.
+        private static bool IsQueryMethod(MethodDeclarationSyntax method, Compilation? compilation)
+            => MetaMethodFacts.DeclaredModeName(method, compilation) == "Query";
 
         /// <summary>
         /// True for <c>[MetaMethod(Mode = ExecutionMode.LocalQuery)]</c> — a synchronous, no-RPC read
@@ -2790,41 +2778,11 @@ namespace SharedMeta.Generator.Generators
         /// replay, and no replay event; the broadcast/replay/event loops exclude it so the client
         /// doesn't reference per-mode private bodies that aren't generated for a sync-only method.
         /// </summary>
-        private static bool IsLocalQueryMethod(MethodDeclarationSyntax method)
-        {
-            var metaMethod = method.AttributeLists.SelectMany(a => a.Attributes)
-                .FirstOrDefault(a => a.Name.ToString().Contains("MetaMethod"));
-            if (metaMethod == null) return false;
-            foreach (var arg in metaMethod.ArgumentList?.Arguments ?? Enumerable.Empty<AttributeArgumentSyntax>())
-            {
-                if (arg.NameEquals?.Name.Identifier.Text == "Mode"
-                    && arg.Expression is MemberAccessExpressionSyntax modeAccess
-                    && modeAccess.Name.Identifier.Text == "LocalQuery")
-                    return true;
-            }
-            return false;
-        }
+        private static bool IsLocalQueryMethod(MethodDeclarationSyntax method, Compilation? compilation)
+            => MetaMethodFacts.DeclaredModeName(method, compilation) == "LocalQuery";
 
-        private static bool IsSignalMethod(MethodDeclarationSyntax method)
-        {
-            var attributes = method.AttributeLists.SelectMany(a => a.Attributes);
-            var metaMethod = attributes.FirstOrDefault(a => a.Name.ToString().Contains("MetaMethod"));
-            if (metaMethod == null) return false;
-            foreach (var arg in metaMethod.ArgumentList?.Arguments ?? Enumerable.Empty<AttributeArgumentSyntax>())
-            {
-                if (arg.NameEquals == null) continue;
-                var name = arg.NameEquals.Name.Identifier.Text;
-                if (name == "Signal"
-                    && arg.Expression is LiteralExpressionSyntax lit
-                    && lit.Token.Text == "true")
-                    return true;
-                if (name == "Mode"
-                    && arg.Expression is MemberAccessExpressionSyntax modeAccess
-                    && modeAccess.Name.Identifier.Text == "Signal")
-                    return true;
-            }
-            return false;
-        }
+        private static bool IsSignalMethod(MethodDeclarationSyntax method, Compilation? compilation)
+            => MetaMethodFacts.DeclaredModeName(method, compilation) == "Signal";
 
         /// <summary>
         /// True when the method carries <c>[MetaMethod(GenerateClientApi = false)]</c> —
@@ -2833,8 +2791,8 @@ namespace SharedMeta.Generator.Generators
         /// are still emitted so subscribed clients can react to state changes when other
         /// entities invoke the method cross-entity.
         /// </summary>
-        private static bool IsGenerateClientApiFalse(MethodDeclarationSyntax method)
-            => MetaMethodFacts.IsClientApiSuppressed(method);
+        private static bool IsGenerateClientApiFalse(MethodDeclarationSyntax method, Compilation? compilation)
+            => MetaMethodFacts.IsClientApiSuppressed(method, compilation);
 
         /// <summary>
         /// Replay a broadcast locally, through the patch-tracked copy when this broadcast is being
@@ -3076,10 +3034,11 @@ namespace SharedMeta.Generator.Generators
         /// Single source of truth on purpose: the declaration site and the invoke site read this,
         /// so they cannot disagree and leave an undeclared event referenced in generated code.
         /// </remarks>
-        private static int EffectiveReplayEvents(MethodDeclarationSyntax method)
+        private static int EffectiveReplayEvents(MethodDeclarationSyntax method, Compilation? compilation)
         {
-            if (IsQueryMethod(method) || IsLocalQueryMethod(method) || IsSignalMethod(method)) return 0;
-            return GetReplayEvents(method);
+            if (IsQueryMethod(method, compilation) || IsLocalQueryMethod(method, compilation) || IsSignalMethod(method, compilation)) return 0;
+            var data = MetaMethodFacts.MetaMethodData(method, compilation);
+            return data != null ? (MetaMethodFacts.NamedInt(data, "ReplayEvents") ?? 0) & 3 : GetReplayEvents(method);
         }
 
         /// <summary>

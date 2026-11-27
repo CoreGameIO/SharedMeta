@@ -291,11 +291,18 @@ namespace SharedMeta.Generator.Generators
             }
             sb.AppendLine($"namespace {consumerNamespace}");
             sb.AppendLine("{");
-            GenerateEntityCallerInterface(sb, depInterface, consumerNamespace);
-            GenerateEntityRecorderClass(sb, depInterface, consumerNamespace, serializer, compilation);
-            GenerateEntityReplayerClass(sb, depInterface, consumerNamespace);
-            GenerateLocalEntityCallerClass(sb, depInterface, consumerNamespace, "");
-            GenerateSiblingCallerClass(sb, depInterface);
+            // The callable surface: interface members plus contract methods whose [MetaMethod]
+            // sits on the impl — the same set discovery assigns ids to. Without the latter a
+            // cross-entity caller cannot reach an inherited contract method at all.
+            var surface = depInterface.GetMembers().OfType<IMethodSymbol>()
+                .Concat(ImplDeclaredMethods.SymbolsForService(depInterface, compilation))
+                .Where(m => m.MethodKind == MethodKind.Ordinary)
+                .ToList();
+            GenerateEntityCallerInterface(sb, depInterface, consumerNamespace, surface);
+            GenerateEntityRecorderClass(sb, depInterface, consumerNamespace, serializer, compilation, surface);
+            GenerateEntityReplayerClass(sb, depInterface, consumerNamespace, surface);
+            GenerateLocalEntityCallerClass(sb, depInterface, consumerNamespace, "", surface);
+            GenerateSiblingCallerClass(sb, depInterface, surface);
             sb.AppendLine("}");
             return sb.ToString();
         }
@@ -605,7 +612,7 @@ namespace SharedMeta.Generator.Generators
         /// becomes a typed direct call into the sibling, bypassing the cross-entity machinery
         /// (no arg serialization, no <c>CallEntityAsync</c>, no Orleans RPC).
         /// </summary>
-        private static void GenerateSiblingCallerClass(StringBuilder sb, INamedTypeSymbol interfaceSymbol)
+        private static void GenerateSiblingCallerClass(StringBuilder sb, INamedTypeSymbol interfaceSymbol, IReadOnlyList<IMethodSymbol> surface)
         {
             var interfaceName = interfaceSymbol.Name;
             var interfaceFqn = interfaceSymbol.ToDisplayString();
@@ -633,7 +640,7 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("            _impl = impl;");
             sb.AppendLine("        }");
 
-            foreach (var member in interfaceSymbol.GetMembers().OfType<IMethodSymbol>())
+            foreach (var member in surface)
             {
                 if (member.MethodKind == MethodKind.Ordinary)
                 {
@@ -648,11 +655,12 @@ namespace SharedMeta.Generator.Generators
         {
             var methodName = method.Name;
             var returnType = method.ReturnType.ToDisplayString();
-            var parameters = string.Join(", ", method.Parameters.Select(p => $"{p.Type.ToDisplayString()} {p.Name}"));
-            var paramNames = method.Parameters.Select(p => p.Name).ToList();
+            var parameters = string.Join(", ", method.Parameters.Select(p => $"{p.Type.ToDisplayString()} {Identifiers.Escape(p.Name)}"));
+            var paramNames = method.Parameters.Select(p => Identifiers.Escape(p.Name)).ToList();
             var callArgs = string.Join(", ", paramNames);
 
-            var (isAsync, innerType) = ParseReturnType(returnType);
+            var (isAsync, innerType, isValueTask) = ParseReturnType(method.ReturnType);
+            var asTask = isValueTask ? ".AsTask()" : "";
 
             // 0.22.0+: Notification sibling — same-grain self-target. Just call the impl and
             // discard the Task. No grain RPC, no recording. The impl mutates this entity's state
@@ -672,7 +680,7 @@ namespace SharedMeta.Generator.Generators
                 sb.AppendLine("        {");
                 if (isAsync)
                 {
-                    sb.AppendLine($"            return _impl.{methodName}({callArgs});");
+                    sb.AppendLine($"            return _impl.{methodName}({callArgs}){asTask};");
                 }
                 else
                 {
@@ -684,12 +692,13 @@ namespace SharedMeta.Generator.Generators
             }
 
             // Match the EntityCaller naming/return convention: void/sync→Task with Async
-            // suffix, async stays as-is. The inner call to _impl uses the original signature.
+            // suffix, awaitables exposed as their Task form. The inner call to _impl uses the
+            // original signature.
             string asyncReturnType;
             string asyncMethodName;
             if (isAsync)
             {
-                asyncReturnType = returnType;
+                asyncReturnType = Utilities.Awaitables.TaskOf(innerType);
                 asyncMethodName = AsyncMethodName(methodName);
             }
             else if (returnType == "void")
@@ -711,11 +720,8 @@ namespace SharedMeta.Generator.Generators
 
             if (isAsync)
             {
-                // Original is already async (Task / Task<T>) — direct passthrough.
-                if (innerType != null)
-                    sb.AppendLine($"            return _impl.{methodName}({callArgs});");
-                else
-                    sb.AppendLine($"            return _impl.{methodName}({callArgs});");
+                // Original is already awaitable — direct passthrough, ValueTask converted.
+                sb.AppendLine($"            return _impl.{methodName}({callArgs}){asTask};");
             }
             else if (returnType == "void")
             {
@@ -784,7 +790,7 @@ namespace SharedMeta.Generator.Generators
         /// Generate async EntityCaller interface for cross-entity calls.
         /// Methods are async versions of the original interface methods.
         /// </summary>
-        private static void GenerateEntityCallerInterface(StringBuilder sb, INamedTypeSymbol interfaceSymbol, string containingNamespace)
+        private static void GenerateEntityCallerInterface(StringBuilder sb, INamedTypeSymbol interfaceSymbol, string containingNamespace, IReadOnlyList<IMethodSymbol> surface)
         {
             var interfaceName = interfaceSymbol.Name;
             var interfaceFqn = interfaceSymbol.ToDisplayString();
@@ -798,7 +804,7 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine($"    public interface {entityCallerInterface}");
             sb.AppendLine("    {");
 
-            foreach (var member in interfaceSymbol.GetMembers().OfType<IMethodSymbol>())
+            foreach (var member in surface)
             {
                 if (member.MethodKind == MethodKind.Ordinary)
                 {
@@ -813,22 +819,20 @@ namespace SharedMeta.Generator.Generators
         {
             var methodName = method.Name;
             var returnType = method.ReturnType.ToDisplayString();
-            var parameters = string.Join(", ", method.Parameters.Select(p => $"{p.Type.ToDisplayString()} {p.Name}"));
+            var parameters = string.Join(", ", method.Parameters.Select(p => $"{p.Type.ToDisplayString()} {Identifiers.Escape(p.Name)}"));
 
-            var (isAsync, innerType) = ParseReturnType(returnType);
+            var (isAsync, innerType, _) = ParseReturnType(method.ReturnType);
 
             // 0.25.1+: Mode = ExecutionMode.Notification keeps the standard Task-returning shape
             // on the cross-entity caller — under the hood the source grain dispatches via Orleans
             // [OneWay] and the returned Task completes on send-flush (not on receiver completion).
             // Switching a method between Mode = Server and Mode = Notification therefore does not
             // require touching the existing `await GetIClanService(id).AddPower(delta);` call site.
-            // The #error guard still rejects value-returning Notification methods (Task<T>) because
-            // OneWay has no return channel.
-            if (IsNotificationMode(method)
-                && innerType != null
-                && (isAsync == false || returnType != "System.Threading.Tasks.Task" && returnType != "Task"))
+            // The #error guard still rejects value-returning Notification methods (Task<T> /
+            // ValueTask<T> / T) because OneWay has no return channel.
+            if (IsNotificationMode(method) && innerType != null)
             {
-                sb.AppendLine($"#error SharedMeta: '{interfaceFqn}.{methodName}' has Mode = ExecutionMode.Notification but returns a value. Notification methods must return Task or void.");
+                sb.AppendLine($"#error SharedMeta: '{interfaceFqn}.{methodName}' has Mode = ExecutionMode.Notification but returns a value. Notification methods must return Task, ValueTask or void.");
             }
 
             // Generate async version of the method
@@ -837,8 +841,8 @@ namespace SharedMeta.Generator.Generators
 
             if (isAsync)
             {
-                // Already async - keep as is
-                asyncReturnType = returnType;
+                // Awaitables are exposed in their Task form, whichever shell the source uses.
+                asyncReturnType = Utilities.Awaitables.TaskOf(innerType);
                 asyncMethodName = AsyncMethodName(methodName);
             }
             else if (returnType == "void")
@@ -901,7 +905,7 @@ namespace SharedMeta.Generator.Generators
         /// Generate entity recorder class for cross-entity calls.
         /// Implements the EntityCaller interface and calls via IServerRecordContext.
         /// </summary>
-        private static void GenerateEntityRecorderClass(StringBuilder sb, INamedTypeSymbol interfaceSymbol, string containingNamespace, DetectedSerializer serializer, Compilation? compilation)
+        private static void GenerateEntityRecorderClass(StringBuilder sb, INamedTypeSymbol interfaceSymbol, string containingNamespace, DetectedSerializer serializer, Compilation? compilation, IReadOnlyList<IMethodSymbol> surface)
         {
             var interfaceName = interfaceSymbol.Name;
             var interfaceFqn = interfaceSymbol.ToDisplayString();
@@ -931,7 +935,7 @@ namespace SharedMeta.Generator.Generators
 
             // Generate methods
             var interfaceNamespace = interfaceSymbol.ContainingNamespace.ToDisplayString();
-            foreach (var member in interfaceSymbol.GetMembers().OfType<IMethodSymbol>())
+            foreach (var member in surface)
             {
                 if (member.MethodKind == MethodKind.Ordinary)
                 {
@@ -972,10 +976,10 @@ namespace SharedMeta.Generator.Generators
             var methodIdConst = "global::" + interfaceNamespace + ".Generated.GameMethodIds." + SignatureHashGenerator.MakeMethodIdConstName(interfaceName, methodAlias, methodVersion);
 
             // Build parameter list
-            var parameters = string.Join(", ", method.Parameters.Select(p => $"{p.Type.ToDisplayString()} {p.Name}"));
-            var paramNames = method.Parameters.Select(p => p.Name).ToList();
+            var parameters = string.Join(", ", method.Parameters.Select(p => $"{p.Type.ToDisplayString()} {Identifiers.Escape(p.Name)}"));
+            var paramNames = method.Parameters.Select(p => Identifiers.Escape(p.Name)).ToList();
 
-            var (isAsync, innerType) = ParseReturnType(returnType);
+            var (isAsync, innerType, _) = ParseReturnType(method.ReturnType);
 
             // 0.25.1+: OneWay variant — pack args and chain-return the Task from
             // _context.CallEntityOneWay(...). That Task completes on Orleans-dispatch (the
@@ -1009,7 +1013,7 @@ namespace SharedMeta.Generator.Generators
 
             if (isAsync)
             {
-                asyncReturnType = returnType;
+                asyncReturnType = Utilities.Awaitables.TaskOf(innerType);
                 asyncMethodName = AsyncMethodName(methodName);
             }
             else if (returnType == "void")
@@ -1077,7 +1081,7 @@ namespace SharedMeta.Generator.Generators
         /// Generate entity replayer class for cross-entity calls.
         /// Implements the EntityCaller interface and reads from replay payload.
         /// </summary>
-        private static void GenerateEntityReplayerClass(StringBuilder sb, INamedTypeSymbol interfaceSymbol, string containingNamespace)
+        private static void GenerateEntityReplayerClass(StringBuilder sb, INamedTypeSymbol interfaceSymbol, string containingNamespace, IReadOnlyList<IMethodSymbol> surface)
         {
             var interfaceName = interfaceSymbol.Name;
             var interfaceFqn = interfaceSymbol.ToDisplayString();
@@ -1104,7 +1108,7 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("        }");
 
             // Generate methods
-            foreach (var member in interfaceSymbol.GetMembers().OfType<IMethodSymbol>())
+            foreach (var member in surface)
             {
                 if (member.MethodKind == MethodKind.Ordinary)
                 {
@@ -1119,9 +1123,9 @@ namespace SharedMeta.Generator.Generators
         {
             var methodName = method.Name;
             var returnType = method.ReturnType.ToDisplayString();
-            var parameters = string.Join(", ", method.Parameters.Select(p => $"{p.Type.ToDisplayString()} {p.Name}"));
+            var parameters = string.Join(", ", method.Parameters.Select(p => $"{p.Type.ToDisplayString()} {Identifiers.Escape(p.Name)}"));
 
-            var (isAsync, innerType) = ParseReturnType(returnType);
+            var (isAsync, innerType, _) = ParseReturnType(method.ReturnType);
 
             // 0.22.0+: OneWay → emit void method that does nothing on replay. The server did
             // not record anything for this call (it was fire-and-forget), so the client-side
@@ -1148,7 +1152,7 @@ namespace SharedMeta.Generator.Generators
 
             if (isAsync)
             {
-                asyncReturnType = returnType;
+                asyncReturnType = Utilities.Awaitables.TaskOf(innerType);
                 asyncMethodName = AsyncMethodName(methodName);
             }
             else if (returnType == "void")
@@ -1187,7 +1191,7 @@ namespace SharedMeta.Generator.Generators
         /// Generate local entity caller class for CrossOptimistic mode.
         /// Executes methods locally on the target entity's state and records results.
         /// </summary>
-        private static void GenerateLocalEntityCallerClass(StringBuilder sb, INamedTypeSymbol interfaceSymbol, string containingNamespace, string callerStateTypeName)
+        private static void GenerateLocalEntityCallerClass(StringBuilder sb, INamedTypeSymbol interfaceSymbol, string containingNamespace, string callerStateTypeName, IReadOnlyList<IMethodSymbol> surface)
         {
             var interfaceName = interfaceSymbol.Name;
             var interfaceFqn = interfaceSymbol.ToDisplayString();
@@ -1245,7 +1249,7 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("        }");
 
             // Generate methods
-            foreach (var member in interfaceSymbol.GetMembers().OfType<IMethodSymbol>())
+            foreach (var member in surface)
             {
                 if (member.MethodKind == MethodKind.Ordinary)
                 {
@@ -1261,11 +1265,11 @@ namespace SharedMeta.Generator.Generators
         {
             var methodName = method.Name;
             var returnType = method.ReturnType.ToDisplayString();
-            var parameters = string.Join(", ", method.Parameters.Select(p => $"{p.Type.ToDisplayString()} {p.Name}"));
-            var paramNames = method.Parameters.Select(p => p.Name).ToList();
+            var parameters = string.Join(", ", method.Parameters.Select(p => $"{p.Type.ToDisplayString()} {Identifiers.Escape(p.Name)}"));
+            var paramNames = method.Parameters.Select(p => Identifiers.Escape(p.Name)).ToList();
             var callArgs = string.Join(", ", paramNames);
 
-            var (isAsync, innerType) = ParseReturnType(returnType);
+            var (isAsync, innerType, _) = ParseReturnType(method.ReturnType);
 
             // 0.22.0+: OneWay variant for CrossOptimistic mode is a void no-op locally — the
             // server-side dispatch happens via the optimistic→server confirm flow as usual,
@@ -1293,7 +1297,7 @@ namespace SharedMeta.Generator.Generators
 
             if (isAsync)
             {
-                asyncReturnType = returnType;
+                asyncReturnType = Utilities.Awaitables.TaskOf(innerType);
                 asyncMethodName = AsyncMethodName(methodName);
             }
             else if (returnType == "void")
@@ -1417,8 +1421,8 @@ namespace SharedMeta.Generator.Generators
             // it has no way to know a cross-entity hop wrote the argument instead of a client.
             var transforms = TransformerAnalysis.Analyze(parameters, compilation);
             foreach (var t in transforms.Where(t => t.Transformed))
-                sb.AppendLine($"            var {t.WireLocal} = {TransformerAnalysis.BoxExpr(t, t.Name, TransformScope.Ambient)};");
-            paramNames = transforms.Select(t => t.Transformed ? t.WireLocal : t.Name).ToList();
+                sb.AppendLine($"            var {t.WireLocal} = {TransformerAnalysis.BoxExpr(t, Identifiers.Escape(t.Name), TransformScope.Ambient)};");
+            paramNames = transforms.Select(t => t.Transformed ? t.WireLocal : Identifiers.Escape(t.Name)).ToList();
 
             if (paramNames.Count == 0)
             {
@@ -1463,22 +1467,20 @@ namespace SharedMeta.Generator.Generators
         }
 
         /// <summary>
-        /// Parse async return type. Returns (isAsync, innerType).
-        /// Task -> (true, null), Task&lt;bool&gt; -> (true, "bool"), int -> (false, "int")
+        /// Splits a return type into (isAsync, innerType, isValueTask).
+        /// Task / ValueTask → (true, null), Task&lt;bool&gt; / ValueTask&lt;bool&gt; → (true, "bool"),
+        /// int → (false, "int"), void → (false, null). The EntityCaller surface always exposes the
+        /// Task form; isValueTask marks where a passthrough of the impl's value needs <c>.AsTask()</c>.
         /// </summary>
-        private static (bool isAsync, string? innerType) ParseReturnType(string returnType)
+        private static (bool isAsync, string? innerType, bool isValueTask) ParseReturnType(ITypeSymbol returnType)
         {
-            if (returnType == "System.Threading.Tasks.Task" || returnType == "Task")
-                return (true, null);
+            if (Utilities.Awaitables.TryUnwrap(returnType, out var result, out var isValueTask))
+                return (true, result?.ToDisplayString(), isValueTask);
 
-            var match = Regex.Match(returnType, @"^(?:System\.Threading\.Tasks\.)?Task<(.+)>$");
-            if (match.Success)
-                return (true, match.Groups[1].Value);
+            if (returnType.SpecialType == SpecialType.System_Void)
+                return (false, null, false);
 
-            if (returnType == "void")
-                return (false, null);
-
-            return (false, returnType);
+            return (false, returnType.ToDisplayString(), false);
         }
 
         /// <summary>

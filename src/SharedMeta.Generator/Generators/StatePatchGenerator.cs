@@ -665,10 +665,32 @@ namespace SharedMeta.Generator.Generators
             }
         }
 
+        /// <summary>
+        /// Expression for the state's list that never yields null: a null list is replaced by an
+        /// empty one and the replacement is recorded, so a server that reads a null collection
+        /// through the wrapper and adds to it ships a patch the client can apply to its own null.
+        /// </summary>
+        private static string MaterializedList(PatchFieldInfo field) => $"(_state.{field.Name} ?? Materialize{field.Name}())";
+
+        private static void EmitMaterializeHelper(StringBuilder sb, PatchFieldInfo field, string ii)
+        {
+            sb.AppendLine($"{ii}private {field.CollectionBaseType} Materialize{field.Name}()");
+            sb.AppendLine($"{ii}{{");
+            sb.AppendLine($"{ii}    var list = new {field.CollectionBaseType}();");
+            sb.AppendLine($"{ii}    _state.{field.Name} = list;");
+            sb.AppendLine($"{ii}    _node?.MarkChildFullReplace({field.FieldId}, _serializer.Pack(list));");
+            sb.AppendLine($"{ii}    return list;");
+            sb.AppendLine($"{ii}}}");
+            sb.AppendLine();
+        }
+
         private static void GenerateCollectionProp(StringBuilder sb, PatchFieldInfo field, string ii)
         {
             var fieldVar = "_" + char.ToLower(field.Name[0]) + field.Name.Substring(1);
             string patchableType;
+
+            if (field.CollectionWrapperType == "PatchableList")
+                EmitMaterializeHelper(sb, field, ii);
 
             // Element-sub-wrappable List<T>: use a specialized list class that hands
             // out element-level PatchWrappers and tracks mutations into per-element
@@ -682,7 +704,7 @@ namespace SharedMeta.Generator.Generators
                 sb.AppendLine($"{ii}private {listClassName}? {fieldVar};");
                 sb.AppendLine($"{ii}public {listClassName} {field.Name}");
                 sb.AppendLine($"{ii}{{");
-                sb.AppendLine($"{ii}    get => {fieldVar} ??= new {listClassName}(_state.{field.Name}, _node?.GetOrCreateChild({field.FieldId}), _serializer);");
+                sb.AppendLine($"{ii}    get => {fieldVar} ??= new {listClassName}({MaterializedList(field)}, _node?.GetOrCreateChild({field.FieldId}), _serializer);");
                 // Setter records a FullReplace structural op rather than a terminal Value.
                 // Keeps the invariant: list nodes never have Value; subsequent in-place
                 // mutations (Add, indexer Set, etc.) chain in submission order with the
@@ -691,9 +713,9 @@ namespace SharedMeta.Generator.Generators
                 sb.AppendLine($"{ii}}}");
                 sb.AppendLine();
                 sb.AppendLine($"{ii}/// <summary>Replace the entire {field.Name} collection.</summary>");
-                sb.AppendLine($"{ii}public void Set{field.Name}({field.CollectionBaseType} value)");
+                sb.AppendLine($"{ii}public void Set{field.Name}({field.CollectionBaseType}{(field.IsNullable ? "?" : "")} value)");
                 sb.AppendLine($"{ii}{{");
-                sb.AppendLine($"{ii}    _state.{field.Name} = value;");
+                sb.AppendLine($"{ii}    _state.{field.Name} = value{(field.IsNullable ? "" : "!")};");
                 sb.AppendLine($"{ii}    _node?.MarkChildFullReplace({field.FieldId}, _serializer.Pack(value));");
                 sb.AppendLine($"{ii}    {fieldVar} = null;");
                 sb.AppendLine($"{ii}}}");
@@ -730,14 +752,15 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine($"{ii}private {patchableType}? {fieldVar};");
             sb.AppendLine($"{ii}public {patchableType} {field.Name}");
             sb.AppendLine($"{ii}{{");
-            sb.AppendLine($"{ii}    get => {fieldVar} ??= new {patchableType}(_state.{field.Name}, _node, {field.FieldId}, _serializer);");
+            var initial = field.CollectionWrapperType == "PatchableList" ? MaterializedList(field) : $"_state.{field.Name}";
+            sb.AppendLine($"{ii}    get => {fieldVar} ??= new {patchableType}({initial}, _node, {field.FieldId}, _serializer);");
             sb.AppendLine($"{ii}    set {{ _state.{field.Name} = value.Inner; _node?.{replaceCall}({field.FieldId}, _serializer.Pack(value.Inner)); {fieldVar} = null; }}");
             sb.AppendLine($"{ii}}}");
             sb.AppendLine();
             sb.AppendLine($"{ii}/// <summary>Replace the entire {field.Name} collection.</summary>");
-            sb.AppendLine($"{ii}public void Set{field.Name}({field.CollectionBaseType} value)");
+            sb.AppendLine($"{ii}public void Set{field.Name}({field.CollectionBaseType}{(field.IsNullable ? "?" : "")} value)");
             sb.AppendLine($"{ii}{{");
-            sb.AppendLine($"{ii}    _state.{field.Name} = value;");
+            sb.AppendLine($"{ii}    _state.{field.Name} = value{(field.IsNullable ? "" : "!")};");
             sb.AppendLine($"{ii}    _node?.{replaceCall}({field.FieldId}, _serializer.Pack(value));");
             sb.AppendLine($"{ii}    {fieldVar} = null;");
             sb.AppendLine($"{ii}}}");
@@ -902,31 +925,28 @@ namespace SharedMeta.Generator.Generators
             else if (field.IsElementSubWrappable && field.CollectionWrapperType == "PatchableList")
             {
                 // List<TElement> with element-sub-wrappable elements: structural ops +
-                // per-element subtree mutations applied via CollectionPatchApplier.
-                sb.AppendLine($"{ii}                if (state.{field.Name} != null)");
-                sb.AppendLine($"{ii}                {{");
-                sb.AppendLine($"{ii}                    SharedMeta.Core.Patch.CollectionPatchApplier.Apply<{field.ElementTypeFullName}>(");
-                sb.AppendLine($"{ii}                        state.{field.Name},");
-                sb.AppendLine($"{ii}                        child,");
-                sb.AppendLine($"{ii}                        serializer,");
-                sb.AppendLine($"{ii}                        unpackElement: bytes => serializer.Unpack<{field.ElementTypeFullName}>(bytes)!,");
-                sb.AppendLine($"{ii}                        unpackList: bytes => serializer.Unpack<{field.CollectionBaseType}>(bytes)!,");
-                sb.AppendLine($"{ii}                        applyElementSubtree: (elem, subtree) => Apply{field.ElementSubTypeName}(elem, subtree, serializer));");
-                sb.AppendLine($"{ii}                }}");
+                // per-element subtree mutations. Field-level form: a null list on either side
+                // is a value the patch can carry, not a reason to skip it.
+                var suppress = field.IsNullable ? "" : "!";
+                sb.AppendLine($"{ii}                state.{field.Name} = SharedMeta.Core.Patch.CollectionPatchApplier.ApplyToField<{field.ElementTypeFullName}>(");
+                sb.AppendLine($"{ii}                    state.{field.Name},");
+                sb.AppendLine($"{ii}                    child,");
+                sb.AppendLine($"{ii}                    serializer,");
+                sb.AppendLine($"{ii}                    unpackElement: bytes => serializer.Unpack<{field.ElementTypeFullName}>(bytes)!,");
+                sb.AppendLine($"{ii}                    unpackList: bytes => serializer.Unpack<{field.CollectionBaseType}?>(bytes),");
+                sb.AppendLine($"{ii}                    applyElementSubtree: (elem, subtree) => Apply{field.ElementSubTypeName}(elem, subtree, serializer)){suppress};");
             }
             else if (field.Kind == PatchFieldKind.Collection && field.CollectionWrapperType == "PatchableList")
             {
                 // List<TElement> where TElement is a primitive / value-type / non-sub-wrappable
                 // class: structural ops without element subtree recursion.
-                sb.AppendLine($"{ii}                if (state.{field.Name} != null)");
-                sb.AppendLine($"{ii}                {{");
-                sb.AppendLine($"{ii}                    SharedMeta.Core.Patch.CollectionPatchApplier.Apply<{field.ElementTypeFullName}>(");
-                sb.AppendLine($"{ii}                        state.{field.Name},");
-                sb.AppendLine($"{ii}                        child,");
-                sb.AppendLine($"{ii}                        serializer,");
-                sb.AppendLine($"{ii}                        unpackElement: bytes => serializer.Unpack<{field.ElementTypeFullName}>(bytes)!,");
-                sb.AppendLine($"{ii}                        unpackList: bytes => serializer.Unpack<{field.CollectionBaseType}>(bytes)!);");
-                sb.AppendLine($"{ii}                }}");
+                var suppress = field.IsNullable ? "" : "!";
+                sb.AppendLine($"{ii}                state.{field.Name} = SharedMeta.Core.Patch.CollectionPatchApplier.ApplyToField<{field.ElementTypeFullName}>(");
+                sb.AppendLine($"{ii}                    state.{field.Name},");
+                sb.AppendLine($"{ii}                    child,");
+                sb.AppendLine($"{ii}                    serializer,");
+                sb.AppendLine($"{ii}                    unpackElement: bytes => serializer.Unpack<{field.ElementTypeFullName}>(bytes)!,");
+                sb.AppendLine($"{ii}                    unpackList: bytes => serializer.Unpack<{field.CollectionBaseType}?>(bytes)){suppress};");
             }
             else if (field.Kind == PatchFieldKind.SubWrappable)
             {

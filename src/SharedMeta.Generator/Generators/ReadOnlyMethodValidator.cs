@@ -42,6 +42,10 @@ namespace SharedMeta.Generator.Generators
             var serviceInterfaceSymbol = attr.ConstructorArguments[0].Value as INamedTypeSymbol;
             if (serviceInterfaceSymbol == null) return null;
 
+            // Every partial part of the impl: a read-only method or the helper it calls may live in
+            // a file other than the one carrying [MetaServiceImpl].
+            var parts = Utilities.PartialDeclarations.Parts(node, symbol);
+
             // 0.29.1+ State-alias detection. The walker checks left-chain roots against
             // "State" plus any class member whose declared type matches the impl's state type.
             // Catches the very common `private GameState profile => State;` / `=> Context.State;`
@@ -56,7 +60,7 @@ namespace SharedMeta.Generator.Generators
             {
                 var stateTypeName = stateTypeSymbol.Name;        // simple name, e.g. "GameState"
                 var stateTypeFqn  = stateTypeSymbol.ToDisplayString();
-                foreach (var member in node.Members)
+                foreach (var member in parts.SelectMany(p => p.Members))
                 {
                     switch (member)
                     {
@@ -105,7 +109,7 @@ namespace SharedMeta.Generator.Generators
             // Build same-class method map so the walker can recurse into helper bodies. Key by
             // declared name (overloads collapse — fine, walker will analyze every body with that name).
             var classMethods = new Dictionary<string, List<MethodDeclarationSyntax>>();
-            foreach (var m in node.Members.OfType<MethodDeclarationSyntax>())
+            foreach (var m in parts.SelectMany(p => p.Members.OfType<MethodDeclarationSyntax>()))
             {
                 if (!classMethods.TryGetValue(m.Identifier.Text, out var list))
                 {
@@ -118,7 +122,7 @@ namespace SharedMeta.Generator.Generators
             // Walk impl class methods. For each whose name matches a read-only interface method,
             // collect violations from the body.
             var diagnostics = new List<string>();
-            foreach (var methodDecl in node.Members.OfType<MethodDeclarationSyntax>())
+            foreach (var methodDecl in parts.SelectMany(p => p.Members.OfType<MethodDeclarationSyntax>()))
             {
                 if (!readOnlyMethods.TryGetValue(methodDecl.Identifier.Text, out var modeName)) continue;
                 var body = (SyntaxNode?)methodDecl.Body ?? methodDecl.ExpressionBody;
