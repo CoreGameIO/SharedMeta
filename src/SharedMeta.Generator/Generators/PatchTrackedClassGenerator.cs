@@ -38,7 +38,7 @@ namespace SharedMeta.Generator.Generators
             var serviceInterfaceSymbol = attr.ConstructorArguments[0].Value as INamedTypeSymbol;
             var serviceInterfaceName = serviceInterfaceSymbol?.ToDisplayString() ?? "";
 
-            // 0.24.2+ Decoupled from DeepDesync, evaluated at STATE level: emit the copy for every
+            // Decoupled from DeepDesync, evaluated at STATE level: emit the copy for every
             // service on a state if any service on that state needs patch tracking (force-patch-able
             // or DeepDesync). This covers siblings — a force-patched call fanning out to a sibling
             // service on the same state must run the sibling's tracked copy too, or its mutations
@@ -96,7 +96,7 @@ namespace SharedMeta.Generator.Generators
                 sb.AppendLine($"    public class {patchTrackedClassName}");
             sb.AppendLine("    {");
 
-            // 0.20.0: Context is a typed instance property; user-code hot path no longer
+            // Context is a typed instance property; user-code hot path no longer
             // needs AsyncLocal. Provider's lazy Get{Name}PatchTracked() sets it on server,
             // client-side ApiClient SetContext() before invocation, sibling getters on
             // transient impls. AsyncLocal fallback retained for framework-internal generated
@@ -146,7 +146,7 @@ namespace SharedMeta.Generator.Generators
                     }
                 }
 
-                // 0.33.0+ [ServiceConfig] accessors. The copy is a separate class and inherits
+                // [ServiceConfig] accessors. The copy is a separate class and inherits
                 // nothing, so every name a method body can mention has to exist here too —
                 // without these, a service declaring [ServiceConfig] simply fails to compile the
                 // moment it asks for patch tracking.

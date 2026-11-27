@@ -24,7 +24,7 @@ namespace SharedMeta.Generator.Generators
                 a.AttributeClass?.ToDisplayString() == "SharedMeta.Core.MetaServiceAttribute");
             if (attr == null) return null;
 
-            // 0.22.0 opt-out: assembly-level [SharedMetaCompatibilityOptions(Enabled = false)]
+            // opt-out: assembly-level [SharedMetaCompatibilityOptions(Enabled = false)]
             // suppresses the capabilities gate emit. Default = enabled (no attribute) preserves
             // the negotiation surface; the runtime stays no-op until the consumer wires the registry.
             bool capabilitiesEnabled = compilation == null
@@ -53,7 +53,7 @@ namespace SharedMeta.Generator.Generators
                 }
             }
 
-            // 0.33.0+ Resolve the legacy ConfigType (explicit or [MetaService(DefaultConfig=true)])
+            // Resolve the legacy ConfigType (explicit or [MetaService(DefaultConfig=true)])
             // and the declared [ServiceConfig] entries so the generated ApiClient can expose typed
             // Config / named accessors directly on the instance — sidesteps
             // IMetaServiceResolver.GetEntityConfig<TConfig>(entityId)'s ambiguity question entirely
@@ -234,17 +234,17 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("        private MetaRandom? _optimisticRandom;");
             sb.AppendLine("        private IReadOnlyList<MetaRandom>? _namedRandoms;");
             sb.AppendLine("        private readonly object? _config;");
-            // 0.21.0: optional version-aware config resolver from EntityConnection. When the
+            // optional version-aware config resolver from EntityConnection. When the
             // server's ExecutedConfigVersions[0] (carried on each RpcResponse/EntityBroadcast)
             // differs from this session's pin, the replay path passes the version into
             // SetContext, which calls this resolver to materialize the right config branch.
             // Null when the entity has no config system — _config alone is used.
             sb.AppendLine("        private readonly System.Func<SharedMeta.Core.MetaConfigVersion, object?>? _configResolver;");
-            // 0.33.0+ Resolved [ServiceConfig] values, positional (parallel to
+            // Resolved [ServiceConfig] values, positional (parallel to
             // MetaServiceConfig.ServiceConfigTypes). Null/empty when the service declares none.
             sb.AppendLine("        private readonly System.Collections.Generic.IReadOnlyList<object>? _serviceConfigs;");
 
-            // 0.33.0+ Typed config accessors directly on the instance — sidesteps
+            // Typed config accessors directly on the instance — sidesteps
             // IMetaServiceResolver.GetEntityConfig<TConfig>(entityId)'s cross-entity ambiguity
             // question entirely for the common "I already have my api, give me its config" case.
             if (apiConfigTypeName != null)
@@ -585,7 +585,7 @@ namespace SharedMeta.Generator.Generators
 
             // Parse MetaMethod attribute for default mode
             var methodAlias = GetMethodAlias(method, methodName);
-            // 0.22.0: [MetaMethod(Version = N)] stamped onto RpcCall.MethodVersion so the
+            // [MetaMethod(Version = N)] stamped onto RpcCall.MethodVersion so the
             // server dispatcher routes (Alias, Version) to the matching impl. Default 0 =
             // legacy/unversioned — server treats it as the lowest-versioned method under the alias.
             var methodVersion = GetMethodVersion(method);
@@ -603,7 +603,7 @@ namespace SharedMeta.Generator.Generators
             bool syncExplicit = false;
             string syncPolicy = "Throw";
             bool skipServerOnFalse = false;
-            // 0.26.6+ [MetaMethod(DeepStateCheck = SnapshotTiming.X)]. 0 = None, 1 = Before,
+            // [MetaMethod(DeepStateCheck = SnapshotTiming.X)]. 0 = None, 1 = Before,
             // 2 = After, 3 = Both. When non-zero, the generated client body snapshots
             // _state at the matching moment(s), computes FNV-1a CRC, and ships them on
             // RpcCall.Debug (PayloadDebug). Server compares and stamps op.Debug.DesyncStateBytes /
@@ -665,7 +665,7 @@ namespace SharedMeta.Generator.Generators
                         if (name == "SkipServerOnFalse" && arg.Expression is LiteralExpressionSyntax skipLit
                             && skipLit.Token.Text == "true")
                             skipServerOnFalse = true;
-                        // 0.26.6+ DeepStateCheck = SnapshotTiming.Before|After|Both — accept either
+                        // DeepStateCheck = SnapshotTiming.Before|After|Both — accept either
                         // a member access expression (DeepStateCheck = SnapshotTiming.X) or the
                         // legacy integer-literal form.
                         if (name == "DeepStateCheck")
@@ -814,7 +814,7 @@ namespace SharedMeta.Generator.Generators
                 EmitCallScope(sb, methodAlias);
                 if (capabilitiesEnabled)
                 {
-                    // 0.24.0 capabilities gate. Two layers checked:
+                    // capabilities gate. Two layers checked:
                     //   * session-level _network.Annotated.Statuses[methodId] (O(1) array index)
                     //   * per-entity _network.EntityCapabilities (config-boundary overlay,
                     //     still by ServiceName — per-entity granularity isn't folded yet).
@@ -823,7 +823,7 @@ namespace SharedMeta.Generator.Generators
                     sb.AppendLine($"            if (global::SharedMeta.Core.Transport.CapabilitiesGate.IsRejected(_network.Annotated, {methodIdConst})");
                     sb.AppendLine($"                || global::SharedMeta.Core.Transport.CapabilitiesGate.IsServiceRejectedByEntity(_network.EntityCapabilities, ServiceName))");
                     sb.AppendLine($"                throw global::SharedMeta.Core.Transport.CapabilitiesGate.RejectedException(ServiceName, \"{methodAlias}\", {methodVersion});");
-                    // 0.24.0 force-ServerPatch downgrade — server folded service-level rules into
+                    // force-ServerPatch downgrade — server folded service-level rules into
                     // per-method Statuses, so the session-level check is also a single array index.
                     sb.AppendLine($"            if (global::SharedMeta.Core.Transport.CapabilitiesGate.IsForcedServerPatch(_network.Annotated, {methodIdConst})");
                     sb.AppendLine($"                || global::SharedMeta.Core.Transport.CapabilitiesGate.IsServiceForcedServerPatchByEntity(_network.EntityCapabilities, ServiceName))");
@@ -867,7 +867,7 @@ namespace SharedMeta.Generator.Generators
                 EmitCallScope(sb, methodAlias);
                 if (capabilitiesEnabled)
                 {
-                    // 0.24.0 capabilities gate — same contract as the async overload (session + per-entity).
+                    // capabilities gate — same contract as the async overload (session + per-entity).
                     var methodIdConst = $"global::{namespaceName}.Generated.GameMethodIds.{SignatureHashGenerator.MakeMethodIdConstName(interfaceName, methodAlias, methodVersion)}";
                     sb.AppendLine($"            if (global::SharedMeta.Core.Transport.CapabilitiesGate.IsRejected(_network.Annotated, {methodIdConst})");
                     sb.AppendLine($"                || global::SharedMeta.Core.Transport.CapabilitiesGate.IsServiceRejectedByEntity(_network.EntityCapabilities, ServiceName))");
@@ -1316,7 +1316,7 @@ namespace SharedMeta.Generator.Generators
         }
 
         /// <summary>
-        /// 0.26.6+ Emit the OnDeepStateDesync callback wiring inside an Optimistic/CrossOptimistic
+        /// Emit the OnDeepStateDesync callback wiring inside an Optimistic/CrossOptimistic
         /// continuation. No-op when the method isn't annotated DeepStateCheck. Picks the matching
         /// pre/post client bytes by the server-reported timing and invokes the diagnostics callback.
         /// </summary>
@@ -1327,7 +1327,7 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine($"{indent}{{");
             sb.AppendLine($"{indent}    var _dsTiming = t.Result.Debug.DesyncTiming;");
             sb.AppendLine($"{indent}    var _dsClientBytesForCallback = _dsTiming == SharedMeta.Core.SnapshotTiming.Before ? _dsClientPreBytes : _dsClientPostBytes;");
-            // 0.26.6+ Generic OnDeepStateDesync<TState> — caller's diagnostic gets TState typed
+            // Generic OnDeepStateDesync<TState> — caller's diagnostic gets TState typed
             // (no runtime switch on Type stateType). The generator binds {stateTypeName} from
             // [MetaService(StateType = typeof(TState))].
             sb.AppendLine($"{indent}    _diagnostics?.OnDeepStateDesync<{stateTypeName}>(_network.EntityId ?? string.Empty, _dsClientBytesForCallback ?? System.Array.Empty<byte>(), t.Result.Debug.DesyncStateBytes.ToArray(), _dsTiming, _network.ServerTimeTicks);");
@@ -1362,7 +1362,7 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("            ctx.Config = _config;");
             sb.AppendLine("            ctx.Configs = _serviceConfigs;");
             sb.AppendLine("            ctx.NamedRandoms = _namedRandoms;");
-            // 0.20.0: set instance Context on impl(s) directly + wire the client-side sibling
+            // set instance Context on impl(s) directly + wire the client-side sibling
             // resolver so user code can call Get{Iface}SiblingAsync() / GetI{Iface}(self) and
             // get back a transient impl bound to ctx — same as server's sibling-bypass flow.
             sb.AppendLine("            ctx.SiblingServiceResolver = type => _crossEntityResolver?.ResolveSibling(type, ctx);");
@@ -1382,7 +1382,7 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("            var _tracker = SharedMeta.Core.Reactive.ChangeTracker.Activate();");
             EmitDeepDesyncGate(sb, "            ", hasDeepDesync);
 
-            // 0.26.6+ [MetaMethod(DeepStateCheck = X)] — pre snapshot of client state.
+            // [MetaMethod(DeepStateCheck = X)] — pre snapshot of client state.
             if (deepStateCheck != 0)
             {
                 sb.AppendLine("            byte[]? _dsClientPreBytes = null; uint _dsClientPreCrc = 0;");
@@ -1407,7 +1407,7 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("            MetaContextAccessor.Current = null;");
             sb.AppendLine("            _tracker.FlushAndNotify();");
             sb.AppendLine("            _stateContainer.NotifyMutated();");
-            // 0.26.6+ Post snapshot of client state + build PayloadDebug for the upcoming RPC.
+            // Post snapshot of client state + build PayloadDebug for the upcoming RPC.
             if (deepStateCheck != 0)
             {
                 if ((deepStateCheck & 2) != 0)
@@ -1545,7 +1545,7 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("            ctx.Config = _config;");
             sb.AppendLine("            ctx.Configs = _serviceConfigs;");
             sb.AppendLine("            ctx.NamedRandoms = _namedRandoms;");
-            // 0.20.0: set instance Context on impl(s) directly + wire the client-side sibling
+            // set instance Context on impl(s) directly + wire the client-side sibling
             // resolver so user code can call Get{Iface}SiblingAsync() / GetI{Iface}(self) and
             // get back a transient impl bound to ctx — same as server's sibling-bypass flow.
             sb.AppendLine("            ctx.SiblingServiceResolver = type => _crossEntityResolver?.ResolveSibling(type, ctx);");
@@ -1564,7 +1564,7 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("            var _tracker = SharedMeta.Core.Reactive.ChangeTracker.Activate();");
             EmitDeepDesyncGate(sb, "            ", hasDeepDesync);
 
-            // 0.26.6+ [MetaMethod(DeepStateCheck = X)] — pre snapshot of client state.
+            // [MetaMethod(DeepStateCheck = X)] — pre snapshot of client state.
             if (deepStateCheck != 0)
             {
                 sb.AppendLine("            byte[]? _dsClientPreBytes = null; uint _dsClientPreCrc = 0;");
@@ -1588,7 +1588,7 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("            MetaContextAccessor.Current = null;");
             sb.AppendLine("            _tracker.FlushAndNotify();");
             sb.AppendLine("            _stateContainer.NotifyMutated();");
-            // 0.26.6+ Post snapshot of client state + build PayloadDebug for the upcoming RPC.
+            // Post snapshot of client state + build PayloadDebug for the upcoming RPC.
             if (deepStateCheck != 0)
             {
                 if ((deepStateCheck & 2) != 0)
@@ -1723,7 +1723,7 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("            ctx.Config = _config;");
             sb.AppendLine("            ctx.Configs = _serviceConfigs;");
             sb.AppendLine("            ctx.NamedRandoms = _namedRandoms;");
-            // 0.20.0: set instance Context on impl(s) directly + wire the client-side sibling
+            // set instance Context on impl(s) directly + wire the client-side sibling
             // resolver so user code can call Get{Iface}SiblingAsync() / GetI{Iface}(self) and
             // get back a transient impl bound to ctx — same as server's sibling-bypass flow.
             sb.AppendLine("            ctx.SiblingServiceResolver = type => _crossEntityResolver?.ResolveSibling(type, ctx);");
@@ -2088,7 +2088,7 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("            ctx.ServerTimeTicks = serverTimeTicks;");
             sb.AppendLine("            ctx.BeginReplay(replayContext);");
             sb.AppendLine("            ctx.Random = _optimisticRandom;");
-            sb.AppendLine("            // 0.21.0: replay under the server's actually-executed config version when it");
+            sb.AppendLine("            // replay under the server's actually-executed config version when it");
             sb.AppendLine("            // differs from this session's pin (e.g. mid-session admin rollout, Global entity");
             sb.AppendLine("            // observer at a different version). _configResolver is wired by");
             sb.AppendLine("            // MetaServiceResolver to EntityConnection.ResolveConfigForBroadcast, which lazily");
@@ -2104,7 +2104,7 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("            ctx.Configs = _serviceConfigs;");
             sb.AppendLine("            ctx.ServerRandom = new MetaRandomReplayer(ctx);");
             sb.AppendLine("            ctx.NamedRandoms = _namedRandoms;");
-            // 0.20.0: set instance Context on impl(s) directly + wire the client-side sibling
+            // set instance Context on impl(s) directly + wire the client-side sibling
             // resolver so user code can call Get{Iface}SiblingAsync() / GetI{Iface}(self) and
             // get back a transient impl bound to ctx — same as server's sibling-bypass flow.
             sb.AppendLine("            ctx.SiblingServiceResolver = type => _crossEntityResolver?.ResolveSibling(type, ctx);");
@@ -2124,7 +2124,7 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("        }");
             sb.AppendLine();
 
-            // 0.22.0: SetupQueryContext / RestoreQueryContext — read-only context bracket for
+            // SetupQueryContext / RestoreQueryContext — read-only context bracket for
             // [MetaMethod(Mode = ExecutionMode.Query)] local sync wrappers. The local query
             // path calls _service.{method} synchronously and the impl reads Context.State /
             // Context.EntityId etc., which require MetaContextAccessor.Current to be set.
@@ -2251,7 +2251,7 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("            // No own-RPC echo filter: the server excludes the originator from fan-out when");
             sb.AppendLine("            // it already applied the effect locally (DistributeBroadcasts excludePlayerId),");
             sb.AppendLine("            // so a received broadcast is never a duplicate of a local application.");
-            // 0.24.0+ Route by client-local MethodId — the wire no longer carries ServiceName.
+            // Route by client-local MethodId — the wire no longer carries ServiceName.
             // A jump table on ushort is cheap, and DispatchServiceBroadcast's inner switch is the
             // existing failure boundary (default branch logs unknown id).
             // Service may consist entirely of Query/Signal methods (no broadcasts) — in that case
@@ -2282,7 +2282,7 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("            var _tracker = SharedMeta.Core.Reactive.ChangeTracker.Activate();");
             sb.AppendLine("            try");
             sb.AppendLine("            {");
-            // 0.24.0+ Switch on client's local method id (translated from server's id by
+            // Switch on client's local method id (translated from server's id by
             // DispatcherNetworkAdapter via ServerToClientMethodIds). Each (alias, version)
             // tuple is a distinct case from GameMethodIds — no nested version switch needed.
             sb.AppendLine("            switch (broadcast.MethodId)");
@@ -2483,7 +2483,7 @@ namespace SharedMeta.Generator.Generators
             => GetMethodAlias(method, method.Identifier.Text);
 
         /// <summary>
-        /// 0.22.0 helper: emit the per-version body of a service broadcast case. Identical
+        /// helper: emit the per-version body of a service broadcast case. Identical
         /// shape to the pre-0.22 single-version case body (arg deserialization, state-data /
         /// patch / pure-replay branches, trigger replay, event fire), parametrized on the
         /// method so multi-version aliases can inline one body per declared version.
@@ -2598,7 +2598,7 @@ namespace SharedMeta.Generator.Generators
         }
 
         /// <summary>
-        /// 0.22.0 opt-out reader. Looks for an assembly-level
+        /// opt-out reader. Looks for an assembly-level
         /// <c>[SharedMetaCompatibilityOptions(Enabled = false)]</c> declaration and returns
         /// <c>false</c> when found. Default <c>true</c> — absence of the attribute means the
         /// negotiation generator features stay on.

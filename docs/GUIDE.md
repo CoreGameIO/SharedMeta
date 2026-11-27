@@ -4219,19 +4219,23 @@ public interface IDesyncDiagnostics
     // Patch-level desync (deep desync, 0.7.0+)
     void OnPatchDesync(string serviceName, string methodName,
         uint serverCrc, uint localCrc);
-    void OnCrossEntityResult(string entityId, string serviceName,
-        string methodName, byte[]? resultBytes);
+    // Every nested cross-entity result the server recorded (CrossOptimistic), for logging
+    void OnCrossEntityResult(string entityId, ushort methodId, byte[]? resultBytes);
+    // A nested cross-entity call returned a different value locally than on the server
+    void OnCrossEntityResultMismatch(string serviceName, string methodName, string targetEntityId,
+        ushort serverMethodId, byte[] serverResultBytes, byte[] localResultBytes) { }
     Task<StateComparisonResult> CompareFullStateAsync(string entityId);
 }
 ```
 
-There are three independent desync detection layers, each fires its own callback:
+There are four independent desync detection layers, each fires its own callback:
 
 | Layer | When it fires | What it catches |
 |-------|---------------|-----------------|
 | **Result** | `OnResultMismatch` — return value bytes differ | Different return values from local vs server execution |
 | **Random** | `OnRandomDesync` — scroll delta differs (method name `"[NamedRandom:{i}]"` suffix for named streams) | Mismatched number of `Context.Random` or `[NamedRandom]` calls |
 | **Patch** (deep desync) | `OnPatchDesync` — patch CRC differs | State mutations differ even when return values match |
+| **Cross-entity** (CrossOptimistic) | `OnCrossEntityResultMismatch` — serialized nested result differs | A nested call (`Wallet.TrySpend`) decided differently locally, so the outer method ran on divergent input |
 
 Result-level catches the easy cases. Patch-level catches "the method returned `true` on both sides but wrote different values to the state" — for example, `state.Money = rng.Next(100)` with `System.Random`. See [Deep Desync Detection](#deep-desync-detection-070) below.
 
@@ -4634,17 +4638,39 @@ Both MemoryPack and the SharedMeta source generator require `partial`. If you fo
 
 ## 20. Code Generation Reference
 
-The source generator (`SharedMeta.Generator`) scans assemblies for attributes and generates:
+The source generator (`SharedMeta.Generator`) scans assemblies for attributes and generates the files below. Per-type file names are prefixed with the type's namespace (`MyGame.Shared.IShopDispatcher.g.cs`), so same-named types in different namespaces never collide.
 
 | Input | Output | Description |
 |-------|--------|-------------|
-| `[MetaService]` interface | `*Dispatcher.g.cs` | Server-side method routing (switch-based) |
-| `[MetaService]` interface | `*ApiClient.g.cs` | Typed async client with execution mode handling |
-| `[MetaService]` interface | `*ServiceExtensions.g.cs` | DI registration helpers |
-| `[MetaServiceImpl]` class | `*.Context.g.cs` | Context injection (State, CallerId, dependencies) |
-| Assembly with `[MetaService]` | `ServerMetaConfiguration.g.cs` | MetaProvider generation, service wiring |
-| `[Tracked]` field | `ChangeTracking.g.cs` | Push-based change tracking properties for UI binding (client-only) |
+| `[MetaService]` interface | `I{Svc}Dispatcher.g.cs` | Server-side method routing (switch on `GameMethodIds`), plus `I{Svc}SignalDispatcher` when the service has Signal methods |
+| `[MetaService]` interface | `{Svc}ApiClient.g.cs` | Typed client: `{Method}Async` per mode, `{Method}Sync`, `{Method}Signal`, replay events. Query methods have no member here |
+| `[MetaService]` interface | `{Svc}QueryApi.g.cs` | `{Svc}QueryApi` / `{Svc}EntityQueryApi` for `Mode = Query` methods (no subscription) |
+| `[MetaService]` interface | `{Svc}ServerApi.g.cs` | `grainFactory.GetServerApi<I{Svc}>(entityId)` — call meta methods from server code (excludes Query / LocalQuery / Signal) |
+| `[MetaService]` interface | `{Svc}ServiceExtensions.g.cs` | `MetaServiceConfig` registration, method-id set, foreign-service replay dispatcher |
+| `[MetaService]` set (per assembly) | `GameServiceDiscovery.g.cs` | `GameMethodIds`, `ClientSignature`, `ServerSignature` |
+| `[MetaService]` set (per assembly) | `MetaClientExtensions.g.cs` | `RegisterAllServices()`, `Get{Svc}Async()`, `TryGet{Svc}()`, `MetaRefs` |
+| `[MetaServiceContract]` interface | `I{Contract}ServerApi.g.cs` | Awaitable mirror for calling a service through its contract |
+| `[MetaServiceImpl]` class | `{Impl}.Context.g.cs` | Context injection: `State`, `{Name}` configs, `{Name}Random`, dependency accessors |
+| `[MetaServiceImpl]` with dependencies | `{Ns}_{Dep}_EntityCallerHelpers.g.cs` | `I{Dep}EntityCaller` + Recorder / Replayer / LocalEntityCaller / SiblingCaller for cross-entity calls |
+| `[MetaServiceImpl]` on a patch-tracked state | `{Impl}_PatchTracked.g.cs` | Copy of the impl whose `State` is the patch wrapper (ServerPatch, force-patch, deep desync) |
+| `[MetaServiceImpl]` with Query / LocalQuery methods | `{Impl}.ReadOnlyChecks.g.cs` | `#error` per read-only contract violation (only emitted when there is one) |
+| `[ServerMetaService]` interface | `{Svc}Recorder.g.cs`, `{Svc}Replayer.g.cs` | Server records bridge results, client replays them |
+| `[StatelessMetaService]` + impl | `{Impl}.Context.g.cs`, `I{Svc}StatelessClientExtensions.g.cs`, `GeneratedStatelessConfigVersionSource.g.cs` | Typed `Config`, `client.Get{Svc}Async()`, server-side version source |
+| `ISharedState` class (directly or via a base class) | `{State}Patch.g.cs`, `{State}PatchSchema.g.cs` | `{State}PatchWrapper` / `{State}PatchApplier` for ServerPatch and deep desync; schema for desync rendering |
+| `[Tracked]` field | `ChangeTracking.g.cs` | Tracked properties, `TrackingProperty` enum, `Tracked{Type}` subscriptions (client-only) |
+| Assembly with `[MetaServiceImpl]` (shared project) | `ServerMetaConfiguration.g.cs` (`#if SHAREDMETA_SERVER`) | Same as below, compiled only where `SHAREDMETA_SERVER` is defined |
+| Server project referencing a shared assembly | `ServerMetaConfiguration.g.cs`, `{Svc}ServerApi.g.cs` | `Generated{State}MetaProvider`, `ConfigureMeta()`, config sources and catalog |
+| Compilation (per assembly) | `DesyncFormatters.g.cs` | `MetaDescribe` overloads so desync messages print member values |
+| Compilation with MessagePack resolvers | `GeneratedMetaMessagePackConfiguration.g.cs` | Composite resolver over every referenced generated resolver |
 | Server project referencing `[assembly: MetaCallTapProvider]` (e.g. `SharedMeta.Inspector`) | `MetaMethodDescriptors.g.cs` + call-tap wrappers in `ServerMetaConfiguration.g.cs` | `GeneratedMetaMethodDescriptors` (method table, argument/result codecs on wire types) and `DispatchCall` / `DispatchSignal` / init wrapped in `IMetaCallTap`. Without the marker the output is byte-for-byte unchanged |
+
+**Build diagnostics.** Misconfigurations that the generator can see fail the build rather than the first call. The `SHMETA_*` ids are proper diagnostics (suppressible with `#pragma`); the rest arrive as `#error` (CS1029) inside the generated file that names the problem:
+
+| Id | Raised when |
+|----|-------------|
+| `SHMETA_OPT_GLOBAL` | `Optimistic` / `CrossOptimistic` method (including no `Mode`) on an `[EntityScope(Global)]` service that declares a config — opt out with `AllowOptimisticOnGlobal = true` |
+| `SHMETA_DSC_MODE` | `DeepStateCheck` on a method whose effective mode is not `Optimistic` |
+| `#error` | read-only contract violations, misdeclared `[Tracked]` fields, `Sync` on non-Optimistic methods, `SkipServerOnFalse` on void / non-Optimistic methods, value-returning Notification, LocalQuery returning a `Task`, missing transformer configs, and similar |
 
 ### Dispatcher Pattern (generated)
 
@@ -4733,6 +4759,7 @@ Every method emitted as a mirror of a `[MetaMethod]` is stamped with `[Generated
 
 * `*ApiClient.{Name}Async` / `{Name}Sync` / `{Name}Signal`
 * `*EntityQueryApi.{Name}Async`
+* `{Service}ServerApi.{Name}Async`
 * `{I}EntityCaller.{Name}Async` (the cross-entity caller interface)
 * `{Service}EntityRecorder.{Name}Async`, `{Service}EntityReplayer.{Name}Async`, `{Service}LocalEntityCaller.{Name}Async` (its three runtime implementations)
 
@@ -4756,8 +4783,12 @@ The runtime ignores the attribute. It is purely a marker for downstream tooling.
 | Attribute | Target | Description |
 |-----------|--------|-------------|
 | `[MetaService]` | Interface | Marks shared service for code generation |
-| `[MetaMethod]` | Method | Configures execution mode, alias, versioning |
-| `[MetaServiceImpl]` | Class | Marks service implementation for context injection |
+| `[MetaMethod]` | Method | Configures execution mode, alias, versioning (see properties below). Read through the compiler, so `using static SharedMeta.Core.ExecutionMode;` and named constants work |
+| `[MetaServiceImpl(typeof(IService), typeof(TState), params Type[] deps)]` | Class | Marks service implementation for context injection; `deps` declares cross-entity / sibling / bridge / stateless dependencies. `DeepDesync = true` forces the patch-tracked copy |
+| `[MetaServiceContract]` | Interface | Contract a service may inherit; generates `I{Contract}ServerApi` so server code can call any implementing service through it. Inherited contract methods get `[MetaMethod]` on the impl class |
+| `[EntityScope(EntityScope.X)]` | Class (state) | `Private` (default), `Shared` or `Global` — governs config pinning and who may join (§3) |
+| `[NamedRandom("Name")]` | Class (state) | Independent deterministic random stream, exposed as `{Name}Random` (§5). `Seed = "..."` pins a fixed seed |
+| `[MetaConfigStructureBoundary("M.m", Reason = ...)]` | Class (config) | Clients whose resolved config is below `M.m` are forced to ServerPatch for services bound to this config |
 | `[MetaInit]` | Method | State initialization/migration. One- or two-arg form: `Init(int version)` or `Init(int version, int target)` |
 | `[MetaStateVersion(N, "M.m", typeof(TConfig))]` | Class (state) | Schema migration breakpoint — schema N requires `TConfig >= M.m`. Multiple per state form an AND gate. (0.19.0+) |
 | `[NoMigrate]` | Method | Skip lazy migration; pin `Context.Config` to the schema-floor branch. (0.19.0+) |
@@ -4778,7 +4809,11 @@ The runtime ignores the attribute. It is purely a marker for downstream tooling.
 | `[Transformer]` | Class | Register argument transformer |
 | `[Transform]` | Parameter | Explicit transformer for parameter |
 | `[SkipTransform]` | Parameter | Disable auto-transformation |
+| `[ResultComparer]` | Class | Optional marker on an `IMetaResultComparer<T>` (auto-discovered without it): `NoAutoRegister`, `Priority` |
 | `[MetaSerializer]` | Assembly | Serializer type configuration |
+| `[SharedMetaCompatibilityOptions(Enabled = false)]` | Assembly | Drop the signature-negotiation surface (client signature, capability gates) from generated code |
+| `[SharedMetaDiagnosticsOptions(DesyncValues = ...)]` | Assembly | Detail level of generated desync value dumps (`MetaDescribe`) |
+| `[MetaCallTapProvider]` | Assembly | Marks an `IMetaCallTap` implementation (e.g. `SharedMeta.Inspector`); referencing it makes the server generator wrap dispatch with the tap |
 | `[MemoryPackable]` | Class | MemoryPack transport serialization |
 | `[MessagePackObject]` | Class | MessagePack transport serialization |
 | `[MemoryPackOrder(n)]` | Property | MemoryPack field ordering for version tolerance |
@@ -4788,24 +4823,32 @@ The runtime ignores the attribute. It is purely a marker for downstream tooling.
 
 | Property | Type | Default | Description |
 |----------|------|---------|-------------|
-| `Mode` | ExecutionMode | Optimistic | Execution strategy |
+| `Mode` | ExecutionMode | Optimistic | Execution strategy. A method without `Mode` runs Optimistic on both sides |
 | `AllowOptimisticOnGlobal` | bool | false | Permit `Optimistic` / `CrossOptimistic` on an `[EntityScope(Global)]` service that declares a config (otherwise build error `SHMETA_OPT_GLOBAL`). Only for bodies that do not read config |
 | `Alias` | string | method name | RPC method identifier |
-| `Version` | int | 0 | Method version |
+| `Version` | int | 0 | Method version (§20) |
+| `MinCompatibleVersion` | int | 0 | Lowest client version still served; below it the method is rejected instead of force-patched |
 | `GenerateClientApi` | bool | true | Generate API client method. When `false`: client API not generated **and** the server rejects forged client RPCs to this method (cross-entity / sibling calls still work). |
-| `SkipServerOnFalse` | bool | false | Skip server if local returns false/default |
+| `SkipServerOnFalse` | bool | false | Skip the server call when the local Optimistic run returns false/default. Optimistic only |
 | `ForcePersist` | bool | false | Always persist after execution |
-| `Query` | bool | false | Callable without subscribing (read-only, no broadcast/replay) |
+| `Sync` | SyncApi | None (`OnlySync` for LocalQuery) | `Generate` / `OnlySync` emit `{Method}Sync()`. Optimistic / LocalQuery only |
+| `SyncPolicy` | SyncPolicy | Throw | What `{Method}Sync` does when the mode was overridden away from Optimistic: `Throw`, `Warn`, `Silent`. A server-forced ServerPatch always throws |
+| `DeepStateCheck` | SnapshotTiming | None | Compare client/server state snapshots `Before` / `After` / `Both` the call. Optimistic only (`SHMETA_DSC_MODE`) |
+| `ReplayEvents` | ReplayEvents | None | Client UI events around an incoming broadcast (§17) |
+| `Metrics` | MetaMetrics | Default | Own metric series (`On`) or folded into `_other` (`Off`) |
 | `OpenAccess` | bool | false | Bypass EntityAccessPolicy for query methods |
+| `Query` / `Signal` | bool | false | Obsolete — use `Mode = ExecutionMode.Query` / `Signal` |
 
 ### MetaService Properties
 
 | Property | Type | Default | Description |
 |----------|------|---------|-------------|
 | `StateType` | Type | required | State class type |
-| `ConfigType` | Type | null | Explicit config type for this service |
-| `DefaultConfig` | bool | false | Use config class with `[MetaConfig(Default = true)]`. Also opts the service into the generator's auto-`StaticConfigProvider<T>(new T())` fallback on the client (0.17.0+); without this flag, an explicit `RegisterConfigProvider<T>` is required and a missing one throws at first subscribe |
+| `ConfigType` | Type | null | Obsolete — declare configs with `[ServiceConfig]` |
+| `DefaultConfig` | bool | false | Obsolete — declare configs with `[ServiceConfig]`. Uses the class with `[MetaConfig(Default = true)]` and opts into the client's auto-`StaticConfigProvider<T>(new T())` fallback |
 | `AccessPolicy` | EntityAccessPolicy | Open | Subscribe access control |
+| `PatchTracking` | bool | true | Generate the patch-tracked copy when the service can be force-patched; `false` rejects force-patched clients instead |
+| `Metrics` | MetaMetrics | Default | Service-wide default for `[MetaMethod(Metrics)]` |
 
 ---
 

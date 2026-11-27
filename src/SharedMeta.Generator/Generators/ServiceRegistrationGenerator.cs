@@ -68,7 +68,7 @@ namespace SharedMeta.Generator.Generators
                 }
             }
 
-            // 0.33.0+ [ServiceConfig] entries — independently-versioned configs, symmetric with
+            // [ServiceConfig] entries — independently-versioned configs, symmetric with
             // each other. Positional: declaration order = list index (after the legacy primary's
             // index 0 on the wire, when a legacy ConfigType is also declared).
             var serviceConfigAttrs = symbol.GetAttributes()
@@ -210,7 +210,7 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine($"                    {stateTypeFullName}PatchApplier.Apply(({stateTypeFullName})state, patch, ser);");
             sb.AppendLine($"                }},");
             EmitEntityReplayDispatcher(sb, surface, compilation, baseName, interfaceName, stateTypeFullName, namespaceName, serializer);
-            // 0.20.0: Client-side sibling factory. When user code calls Get{Iface}SiblingAsync()
+            // Client-side sibling factory. When user code calls Get{Iface}SiblingAsync()
             // or GetI{Iface}(self) on the client, the framework asks the resolver to produce
             // a transient impl bound to the calling client-side MetaContext. Typed cast — no
             // reflection. Returns a fresh impl every call (impls are stateless w.r.t. fields,
@@ -260,7 +260,7 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine($"                    var _tracker = SharedMeta.Core.Reactive.ChangeTracker.Activate();");
             sb.AppendLine($"                    try");
             sb.AppendLine($"                    {{");
-            // 0.20.0: also set Context as instance field on the transient impl so it doesn't
+            // also set Context as instance field on the transient impl so it doesn't
             // depend on the AsyncLocal fallback in the impl partial's Context getter. Accessor
             // remains set for framework internals (signal/trigger dispatchers and the like).
             sb.AppendLine($"                        var svc = new {baseName}() {{ Context = ctx }};");
@@ -268,7 +268,7 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine($"                        switch (methodId)");
             sb.AppendLine($"                        {{");
 
-            // 0.22.0+: dedup by alias for multi-version coexistence. Lowest-versioned method
+            // dedup by alias for multi-version coexistence. Lowest-versioned method
             // wins the case; higher versions emit a #warning explaining the routing limitation.
             // Replay/cross-entity sibling-bypass currently doesn't carry MethodVersion, so
             // routing higher versions would require additional wire-format work.

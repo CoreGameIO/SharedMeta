@@ -1,5 +1,44 @@
 # Changelog
 
+## [Unreleased]
+
+Generator audit: modes read as the compiler sees them, ValueTask everywhere, new build errors. Lockstep client/server deploy.
+
+### Changed
+
+- **Breaking (behaviour):** a `[MetaMethod]` without `Mode` runs **Optimistic** on the client, as documented. The client generator had used Server since 0.1.0, so `SkipServerOnFalse`, `Sync` and `DeepStateCheck` on such methods had no effect. Check those bodies for determinism.
+- **Breaking (wire):** `SignatureHash` treats `ValueTask[<T>]` as `Task[<T>]`; `ArgHash` includes the transformer of each transformed parameter. Old clients are rejected for affected methods.
+- **Breaking:** Query methods no longer get a synchronous member on `*ApiClient` (it did not compile for `Task<T>`). Use `*QueryApi`, or `Mode = LocalQuery` for reads over a subscribed entity.
+- **Breaking:** new build errors — `SHMETA_OPT_GLOBAL` (Optimistic on a Global service with a config; opt out with `AllowOptimisticOnGlobal = true`), `SHMETA_DSC_MODE` (`DeepStateCheck` outside Optimistic), misdeclared `[Tracked]` fields, more than 100 `[Tracked]` fields per type.
+- `{Method}Sync` throws when the server forces ServerPatch for this client, whatever the `SyncPolicy`.
+- `*ServerApi` no longer emits Signal methods (they could only fail).
+- Generated file names are namespace-qualified.
+- `[OrderedExecution]` removed (never implemented).
+
+### Added
+
+- `IDesyncDiagnostics.OnCrossEntityResultMismatch` — CrossOptimistic now compares nested cross-entity results with the server's.
+- `CollectionPatchApplier.ApplyToField` — field-level list patching where either side may be null.
+
+### Fixed
+
+- `ValueTask` / `ValueTask<T>` on cross-entity callers, Notification, `[ServerMetaService]` bridges and QueryApi.
+- `[ServerMetaService]` bridges with types from other namespaces (`List<T>`, DTOs) compile.
+- Foreign-service replay unboxes `[Transformer]` arguments.
+- A nullable `List<T>` patched while null on the receiver kept its old value; reading it through `PatchState` threw.
+- `[Tracked]` types in several namespaces compile.
+- `using static ExecutionMode` and named constants in `[MetaMethod]`: a `Mode = Signal` method became an RPC; a constant `GenerateClientApi = false` lost the dispatcher gate.
+- `DeepStateCheck` was ignored on the server for parameterless methods.
+- The server signature reported `DeepStateCheck = None` for every method.
+- Partial service interfaces, impls and states; states inheriting `ISharedState` from a base class.
+- Same-named services or stateless configs in different namespaces no longer abort the generator.
+- Contract methods declared on the impl are on every surface (method ids, replay, cross-entity, QueryApi).
+- Keyword parameter names (`@event`) in generated callers.
+- Read-only validator catches `++` / `--`, uses the state's real `[NamedRandom]` and dependency names, and checks legacy `Query = true` methods.
+- Foreign-service replay validates every awaitable; async replay bodies report their exceptions.
+- `MetaRandom.Next(min, max)` overflow on wide ranges.
+- NuGet: `SharedMeta.Core` (netstandard2.1) references `MessagePack.Annotations` instead of bundling stubs (CS0433 next to MessagePack).
+
 ## [0.49.0] - 2026-11-24
 
 Inspector (preview): call capture, TimeMachine timeline and graph, MCP endpoint and web viewer for a running server.

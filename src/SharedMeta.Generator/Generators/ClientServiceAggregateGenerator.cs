@@ -127,7 +127,7 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("            where TResolver : IMetaServiceResolver");
             sb.AppendLine("        {");
 
-            // 0.24.0+ Publish this assembly's client signature as the process default so MetaClient
+            // Publish this assembly's client signature as the process default so MetaClient
             // auto-negotiates without manual wiring. Primary mechanism on Unity (the net5+ module
             // initializer doesn't exist there); always runs before ConnectAsync in the normal flow.
             sb.AppendLine($"            global::SharedMeta.Core.Transport.ClientSignatureDefault.Value = global::{rootNamespace}.GameServiceDiscoveryBase.ClientSignature;");
@@ -164,7 +164,7 @@ namespace SharedMeta.Generator.Generators
                     sb.AppendLine($"            return client.GetServiceAsync<{service.BaseName}ApiClient>(client.PlayerId);");
                     sb.AppendLine("        }");
 
-                    // 0.29.3+ Synchronous, allocation-free accessor for the already-subscribed case.
+                    // Synchronous, allocation-free accessor for the already-subscribed case.
                     // Typed shortcut for client.TryGetService<{BaseName}ApiClient>(client.PlayerId, out api).
                     sb.AppendLine();
                     sb.AppendLine($"        /// <summary>");
@@ -198,7 +198,7 @@ namespace SharedMeta.Generator.Generators
                 }
             }
 
-            // 0.25.0+ entityId-arg convenience helper for non-UserOwned services. Mirror of the
+            // entityId-arg convenience helper for non-UserOwned services. Mirror of the
             // UserOwned no-arg form, just typed at the call site so the caller skips the generic
             // `GetServiceAsync<TApi>` cast and the ApiClient class name.
             foreach (var service in entityIdServices)
@@ -213,7 +213,7 @@ namespace SharedMeta.Generator.Generators
                 sb.AppendLine($"            return client.GetServiceAsync<{service.BaseName}ApiClient>(entityId);");
                 sb.AppendLine("        }");
 
-                // 0.29.3+ Synchronous, allocation-free accessor for the already-subscribed case.
+                // Synchronous, allocation-free accessor for the already-subscribed case.
                 // Typed shortcut for client.TryGetService<{BaseName}ApiClient>(entityId, out api).
                 sb.AppendLine();
                 sb.AppendLine($"        /// <summary>");

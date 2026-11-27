@@ -40,7 +40,7 @@ namespace SharedMeta.Generator.Generators
             // Detect serializer type
             var serializer = compilation != null ? SerializerDetector.Detect(compilation) : DetectedSerializer.Generic;
 
-            // 0.26.6+ Resolve the service's state type from [MetaService(StateType = typeof(TState))].
+            // Resolve the service's state type from [MetaService(StateType = typeof(TState))].
             // Required by the deep-state-check emit (per-method snapshot of MetaContext<TState>.State).
             // Null when interfaceSymbol is unavailable — DeepStateCheck emit is skipped in that case.
             string? stateTypeFullName = null;
@@ -118,10 +118,10 @@ namespace SharedMeta.Generator.Generators
             var asyncTails = new StringBuilder();
 
             // Generate dispatch method signature - returns DispatchResult for trigger support.
-            // 0.22.0: 'methodVersion' selects between coexisting [MetaMethod(Alias = X, Version = N)]
+            // 'methodVersion' selects between coexisting [MetaMethod(Alias = X, Version = N)]
             // declarations sharing an alias. Callers pass 0 for legacy/unversioned dispatch, which
             // resolves to the lowest declared Version under the alias.
-            // 0.23.0+ Non-async ValueTask entry. Sync-completed service methods skip the async
+            // Non-async ValueTask entry. Sync-completed service methods skip the async
             // state-machine box entirely (`<Dispatch>d__0` was ~12 MB/s of allocation at 25K RPS).
             // Tasks that actually suspend fall through to a per-method `Await_{alias}_v{version}`
             // helper emitted after the switch.
@@ -129,7 +129,7 @@ namespace SharedMeta.Generator.Generators
             sbServer.AppendLine("        {");
             sbServer.AppendLine("            var context = MetaContextAccessor.Current ?? throw new InvalidOperationException(\"MetaContext not set. Ensure MetaContextAccessor.Current is set before calling Dispatch.\");");
 
-            // 0.24.0+ Switch on global ushort method id from GameMethodIds. Each (alias, version)
+            // Switch on global ushort method id from GameMethodIds. Each (alias, version)
             // tuple is its own case label — version is encoded into the index, no nested switch.
             // Jump table on ushort lowers to a computed branch (much faster than string-pair match).
             // LocalQuery methods never reach the server — the client runs them synchronously over
@@ -193,7 +193,7 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine($"    /// <summary>");
             sb.AppendLine($"    /// Server-side dispatcher for <c>[MetaMethod(Mode = ExecutionMode.Signal)]</c> methods on {symbol}.");
             sb.AppendLine($"    /// Called from the generated MetaProvider's DispatchSignal override.");
-            sb.AppendLine($"    /// 0.24.0+ keyed by client-local <c>ushort MethodId</c> — each (alias, version) tuple");
+            sb.AppendLine($"    /// keyed by client-local <c>ushort MethodId</c> — each (alias, version) tuple");
             sb.AppendLine($"    /// is a distinct constant in <c>GameMethodIds</c>, so no inner version switch is needed.");
             sb.AppendLine($"    /// </summary>");
             sb.AppendLine($"    public static class {symbol}SignalDispatcher");
@@ -392,7 +392,7 @@ namespace SharedMeta.Generator.Generators
                     if (attr.AttributeClass?.Name == "TriggerAttribute" ||
                         attr.AttributeClass?.ToDisplayString() == "SharedMeta.Core.TriggerAttribute")
                     {
-                        // 0.24.0+ Capture alias + version from the trigger method's own [MetaMethod]
+                        // Capture alias + version from the trigger method's own [MetaMethod]
                         // so the dispatcher can emit the GameMethodIds constant directly. Default
                         // alias = C# method name, default version = 0 (matches the convention
                         // used everywhere else for method-id resolution).
@@ -466,7 +466,7 @@ namespace SharedMeta.Generator.Generators
         /// <summary>
         /// Generates code to collect triggers that should execute (evaluates conditions, does NOT execute).
         /// Returns the variable name containing the trigger list, or null if no triggers.
-        /// 0.24.0+ Trigger entries are emitted as <c>ushort</c> ids from <c>GameMethodIds</c>
+        /// Trigger entries are emitted as <c>ushort</c> ids from <c>GameMethodIds</c>
         /// so the provider's trigger loop dispatches via the same id-keyed jump table as the
         /// main call — no runtime alias-to-id lookup, no string allocation per trigger.
         /// </summary>
@@ -529,7 +529,7 @@ namespace SharedMeta.Generator.Generators
             // and AsTask() below is the single one.
             string tailArg = isValueTaskShape ? "__t.AsTask()" : "__t";
 
-            // 0.26.6+ Deep-state-check emit gating. When the method is annotated
+            // Deep-state-check emit gating. When the method is annotated
             // [MetaMethod(DeepStateCheck = SnapshotTiming.X)] and we know the state type,
             // we wrap the impl call with a pre/post snapshot + CRC compare against
             // context.ClientDebug, then thread Debug onto DispatchResult.
@@ -618,7 +618,7 @@ namespace SharedMeta.Generator.Generators
         }
 
         /// <summary>
-        /// 0.26.6+ Emit pre-dispatch part of deep-state-check: declare locals, capture client
+        /// Emit pre-dispatch part of deep-state-check: declare locals, capture client
         /// debug, and (if Before-flag set) snapshot State and seed _dsDebug on Before mismatch.
         /// </summary>
         private static void EmitDeepStateCheckBlockOpen(StringBuilder sb, string indent, int deepStateCheck, string stateTypeFullName)
@@ -626,7 +626,7 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine($"{indent}var _dsCtxTyped = (global::SharedMeta.Core.MetaContext<{stateTypeFullName}>)context;");
             sb.AppendLine($"{indent}var _dsClientDebug = _dsCtxTyped.ClientDebug;");
             sb.AppendLine($"{indent}global::SharedMeta.Core.PayloadDebug? _dsDebug = null;");
-            // 0.26.6+ Helper-call form so a breakpoint inside DeepStateHashing.CheckBefore/After
+            // Helper-call form so a breakpoint inside DeepStateHashing.CheckBefore/After
             // works for users debugging in Unity / IL2CPP where stepping into .g.cs is awkward.
             if ((deepStateCheck & 1) != 0)
             {
@@ -635,7 +635,7 @@ namespace SharedMeta.Generator.Generators
         }
 
         /// <summary>
-        /// 0.26.6+ Emit post-dispatch part of deep-state-check: invoke <c>CheckAfter</c> helper
+        /// Emit post-dispatch part of deep-state-check: invoke <c>CheckAfter</c> helper
         /// when (After-flag) is set AND no Before mismatch was already captured. Subsequent
         /// <c>EmitSyncDispatchReturn</c> picks up the resulting <c>_dsDebug</c>.
         /// </summary>
@@ -671,7 +671,7 @@ namespace SharedMeta.Generator.Generators
         private static string BuildDispatchResultExpr(string? resultVar, string? returnType, string? triggersVar, string forcePersistPart, string dsDebugPart = "")
         {
             string triggersPart = triggersVar != null ? $", TriggersToExecute = {triggersVar}.Count > 0 ? {triggersVar} : null" : "";
-            // 0.26.6+ When deep-state-check is in play (dsDebugPart non-empty), we can't return
+            // When deep-state-check is in play (dsDebugPart non-empty), we can't return
             // a cached static — the Debug field would be lost. Force fresh struct construction.
             bool canCacheStruct = triggersVar == null && string.IsNullOrEmpty(forcePersistPart) && string.IsNullOrEmpty(dsDebugPart);
 
@@ -768,7 +768,7 @@ namespace SharedMeta.Generator.Generators
             public int Version { get; set; }
             public bool ForcePersist { get; set; }
             public bool GenerateClientApi { get; set; } = true;
-            // 0.26.6+ SnapshotTiming bitmask (1 = Before, 2 = After, 3 = Both, 0 = None).
+            // SnapshotTiming bitmask (1 = Before, 2 = After, 3 = Both, 0 = None).
             // Parsed from [MetaMethod(DeepStateCheck = SnapshotTiming.X)]; drives per-case
             // emit of state pre/post snapshot + CRC compare against context.ClientDebug.
             public int DeepStateCheck { get; set; }
@@ -862,7 +862,7 @@ namespace SharedMeta.Generator.Generators
             var returnType = method.ReturnType.ToString();
             var paramCount = method.ParameterList.Parameters.Count;
 
-            // 0.20.0 security gate (mirrored): see main switch comment for the rationale.
+            // security gate (mirrored): see main switch comment for the rationale.
             if (!info.GenerateClientApi)
             {
                 sb.AppendLine("                    if (context.IsClientCall)");

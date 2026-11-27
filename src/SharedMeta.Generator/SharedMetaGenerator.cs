@@ -144,14 +144,14 @@ namespace SharedMeta.Generator
                     spc.AddSource(Hint(symbol, $"{symbol.Name}_PatchTracked.g.cs"), deepDesyncSource);
                 }
 
-                // 0.29.1+ validator runs as a SEPARATE RegisterSourceOutput below, combined with
+                // validator runs as a SEPARATE RegisterSourceOutput below, combined with
                 // AnalyzerConfigOptionsProvider so it can be opt-out via MSBuild property
                 // <SharedMetaDisableReadOnlyValidator>true</SharedMetaDisableReadOnlyValidator>.
                 // Kept here as a comment so the connection between the impl pipeline and the
                 // validator is visible at the wiring site; actual call is at the bottom of Initialize().
             });
 
-            // 0.20.0: Entity-caller helper classes (Interface + Recorder/Replayer/
+            // Entity-caller helper classes (Interface + Recorder/Replayer/
             // LocalEntityCaller/SiblingCaller) — emitted once per (namespace, dep) pair, not
             // per consumer. Multiple [MetaServiceImpl] classes in the same namespace declaring
             // the same dep all reference the same helpers, no CS0111 conflict. Pipeline:
@@ -430,11 +430,6 @@ namespace SharedMeta.Generator
                 }
             });
 
-            // NOTE: MetaProviderBase generation is disabled because it generates server-side code
-            // that depends on SharedMeta.Server.Core, but [MetaService] interfaces are in Shared projects.
-            // Instead, create MetaProviderBase manually in your server project.
-            // See CardGame.Server for an example.
-
             // Server Meta Configuration Generation - Source-based (for Shared projects)
             // Collects [MetaServiceImpl] classes from SOURCE and generates with #if wrapper.
             var serverConfigSourcePipeline = context.SyntaxProvider.ForAttributeWithMetadataName(
@@ -469,7 +464,7 @@ namespace SharedMeta.Generator
                 ServerMetaConfigurationGenerator.ResolveDefaultConfigs(validImpls!, compilation);
 
                 var rootNamespace = validImpls.First()!.Namespace;
-                // 0.27.0+ Auto-emit AddSharedMetaConfigProvider<T>() only when the
+                // Auto-emit AddSharedMetaConfigProvider<T>() only when the
                 // SharedMeta.Orleans assembly is referenced — pure SharedMeta.Server.Core hosts
                 // (tests, in-proc backends, alternative registries) don't see those calls.
                 var hasOrleansConfig = compilation.ReferencedAssemblyNames
@@ -631,7 +626,7 @@ namespace SharedMeta.Generator
                 }
             });
 
-            // 0.29.1+ Read-only contract validator (LocalQuery / Query method bodies). Combines
+            // Read-only contract validator (LocalQuery / Query method bodies). Combines
             // the impl pipeline with AnalyzerConfigOptionsProvider so the validator becomes a
             // no-op when the host opts out via
             //   <PropertyGroup>

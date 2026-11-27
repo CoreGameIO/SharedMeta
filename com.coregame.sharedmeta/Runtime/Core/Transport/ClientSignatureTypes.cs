@@ -185,10 +185,9 @@ namespace SharedMeta.Core.Transport
     }
 
     // ════════════════════════════════════════════════════════════════════════════
-    //  0.24.0 annotated signature. Server computes
-    //  once per (clientHash, serverHash) pair; ships verdict + id mapping as flat
-    //  arrays. Client caches by clientHash; invalidates on serverHash mismatch.
-    //  See docs/adr/0.24.0-server-signature-handshake.md.
+    //  Annotated signature. Server computes once per (clientHash, serverHash) pair;
+    //  ships verdict + id mapping as flat arrays. Client caches by clientHash;
+    //  invalidates on serverHash mismatch.
     // ════════════════════════════════════════════════════════════════════════════
 
     /// <summary>

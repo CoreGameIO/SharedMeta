@@ -122,7 +122,7 @@ namespace SharedMeta.Generator.Generators
     }
 
     /// <summary>
-    /// 0.22.0+ generator-side mirror of <c>SharedMeta.Server.Core.Session.ConfigBoundaryEntry</c>.
+    /// generator-side mirror of <c>SharedMeta.Server.Core.Session.ConfigBoundaryEntry</c>.
     /// Lives in the generator project to avoid coupling generator code to the server runtime;
     /// projected into the emitted code via the standard <c>global::</c> path.
     /// </summary>
@@ -166,7 +166,7 @@ namespace SharedMeta.Generator.Generators
                 info.StateTypeFullName = stateType.ToDisplayString();
             }
 
-            // 0.22.0+: harvest [MetaConfigStructureBoundary] from the service's bound config
+            // harvest [MetaConfigStructureBoundary] from the service's bound config
             // class. Used for force-ServerPatch decisions when a client's resolved config
             // sits below the declared structural break.
             var configTypeArg = attr.NamedArguments.FirstOrDefault(a => a.Key == "ConfigType");
@@ -190,7 +190,7 @@ namespace SharedMeta.Generator.Generators
                 }
             }
 
-            // 0.24.2+ Force-patch-able services get a {Impl}_PatchTracked copy (unless opted out)
+            // Force-patch-able services get a {Impl}_PatchTracked copy (unless opted out)
             // so the server can emit a real diff under force-patch. The same flag tells negotiation
             // whether a ForceServerPatch verdict is serveable or must degrade to Reject.
             info.PatchTrackingAvailable = PatchTrackingPolicy.PatchTrackingAvailable(symbol);
@@ -236,7 +236,7 @@ namespace SharedMeta.Generator.Generators
                     // client-callability the dispatcher gate enforces — including modes that are
                     // server-only without an explicit flag.
                     generateClientApi = !MetaMethodFacts.IsClientApiSuppressed(member);
-                    // 0.26.6+: SnapshotTiming enum value comes through as int from attribute args.
+                    // SnapshotTiming enum value comes through as int from attribute args.
                     deepStateCheck = MetaMethodFacts.NamedInt(metaMethodAttr, "DeepStateCheck") ?? 0;
                     var metricsArg = metaMethodAttr.NamedArguments.FirstOrDefault(a => a.Key == "Metrics");
                     if (!metricsArg.Value.IsNull && metricsArg.Value.Value is int mm && mm != 0) metrics = mm;
@@ -402,7 +402,7 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("        }");
             sb.AppendLine();
 
-            // 0.24.0+ Emit the per-service signatures consumed by the 0.22+ negotiation flow.
+            // Emit the per-service signatures consumed by the 0.22+ negotiation flow.
             // Legacy "MethodSignatures dictionary + GetMethodSignatures()" emit was removed —
             // SessionConnectRequest no longer carries that field; the validator path was dead.
             EmitClientSignature(sb, serviceList.SelectMany(s => s.MethodSignatures).ToList(), serviceList, rootNamespace);
@@ -414,7 +414,7 @@ namespace SharedMeta.Generator.Generators
         }
 
         /// <summary>
-        /// 0.22.0: Emits a <c>public static readonly MetaClientSignature ClientSignature</c>
+        /// Emits a <c>public static readonly MetaClientSignature ClientSignature</c>
         /// on <c>GameServiceDiscoveryBase</c>. The constant is what the client transmits in
         /// <c>SessionConnectRequest.ClientSignatureHash</c> (phase-1) and inside
         /// <c>RegisterClientSignatureRequest.Signature</c> (phase-2). Identical bits across
@@ -451,7 +451,7 @@ namespace SharedMeta.Generator.Generators
             var signatureHash = SignatureHashGenerator.ComputeFnv1aHash(canonicalSb.ToString());
 
             sb.AppendLine("        /// <summary>");
-            sb.AppendLine("        /// 0.22.0+: Compile-time client signature. Stable across builds that ship the");
+            sb.AppendLine("        /// Compile-time client signature. Stable across builds that ship the");
             sb.AppendLine("        /// same set of <c>[MetaMethod]</c> declarations under identical (Alias, Version)");
             sb.AppendLine("        /// tuples and parameter shapes. The hash drives the SessionConnect compatibility");
             sb.AppendLine("        /// handshake — see <c>SessionConnectRequest.ClientSignatureHash</c>.");
@@ -483,7 +483,7 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("            };");
             sb.AppendLine();
 
-            // 0.24.0+ Emit flat constants in {rootNamespace}.Generated.GameMethodIds. The
+            // Emit flat constants in {rootNamespace}.Generated.GameMethodIds. The
             // per-assembly namespace is required because each assembly that runs this generator
             // produces its own table (ids assigned in canonical sort order over THAT assembly's
             // [MetaMethod] declarations) — a shared SharedMeta.Generated namespace would clash
@@ -543,7 +543,7 @@ namespace SharedMeta.Generator.Generators
                 sb.AppendLine();
             }
 
-            // 0.24.0+ Auto-publish ClientSignature into MetaClientSignature.Default so consumers
+            // Auto-publish ClientSignature into MetaClientSignature.Default so consumers
             // don't have to wire MetaClientOptions.ClientSignature by hand (0.24 dispatch requires
             // a negotiated signature). On net5+ a ModuleInitializer publishes it at module load.
             // Unity (netstandard, no built-in ModuleInitializerAttribute, and shared asmdefs may
@@ -576,12 +576,12 @@ namespace SharedMeta.Generator.Generators
             // Lives in SharedMeta.Core.Transport (shared namespace) so the same generated
             // code compiles on client, server, and Unity — no preprocessor gating needed.
             sb.AppendLine("        /// <summary>");
-            sb.AppendLine("        /// 0.22.0+: Server-side mirror of the same protocol surface, enriched with");
+            sb.AppendLine("        /// Server-side mirror of the same protocol surface, enriched with");
             sb.AppendLine("        /// <c>MinCompatibleVersion</c> and <c>GenerateClientApi</c> per method, plus");
             sb.AppendLine("        /// <c>[MetaConfigStructureBoundary]</c> declarations harvested from every bound");
             sb.AppendLine("        /// config class. Consumed by the Stage 6 capabilities compute pipeline.");
             sb.AppendLine("        /// </summary>");
-            // 0.24.0+ Server signature hash: canonical string includes per-method server-only
+            // Server signature hash: canonical string includes per-method server-only
             // fields (MinCompatibleVersion, GenerateClientApi, ConfigTypeFullName) plus the
             // config-boundary tuples. Any of these changing across server builds invalidates the
             // client-side ClientSignatureAnnotated cache via SessionConnectResponse.ServerSignatureHash.

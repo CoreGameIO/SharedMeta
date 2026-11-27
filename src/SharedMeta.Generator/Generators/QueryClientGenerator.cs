@@ -50,7 +50,7 @@ namespace SharedMeta.Generator.Generators
                     ? alias
                     : member.Name;
 
-                // 0.22.0: [MetaMethod(Version = N)] stamped onto QueryCallRequest.MethodVersion
+                // [MetaMethod(Version = N)] stamped onto QueryCallRequest.MethodVersion
                 // for (MethodName, Version) dispatch on the server query dispatcher.
                 var versionArg = metaMethodAttr.NamedArguments.FirstOrDefault(a => a.Key == "Version");
                 int methodVersion = (!versionArg.Value.IsNull && versionArg.Value.Value is int vv) ? vv : 0;

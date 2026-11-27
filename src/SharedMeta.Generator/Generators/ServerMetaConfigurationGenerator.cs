@@ -47,7 +47,7 @@ namespace SharedMeta.Generator.Generators
         public bool UsesDefaultConfig { get; set; }
 
         /// <summary>
-        /// 0.33.0+ Full type names of [ServiceConfig] entries declared on the service
+        /// Full type names of [ServiceConfig] entries declared on the service
         /// interface, in declaration order — each independently versioned/published.
         /// </summary>
         public List<string> ServiceConfigTypeFullNames { get; set; } = new();
@@ -113,7 +113,7 @@ namespace SharedMeta.Generator.Generators
         /// <summary>Safe identifier suffix for field names (e.g. "MyGame_ExpeditionConfig").</summary>
         public string ConfigTypeIdent { get; set; } = "";
         /// <summary>
-        /// 0.22.0+: <c>true</c> when <c>[MetaStateVersion(..., Breaking = true)]</c> — state
+        /// <c>true</c> when <c>[MetaStateVersion(..., Breaking = true)]</c> — state
         /// shape changed in a way old clients cannot deserialize. Generator emits a strict
         /// <c>IsClientConfigCompatible</c> gate only for these. Non-breaking schema bumps
         /// (default <c>Breaking = false</c>) allow old clients to subscribe and rely on
@@ -220,7 +220,7 @@ namespace SharedMeta.Generator.Generators
                     }
                 }
 
-                // 0.33.0+ [ServiceConfig] entries — repeatable, positional, on the service interface.
+                // [ServiceConfig] entries — repeatable, positional, on the service interface.
                 foreach (var scAttr in serviceInterface.GetAttributes()
                     .Where(a => a.AttributeClass?.ToDisplayString() == "SharedMeta.Core.ServiceConfigAttribute"))
                 {
@@ -255,7 +255,7 @@ namespace SharedMeta.Generator.Generators
             var deepDesyncArg = attr.NamedArguments.FirstOrDefault(a => a.Key == "DeepDesync");
             info.DeepDesync = !deepDesyncArg.Value.IsNull && deepDesyncArg.Value.Value is true;
 
-            // 0.24.2+ Per-STATE decision (must match PatchTrackedClassGenerator's gate exactly so
+            // Per-STATE decision (must match PatchTrackedClassGenerator's gate exactly so
             // the dispatch fork / sibling resolver never reference a copy that wasn't emitted):
             // the copy exists for every service on a state if any sibling on that state needs patch
             // tracking. Both generators call StateNeedsPatchCopy with the same state symbol.
@@ -303,7 +303,7 @@ namespace SharedMeta.Generator.Generators
                     ? new string(configTypeFull.Select(c => char.IsLetterOrDigit(c) ? c : '_').ToArray())
                     : "";
 
-                // 0.22.0: Breaking named-arg drives the IsClientConfigCompatible gate.
+                // Breaking named-arg drives the IsClientConfigCompatible gate.
                 // Default false = old clients still subscribe; true = reject with FeatureRequirement.
                 var breakingArg = stateAttr.NamedArguments.FirstOrDefault(a => a.Key == "Breaking");
                 var breaking = !breakingArg.Value.IsNull && breakingArg.Value.Value is bool b && b;
@@ -645,9 +645,6 @@ namespace SharedMeta.Generator.Generators
             GenerateConfigureMetaExtension(sb, byStateType, allServerDeps, rootNamespace, hasOrleansConfig, emitCallTap);
             sb.AppendLine();
 
-            // 0.24.0+ legacy MetaMethodSignatureValidator emit removed — replaced by
-            // ClientSignatureAnnotated handshake (per docs/adr/0.24.0-server-signature-handshake.md).
-
             sb.AppendLine("}");
             return sb.ToString();
         }
@@ -744,9 +741,6 @@ namespace SharedMeta.Generator.Generators
             GenerateConfigureMetaExtension(sb, byStateType, allServerDeps, rootNamespace, hasOrleansConfig);
             sb.AppendLine();
 
-            // 0.24.0+ legacy MetaMethodSignatureValidator emit removed — replaced by
-            // ClientSignatureAnnotated handshake (per docs/adr/0.24.0-server-signature-handshake.md).
-
             sb.AppendLine("}");
             sb.AppendLine("#endif // SHAREDMETA_SERVER");
             return sb.ToString();
@@ -787,7 +781,7 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("        }");
             sb.AppendLine();
 
-            // 0.21.0 Phase 4: EntityScope override — emitted only when the state declares
+            // Phase 4: EntityScope override — emitted only when the state declares
             // a non-Private scope (Private is the base default, no override needed).
             // All services on the same state share the scope; take the first.
             var stateScope = services.Select(s => s.EntityScopeValue).FirstOrDefault();
@@ -861,7 +855,7 @@ namespace SharedMeta.Generator.Generators
                 .Select(g => (ConfigType: g.Key, Ident: g.First().ConfigTypeIdent))
                 .ToList();
 
-            // 0.33.0+ [ServiceConfig] entries — aggregated across every [MetaServiceImpl]
+            // [ServiceConfig] entries — aggregated across every [MetaServiceImpl]
             // sharing this state, deduped by type (first-seen order). Same state-wide collapsing
             // simplification `configType` above already uses for multi-service states —
             // Context.Configs is one shared list per entity, not per-service. Each is
@@ -961,7 +955,7 @@ namespace SharedMeta.Generator.Generators
                 sb.AppendLine("        }");
                 sb.AppendLine();
 
-                // 0.21.0 Phase 5: EstablishConfigPinsFromClientVersion override —
+                // Phase 5: EstablishConfigPinsFromClientVersion override —
                 // resolves the client's config version for each registered IMetaConfigProvider<>
                 // (primary + secondaries) and pins it. Called from EntityGrain.SubscribeAsync
                 // for Private (and Shared) scopes; Global never reaches here.
@@ -984,7 +978,7 @@ namespace SharedMeta.Generator.Generators
                     sb.AppendLine($"                SetConfigPin(typeof({sec.ConfigType}).FullName!, _sv);");
                     sb.AppendLine("            }");
                 }
-                // 0.33.0+ [ServiceConfig] entries pin the same way the primary does — the pin
+                // [ServiceConfig] entries pin the same way the primary does — the pin
                 // dictionary is already keyed by config type full name (type-agnostic), so this
                 // is the same call shape as the primary/secondary loops above, just looped per
                 // declared [ServiceConfig] type.
@@ -999,7 +993,7 @@ namespace SharedMeta.Generator.Generators
                 sb.AppendLine("        }");
                 sb.AppendLine();
 
-                // 0.22.0: ValidateClientCompatibleWithPins is now permissive on shared-scope
+                // ValidateClientCompatibleWithPins is now permissive on shared-scope
                 // cross-version subscriptions. Open-Closed config evolution + boundary-driven
                 // force-patch (see [MetaConfigStructureBoundary] + EntityGrain.ComputePerEntityCapabilities)
                 // handle compatibility:
@@ -1017,7 +1011,7 @@ namespace SharedMeta.Generator.Generators
                 {
                     sb.AppendLine("        public override bool ValidateClientCompatibleWithPins(string? clientVersion, out string? reason)");
                     sb.AppendLine("        {");
-                    sb.AppendLine("            // 0.22.0: permissive — Open-Closed + boundary force-patch handles cross-version subscribe.");
+                    sb.AppendLine("            // permissive — Open-Closed + boundary force-patch handles cross-version subscribe.");
                     sb.AppendLine("            reason = null;");
                     sb.AppendLine("            return true;");
                     sb.AppendLine("        }");
@@ -1027,7 +1021,7 @@ namespace SharedMeta.Generator.Generators
 
             if (configType != null)
             {
-                // 0.21.0: emit InitializeConfigAsync (preferred — uses GetConfigAsync so
+                // emit InitializeConfigAsync (preferred — uses GetConfigAsync so
                 // BroadcastingConfigProvider et al. can fetch from registry without sync-over-async)
                 // AND a sync InitializeConfig that forwards to the async variant via blocking wait
                 // for code paths that still call it. Most paths go through EntityGrain.SubscribeAsync
@@ -1037,7 +1031,7 @@ namespace SharedMeta.Generator.Generators
                 sb.AppendLine("            if (_configProvider == null) { base.InitializeConfig(version); return; }");
                 sb.AppendLine();
                 sb.AppendLine("            // Resolve version for new entities (persisted version is 0,0).");
-                sb.AppendLine("            // 0.21.0+: when IConfigVersionResolver IS registered, default version is derived from");
+                sb.AppendLine("            // when IConfigVersionResolver IS registered, default version is derived from");
                 sb.AppendLine("            // CurrentClientVersion via ResolveForClient using the config class's [MetaConfigVersion]");
                 sb.AppendLine("            // rules. When NOT registered, fall back to default (0,0,0) for projects without configs.");
                 sb.AppendLine("            if (version.Major == 0 && version.Minor == 0)");
@@ -1068,7 +1062,7 @@ namespace SharedMeta.Generator.Generators
                 sb.AppendLine("        }");
                 sb.AppendLine();
 
-                // 0.21.0: scope-aware effective version for the subscribe response — mirrors
+                // scope-aware effective version for the subscribe response — mirrors
                 // GetCachedConfigForClient resolution. Private/Shared returns pin if set;
                 // Global substitutes IConfigVersionResolver.CurrentClientVersion.
                 sb.AppendLine("        public override SharedMeta.Core.MetaConfigVersion ResolveEffectiveConfigVersion(string? clientVersion)");
@@ -1103,7 +1097,7 @@ namespace SharedMeta.Generator.Generators
                 sb.AppendLine("            DropConfigCachesIfRepublished();");
                 if (stateScope == 2) // EntityScope.Global
                 {
-                    sb.AppendLine("            // 0.21.0 Phase 7 — EntityScope.Global: ignore the caller's clientVersion and");
+                    sb.AppendLine("            // Phase 7 — EntityScope.Global: ignore the caller's clientVersion and");
                     sb.AppendLine("            // resolve under IConfigVersionResolver.CurrentClientVersion. Every observer of a");
                     sb.AppendLine("            // Global entity sees the same config regardless of who triggered the call.");
                     sb.AppendLine("            if (_configVersionResolver == null || string.IsNullOrEmpty(_configVersionResolver.CurrentClientVersion))");
@@ -1122,7 +1116,7 @@ namespace SharedMeta.Generator.Generators
                 }
                 else
                 {
-                    sb.AppendLine("            // 0.21.0 Phase 5: pin (if active) overrides per-client resolution at the");
+                    sb.AppendLine("            // Phase 5: pin (if active) overrides per-client resolution at the");
                     sb.AppendLine("            // dispatch boundary. Subscribe-time validation paths (compat gate, migration");
                     sb.AppendLine("            // cap) keep using ResolveClientConfigVersion directly — pin only applies to");
                     sb.AppendLine("            // per-call config materialization. Cache by clientVersion still; cache miss");
@@ -1285,7 +1279,7 @@ namespace SharedMeta.Generator.Generators
                 sb.AppendLine();
 
                 // GetCachedServiceConfigsForClient / GetCachedServiceConfigVersionsForClient —
-                // 0.33.0+ full parity with GetCachedConfigForClient: pin-first (set by
+                // full parity with GetCachedConfigForClient: pin-first (set by
                 // EstablishConfigPinsFromClientVersion above), EntityScope.Global substitutes
                 // IConfigVersionResolver.CurrentClientVersion (every observer of a Global entity
                 // sees the same branch, regardless of who's calling), else per-client resolve+cache.
@@ -1372,10 +1366,10 @@ namespace SharedMeta.Generator.Generators
             // Implement abstract DispatchCall — 0.22.0+: methodVersion routes (Alias, Version) tuples
             // to the matching declared body. Legacy/unversioned callers pass methodVersion=0 and the
             // generated dispatcher routes them to the lowest-versioned implementation under the alias.
-            // 0.23.0+ Non-async: dispatchers return ValueTask<DispatchResult> directly, sync-completed
+            // Non-async: dispatchers return ValueTask<DispatchResult> directly, sync-completed
             // for sync-eligible methods. Removing `async` from this override skips the state-machine
             // box at the DispatchCall layer.
-            // 0.24.0+ Switch on global ushort method id. Each method's case routes to its
+            // Switch on global ushort method id. Each method's case routes to its
             // owning service's dispatcher; the dispatcher's inner switch then finds the
             // specific impl by the same id. Jump table on ushort lowers to a computed branch.
             sb.AppendLine("        protected override System.Threading.Tasks.ValueTask<DispatchResult> DispatchCall(ushort methodId, System.ReadOnlyMemory<byte> payload)");
@@ -1452,7 +1446,7 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("        }");
             sb.AppendLine();
 
-            // 0.20.0: validation lives where it's natural to live.
+            // validation lives where it's natural to live.
             //   * GenerateClientApi=false  → inline `if (context.IsClientCall) throw ...` in
             //                                 each affected method's case in the generated
             //                                 service Dispatcher / SignalDispatcher.
@@ -1473,7 +1467,7 @@ namespace SharedMeta.Generator.Generators
                 .Where(x => x.Sig.IsSignal)
                 .ToList();
 
-            // 0.24.0+ GameMethodIds lives at {assemblyRoot}.Generated.GameMethodIds. Each
+            // GameMethodIds lives at {assemblyRoot}.Generated.GameMethodIds. Each
             // [MetaService] assembly has its own table; here we pick the first service's
             // namespace as the assembly-shared root (mirrors the GameServiceDiscoveryGenerator
             // convention). The is-query / is-signal switches below qualify ids by this prefix.
@@ -1687,7 +1681,7 @@ namespace SharedMeta.Generator.Generators
                 sb.AppendLine("        }");
                 sb.AppendLine();
 
-                // 0.24.0+ DispatchSignal is keyed by ushort methodId. Every signal method id
+                // DispatchSignal is keyed by ushort methodId. Every signal method id
                 // routes to its owning service's SignalDispatcher (which itself switches on
                 // methodId). Two nested O(1) switches — no string-name plumbing on the hot path.
                 sb.AppendLine("        protected override async Task DispatchSignal(ushort methodId, System.ReadOnlyMemory<byte> payload)");
@@ -1922,7 +1916,7 @@ namespace SharedMeta.Generator.Generators
                     sb.AppendLine("            var before = CurrentStateSchemaVersion;");
                     sb.AppendLine("            var prevCap = _migrationCap;");
                     sb.AppendLine("            var prevMigClient = MigrationClientVersion;");
-                    sb.AppendLine("            // 0.21.0: cap migration at the AND-gate-adjusted `required`, not the outer");
+                    sb.AppendLine("            // cap migration at the AND-gate-adjusted `required`, not the outer");
                     sb.AppendLine("            // method/client schemaCap. Otherwise a multi-config [MetaStateVersion] step");
                     sb.AppendLine("            // whose primary config satisfies the threshold but secondary doesn't would");
                     sb.AppendLine("            // still run (the per-step outer guard only checks _migrationCap, not the");
@@ -1946,12 +1940,12 @@ namespace SharedMeta.Generator.Generators
 
                     // IsClientConfigCompatible — per-entity gate: checks that the client's
                     // resolved config version covers the entity's current state schema.
-                    // 0.22.0: only Breaking = true schema steps reject. Non-breaking schemas
+                    // only Breaking = true schema steps reject. Non-breaking schemas
                     // allow old clients to subscribe (MemoryPack VersionTolerant tolerates
                     // additive fields). Reason: most schema bumps are additive; explicit
                     // Breaking opt-in surfaces real structural breaks as user-actionable
                     // "update required" notifications instead of silent fail-loud on every bump.
-                    // 0.33.0+ callerClientVersion lets non-primary conditions (whether a plain
+                    // callerClientVersion lets non-primary conditions (whether a plain
                     // secondary or a [ServiceConfig]-linked type) resolve and check their OWN
                     // version independently — the AND-gate now covers every declared type, not
                     // just the primary.
@@ -1964,7 +1958,7 @@ namespace SharedMeta.Generator.Generators
                     {
                         var targetSchema = group.Key;
                         var conds = group.ToList();
-                        // 0.22.0: gate this schema step only when ANY of its conditions is Breaking.
+                        // gate this schema step only when ANY of its conditions is Breaking.
                         // If all conditions in the group are non-breaking, the schema bump is
                         // backward-compatible — emit nothing for that step.
                         if (!conds.Any(c => c.Breaking)) continue;
@@ -2002,7 +1996,7 @@ namespace SharedMeta.Generator.Generators
                     // client's resolved config branch supports. Used by EntityGrain.SubscribeAsync
                     // and MetaProviderBase.HandleCallAsync to prevent premature migration
                     // (a 1.x client triggering a 2.0 schema jump on a fresh entity).
-                    // 0.33.0+ every declared type's threshold must be met for the cap to advance
+                    // every declared type's threshold must be met for the cap to advance
                     // to that schema — not just the primary's (mirrors ComputeRequiredStateSchema's
                     // AND-gate, which already did this).
                     // Cap baseline: 1 when schema 1 is implicit base init (no explicit
@@ -2095,7 +2089,7 @@ namespace SharedMeta.Generator.Generators
 
             if (allSkipMigrationMethods.Count > 0)
             {
-                // 0.24.0+ Keyed by client-local MethodId. Generator emits GameMethodIds constants
+                // Keyed by client-local MethodId. Generator emits GameMethodIds constants
                 // per declared [NoMigrate] method — the provider's hot path consumes ushort
                 // ids only, no name plumbing.
                 sb.AppendLine("        protected override bool ShouldSkipMigration(ushort methodId)");
@@ -2192,7 +2186,7 @@ namespace SharedMeta.Generator.Generators
                 sb.AppendLine();
             }
 
-            // 0.33.0+ Per-[ServiceConfig]-type equivalent of GetSchemaFloorConfig/Version above —
+            // Per-[ServiceConfig]-type equivalent of GetSchemaFloorConfig/Version above —
             // same "[NoMigrate] sees the schema-consistent branch" guarantee, but per declared
             // entry instead of just the legacy primary. An entry with no [MetaStateVersion]
             // condition referencing it falls back to (1,0,0), same default the primary uses.
@@ -2246,7 +2240,7 @@ namespace SharedMeta.Generator.Generators
             }
 
             // Service getter methods.
-            // 0.20.0: lazy creation now ALSO sets the service's instance Context property so
+            // lazy creation now ALSO sets the service's instance Context property so
             // it doesn't have to look it up via MetaContextAccessor on every member access.
             // Each [MetaServiceImpl] partial declares `public MetaContext<TState> Context { get; internal set; }`.
             sb.AppendLine("        // Service getters");
@@ -2263,7 +2257,7 @@ namespace SharedMeta.Generator.Generators
                 }
             }
 
-            // 0.20.0: Sibling-resolver override. Returns the cached impl instance for any
+            // Sibling-resolver override. Returns the cached impl instance for any
             // service hosted on this provider's TState — null for any other interface.
             // The instance is wired into MetaContext.SiblingServiceResolver in
             // MetaProviderBase.Initialize, so cross-entity getters can short-circuit
@@ -2489,12 +2483,12 @@ namespace SharedMeta.Generator.Generators
                 sb.AppendLine();
             }
 
-            sb.AppendLine("            // 0.24.0+ Register the generated MetaServerSignature singleton so EntityGrain can");
+            sb.AppendLine("            // Register the generated MetaServerSignature singleton so EntityGrain can");
             sb.AppendLine("            // resolve server-side method ids for the wire MetaOperation.MethodId field, and");
             sb.AppendLine("            // ClientSignatureRegistry can compute per-client capability + method-id maps.");
             sb.AppendLine($"            services.AddSingleton<SharedMeta.Core.Transport.MetaServerSignature>(global::{rootNamespace}.GameServiceDiscoveryBase.ServerSignature);");
             sb.AppendLine();
-            sb.AppendLine("            // 0.22.0+ Per-silo client-signature registry — idempotent (TryAddSingleton).");
+            sb.AppendLine("            // Per-silo client-signature registry — idempotent (TryAddSingleton).");
             sb.AppendLine("            SharedMeta.Server.Core.Session.ClientSignatureRegistryExtensions.AddSharedMetaClientSignatureRegistry(services);");
             sb.AppendLine();
             sb.AppendLine("            // Subscriber records: host-chosen store, falling back to \"Default\" when none is registered.");
@@ -2503,32 +2497,32 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("            // Session resume records: host-chosen store, falling back to \"Default\" when none is registered.");
             sb.AppendLine("            SharedMeta.Server.Core.Session.SessionStorage.AddSharedMetaSessionStorage(services);");
             sb.AppendLine();
-            sb.AppendLine("            // 0.26.2+: Register config download URL resolver as fallback only — TryAdd lets a host-side");
+            sb.AppendLine("            // Register config download URL resolver as fallback only — TryAdd lets a host-side");
             sb.AppendLine("            // AddSingleton<IConfigDownloadUrlResolver>(...) win without RemoveAll/ordering tricks. The");
             sb.AppendLine("            // default GeneratedConfigDownloadUrlResolver delegates to IMetaConfigProvider<T>.GetDownloadUrl");
             sb.AppendLine("            // which defaults to null; hosts that serve real download URLs ship their own resolver.");
             sb.AppendLine("            Microsoft.Extensions.DependencyInjection.Extensions.ServiceCollectionDescriptorExtensions");
             sb.AppendLine("                .TryAddSingleton<SharedMeta.Server.Core.IConfigDownloadUrlResolver>(services, sp => new GeneratedConfigDownloadUrlResolver(sp));");
             sb.AppendLine();
-            sb.AppendLine("            // 0.26.2+: Register IConfigByteSource — non-generic source that materializes config bytes");
+            sb.AppendLine("            // Register IConfigByteSource — non-generic source that materializes config bytes");
             sb.AppendLine("            // for any stateTypeName declared in this assembly. Used by app.MapMetaConfigDownload() to");
             sb.AppendLine("            // serve all configs from a single endpoint.");
             sb.AppendLine("            Microsoft.Extensions.DependencyInjection.Extensions.ServiceCollectionDescriptorExtensions");
             sb.AppendLine("                .TryAddSingleton<SharedMeta.Server.Core.IConfigByteSource>(services, sp => new GeneratedConfigByteSource(sp));");
             sb.AppendLine();
-            sb.AppendLine("            // 0.28.0+: Register IConfigCatalog — typed dispatcher (one HandleAsync<TConfig> per");
+            sb.AppendLine("            // Register IConfigCatalog — typed dispatcher (one HandleAsync<TConfig> per");
             sb.AppendLine("            // [MetaConfig]) consumed by the admin grain and bootstrap hosted service.");
             sb.AppendLine("            Microsoft.Extensions.DependencyInjection.Extensions.ServiceCollectionDescriptorExtensions");
             sb.AppendLine("                .TryAddSingleton<SharedMeta.Server.Core.Config.Admin.IConfigCatalog, GeneratedConfigCatalog>(services);");
             sb.AppendLine();
-            // 0.27.0+: Auto-register IConfigRegistry façade + a BroadcastingConfigProvider<T>
+            // Auto-register IConfigRegistry façade + a BroadcastingConfigProvider<T>
             // per discovered [MetaConfig] type. Replaces per-type AddSharedMetaConfigProvider<T>()
             // boilerplate that previously lived in user Program.cs. Emitted only when the host
             // references SharedMeta.Orleans — pure SharedMeta.Server.Core hosts (tests, alt
             // backends) skip the Orleans wiring.
             if (hasOrleansConfig)
             {
-                // 0.33.0+ fix: this used to collect only the legacy ConfigTypeFullName, so any
+                // fix: this used to collect only the legacy ConfigTypeFullName, so any
                 // config declared solely via [ServiceConfig] (no legacy primary anywhere on the
                 // state) never got a BroadcastingConfigProvider<T> auto-registered at all —
                 // ServiceResolver(typeof(IMetaConfigProvider<T>)) then throws in the generated
@@ -2545,7 +2539,7 @@ namespace SharedMeta.Generator.Generators
                     .ToList();
                 if (configTypesForRegistration.Count > 0)
                 {
-                    sb.AppendLine("            // 0.27.0+ Auto-registered IConfigRegistry façade + BroadcastingConfigProvider<T> per [MetaConfig].");
+                    sb.AppendLine("            // Auto-registered IConfigRegistry façade + BroadcastingConfigProvider<T> per [MetaConfig].");
                     sb.AppendLine("            SharedMeta.Orleans.Config.ConfigVersioningExtensions.AddSharedMetaConfigVersioning(services);");
                     foreach (var configFullName in configTypesForRegistration)
                     {
@@ -2700,7 +2694,7 @@ namespace SharedMeta.Generator.Generators
         }
 
         /// <summary>
-        /// 0.33.0+ One row per (state, configType) pair a state exposes — the legacy primary
+        /// One row per (state, configType) pair a state exposes — the legacy primary
         /// <c>[MetaService(ConfigType=...)]</c> (state-wide first-non-null, same simplification
         /// used elsewhere for the legacy primary) PLUS every <c>[ServiceConfig]</c> entry across
         /// every service sharing the state (deduped by type). Replaces the pre-0.33.0
@@ -2755,7 +2749,7 @@ namespace SharedMeta.Generator.Generators
             => "_config_" + new string(configTypeFullName.Select(c => char.IsLetterOrDigit(c) ? c : '_').ToArray());
 
         /// <summary>
-        /// 0.26.2+: Generate IConfigByteSource implementation — non-generic,
+        /// Generate IConfigByteSource implementation — non-generic,
         /// auto-routes (stateTypeName, configTypeName, version) to the right
         /// IMetaConfigProvider&lt;TConfig&gt; using the same state→config map as
         /// GeneratedConfigDownloadUrlResolver, serializes via the supplied IMetaSerializer.
@@ -2842,7 +2836,7 @@ namespace SharedMeta.Generator.Generators
 
             sb.AppendLine("    }");
 
-            // 0.28.0+ Generated IConfigCatalog — typed dispatcher used by the admin grain and
+            // Generated IConfigCatalog — typed dispatcher used by the admin grain and
             // bootstrap hosted service. Closes TConfig at compile time per [MetaConfig] type;
             // framework callers invoke HandleAsync<TConfig> through IConfigCatalogHandler.
             // The catalog is per [MetaConfig] TYPE, but stateConfigPairs holds one record per
@@ -2860,7 +2854,7 @@ namespace SharedMeta.Generator.Generators
         }
 
         /// <summary>
-        /// 0.28.0+ Emits <c>GeneratedConfigCatalog : IConfigCatalog</c> with one
+        /// Emits <c>GeneratedConfigCatalog : IConfigCatalog</c> with one
         /// <c>HandleAsync&lt;TConfig&gt;</c> dispatch per <c>[MetaConfig]</c> type. Replaces
         /// the runtime <c>IConfigByteSource.Configs</c> list — framework code consumes the
         /// catalog through the visitor interface without ever touching <c>System.Type</c>.
@@ -2869,7 +2863,7 @@ namespace SharedMeta.Generator.Generators
         {
             sb.AppendLine();
             sb.AppendLine("    /// <summary>");
-            sb.AppendLine("    /// 0.28.0+ Generated typed dispatcher over every [MetaConfig] in this assembly.");
+            sb.AppendLine("    /// Generated typed dispatcher over every [MetaConfig] in this assembly.");
             sb.AppendLine("    /// Closes TConfig at the compile-time callback sites — bootstrap + admin grain");
             sb.AppendLine("    /// iterate without reflection or Type arguments.");
             sb.AppendLine("    /// </summary>");

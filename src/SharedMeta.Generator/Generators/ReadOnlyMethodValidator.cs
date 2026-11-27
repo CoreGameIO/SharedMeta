@@ -8,7 +8,7 @@ using Microsoft.CodeAnalysis.CSharp.Syntax;
 namespace SharedMeta.Generator.Generators
 {
     /// <summary>
-    /// 0.29.1+ Walks every <c>[MetaServiceImpl]</c> method whose owning interface declaration
+    /// Walks every <c>[MetaServiceImpl]</c> method whose owning interface declaration
     /// has <c>[MetaMethod(Mode = LocalQuery)]</c> or <c>[MetaMethod(Mode = Query)]</c> and
     /// validates the body satisfies the read-only contract:
     /// <list type="bullet">
@@ -46,7 +46,7 @@ namespace SharedMeta.Generator.Generators
             // a file other than the one carrying [MetaServiceImpl].
             var parts = Utilities.PartialDeclarations.Parts(node, symbol);
 
-            // 0.29.1+ State-alias detection. The walker checks left-chain roots against
+            // State-alias detection. The walker checks left-chain roots against
             // "State" plus any class member whose declared type matches the impl's state type.
             // Catches the very common `private GameState profile => State;` / `=> Context.State;`
             // shortcut where a developer mutates State via the alias and the literal-"State" check
@@ -230,7 +230,7 @@ namespace SharedMeta.Generator.Generators
             private readonly Dictionary<string, List<MethodDeclarationSyntax>> _classMethods;
             private readonly HashSet<string> _stateAliases;
 
-            // 0.29.1+ Level-1 local-variable alias tracking. Per-walker (not shared with parent
+            // Level-1 local-variable alias tracking. Per-walker (not shared with parent
             // / sub-walkers) so a helper's local 'p' doesn't accidentally alias the caller's
             // State-bound 'p'. Catches the common pattern
             //   var p = State;      → p is State
@@ -374,7 +374,7 @@ namespace SharedMeta.Generator.Generators
 
             public override void VisitInvocationExpression(InvocationExpressionSyntax node)
             {
-                // 0.29.1+ Out-var aliasing through state-rooted calls:
+                // Out-var aliasing through state-rooted calls:
                 //   if (State.Map.TryGetValue(k, out var value)) { value.X = 1; }
                 // The out parameter typically lands on an internal slot of the collection
                 // (reference type elements share identity with the dictionary entry; struct
@@ -425,7 +425,7 @@ namespace SharedMeta.Generator.Generators
                                  "violates read-only contract. Move the cross-entity touch into an Optimistic / Server method.");
                 }
 
-                // 0.29.1+ Recurse into same-class helper body. Catches
+                // Recurse into same-class helper body. Catches
                 //   public int CardsInHand() => CountCards();
                 //   private int CountCards() { State.Count++; return State.Cards.Count; }
                 // Without recursion the State mutation in the helper would slip through.

@@ -1608,16 +1608,21 @@ The SharedMeta source generator (`CoreGame.SharedMeta.Generator`) produces:
 | Input | Generated Output |
 |-------|-----------------|
 | `[MetaService]` interface | `*Dispatcher.g.cs` — server-side method routing |
-| `[MetaService]` interface | `*ApiClient.g.cs` — typed client API with async methods |
+| `[MetaService]` interface | `*ApiClient.g.cs` — typed client API with async methods (no Query members) |
+| `[MetaService]` interface | `*QueryApi.g.cs` — `Mode = Query` calls without subscription |
 | `[MetaService]` interface | `*ServerApi.g.cs` — typed server-side API for calling the service from server code |
-| `[MetaService]` interface | `*ServiceExtensions.g.cs` — DI registration helpers |
-| `[MetaServiceImpl]` class | `*.Context.g.cs` — Context/State/dependency injection |
-| `ISharedState` class | `*PatchWrapper.g.cs` — change tracking for ServerPatch mode (nested-object fields have get+set via implicit operator; collections have get+set for reassignment) |
-| `ISharedState` class | `*PatchApplier.g.cs` — client-side patch application |
-| All `[MetaService]` in assembly | `ServerMetaConfiguration.g.cs` — MetaProvider + service registration |
+| `[MetaService]` interface | `*ServiceExtensions.g.cs` — DI registration helpers, foreign-service replay |
+| All `[MetaService]` in assembly | `GameServiceDiscovery.g.cs` (`GameMethodIds`, signatures), `MetaClientExtensions.g.cs` (`RegisterAllServices`, `MetaRefs`) |
+| `[MetaServiceImpl]` class | `*.Context.g.cs` — Context/State/dependency injection; `*_EntityCallerHelpers.g.cs` for cross-entity dependencies |
+| `ISharedState` class (directly or via base class) | `{State}Patch.g.cs` — `{State}PatchWrapper` (change tracking for ServerPatch; nested-object fields have get+set via implicit operator; collections have get+set for reassignment; a null list reads as a fresh empty list) and `{State}PatchApplier`; `{State}PatchSchema.g.cs` for desync rendering |
+| `[ServerMetaService]` interface | `*Recorder.g.cs` / `*Replayer.g.cs` |
+| `[Tracked]` field | `ChangeTracking.g.cs` |
+| All `[MetaServiceImpl]` in assembly | `ServerMetaConfiguration.g.cs` — MetaProvider + service registration |
 | Server project referencing `[assembly: MetaCallTapProvider]` (`SharedMeta.Inspector`) | `MetaMethodDescriptors.g.cs` (`GeneratedMetaMethodDescriptors`: method table + wire-type arg/result codecs) and `IMetaCallTap` wrappers around `DispatchCall` / `DispatchSignal` / init. Absent marker → output unchanged (0.49.0+) |
 
 **Do not write** dispatcher, API client, or context injection code manually — it's all generated.
+
+**Build diagnostics:** `SHMETA_OPT_GLOBAL` (Optimistic / CrossOptimistic, including a missing `Mode`, on a Global service with a config) and `SHMETA_DSC_MODE` (`DeepStateCheck` outside Optimistic) are errors; other misconfigurations surface as `#error` in the generated file. `[MetaMethod]` arguments are read through the compiler, so `using static SharedMeta.Core.ExecutionMode;` and named constants are fine.
 
 ### Method Signature Validation
 
@@ -1928,8 +1933,10 @@ public interface IDesyncDiagnostics
         long serverDelta, long localDelta);
     void OnPatchDesync(string serviceName, string methodName,
         uint serverCrc, uint localCrc);  // deep desync (0.7.0+)
-    void OnCrossEntityResult(string entityId, string serviceName,
-        string methodName, byte[]? resultBytes);
+    void OnCrossEntityResult(string entityId, ushort methodId, byte[]? resultBytes);
+    // CrossOptimistic: a nested cross-entity call returned a different value locally
+    void OnCrossEntityResultMismatch(string serviceName, string methodName, string targetEntityId,
+        ushort serverMethodId, byte[] serverResultBytes, byte[] localResultBytes) { }
     Task<StateComparisonResult> CompareFullStateAsync(string entityId);
 }
 ```
