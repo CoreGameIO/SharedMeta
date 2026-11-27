@@ -272,15 +272,10 @@ namespace SharedMeta.Generator.Utilities
         private static CatalogEntry? Lookup(Compilation compilation, string complexTypeFqn)
             => GetCatalog(compilation).TryGetValue(complexTypeFqn, out var entry) ? entry : null;
 
+        // GetValue is atomic: a check-then-Add pair throws on the second Add when two callers
+        // miss on the same compilation (IDE / compiler server run generators concurrently).
         private static Dictionary<string, CatalogEntry> GetCatalog(Compilation compilation)
-        {
-            if (_catalogs.TryGetValue(compilation, out var cached))
-                return cached;
-
-            var catalog = BuildCatalog(compilation);
-            _catalogs.Add(compilation, catalog);
-            return catalog;
-        }
+            => _catalogs.GetValue(compilation, BuildCatalog);
 
         private static Dictionary<string, CatalogEntry> BuildCatalog(Compilation compilation)
         {

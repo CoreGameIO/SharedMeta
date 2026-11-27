@@ -242,15 +242,7 @@ namespace SharedMeta.Generator.Generators
                     var metricsArg = metaMethodAttr.NamedArguments.FirstOrDefault(a => a.Key == "Metrics");
                     if (!metricsArg.Value.IsNull && metricsArg.Value.Value is int mm && mm != 0) metrics = mm;
 
-                    declaredMode = MetaMethodFacts.ModeName(metaMethodAttr);
-                    if (declaredMode == null)
-                    {
-                        // Legacy bool forms of Query / Signal.
-                        var queryArg = metaMethodAttr.NamedArguments.FirstOrDefault(a => a.Key == "Query");
-                        var signalArg = metaMethodAttr.NamedArguments.FirstOrDefault(a => a.Key == "Signal");
-                        if (!queryArg.Value.IsNull && queryArg.Value.Value is true) declaredMode = "Query";
-                        else if (!signalArg.Value.IsNull && signalArg.Value.Value is true) declaredMode = "Signal";
-                    }
+                    declaredMode = MetaMethodFacts.DeclaredModeName(metaMethodAttr);
                 }
 
                 var signatureString = SignatureHashGenerator.BuildSignatureString(info.InterfaceName, methodAlias, member);

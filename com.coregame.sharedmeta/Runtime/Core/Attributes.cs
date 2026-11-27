@@ -402,9 +402,9 @@ namespace SharedMeta.Core
         /// <summary>
         /// Read-only request/response method. Must return a value (void not allowed),
         /// callable without subscribing to the entity, and does not participate in state sync,
-        /// broadcasts, replay, random state, or persistence. Client may generate a
-        /// synchronous local-execution path (post-subscribe) or an async pre-subscribe proxy
-        /// (see generated <c>{Service}QueryApi</c>). Cannot be overridden at runtime via
+        /// broadcasts, replay, random state, or persistence. Called through the generated
+        /// <c>{Service}QueryApi</c>; it has no member on <c>{Service}ApiClient</c> — reads over a
+        /// subscribed replica are <see cref="LocalQuery"/>. Cannot be overridden at runtime via
         /// <see cref="SharedMeta.Core.Network.IExecutionModeProvider"/> — this is a structural
         /// trait of the method, not a routing strategy.
         /// </summary>
@@ -497,11 +497,11 @@ namespace SharedMeta.Core
     /// annotated methods.
     /// </para>
     /// <para>
-    /// Only meaningful for <see cref="ExecutionMode.Optimistic"/> and
-    /// <see cref="ExecutionMode.CrossOptimistic"/> — modes where both client and server
-    /// actually execute the method. Server-only modes (Server / ServerPatch / ServerReplace)
-    /// don't run the method on the client, so a "diff" before reaching the server is
-    /// expected, not a desync.
+    /// Supported on <see cref="ExecutionMode.Optimistic"/> only — the client takes the snapshot on
+    /// its optimistic pass, the server on its own execution of the same call. Any other mode fails
+    /// the build with <c>SHMETA_DSC_MODE</c>: server-first modes have no client pre-call pass to
+    /// compare, and <see cref="ExecutionMode.CrossOptimistic"/> would need one consistent snapshot
+    /// across several entities.
     /// </para>
     /// </summary>
     public enum SnapshotTiming : byte
@@ -696,9 +696,8 @@ namespace SharedMeta.Core
         /// <c>MetaOperation.DesyncStateBytes</c> on mismatch. Client fires
         /// <c>IDesyncDiagnostics.OnDeepStateDesync</c> with both binaries.
         /// <para>
-        /// Only meaningful for <see cref="ExecutionMode.Optimistic"/> /
-        /// <see cref="ExecutionMode.CrossOptimistic"/> — modes where both sides execute the
-        /// method body.
+        /// <see cref="ExecutionMode.Optimistic"/> only; any other mode fails the build with
+        /// <c>SHMETA_DSC_MODE</c>.
         /// </para>
         /// </summary>
         public SnapshotTiming DeepStateCheck { get; set; } = SnapshotTiming.None;

@@ -215,61 +215,11 @@ namespace SharedMeta.Generator.Generators
             // dependency produced a call to a method MetaContext never had).
             ContextInjectionGenerator.GenerateDependencyAccessors(sb, symbol, attr, stateTypeName);
 
-            // Build set of methods to skip (server-only, MetaInit, IsAuthorized)
-            var skipMethods = new HashSet<string> { "IsAuthorized" };
-            if (serviceInterfaceSymbol != null)
-            {
-                foreach (var member in serviceInterfaceSymbol.GetMembers().OfType<IMethodSymbol>())
-                {
-                    // Check for [MetaInit] on implementation
-                    // Check for GenerateClientApi = false on interface method
-                    var metaMethodAttr = member.GetAttributes().FirstOrDefault(a =>
-                        a.AttributeClass?.ToDisplayString() == "SharedMeta.Core.MetaMethodAttribute");
-                    if (metaMethodAttr != null)
-                    {
-                        var genApiArg = metaMethodAttr.NamedArguments.FirstOrDefault(a => a.Key == "GenerateClientApi");
-                        if (!genApiArg.Value.IsNull && genApiArg.Value.Value is false)
-                            skipMethods.Add(member.Name);
-                    }
-                }
-            }
-
-            // Copy method bodies — skip server-only methods that never run on client
-            var skippedMethods = new HashSet<string>();
+            // Every method body is copied, server-only and [MetaInit] included: the copy must satisfy
+            // the service interface and serve cross-entity calls. Attributes are stripped so markers
+            // such as [MetaInit] / [Trigger] are not discovered twice.
             foreach (var method in methods)
             {
-                var methodName = method.Identifier.Text;
-
-                // Check attributes on the implementation
-                var methodAttrs = method.AttributeLists.SelectMany(a => a.Attributes).ToList();
-
-                // Skip [MetaInit] — initialization, not replayed on client
-                if (methodAttrs.Any(a => a.Name.ToString().Contains("MetaInit")))
-                {
-                    skippedMethods.Add(methodName);
-                    continue;
-                }
-
-                // Skip methods marked as server-only in the interface
-                if (skipMethods.Contains(methodName))
-                {
-                    skippedMethods.Add(methodName);
-                    continue;
-                }
-
-                sb.AppendLine();
-                // Strip attributes from the copy
-                var methodWithoutAttrs = method.WithAttributeLists(SyntaxFactory.List<AttributeListSyntax>());
-                sb.AppendLine("        " + methodWithoutAttrs.ToFullString().Trim());
-            }
-
-            // Server-only and MetaInit methods: copy verbatim (they run on server, not replayed on client)
-            // These need to exist for interface compliance and cross-entity calls
-            foreach (var method in methods)
-            {
-                var methodName = method.Identifier.Text;
-                if (!skippedMethods.Contains(methodName)) continue;
-
                 sb.AppendLine();
                 var methodWithoutAttrs = method.WithAttributeLists(SyntaxFactory.List<AttributeListSyntax>());
                 sb.AppendLine("        " + methodWithoutAttrs.ToFullString().Trim());

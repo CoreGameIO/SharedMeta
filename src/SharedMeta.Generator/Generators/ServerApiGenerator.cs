@@ -100,10 +100,11 @@ namespace SharedMeta.Generator.Generators
 
             methods.AddRange(ImplDeclaredMethods.SymbolsForService(symbol, compilation));
 
-            // Query and LocalQuery run through their own entry points and never produce a
-            // broadcast; routing them through the cross-entity path would misreport them as
-            // state-advancing operations.
-            return methods.Where(m => !IsMode(m, "Query") && !IsMode(m, "LocalQuery")).ToList();
+            // Query, LocalQuery and Signal run through their own entry points and never produce a
+            // broadcast. Query would be misreported as a state-advancing operation; Signal has no
+            // case in the provider's DispatchCall at all (it lives in DispatchSignal), so a server
+            // api for it could only ever fail with "unknown method id".
+            return methods.Where(m => !IsMode(m, "Query") && !IsMode(m, "LocalQuery") && !IsMode(m, "Signal")).ToList();
         }
 
         private static void EmitApiClass(
@@ -315,23 +316,12 @@ namespace SharedMeta.Generator.Generators
             return (alias, version);
         }
 
+        /// <summary>Declared mode check; the obsolete <c>Query</c> / <c>Signal</c> flags count.</summary>
         internal static bool IsMode(IMethodSymbol method, string modeName)
         {
             var attr = method.GetAttributes().FirstOrDefault(a =>
                 a.AttributeClass?.ToDisplayString() == "SharedMeta.Core.MetaMethodAttribute");
-            if (attr == null) return false;
-
-            foreach (var named in attr.NamedArguments)
-            {
-                if (named.Key != "Mode" || named.Value.IsNull) continue;
-                if (named.Value.Value is not int value) continue;
-                foreach (var field in named.Value.Type?.GetMembers().OfType<IFieldSymbol>() ?? Enumerable.Empty<IFieldSymbol>())
-                {
-                    if (field.HasConstantValue && field.ConstantValue is int fv && fv == value)
-                        return field.Name == modeName;
-                }
-            }
-            return false;
+            return MetaMethodFacts.DeclaredModeName(attr) == modeName;
         }
 
         /// <summary>

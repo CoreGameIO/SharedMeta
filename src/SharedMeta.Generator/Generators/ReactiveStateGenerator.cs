@@ -173,6 +173,11 @@ namespace SharedMeta.Generator.Generators
                     sb.AppendLine($"using {ns};");
             }
 
+            // Each type owns a block of FieldsPerType ids in the shared TrackingProperty enum; one
+            // more field would take the next type's first id and two properties would collide.
+            foreach (var type in allTypes.Where(t => t.Fields.Count > FieldsPerType))
+                sb.AppendLine($"#error SharedMeta: '{type.TypeFullName}' has {type.Fields.Count} [Tracked] fields; at most {FieldsPerType} per type are supported. Move some into a nested [Tracked] sub-object.");
+
             sb.AppendLine($"namespace {targetNs}");
             sb.AppendLine("{");
 
@@ -291,6 +296,9 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine($"{ii}/// <summary>Register this subscription with ChangeTracker. Call once at startup.</summary>");
             sb.AppendLine($"{ii}public static void Register()");
             sb.AppendLine($"{ii}{{");
+            // Idempotent: a second call would overwrite _handler and leave the first delegate
+            // subscribed forever, with Unregister no longer able to reach it.
+            sb.AppendLine($"{ii}    if (_handler != null) return;");
             sb.AppendLine($"{ii}    _handler = args => OnChanged?.Invoke(args);");
             sb.AppendLine($"{ii}    ChangeTracker.Subscribe({type.TypeName}.TrackedTypeId, _handler);");
             sb.AppendLine($"{ii}}}");

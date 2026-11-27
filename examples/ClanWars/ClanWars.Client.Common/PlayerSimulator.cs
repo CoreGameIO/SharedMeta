@@ -175,7 +175,7 @@ namespace ClanWars.Client.Common
             roll = _rng.NextDouble();
 
             // Cached summary so we know whether we're in a clan + what invitations are parked.
-            var summary = profileApi.GetSummary();
+            var summary = profileApi.GetSummarySync();
 
             // Approved-invitation decision branch — independent of in-clan / not-in-clan.
             // Free player: accept first parked invitation (single-shot join). In-clan player:
@@ -291,10 +291,8 @@ namespace ClanWars.Client.Common
                     }
 
                     // Token query for the clan — exercises cap layer + (potentially) patch path.
-                    // GetSummary is a sync Query method that reads cached state via the active
-                    // MetaContext (AsyncLocal). Calling it inside Task.Run would break AsyncLocal
-                    // flow and the context lookup would fail intermittently — invoke inline.
-                    await TimedVoid("ClanGetSummary", () => { _ = clanApi.GetSummary(); return Task.CompletedTask; });
+                    // GetCachedSummary is a LocalQuery: a synchronous read of the subscribed replica.
+                    await TimedVoid("ClanGetSummary", () => { _ = clanApi.GetCachedSummarySync(); return Task.CompletedTask; });
                 }
             }
         }

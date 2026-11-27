@@ -89,6 +89,32 @@ namespace SharedMeta.Generator.Utilities
         }
 
         /// <summary>
+        /// Declared execution mode: the <c>Mode</c> argument, else the obsolete <c>Query = true</c> /
+        /// <c>Signal = true</c> flags, else null (nothing declared).
+        /// </summary>
+        public static string? DeclaredModeName(AttributeData? metaMethodAttribute)
+        {
+            if (metaMethodAttribute == null) return null;
+            var mode = ModeName(metaMethodAttribute);
+            if (mode != null) return mode;
+
+            foreach (var named in metaMethodAttribute.NamedArguments)
+            {
+                if (named.Value.IsNull || named.Value.Value is not true) continue;
+                if (named.Key == "Query") return "Query";
+                if (named.Key == "Signal") return "Signal";
+            }
+            return null;
+        }
+
+        /// <summary>
+        /// Mode the method actually runs in: <see cref="DeclaredModeName"/>, or the attribute's
+        /// default <c>Optimistic</c> when nothing is declared.
+        /// </summary>
+        public static string EffectiveModeName(AttributeData? metaMethodAttribute)
+            => DeclaredModeName(metaMethodAttribute) ?? "Optimistic";
+
+        /// <summary>
         /// Execution modes clients can never originate. <c>Notification</c> is entity → entity
         /// fire-and-forget; there is no client-side caller by construction.
         /// </summary>

@@ -145,6 +145,8 @@ namespace ClanWars.Shared
                 Power = S.Power,
             };
 
+        public ClanSummary GetCachedSummary() => GetSummary();
+
         // EntityAccessPolicy.Authorized hook. EntityGrain.SubscribeAsync invokes this; only
         // current clan members (leader included — added in Initialize) may hold a subscription.
         // Non-members can still hit [MetaMethod(OpenAccess = true)] entries (GetSummary) and

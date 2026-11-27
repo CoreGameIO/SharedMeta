@@ -37,7 +37,7 @@ namespace SharedMeta.Generator.Generators
         private const string ServiceConfigAttribute = "SharedMeta.Core.ServiceConfigAttribute";
         private const string EntityScopeAttribute = "SharedMeta.Core.EntityScopeAttribute";
 
-        public static IEnumerable<Diagnostic> Validate(INamedTypeSymbol serviceInterface)
+        public static IEnumerable<Diagnostic> Validate(INamedTypeSymbol serviceInterface, Compilation compilation)
         {
             var service = serviceInterface.GetAttributes()
                 .FirstOrDefault(a => a.AttributeClass?.ToDisplayString() == MetaServiceAttribute);
@@ -47,14 +47,18 @@ namespace SharedMeta.Generator.Generators
             if (stateType == null || !IsGlobal(stateType)) yield break;
             if (!DeclaresConfig(serviceInterface, service)) yield break;
 
-            foreach (var method in serviceInterface.GetMembers().OfType<IMethodSymbol>())
+            // Same surface every other generator assigns ids to: interface members plus contract
+            // methods whose [MetaMethod] sits on the impl class.
+            var surface = serviceInterface.GetMembers().OfType<IMethodSymbol>()
+                .Concat(ImplDeclaredMethods.SymbolsForService(serviceInterface, compilation));
+
+            foreach (var method in surface)
             {
                 var metaMethod = method.GetAttributes()
                     .FirstOrDefault(a => a.AttributeClass?.ToDisplayString() == MetaMethodAttribute);
                 if (metaMethod == null) continue;
 
-                // No Mode argument = the attribute's default, Optimistic.
-                var mode = MetaMethodFacts.ModeName(metaMethod) ?? "Optimistic";
+                var mode = MetaMethodFacts.EffectiveModeName(metaMethod);
                 if (mode != "Optimistic" && mode != "CrossOptimistic") continue;
                 if (NamedArgument(metaMethod, "AllowOptimisticOnGlobal") is true) continue;
 

@@ -307,7 +307,7 @@ namespace SharedMeta.Generator.Generators
                 a.AttributeClass?.ToDisplayString() == "SharedMeta.Core.ServerMetaServiceAttribute");
         }
 
-        private static bool IsStatelessMetaService(INamedTypeSymbol symbol)
+        internal static bool IsStatelessMetaService(INamedTypeSymbol symbol)
         {
             return symbol.GetAttributes().Any(a =>
                 a.AttributeClass?.ToDisplayString() == "SharedMeta.Core.StatelessMetaServiceAttribute");
@@ -366,7 +366,7 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine($"#endif");
         }
 
-        private static bool IsEntityService(INamedTypeSymbol symbol)
+        internal static bool IsEntityService(INamedTypeSymbol symbol)
         {
             // Entity services: implement IMetaService but don't have [ServerMetaService] attribute
             // Server services: have [ServerMetaService] attribute (may or may not implement IMetaService)

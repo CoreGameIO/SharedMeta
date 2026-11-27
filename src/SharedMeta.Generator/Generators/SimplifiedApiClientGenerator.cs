@@ -691,19 +691,18 @@ namespace SharedMeta.Generator.Generators
             // "Signal with explicit Mode is invalid". Clear the flag for those paths.
             if (modeIsQuery || modeIsSignal) modeExplicit = false;
 
-            // Query methods — execute locally on client state, no network call
+            // Query methods have no ApiClient member: unsubscribed reads go through {Service}QueryApi,
+            // reads over a subscribed replica are LocalQuery. A Query body may legitimately be async
+            // and server-only, so it cannot be run synchronously against local state.
             if (isQueryMethod)
-            {
-                GenerateLocalQueryMethod(sb, method);
                 return;
-            }
 
             // Signal methods — fire-and-forget, no response, no RequestId tracking.
             // Client emits a void {Method}Signal(params) that delegates to INetwork.SendSignalAsync.
             // Validation: must return void, must not combine with Query/Sync/explicit Mode.
             if (isSignalMethod)
             {
-                GenerateSignalMethod(sb, method, methodAlias, isQueryMethod, modeExplicit, syncApi, interfaceName, namespaceName, serializer, transforms, compilation);
+                GenerateSignalMethod(sb, method, methodAlias, isQueryMethod, modeExplicit, syncApi, interfaceName, namespaceName, serializer, transforms, compilation, capabilitiesEnabled);
                 return;
             }
 
@@ -845,6 +844,12 @@ namespace SharedMeta.Generator.Generators
                     sb.AppendLine($"            if (global::SharedMeta.Core.Transport.CapabilitiesGate.IsRejected(_network.Annotated, {methodIdConst})");
                     sb.AppendLine($"                || global::SharedMeta.Core.Transport.CapabilitiesGate.IsServiceRejectedByEntity(_network.EntityCapabilities, ServiceName))");
                     sb.AppendLine($"                throw global::SharedMeta.Core.Transport.CapabilitiesGate.RejectedException(ServiceName, \"{methodAlias}\", {methodVersion});");
+                    // A forced ServerPatch is the server refusing this client's local body, not a
+                    // routing preference: SyncPolicy Warn/Silent would still run it and never apply
+                    // the patch the server answers with, so the sync path refuses unconditionally.
+                    sb.AppendLine($"            if (global::SharedMeta.Core.Transport.CapabilitiesGate.IsForcedServerPatch(_network.Annotated, {methodIdConst})");
+                    sb.AppendLine($"                || global::SharedMeta.Core.Transport.CapabilitiesGate.IsServiceForcedServerPatchByEntity(_network.EntityCapabilities, ServiceName))");
+                    sb.AppendLine($"                throw new InvalidOperationException($\"[{{ServiceName}}.{methodAlias}] Sync invocation blocked: the server requires ServerPatch for this client. Use {ContextInjectionGenerator.AsyncMethodName(methodName)} (Sync = SyncApi.Generate emits both).\");");
                 }
                 sb.AppendLine($"            var mode = _modeProvider.GetMode(global::{namespaceName}.Generated.GameMethodIds.{SignatureHashGenerator.MakeMethodIdConstName(interfaceName, methodAlias, methodVersion)}, ExecutionMode.{defaultMode});");
                 sb.AppendLine("            if (mode != ExecutionMode.Optimistic && mode != ExecutionMode.LocalQuery)");
@@ -1231,17 +1236,18 @@ namespace SharedMeta.Generator.Generators
             {
                 // Generic serializer — always use writer for consistent length-prefixed format.
                 // Server dispatcher reads with CreateReader() which expects length-prefixed data.
-                // No `using` — writer is pool-owned, Reset() between uses. Materialize to byte[]
-                // here so argsBytes has the same type across both serializer branches: downstream
-                // sites (DesyncReportRequest.ArgsBytes — byte[] field) avoid an extra .ToArray() copy,
-                // and INetwork.CallAsync takes ROM which accepts byte[] via implicit conversion.
-                sb.AppendLine("            var writer = _serializer.CreateWriter();");
-                sb.AppendLine("            writer.Reset();");
+                // CreateWriter() returns a fresh writer the caller owns; disposing returns any pooled
+                // buffer. The bytes are copied to byte[] first so argsBytes has the same type across
+                // both serializer branches (DesyncReportRequest.ArgsBytes is a byte[] field).
+                sb.AppendLine("            byte[] argsBytes;");
+                sb.AppendLine("            using (var writer = _serializer.CreateWriter())");
+                sb.AppendLine("            {");
                 foreach (var t in transforms)
                 {
-                    sb.AppendLine($"            writer.Write({Arg(t)});");
+                    sb.AppendLine($"                writer.Write({Arg(t)});");
                 }
-                sb.AppendLine("            var argsBytes = writer.Complete().ToArray();");
+                sb.AppendLine("                argsBytes = writer.Complete().ToArray();");
+                sb.AppendLine("            }");
             }
         }
 
@@ -2684,54 +2690,6 @@ namespace SharedMeta.Generator.Generators
         }
 
         /// <summary>
-        /// Generates a local-only query method that executes on the client's local state.
-        /// No network call — just a direct call to the service instance.
-        /// </summary>
-        private static void GenerateLocalQueryMethod(StringBuilder sb, MethodDeclarationSyntax method)
-        {
-            var methodName = method.Identifier.Text;
-            var returnType = method.ReturnType.ToString();
-            var parameters = string.Join(", ", method.ParameterList.Parameters);
-            var argNames = method.ParameterList.Parameters.Select(p => p.Identifier.Text);
-            var callArgs = string.Join(", ", argNames);
-
-            // Unwrap Task<T> -> T if needed
-            bool isAsync = IsAwaitable(returnType);
-            string syncReturnType;
-            if (returnType == "void" || returnType == "Task")
-                syncReturnType = "void";
-            else if (returnType.StartsWith("Task<"))
-                syncReturnType = returnType.Substring("Task<".Length, returnType.Length - "Task<".Length - 1);
-            else
-                syncReturnType = returnType;
-
-            bool isVoid = syncReturnType == "void";
-
-            sb.AppendLine();
-            sb.AppendLine($"        /// <summary>");
-            sb.AppendLine($"        /// Query: executes locally on client state, no network call.");
-            sb.AppendLine($"        /// </summary>");
-            sb.AppendLine($"        public {syncReturnType} {methodName}({parameters})");
-            sb.AppendLine("        {");
-            // 0.22.0: bracket the synchronous body with Setup/Restore so the impl can read
-            // Context.State / Context.EntityId via MetaContextAccessor.Current. Without this,
-            // the call only worked when an async method had left a context set in AsyncLocal.
-            sb.AppendLine("            var __prev = SetupQueryContext();");
-            sb.AppendLine("            try");
-            sb.AppendLine("            {");
-            if (isVoid)
-                sb.AppendLine($"                _service.{methodName}({callArgs});");
-            else
-                sb.AppendLine($"                return _service.{methodName}({callArgs});");
-            sb.AppendLine("            }");
-            sb.AppendLine("            finally");
-            sb.AppendLine("            {");
-            sb.AppendLine("                RestoreQueryContext(__prev);");
-            sb.AppendLine("            }");
-            sb.AppendLine("        }");
-        }
-
-        /// <summary>
         /// Emit the client-side <c>{Method}Signal(params)</c> for a <c>[MetaMethod(Signal = true)]</c>.
         /// Fire-and-forget: public method returns <c>void</c>, delegates to
         /// <see cref="SharedMeta.Core.Network.INetwork.SendSignalAsync"/>. No RequestId, no
@@ -2741,7 +2699,7 @@ namespace SharedMeta.Generator.Generators
         private static void GenerateSignalMethod(StringBuilder sb, MethodDeclarationSyntax method,
             string methodAlias, bool isQueryCombo, bool modeExplicit, string syncApi, string interfaceName,
             string namespaceName, DetectedSerializer serializer, List<ParameterTransform> transforms,
-            Compilation? compilation)
+            Compilation? compilation, bool capabilitiesEnabled)
         {
             var methodName = method.Identifier.Text;
             var returnType = method.ReturnType.ToString();
@@ -2780,13 +2738,23 @@ namespace SharedMeta.Generator.Generators
             EmitPermissionGate(sb, method, compilation, methodAlias);
             EmitCallScope(sb, methodAlias, "Signal");
 
+            var methodVersion = GetMethodVersion(method);
+            if (capabilitiesEnabled)
+            {
+                // Signals are in the client signature precisely so negotiation can reject them;
+                // refuse before sending, as every other client entry point does.
+                var methodIdConst = $"global::{namespaceName}.Generated.GameMethodIds.{SignatureHashGenerator.MakeMethodIdConstName(interfaceName, methodAlias, methodVersion)}";
+                sb.AppendLine($"            if (global::SharedMeta.Core.Transport.CapabilitiesGate.IsRejected(_network.Annotated, {methodIdConst})");
+                sb.AppendLine($"                || global::SharedMeta.Core.Transport.CapabilitiesGate.IsServiceRejectedByEntity(_network.EntityCapabilities, ServiceName))");
+                sb.AppendLine($"                throw global::SharedMeta.Core.Transport.CapabilitiesGate.RejectedException(ServiceName, \"{methodAlias}\", {methodVersion});");
+            }
+
             // Serialize arguments using the detected serializer (same pattern as Optimistic).
             GenerateArgumentSerialization(sb, method, transforms, paramCount, serializer);
 
             // Fire-and-forget: discard the ValueTask returned by SendSignalAsync.
             // Note: _ = (ValueTask) is allowed in C# 7.3+. GetAwaiter().GetResult() not used
             // because we never want to block or observe completion.
-            var methodVersion = GetMethodVersion(method);
             sb.AppendLine($"            _ = _network.SendSignalAsync(global::{namespaceName}.Generated.GameMethodIds.{SignatureHashGenerator.MakeMethodIdConstName(interfaceName, methodAlias, methodVersion)}, argsBytes);");
             sb.AppendLine("        }");
         }

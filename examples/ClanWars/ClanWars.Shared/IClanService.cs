@@ -98,5 +98,9 @@ namespace ClanWars.Shared
         // Lets non-members window-shop clans without acquiring a subscription.
         [MetaMethod(Mode = ExecutionMode.Query, OpenAccess = true)]
         ClanSummary GetSummary();
+
+        // Same summary for members, read from the subscribed replica without an RPC.
+        [MetaMethod(Mode = ExecutionMode.LocalQuery)]
+        ClanSummary GetCachedSummary();
     }
 }

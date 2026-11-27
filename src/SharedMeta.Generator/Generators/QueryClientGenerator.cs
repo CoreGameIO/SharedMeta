@@ -197,12 +197,10 @@ namespace SharedMeta.Generator.Generators
             }
             else
             {
-                // Pooled writer: container-owned, no `using`. Reset() before write, the ROM
-                // returned from Complete() stays valid until the next Reset on this writer
-                // — long enough for the awaited QueryCallAsync to complete and the codec
-                // to send the bytes on the wire.
-                sb.AppendLine("            var payloadWriter = _serializer.CreateWriter();");
-                sb.AppendLine("            payloadWriter.Reset();");
+                // CreateWriter() returns a fresh writer the caller owns. Method-scoped `using`: the
+                // ROM from Complete() points into the writer's buffer and must stay valid until the
+                // awaited QueryCallAsync below has put the bytes on the wire.
+                sb.AppendLine("            using var payloadWriter = _serializer.CreateWriter();");
                 foreach (var t in transforms)
                     sb.AppendLine($"            payloadWriter.Write({Arg(t)});");
                 sb.AppendLine("            System.ReadOnlyMemory<byte> argsBytes = payloadWriter.Complete();");

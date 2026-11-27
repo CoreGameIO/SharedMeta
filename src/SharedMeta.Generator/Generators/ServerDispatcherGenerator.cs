@@ -919,7 +919,7 @@ namespace SharedMeta.Generator.Generators
             }
             else
             {
-                GenerateMethodCallWithTriggers(sb, asyncTails, symbol, info, methodName, "", returnType, triggersByMethod, symbol, namespaceName, serializer, info.ForcePersist);
+                GenerateMethodCallWithTriggers(sb, asyncTails, symbol, info, methodName, "", returnType, triggersByMethod, symbol, namespaceName, serializer, info.ForcePersist, info.DeepStateCheck, stateTypeFullName);
             }
         }
     }

@@ -71,6 +71,19 @@ public class GlobalScopeModeDiagnosticTests
     }
 
     [Fact]
+    public void LegacyQueryAndSignalFlags_AreNotFlagged()
+    {
+        var diagnostics = Run(Source(Global, WithConfig, """
+            #pragma warning disable CS0618
+                    [MetaMethod(Query = true)] int Peek();
+                    [MetaMethod(Signal = true)] void Ping();
+            #pragma warning restore CS0618
+            """));
+
+        Assert.DoesNotContain(diagnostics, x => x.Id == Id);
+    }
+
+    [Fact]
     public void AllowOptimisticOnGlobal_SilencesTheMethod()
     {
         var diagnostics = Run(Source(Global, WithConfig, """

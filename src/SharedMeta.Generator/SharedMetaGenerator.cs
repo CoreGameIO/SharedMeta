@@ -36,7 +36,9 @@ namespace SharedMeta.Generator
 
                 // Its own file, emitted only on failure: reported once per service, whichever of
                 // the outputs below the service ends up producing.
-                foreach (var diagnostic in GlobalScopeModeValidator.Validate(symbol))
+                foreach (var diagnostic in GlobalScopeModeValidator.Validate(symbol, ctx.SemanticModel.Compilation))
+                    spc.ReportDiagnostic(diagnostic);
+                foreach (var diagnostic in DeepStateCheckModeValidator.Validate(symbol, ctx.SemanticModel.Compilation))
                     spc.ReportDiagnostic(diagnostic);
 
                 var configErrors = Utilities.TransformerAnalysis.ConfigDeclarationErrors(symbol, ctx.SemanticModel.Compilation);
