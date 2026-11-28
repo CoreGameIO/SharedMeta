@@ -63,7 +63,7 @@ public class SessionIdempotencyTests
         var session = _fixture.GrainFactory.GetGrain<ISessionManager>($"idem-{Guid.NewGuid():N}");
         var sessionId = Guid.NewGuid();
         Assert.True((await session.ConnectAsync(sessionId, 0, SessionConnectMode.StartNew, 0, null, "1.0.0", 0UL)).Success);
-        Assert.True((await session.SubscribeToEntityAsync(entityId, stateType, "1.0.0")).Success);
+        Assert.True((await session.SubscribeToEntityAsync(sessionId, entityId, stateType, "1.0.0")).Success);
         return (session, sessionId, entityId, stateType);
     }
 

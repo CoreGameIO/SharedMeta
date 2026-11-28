@@ -534,7 +534,7 @@ namespace SharedMeta.Server.Core.Transport
 
                     // Register this handler as observer for async broadcasts
                     _observerRef = _grainFactory.CreateObjectReference<ISessionObserver>(this);
-                    await grain.SetObserverAsync(_observerRef);
+                    await grain.SetObserverAsync(SessionId, _observerRef);
 
                     // Start periodic observer renewal to keep subscription alive
                     _observerRenewalTimer?.Dispose();
@@ -632,15 +632,17 @@ namespace SharedMeta.Server.Core.Transport
 
         public async Task<RegisterClientSignatureResponse> RegisterClientSignatureAsync(RegisterClientSignatureRequest request)
         {
-            // The session must be established and the SessionId must match — phase-2 belongs
-            // to the same connection that received NeedsSignatureRegistration in phase-1.
-            // We don't reject mismatches harshly (no enforced session state machine yet) but
-            // log so a misrouted register call is at least observable.
-            if (request.SessionId != SessionId)
+            // Phase 2 belongs to the connection that received NeedsSignatureRegistration in phase 1:
+            // the registry is cluster-wide, so an unauthenticated or foreign caller must not be
+            // able to write into it.
+            if (request?.Signature == null)
+                return new RegisterClientSignatureResponse { Success = false, Error = "Signature is required." };
+            if (!IsSessionConnected || SessionId == Guid.Empty || request.SessionId != SessionId)
             {
                 _logger.LogWarning(
-                    "[Handler] RegisterClientSignature with stale SessionId — request={RequestSessionId} handler={HandlerSessionId}",
+                    "[Handler] RegisterClientSignature refused — request={RequestSessionId} handler={HandlerSessionId}",
                     request.SessionId, SessionId);
+                return new RegisterClientSignatureResponse { Success = false, Error = "SessionConnect must succeed on this connection first." };
             }
 
             if (_signatureRegistry == null)
@@ -709,7 +711,7 @@ namespace SharedMeta.Server.Core.Transport
                 // Subscribe has no RpcCall to carry the trace — the request context does (rare op).
                 using var __t = StartScope(SharedMetaActivities.SpanServerSubscribe, MetaCallOps.Subscribe,
                     null, request.EntityId, 0, stateType: stateTypeName, propagate: true);
-                var result = await grain.SubscribeToEntityAsync(request.EntityId, stateTypeName, _clientVersion, _clientSignatureHash);
+                var result = await grain.SubscribeToEntityAsync(SessionId, request.EntityId, stateTypeName, _clientVersion, _clientSignatureHash);
                 __t.Activity?.SetTag(SharedMetaActivities.TagResult, result.Success ? MetaCallResults.Success : MetaCallResults.Error);
 
                 _logger.HandlerSubscribe(PlayerId!, request.EntityId, result.Success);
@@ -752,7 +754,7 @@ namespace SharedMeta.Server.Core.Transport
                     var grain = SessionManagerGrainOrThrow;
                     using var __t = StartScope(SharedMetaActivities.SpanServerUnsubscribe, MetaCallOps.Unsubscribe,
                         null, request.EntityId, 0, stateType: stateTypeName, propagate: true);
-                    await grain.UnsubscribeFromEntityAsync(request.EntityId, stateTypeName);
+                    await grain.UnsubscribeFromEntityAsync(SessionId, request.EntityId, stateTypeName);
                 }
 
                 _logger.HandlerUnsubscribe(PlayerId!, request.EntityId);
@@ -1085,7 +1087,7 @@ namespace SharedMeta.Server.Core.Transport
                     return new AcknowledgeResponse { Success = false, Error = "Session not connected — please re-handshake." };
 
                 var grain = SessionManagerGrainOrThrow;
-                await grain.AcknowledgeSequenceAsync(request.SequenceNumber);
+                await grain.AcknowledgeSequenceAsync(SessionId, request.SequenceNumber);
 
                 return new AcknowledgeResponse { Success = true };
             }
@@ -1098,6 +1100,16 @@ namespace SharedMeta.Server.Core.Transport
 
         public async Task<DebugOptionsResponse> SetDebugOptionsAsync(DebugOptionsRequest request)
         {
+            // Fail closed: a host that never registered MetaTransportOptions has not opted in.
+            if (_transportOptions?.AllowDebugApi != true)
+            {
+                return new DebugOptionsResponse
+                {
+                    Success = false,
+                    Error = "Debug API disabled (MetaTransportOptions.AllowDebugApi)."
+                };
+            }
+
             if (_deepDesyncMode == Grains.DeepDesyncMode.Off)
             {
                 return new DebugOptionsResponse
@@ -1361,16 +1373,16 @@ namespace SharedMeta.Server.Core.Transport
 
             if (IsSessionConnected) RecordEndReason(MetaSessionEndReason.Graceful);
 
-            if (PlayerId != null)
+            // A connection whose SessionConnect failed has no session of its own to close.
+            if (IsSessionConnected && SessionId != Guid.Empty)
             {
                 _logger.HandlerGracefulDisconnect(_connectionId, PlayerId);
 
                 try
                 {
                     var grain = SessionManagerGrainOrThrow;
-                    // 0.24.0+ Pass SessionId so grain ignores stale graceful disconnects
-                    // from superseded handlers (old client's late teardown after a fresh
-                    // session has bound on the same player grain).
+                    // The grain ignores a SessionId that is no longer current (late teardown of a
+                    // superseded connection).
                     await grain.GracefulDisconnectAsync(SessionId);
                 }
                 catch (Exception ex)
@@ -1407,7 +1419,7 @@ namespace SharedMeta.Server.Core.Transport
             try
             {
                 var grain = SessionManagerGrainOrThrow;
-                await grain.OnTransportDisconnectedAsync();
+                await grain.OnTransportDisconnectedAsync(SessionId);
             }
             catch (Exception ex)
             {
@@ -1421,7 +1433,7 @@ namespace SharedMeta.Server.Core.Transport
             try
             {
                 var grain = SessionManagerGrainOrThrow;
-                await grain.SetObserverAsync(_observerRef);
+                await grain.SetObserverAsync(SessionId, _observerRef);
             }
             catch (Exception ex)
             {
@@ -1465,7 +1477,12 @@ namespace SharedMeta.Server.Core.Transport
             if (reason == MetaSessionEndReason.Superseded && _expectSelfSupersede)
                 _expectSelfSupersede = false;
             else
+            {
                 RecordEndReason(reason);
+                // The session moved on without this connection: stop re-attaching its observer.
+                _observerRenewalTimer?.Dispose();
+                _observerRenewalTimer = null;
+            }
             _broadcastSender.SendSessionTerminated(message);
             return Task.CompletedTask;
         }

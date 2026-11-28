@@ -46,7 +46,7 @@ public class TelemetryFlowTests
         var sessionId = Guid.NewGuid();
         Assert.True((await grain.ConnectAsync(sessionId, 0, SessionConnectMode.StartNew, 0, null, null, 0UL)).Success);
         var entityId = $"counter_{Guid.NewGuid():N}";
-        Assert.True((await grain.SubscribeToEntityAsync(entityId, typeof(CounterState).FullName!, clientVersion: "1.0.0")).Success);
+        Assert.True((await grain.SubscribeToEntityAsync(sessionId, entityId, typeof(CounterState).FullName!, clientVersion: "1.0.0")).Success);
 
         var traceOf2 = MetaTraceContext.CreateRandom();
         var traceOf1 = MetaTraceContext.CreateRandom();

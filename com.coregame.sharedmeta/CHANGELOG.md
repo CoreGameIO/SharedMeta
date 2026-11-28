@@ -22,15 +22,25 @@ Generator audit: modes read as the compiler sees them, ValueTask everywhere, new
 - `*ServerApi` no longer emits Signal methods (they could only fail).
 - Generated file names are namespace-qualified.
 - `[OrderedExecution]` removed (never implemented).
+- **Breaking (wire):** the client signature hash is `MetaClientSignature.ComputeHash()` — SHA-256 of the canonical content — and the server recomputes it on registration, refusing a mismatch, repeated method ids or oversized signatures. Every client re-registers once.
+- **Breaking:** session-bound `ISessionManager` methods take the caller's `sessionId` (`SetObserverAsync`, `ClearObserverAsync`, `OnTransportDisconnectedAsync`, `Subscribe/UnsubscribeFromEntityAsync`, `AcknowledgeSequenceAsync`); a stale or empty id is ignored. `GracefulDisconnectAsync(Guid.Empty)` no longer matches any session.
+- **Breaking:** the debug API is closed unless `MetaTransportOptions.AllowDebugApi = true` is registered (it was open when no options were registered).
 
 ### Added
 
-- Several service assemblies in one process: `[assembly: MetaMethodIdRange(start)]` gives an assembly its own method-id range; overlapping ranges or a shared interface namespace fail the build (`SHMETA_ID_RANGE`, `SHMETA_ID_OVERFLOW`, `SHMETA_SERVICE_NS`). Services of one state may come from different assemblies. The server registers `MetaServerSignature.Merge(...)` over all of them; `ClientSignatureDefault.Add` merges client signatures (`ClientSignatureDefault.Value` is now read-only — pin through `MetaClientOptions.ClientSignature`). One service assembly needs nothing — ids and hashes are unchanged.
+- Several service assemblies in one process: `[assembly: MetaMethodIdRange(start)]` gives an assembly its own method-id range; overlapping ranges or a shared interface namespace fail the build (`SHMETA_ID_RANGE`, `SHMETA_ID_OVERFLOW`, `SHMETA_SERVICE_NS`). Services of one state may come from different assemblies. The server registers `MetaServerSignature.Merge(...)` over all of them; `ClientSignatureDefault.Add` merges client signatures (`ClientSignatureDefault.Value` is now read-only — pin through `MetaClientOptions.ClientSignature`). One service assembly needs nothing — its ids are unchanged.
 - `MetaServerSignature.MethodIdCapacity` — size for tables indexed by method id.
 - `IDesyncDiagnostics.OnCrossEntityResultMismatch` — CrossOptimistic now compares nested cross-entity results with the server's: paired by (entity, method), null results compared by declared type, a local call with no server counterpart reported. `ICrossEntityResolver.RecordCrossEntityResult` takes the method id and declared result type.
 - `CollectionPatchApplier.ApplyToField` — field-level list patching where either side may be null.
 
 ### Fixed
+
+- **Security:** a Resume reclaim at an unchanged entity sequence skipped the access policy — any player could claim another's `OwnerOnly` / `UserOwned` / `Authorized` entity. It also skipped `[MetaInit]` and the schema compatibility check.
+- **Security:** a superseded connection closing late tore down the session that replaced it; its observer renewal re-attached it to the new session's broadcasts.
+- **Security:** `RegisterClientSignature` from a connection without a session, or with another `SessionId`, is refused. HTTP polling disconnect checks the connection owner.
+- A reconnect after graceful disconnect could hit a null pending-packet list.
+- The signature registry publishes a signature only after persisting it; its silo cache is bounded.
+- Removed a dead Orleans surrogate for `RpcCall` that carried 4 of its 11 fields (the generated codec took precedence).
 
 - Configs on a state served by several services: the client read a sibling's config at another service's index; the client now keeps one config pool per entity, so a service it never opened replays under its own config.
 - Replay under the executed config version for every config, not only the primary (`Server` responses, patch fallbacks, broadcasts, trigger ops).

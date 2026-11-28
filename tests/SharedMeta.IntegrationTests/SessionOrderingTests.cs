@@ -146,13 +146,13 @@ public class SessionOrderingTests
 
         var observer = new TestObserver();
         var observerRef = _fixture.GrainFactory.CreateObjectReference<ISessionObserver>(observer);
-        await grain.SetObserverAsync(observerRef);
+        await grain.SetObserverAsync(sessionId, observerRef);
 
         var entityId = $"counter_{Guid.NewGuid():N}";
         // 0.21.0: pass a real clientVersion — server-side ResolveForClient is now strict
         // (null/empty throws). Tests don't exercise per-client config routing, so "1.0.0"
         // is the same default TestClientSetup uses.
-        var subscribe = await grain.SubscribeToEntityAsync(entityId, typeof(CounterState).FullName!, clientVersion: "1.0.0");
+        var subscribe = await grain.SubscribeToEntityAsync(sessionId, entityId, typeof(CounterState).FullName!, clientVersion: "1.0.0");
         Assert.True(subscribe.Success, subscribe.Error);
 
         return (sessionId, observer, grain, entityId);

@@ -147,6 +147,20 @@ namespace SharedMeta.Generator.Generators
         }
 
         /// <summary>
+        /// First 8 bytes (little-endian) of SHA-256 over the UTF-8 string — the client signature
+        /// hash, identical to <c>MetaClientSignature.ComputeHash</c> at runtime.
+        /// </summary>
+        public static ulong ComputeContentHash(string input)
+        {
+            byte[] digest;
+            using (var sha = System.Security.Cryptography.SHA256.Create())
+                digest = sha.ComputeHash(System.Text.Encoding.UTF8.GetBytes(input));
+            ulong hash = 0;
+            for (int i = 7; i >= 0; i--) hash = (hash << 8) | digest[i];
+            return hash;
+        }
+
+        /// <summary>
         /// Format hash as hex string for generated code.
         /// </summary>
         public static string FormatHashLiteral(ulong hash)

@@ -74,9 +74,9 @@ namespace SharedMeta.Core.Transport
     public partial class MetaClientSignature
     {
         /// <summary>
-        /// FNV-1a hash over the canonical KnownMethods list (sorted, including
-        /// ArgHash + Version). Stable across builds with the same protocol surface.
-        /// Acts as the registry key on the server.
+        /// <see cref="ComputeHash()"/> of this signature's content. Stable across builds with the
+        /// same protocol surface. The registry key on the server, which recomputes it on
+        /// registration and refuses a mismatch.
         /// </summary>
         [Id(0), Key(0), MemoryPackOrder(0)] public ulong SignatureHash { get; set; }
 
@@ -114,7 +114,6 @@ namespace SharedMeta.Core.Transport
             var byId = new Dictionary<ushort, KnownMethodEntry>();
             var byKey = new HashSet<(string, string, int)>();
             var states = new SortedSet<string>(StringComparer.Ordinal);
-            var hashes = new List<ulong>();
             string? clientVersion = null;
             foreach (var part in parts)
             {
@@ -131,7 +130,6 @@ namespace SharedMeta.Core.Transport
                     methods.Add(m);
                 }
                 foreach (var s in part.KnownStateTypes) states.Add(s);
-                hashes.Add(part.SignatureHash);
                 if (!string.IsNullOrEmpty(part.ClientVersion))
                 {
                     if (clientVersion != null && clientVersion != part.ClientVersion)
@@ -140,21 +138,79 @@ namespace SharedMeta.Core.Transport
                     clientVersion = part.ClientVersion;
                 }
             }
-            methods.Sort((a, b) =>
-            {
-                var c = string.CompareOrdinal(a.ServiceName, b.ServiceName);
-                if (c != 0) return c;
-                c = string.CompareOrdinal(a.Alias, b.Alias);
-                return c != 0 ? c : a.Version.CompareTo(b.Version);
-            });
+            methods.Sort(CompareCanonical);
+            var stateList = new List<string>(states);
 
             return new MetaClientSignature
             {
-                SignatureHash = SignatureHashes.Combine(hashes),
+                SignatureHash = ComputeHash(methods, stateList),
                 ClientVersion = clientVersion,
                 KnownMethods = methods,
-                KnownStateTypes = new List<string>(states),
+                KnownStateTypes = stateList,
             };
+        }
+
+        /// <summary>
+        /// The signature hash, computed from its content alone so the server can verify what a
+        /// client registers: the registry is keyed by hash and cluster-wide, so a hash that did not
+        /// follow from the content would let one client pin a wrong method table for every client
+        /// of that build. SHA-256 (first 8 bytes, little-endian) rather than FNV — a keyed store
+        /// needs a hash nobody can steer to someone else's value.
+        /// <para>
+        /// Canonical form: methods sorted by (service, alias, version) as
+        /// <c>Service.Alias@Version#ARGHASH</c> joined by <c>|</c>, then <c>||states=</c> and each
+        /// state type followed by <c>;</c> in list order (the index is the wire id). When the ids
+        /// are not 0..N-1 in that order (several service assemblies, a
+        /// <c>[MetaMethodIdRange]</c>), <c>||ids=</c> and the ids in sorted order follow — the ids
+        /// are part of the id translation tables cached under the hash. The generator emits the
+        /// same string for its compile-time signature.
+        /// </para>
+        /// </summary>
+        public static ulong ComputeHash(IReadOnlyList<KnownMethodEntry> methods, IReadOnlyList<string> stateTypes)
+        {
+            var sorted = new List<KnownMethodEntry>(methods);
+            sorted.Sort(CompareCanonical);
+
+            var sb = new System.Text.StringBuilder();
+            bool dense = true;
+            for (int i = 0; i < sorted.Count; i++)
+            {
+                var m = sorted[i];
+                if (i > 0) sb.Append('|');
+                sb.Append(m.ServiceName).Append('.').Append(m.Alias)
+                    .Append('@').Append(m.Version.ToString(System.Globalization.CultureInfo.InvariantCulture))
+                    .Append('#').Append(m.ArgHash.ToString("X16", System.Globalization.CultureInfo.InvariantCulture));
+                if (m.GlobalIndex != i) dense = false;
+            }
+            sb.Append("||states=");
+            foreach (var st in stateTypes) sb.Append(st).Append(';');
+            if (!dense)
+            {
+                sb.Append("||ids=");
+                for (int i = 0; i < sorted.Count; i++)
+                {
+                    if (i > 0) sb.Append(',');
+                    sb.Append(sorted[i].GlobalIndex.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                }
+            }
+
+            byte[] digest;
+            using (var sha = System.Security.Cryptography.SHA256.Create())
+                digest = sha.ComputeHash(System.Text.Encoding.UTF8.GetBytes(sb.ToString()));
+            ulong hash = 0;
+            for (int i = 7; i >= 0; i--) hash = (hash << 8) | digest[i];
+            return hash;
+        }
+
+        /// <summary><see cref="ComputeHash"/> over this signature's own content.</summary>
+        public ulong ComputeHash() => ComputeHash(KnownMethods, KnownStateTypes);
+
+        private static int CompareCanonical(KnownMethodEntry a, KnownMethodEntry b)
+        {
+            var c = string.CompareOrdinal(a.ServiceName, b.ServiceName);
+            if (c != 0) return c;
+            c = string.CompareOrdinal(a.Alias, b.Alias);
+            return c != 0 ? c : a.Version.CompareTo(b.Version);
         }
     }
 

@@ -445,16 +445,15 @@ namespace SharedMeta.Generator.Generators
                 .ThenBy(s => s.Version)
                 .ToList();
 
-            // Compute the aggregate signature hash from the sorted canonical string. The string
-            // includes service.alias@version#argHash for each method, joined by '|'. FNV-1a over
-            // the whole thing keeps the hash deterministic but tiny (8 bytes on the wire).
+            // Must produce exactly MetaClientSignature.ComputeHash: the server recomputes it from
+            // the registered content and refuses a mismatch.
             var canonicalSb = new StringBuilder();
             foreach (var s in sorted)
             {
                 if (canonicalSb.Length > 0) canonicalSb.Append('|');
                 canonicalSb.Append(s.ServiceName).Append('.').Append(s.MethodAlias)
-                    .Append('@').Append(s.Version)
-                    .Append('#').Append(s.ArgHash.ToString("X16"));
+                    .Append('@').Append(s.Version.ToString(System.Globalization.CultureInfo.InvariantCulture))
+                    .Append('#').Append(s.ArgHash.ToString("X16", System.Globalization.CultureInfo.InvariantCulture));
             }
             // State types: the index is the wire id, so a different list must be a different
             // signature — otherwise the server would serve an annotation built for another mapping.
@@ -462,10 +461,18 @@ namespace SharedMeta.Generator.Generators
             canonicalSb.Append("||states=");
             foreach (var st in stateTypes)
                 canonicalSb.Append(st).Append(';');
-            // Ids are part of the cached annotation (id translation tables), so a moved range must
-            // be a new signature. Omitted at 0 so single-assembly hashes stay as they were.
-            if (idStart != 0) canonicalSb.Append("||idstart=").Append(idStart);
-            var signatureHash = SignatureHashGenerator.ComputeFnv1aHash(canonicalSb.ToString());
+            // Ids are part of the cached annotation (id translation tables): ids other than 0..N-1
+            // are listed, so a moved range is a new signature and the default range keeps its hash.
+            if (idStart != 0)
+            {
+                canonicalSb.Append("||ids=");
+                for (int i = 0; i < sorted.Count; i++)
+                {
+                    if (i > 0) canonicalSb.Append(',');
+                    canonicalSb.Append((idStart + i).ToString(System.Globalization.CultureInfo.InvariantCulture));
+                }
+            }
+            var signatureHash = SignatureHashGenerator.ComputeContentHash(canonicalSb.ToString());
 
             sb.AppendLine("        /// <summary>");
             sb.AppendLine("        /// Compile-time client signature. Stable across builds that ship the");

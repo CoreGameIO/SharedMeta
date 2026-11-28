@@ -62,13 +62,14 @@ public class StateTypeRoutingTests
     private static MetaClientSignature SignatureWithout(ushort methodId)
     {
         var current = GameServiceDiscoveryBase.ClientSignature;
-        return new MetaClientSignature
+        var signature = new MetaClientSignature
         {
-            SignatureHash = (ulong)Random.Shared.NextInt64(1, long.MaxValue),
             ClientVersion = current.ClientVersion,
             KnownMethods = current.KnownMethods.Where(m => m.GlobalIndex != methodId).ToList(),
             KnownStateTypes = current.KnownStateTypes,
         };
+        signature.SignatureHash = signature.ComputeHash();
+        return signature;
     }
 
     private static async Task WaitUntilAsync(Func<bool> condition)

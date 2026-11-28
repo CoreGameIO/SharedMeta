@@ -317,53 +317,11 @@ namespace SharedMeta.Server.Core.Grains
             using var __m = SharedMeta.Server.Core.Telemetry.SubscribeMeasurement.Start(typeof(TState).Name, __t.Activity);
             try
             {
-            // Access policy check
-            if (_provider != null)
-            {
-                var policy = _provider.AccessPolicy;
-                if (policy != EntityAccessPolicy.Open)
-                {
-                    bool allowed;
-                    if (policy is EntityAccessPolicy.OwnerOnly or EntityAccessPolicy.UserOwned)
-                        allowed = _entityId == playerId;
-                    else // Authorized
-                        allowed = await _provider.CheckAccessAsync(playerId);
-
-                    if (!allowed)
-                    {
-                        _logger.EntityAccessDenied(_entityId, playerId, policy.ToString());
-                        throw new EntityAccessDeniedException(
-                            $"Player '{playerId}' is not authorized to access entity '{_entityId}'");
-                    }
-                }
-            }
+            await EnsureSubscriberAccessAsync(playerId);
 
             var state = _persistentState.State;
 
-            // Drive init/migration capped to the subscriber's branch BEFORE the compatibility
-            // gate, so a 1.x client joining a fresh entity never causes a 2.0 schema jump.
-            // For Global scope migration tracks the server's CurrentClientVersion instead of
-            // the joiner's version — Global entities progress with server policy, not joiners.
-            if (_provider is MetaProviderBase<TState> mpbInit)
-            {
-                // Non-Global scope normally drives migration with the subscriber's clientVersion;
-                // when it's missing (resubscribe path where the original version wasn't captured,
-                // legacy callers) fall back to the server's CurrentClientVersion so config
-                // resolution doesn't throw "clientAppVersion is required".
-                var migrationDriverVersion = mpbInit.Scope == EntityScope.Global
-                    ? (_configVersionResolver?.CurrentClientVersion ?? clientVersion)
-                    : (!string.IsNullOrEmpty(clientVersion) ? clientVersion : _configVersionResolver?.CurrentClientVersion);
-                var cap = mpbInit.ComputeSchemaCapForClient(migrationDriverVersion);
-                if (await mpbInit.RunInitOrMigrateAsync(migrationDriverVersion, cap))
-                {
-                    state.Version = mpbInit.LazyMigrationNewVersion;
-                    mpbInit.LazyMigrationCompleted = false;
-                    PersistRandomBytes();
-                    await _persistentState.WriteStateAsync();
-                    ResetPersistenceTracking();
-                    _logger.EntityStateInitialized(typeof(TState).Name, _entityId, state.Version);
-                }
-            }
+            await InitOrMigrateForSubscriberAsync(clientVersion);
 
             // Reject clients whose resolved config version is below the minimum required for
             // the entity's current state schema — but only when the schema bump was marked
@@ -630,6 +588,10 @@ namespace SharedMeta.Server.Core.Grains
             {
                 var state = _persistentState.State;
 
+                // The claim list comes from the client, so the reclaim is a subscribe like any
+                // other: the access policy is checked on every path, Continued included.
+                await EnsureSubscriberAccessAsync(playerId);
+
                 // Cheap path. Truth-source for "data is in sync" is state.EntitySequenceNumber
                 // (the persisted grain state advances strictly through dispatched calls). The
                 // Subscribers map is derivable bookkeeping — it can be lost across grain
@@ -656,7 +618,11 @@ namespace SharedMeta.Server.Core.Grains
                     {
                         // fall through to Refreshed path
                     }
-                    else if (TryPrepareCheapReclaim(clientVersion, out var augmentedCaps))
+                    // Init / migration that runs now changes state the client doesn't have, and an
+                    // incompatible client is rejected by the full path — both leave Continued.
+                    else if (!await InitOrMigrateForSubscriberAsync(clientVersion)
+                        && (_provider == null || _provider.IsClientConfigCompatible(clientVersion, out _))
+                        && TryPrepareCheapReclaim(clientVersion, out var augmentedCaps))
                     {
                         // Data is in sync — ship Continued, no snapshot. The subscriber entry is
                         // usually missing here (every transport disconnect unsubscribes), so
@@ -725,6 +691,52 @@ namespace SharedMeta.Server.Core.Grains
                     StateTypeName = StateTypeName,
                 };
             }
+        }
+
+        /// <summary>Throws <see cref="EntityAccessDeniedException"/> when the entity's access policy refuses the player.</summary>
+        private async Task EnsureSubscriberAccessAsync(string playerId)
+        {
+            if (_provider == null) return;
+            var policy = _provider.AccessPolicy;
+            if (policy == EntityAccessPolicy.Open) return;
+
+            bool allowed = policy is EntityAccessPolicy.OwnerOnly or EntityAccessPolicy.UserOwned
+                ? _entityId == playerId
+                : await _provider.CheckAccessAsync(playerId);
+            if (!allowed)
+            {
+                _logger.EntityAccessDenied(_entityId, playerId, policy.ToString());
+                throw new EntityAccessDeniedException(
+                    $"Player '{playerId}' is not authorized to access entity '{_entityId}'");
+            }
+        }
+
+        /// <summary>
+        /// Runs [MetaInit] / migration capped to the subscriber's branch and persists the result.
+        /// Returns true when the state changed — a client holding the old state needs a snapshot.
+        /// Runs BEFORE the compatibility gate, so a 1.x client joining a fresh entity never causes
+        /// a 2.0 schema jump. Global scope migrates with the server's CurrentClientVersion, not the
+        /// joiner's.
+        /// </summary>
+        private async Task<bool> InitOrMigrateForSubscriberAsync(string? clientVersion)
+        {
+            if (_provider is not MetaProviderBase<TState> mpbInit) return false;
+            // Without the subscriber's version (resubscribe that didn't capture it) fall back to the
+            // server's CurrentClientVersion so config resolution has a version to resolve against.
+            var migrationDriverVersion = mpbInit.Scope == EntityScope.Global
+                ? (_configVersionResolver?.CurrentClientVersion ?? clientVersion)
+                : (!string.IsNullOrEmpty(clientVersion) ? clientVersion : _configVersionResolver?.CurrentClientVersion);
+            var cap = mpbInit.ComputeSchemaCapForClient(migrationDriverVersion);
+            if (!await mpbInit.RunInitOrMigrateAsync(migrationDriverVersion, cap)) return false;
+
+            var state = _persistentState.State;
+            state.Version = mpbInit.LazyMigrationNewVersion;
+            mpbInit.LazyMigrationCompleted = false;
+            PersistRandomBytes();
+            await _persistentState.WriteStateAsync();
+            ResetPersistenceTracking();
+            _logger.EntityStateInitialized(typeof(TState).Name, _entityId, state.Version);
+            return true;
         }
 
         /// <summary>

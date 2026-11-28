@@ -86,15 +86,15 @@ public class SessionManagerDualStateTypeTests
     [Fact(Timeout = 30_000)]
     public async Task SubscribeToEntityAsync_SecondStateTypeSharingEntityId_GetsItsOwnFreshSnapshot()
     {
-        var (_, grain, entityId) = await SetupSessionAsync("dual-subscribe");
+        var (sessionId, grain, entityId) = await SetupSessionAsync("dual-subscribe");
 
-        var counterSub = await grain.SubscribeToEntityAsync(entityId, typeof(CounterState).FullName!, clientVersion: "1.0.0");
+        var counterSub = await grain.SubscribeToEntityAsync(sessionId, entityId, typeof(CounterState).FullName!, clientVersion: "1.0.0");
         Assert.True(counterSub.Success, counterSub.Error);
 
         // Second subscribe, same entityId, DIFFERENT state type. Before the fix, this hit the
         // "already subscribed" fast path keyed by entityId alone and silently returned
         // CounterState's grain/snapshot mislabeled as DesyncTestState.
-        var desyncSub = await grain.SubscribeToEntityAsync(entityId, typeof(DesyncTestState).FullName!, clientVersion: "1.0.0");
+        var desyncSub = await grain.SubscribeToEntityAsync(sessionId, entityId, typeof(DesyncTestState).FullName!, clientVersion: "1.0.0");
         Assert.True(desyncSub.Success, desyncSub.Error);
 
         // A genuinely fresh DesyncTestState snapshot — not corrupted by / aliased to CounterState.
@@ -108,8 +108,8 @@ public class SessionManagerDualStateTypeTests
     {
         var (sessionId, grain, entityId) = await SetupSessionAsync("dual-rpc-routing");
 
-        await grain.SubscribeToEntityAsync(entityId, typeof(CounterState).FullName!, clientVersion: "1.0.0");
-        await grain.SubscribeToEntityAsync(entityId, typeof(DesyncTestState).FullName!, clientVersion: "1.0.0");
+        await grain.SubscribeToEntityAsync(sessionId, entityId, typeof(CounterState).FullName!, clientVersion: "1.0.0");
+        await grain.SubscribeToEntityAsync(sessionId, entityId, typeof(DesyncTestState).FullName!, clientVersion: "1.0.0");
 
         // RPC to CounterState's connection.
         var counterResp = await grain.SendToEntityAsync(
@@ -133,10 +133,10 @@ public class SessionManagerDualStateTypeTests
     {
         var (sessionId, grain, entityId) = await SetupSessionAsync("dual-unsubscribe");
 
-        await grain.SubscribeToEntityAsync(entityId, typeof(CounterState).FullName!, clientVersion: "1.0.0");
-        await grain.SubscribeToEntityAsync(entityId, typeof(DesyncTestState).FullName!, clientVersion: "1.0.0");
+        await grain.SubscribeToEntityAsync(sessionId, entityId, typeof(CounterState).FullName!, clientVersion: "1.0.0");
+        await grain.SubscribeToEntityAsync(sessionId, entityId, typeof(DesyncTestState).FullName!, clientVersion: "1.0.0");
 
-        await grain.UnsubscribeFromEntityAsync(entityId, typeof(CounterState).FullName!);
+        await grain.UnsubscribeFromEntityAsync(sessionId, entityId, typeof(CounterState).FullName!);
 
         // CounterState's connection is gone — RPC against it fails "not subscribed".
         var counterResp = await grain.SendToEntityAsync(
@@ -154,8 +154,8 @@ public class SessionManagerDualStateTypeTests
     {
         var (sessionId, grain, entityId) = await SetupSessionAsync("dual-resume");
 
-        var counterSub = await grain.SubscribeToEntityAsync(entityId, typeof(CounterState).FullName!, clientVersion: "1.0.0");
-        var desyncSub = await grain.SubscribeToEntityAsync(entityId, typeof(DesyncTestState).FullName!, clientVersion: "1.0.0");
+        var counterSub = await grain.SubscribeToEntityAsync(sessionId, entityId, typeof(CounterState).FullName!, clientVersion: "1.0.0");
+        var desyncSub = await grain.SubscribeToEntityAsync(sessionId, entityId, typeof(DesyncTestState).FullName!, clientVersion: "1.0.0");
         Assert.True(counterSub.Success);
         Assert.True(desyncSub.Success);
 
@@ -163,7 +163,7 @@ public class SessionManagerDualStateTypeTests
         // as OnTransportDisconnectedAsync does) and Resume with claims for BOTH state types
         // sharing this entityId — the pre-fix SubscriptionResult had no StateTypeName, so the
         // client couldn't tell which verdict belonged to which connection.
-        await grain.OnTransportDisconnectedAsync();
+        await grain.OnTransportDisconnectedAsync(sessionId);
 
         var claims = new List<SubscriptionClaim>
         {

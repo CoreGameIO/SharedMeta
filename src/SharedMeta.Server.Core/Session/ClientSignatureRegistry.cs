@@ -62,6 +62,19 @@ namespace SharedMeta.Server.Core.Session
             return await Manager.IsKnownAsync(signatureHash);
         }
 
+        /// <summary>
+        /// Upper bound on signatures cached per silo. Entries rehydrate from their grain on a miss,
+        /// so eviction costs one grain read; the bound keeps a stream of distinct registrations from
+        /// growing silo memory without limit.
+        /// </summary>
+        public const int MaxCachedSignatures = 512;
+
+        /// <summary>Most methods a registered signature may declare.</summary>
+        public const int MaxKnownMethods = 8192;
+
+        /// <summary>Most state types a registered signature may declare.</summary>
+        public const int MaxKnownStateTypes = 1024;
+
         public async Task<ClientSignatureAnnotated> RegisterAsync(MetaClientSignature signature)
         {
             // Fast path: another connect (or this same connect's earlier handshake) already
@@ -69,21 +82,60 @@ namespace SharedMeta.Server.Core.Session
             if (_annotatedCache.TryGetValue(signature.SignatureHash, out var cached))
                 return cached;
 
+            Validate(signature);
+
             var (annotated, clientToServer) = ComputeAnnotatedAndMap(signature);
 
-            if (!_annotatedCache.TryAdd(signature.SignatureHash, annotated))
-                return annotated;
-
-            _clientToServerCache[signature.SignatureHash] = clientToServer;
-            _clientStateTypeNamesCache[signature.SignatureHash] = ComputeClientStateTypeNames(signature);
-
+            // Persist before publishing: a concurrent connect that finds the annotation in the
+            // cache must also find the maps and the stored signature behind it.
             if (!await Manager.IsKnownAsync(signature.SignatureHash)) {
                 var sigGrain = _grainFactory.GetGrain<IClientSignatureGrain>((long)signature.SignatureHash);
                 await sigGrain.SetAsync(signature);
                 await Manager.RegisterAsync(signature.SignatureHash);
             }
 
-            return annotated;
+            Publish(signature.SignatureHash, annotated, clientToServer, ComputeClientStateTypeNames(signature));
+            return _annotatedCache.TryGetValue(signature.SignatureHash, out var published) ? published : annotated;
+        }
+
+        /// <summary>
+        /// The registry is cluster-wide and keyed by hash, so only a signature whose hash follows
+        /// from its content is accepted — otherwise the first registrant of a build's hash would
+        /// decide that build's method table for everyone.
+        /// </summary>
+        private static void Validate(MetaClientSignature signature)
+        {
+            if (signature.KnownMethods == null || signature.KnownStateTypes == null)
+                throw new System.ArgumentException("Client signature lists are required.");
+            if (signature.KnownMethods.Count > MaxKnownMethods || signature.KnownStateTypes.Count > MaxKnownStateTypes)
+                throw new System.ArgumentException("Client signature exceeds the size limits.");
+
+            var ids = new HashSet<ushort>();
+            foreach (var m in signature.KnownMethods)
+            {
+                if (m == null || m.ServiceName == null || m.Alias == null)
+                    throw new System.ArgumentException("Client signature has an incomplete method entry.");
+                if (m.GlobalIndex == ClientSignatureAnnotated.UnknownClientMethodId || !ids.Add(m.GlobalIndex))
+                    throw new System.ArgumentException($"Client signature method id {m.GlobalIndex} is reserved or repeated.");
+            }
+
+            if (signature.ComputeHash() != signature.SignatureHash)
+                throw new System.ArgumentException("Client signature hash does not match its content.");
+        }
+
+        private void Publish(ulong hash, ClientSignatureAnnotated annotated, ushort[] clientToServer, string?[] stateTypeNames)
+        {
+            if (_annotatedCache.Count >= MaxCachedSignatures)
+            {
+                // Bounded, not LRU: any entry rehydrates from its grain, so dropping the whole set
+                // is cheap and needs no bookkeeping on the hot read path.
+                _annotatedCache.Clear();
+                _clientToServerCache.Clear();
+                _clientStateTypeNamesCache.Clear();
+            }
+            _clientToServerCache[hash] = clientToServer;
+            _clientStateTypeNamesCache[hash] = stateTypeNames;
+            _annotatedCache.TryAdd(hash, annotated);
         }
 
         public async Task<ClientSignatureAnnotated?> TryGetAnnotatedAsync(ulong signatureHash)
@@ -99,8 +151,7 @@ namespace SharedMeta.Server.Core.Session
             var sig = await sigGrain.GetSignatureAsync();
             if (sig == null) return null;
 
-            CacheComputed(signatureHash, sig);
-            return _annotatedCache[signatureHash];
+            return CacheComputed(signatureHash, sig).Annotated;
         }
 
         public async Task<ushort[]?> TryGetClientToServerMapAsync(ulong signatureHash)
@@ -114,8 +165,7 @@ namespace SharedMeta.Server.Core.Session
             var sig = await sigGrain.GetSignatureAsync();
             if (sig == null) return null;
 
-            CacheComputed(signatureHash, sig);
-            return _clientToServerCache[signatureHash];
+            return CacheComputed(signatureHash, sig).ClientToServer;
         }
 
         public async Task<string?[]?> TryGetClientStateTypeNamesAsync(ulong signatureHash)
@@ -126,16 +176,17 @@ namespace SharedMeta.Server.Core.Session
             var sig = await sigGrain.GetSignatureAsync();
             if (sig == null) return null;
 
-            CacheComputed(signatureHash, sig);
-            return _clientStateTypeNamesCache[signatureHash];
+            return CacheComputed(signatureHash, sig).StateTypeNames;
         }
 
-        private void CacheComputed(ulong signatureHash, MetaClientSignature sig)
+        // Returns what it computed rather than re-reading the caches: a concurrent Publish may
+        // clear them between the write and the read.
+        private (ClientSignatureAnnotated Annotated, ushort[] ClientToServer, string?[] StateTypeNames) CacheComputed(ulong signatureHash, MetaClientSignature sig)
         {
             var (annotated, clientToServer) = ComputeAnnotatedAndMap(sig);
-            _annotatedCache.TryAdd(signatureHash, annotated);
-            _clientToServerCache.TryAdd(signatureHash, clientToServer);
-            _clientStateTypeNamesCache.TryAdd(signatureHash, ComputeClientStateTypeNames(sig));
+            var names = ComputeClientStateTypeNames(sig);
+            Publish(signatureHash, annotated, clientToServer, names);
+            return (annotated, clientToServer, names);
         }
 
         /// <summary>

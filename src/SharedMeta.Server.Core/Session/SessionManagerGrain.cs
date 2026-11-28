@@ -572,15 +572,33 @@ namespace SharedMeta.Server.Core.Session
             };
         }
 
-        public Task SetObserverAsync(ISessionObserver observer)
+        /// <summary>
+        /// Session-bound calls from a connection that no longer owns the session (superseded by
+        /// another device, a failed Resume, a renewal timer still running) are dropped: acting on
+        /// them would tear down or rewire the live session. <see cref="Guid.Empty"/> never matches.
+        /// </summary>
+        private bool IsCurrentSession(Guid sessionId) => sessionId != Guid.Empty && sessionId == _currentSessionId;
+
+        private bool RejectStale(Guid sessionId, string operation)
         {
+            if (IsCurrentSession(sessionId)) return false;
+            _logger.LogDebug(
+                "[SessionManager:{PlayerId}] Ignoring {Operation} for stale sessionId={Stale} (current={Current})",
+                _playerId, operation, sessionId, _currentSessionId);
+            return true;
+        }
+
+        public Task SetObserverAsync(Guid sessionId, ISessionObserver observer)
+        {
+            if (RejectStale(sessionId, nameof(SetObserverAsync))) return Task.CompletedTask;
             _observerManager.Subscribe(observer, observer);
             _logger.ObserverSubscribed(_playerId, _observerManager.Count);
             return Task.CompletedTask;
         }
 
-        public Task ClearObserverAsync()
+        public Task ClearObserverAsync(Guid sessionId)
         {
+            if (RejectStale(sessionId, nameof(ClearObserverAsync))) return Task.CompletedTask;
             _observerManager.Clear();
             _logger.ObserversCleared(_playerId);
             return Task.CompletedTask;
@@ -588,17 +606,10 @@ namespace SharedMeta.Server.Core.Session
 
         public async Task GracefulDisconnectAsync(Guid sessionId)
         {
-            // 0.24.0+ Guard against stale graceful disconnect from a superseded session.
-            // Typical race: old SignalR connection's GracefulDisconnect arrives at the grain
-            // after a fresh session has bound here. Without this check, the old call would
-            // wipe the live session's state.
-            if (sessionId != Guid.Empty && sessionId != _currentSessionId)
-            {
-                _logger.LogDebug(
-                    "[SessionManager:{PlayerId}] Ignoring graceful disconnect for stale sessionId={Stale} (current={Current})",
-                    _playerId, sessionId, _currentSessionId);
+            // A stale graceful disconnect (old connection's tear-down arriving after a fresh
+            // session bound here, or a connection whose Resume failed) would wipe the live session.
+            if (RejectStale(sessionId, nameof(GracefulDisconnectAsync)))
                 return;
-            }
 
             _observerManager.Clear();
 
@@ -632,7 +643,8 @@ namespace SharedMeta.Server.Core.Session
             {
                 _persistentState.State.Populated = false;
                 _persistentState.State.CurrentSessionId = Guid.Empty;
-                _persistentState.State.PendingPackets = null;
+                // _pendingPackets aliases State.PendingPackets and was cleared above; it must stay
+                // a list — a reconnect before deactivation reads it on the first RPC or broadcast.
                 _responseByRequestId = null;
                 _persistentState.State.LastDispatchedRequestId = 0;
                 try { await _persistentState.WriteStateAsync(); }
@@ -645,8 +657,9 @@ namespace SharedMeta.Server.Core.Session
             _logger.GracefulDisconnect(_playerId);
         }
 
-        public async Task OnTransportDisconnectedAsync()
+        public async Task OnTransportDisconnectedAsync(Guid sessionId)
         {
+            if (RejectStale(sessionId, nameof(OnTransportDisconnectedAsync))) return;
             _observerManager.Clear();
 
             // Subscriptions live on the client — no server-side stash. Unsubscribing stops
@@ -679,8 +692,11 @@ namespace SharedMeta.Server.Core.Session
 
         #region Entity Subscriptions
 
-        public async Task<EntitySubscriptionResult> SubscribeToEntityAsync(string entityId, string stateTypeName, string? clientVersion = null, ulong clientSignatureHash = 0)
+        public async Task<EntitySubscriptionResult> SubscribeToEntityAsync(Guid sessionId, string entityId, string stateTypeName, string? clientVersion = null, ulong clientSignatureHash = 0)
         {
+            if (RejectStale(sessionId, nameof(SubscribeToEntityAsync)))
+                return new EntitySubscriptionResult { Success = false, Error = "Session superseded" };
+
             // Must match on (entityId, stateTypeName) — matching on entityId alone here was a
             // confirmed bug: a second Subscribe under a different state type sharing this
             // entityId (e.g. Wallet after Inventory, both keyed by playerId) would silently take
@@ -777,8 +793,9 @@ namespace SharedMeta.Server.Core.Session
             }
         }
 
-        public async Task UnsubscribeFromEntityAsync(string entityId, string stateTypeName)
+        public async Task UnsubscribeFromEntityAsync(Guid sessionId, string entityId, string stateTypeName)
         {
+            if (RejectStale(sessionId, nameof(UnsubscribeFromEntityAsync))) return;
             var playerId = this.GetPrimaryKeyString();
 
             if (RemoveSubscription(entityId, stateTypeName, out var sub))
@@ -1660,8 +1677,9 @@ namespace SharedMeta.Server.Core.Session
 
         #region Acknowledgment
 
-        public Task AcknowledgeSequenceAsync(long sequenceNumber)
+        public Task AcknowledgeSequenceAsync(Guid sessionId, long sequenceNumber)
         {
+            if (RejectStale(sessionId, nameof(AcknowledgeSequenceAsync))) return Task.CompletedTask;
             CleanupPendingPacketsBySequence(sequenceNumber);
             return Task.CompletedTask;
         }
