@@ -132,13 +132,7 @@ namespace SharedMeta.Orleans.Config.Admin
             // Push the options bag so the hosted service can read Strategy.
             services.AddSingleton(Microsoft.Extensions.Options.Options.Create(opts));
 
-            // Register the bootstrapper IF the project supplied one. If not, hosted service
-            // wouldn't have anything to call — skip the service registration too.
-            var hasBootstrapper =
-                opts.BootstrapperType != null ||
-                opts.BootstrapperInstance != null ||
-                opts.BootstrapperFactory != null;
-
+            // Register the bootstrapper IF the project supplied one.
             if (opts.BootstrapperInstance != null)
             {
                 services.AddSingleton(opts.BootstrapperInstance);
@@ -155,8 +149,9 @@ namespace SharedMeta.Orleans.Config.Admin
                     lifetime: opts.BootstrapperLifetime));
             }
 
-            if (hasBootstrapper)
-                services.AddHostedService<ConfigBootstrapHostedService>();
+            // Always: without a bootstrapper there is nothing to seed, but the broadcasting
+            // providers still need their warmup (directory subscription) and shutdown.
+            services.AddHostedService<ConfigBootstrapHostedService>();
 
             // Bind appsettings "ClientVersion" section into ClientVersionOptions if the
             // host has an IConfiguration in DI (true for any WebApplication / HostBuilder).

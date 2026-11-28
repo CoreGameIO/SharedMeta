@@ -96,7 +96,7 @@ builder.Host.UseOrleans(silo =>
 });
 builder.Services.AddSignalR();
 var app = builder.Build();
-app.MapMetaHub("/meta");
+app.MapHub<MetaHub>("/meta");
 app.Run();
 ```
 
@@ -3563,30 +3563,20 @@ public bool IsAuthorized(string playerId)
 
 ### FileGrainStorage
 
-File-based Orleans grain persistence. Uses `IMetaSerializer` for serialization.
+File-based Orleans grain persistence for development and small deployments. Serializes with the Orleans serializer by default (`UseOrleansSerializer = true`, state needs `[GenerateSerializer]`); `UseOrleansSerializer = false` uses `IMetaSerializer` (MemoryPack / MessagePack attributes).
 
 ```csharp
 siloBuilder.AddFileGrainStorage("Default", o => o.RootDirectory = "./data");
 ```
 
-File layout: `{RootDirectory}/{stateName}/{sanitizedGrainId}.bin`
+File layout: `{RootDirectory}/{encoded stateName}/g-{encoded grainId}.bin`. Names keep `[a-z0-9_-]` and turn everything else — upper case included — into `%XX`, so grain ids differing only in case stay separate on Windows / macOS; overlong names end in a hash (`FileGrainStorage.EncodeName`).
 
 Features:
 - Atomic writes (temp file + move)
-- ETag concurrency (file last-write-time)
-- Per-file semaphore locking
+- ETag in a file header (random per write): a write over a record never read, over a changed record, or after a delete fails with `InconsistentStateException`; clear checks it too
+- Fixed set of striped locks
 
-### MemoryPack for Storage
-
-`SharedMeta.Server.Core` uses MemoryPack by default for `FileGrainStorage`. Opt-out:
-
-```xml
-<PropertyGroup>
-  <DefineConstants>$(DefineConstants);DisableMemoryPack</DefineConstants>
-</PropertyGroup>
-```
-
-When disabled, `MemoryPackableAttribute` is replaced with a stub (no-op).
+**Migrating from before 0.50.0.** The layout and file format changed; old files are not read (the provider logs one warning naming the first old file it meets). For development data delete the `RootDirectory`. To keep records, run the old and new provider side by side once: read each grain's state through the old build's provider, write it through the new one (the new path is `EncodeName(stateName)/g-EncodeName(grainId.ToString()).bin`).
 
 ### Persistence Policy
 
@@ -3816,12 +3806,9 @@ builder.Host.UseOrleans(siloBuilder =>
 // Transport: SignalR
 builder.Services.AddSignalR().AddMetaMessagePackProtocol();
 
-// Connection handler factory
-builder.Services.AddSingleton<IMetaConnectionHandlerFactory>(sp =>
-    new MetaConnectionHandlerFactory(
-        sp.GetRequiredService<IGrainFactory>(),
-        sp.GetRequiredService<IEntityGrainResolver>(),
-        sp.GetRequiredService<ILoggerFactory>()));
+// The connection handler factory is registered by the generated ConfigureMeta() with the server
+// signature and signature registry wired in — don't register your own; one without them refuses
+// every RPC and subscribe.
 
 var app = builder.Build();
 
@@ -4073,22 +4060,35 @@ that calls API methods.
 `LobbyGrain` is a singleton grain (per game mode) that manages matchmaking queues.
 
 ```csharp
-// In IProfileService implementation:
-public async Task RequestMatch(int playerCount)
+// Server: services.AddSharedMetaLobby();   (inside ConfigureMeta's service registration)
+
+// Declare the dependency; the generator injects it as LobbyRequester.
+[MetaServiceImpl(typeof(IProfileService), typeof(ProfileState), typeof(ILobbyRequester))]
+public partial class ProfileService : IProfileService
 {
-    var lobbyRequester = Context.ResolveService<ILobbyRequester>();
-    await lobbyRequester.RequestMatchAsync(
-        Context.EntityId, Context.CallerId!, playerCount);
+    public async Task RequestMatch(int playerCount)
+    {
+        var accepted = await LobbyRequester.RequestMatchAsync(new MatchRequest
+        {
+            GameMode = "duel",
+            PlayerCount = playerCount,   // 2..LobbyGrain.MaxPlayersPerMatch
+            SkillRating = State.Rating,  // optional
+            MaxWaitSeconds = 60,         // 0 = no limit
+        });
+        State.Searching = accepted;
+    }
 }
 ```
 
-### LobbyGrain Flow
+### LobbyGrain Flow (reference implementation)
 
-1. Player calls `RequestMatch` → their profile entity calls `LobbyGrain.RequestMatchAsync()`
-2. `LobbyGrain` adds player to queue, periodically checks for enough players
-3. When match forms: awaits `_players.OnMatchFoundAsync(entityId, evt)` per player
-4. That dispatches `OnMatchFound` on the player's profile entity, updating state with match info
-5. All subscribers of each entity receive the match notification as a broadcast
+1. Player calls `RequestMatch` → their profile entity calls `LobbyGrain.RequestMatchAsync()`.
+2. The lobby queues the player in arrival order, grouped by player count; a group that reaches its count forms a match at once (with ratings: the oldest waiting player plus the closest-rated others).
+3. After the request returns, every matched player gets `OnMatchFound`; players still waiting in the group get `OnMatchmakingUpdate`. Callbacks never run inside the request — the requesting entity is waiting on the lobby.
+4. `MaxWaitSeconds` elapsed → removed with `OnMatchCancelled(Timeout)`. `CancelMatchAsync` answers the caller directly (no callback into it).
+5. Each callback is a server-mode call on the player's entity, so its subscribers receive it as a broadcast.
+
+The queue is in memory; the grain stays active while anyone waits, so only a silo failure loses it (the game re-requests). Write your own lobby grain if the queue must survive that.
 
 ### Client-Side Match Notification
 
@@ -5273,7 +5273,7 @@ builder.Host.UseOrleans(silo =>
 
 builder.Services.AddSignalR();
 var app = builder.Build();
-app.MapMetaHub("/meta");  // SignalR endpoint
+app.MapHub<MetaHub>("/meta");  // SignalR endpoint
 app.Run();
 ```
 

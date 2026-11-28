@@ -118,7 +118,7 @@ builder.Host.UseOrleans(siloBuilder =>
 
             services.ConfigureMeta(svc =>
             {
-                svc.AddTransient<ILobbyRequester>(sp => new OrleansLobbyRequester(sp.GetRequiredService<IGrainFactory>()));
+                svc.AddSharedMetaLobby();
                 svc.AddTransient<IRandomService, RandomServiceImpl>();
                 svc.AddSingleton<IMetaConfigProvider<ExpeditionConfig>>(new DefaultExpeditionConfigProvider($"http://localhost:{port}"));
             });

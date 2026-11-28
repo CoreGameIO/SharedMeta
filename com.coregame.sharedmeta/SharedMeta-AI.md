@@ -375,7 +375,7 @@ Method ids and client broadcast replay are built per compilation from method **d
 
 ```csharp
 [MetaService(StateType = typeof(ProfileState))]
-public interface IProfileLobbyService : IMetaService, ILobbyRequester { }   // empty
+public interface IProfileLobbyService : IMetaService, ILobbyListener { }    // empty
 
 [MetaServiceImpl(typeof(IProfileLobbyService), typeof(ProfileState))]
 public partial class ProfileLobbyService : IProfileLobbyService
@@ -1387,14 +1387,17 @@ and sibling-bypass never serialize, so transformers do not run there.
 `LobbyGrain` is a singleton grain (per game mode) that manages matchmaking queues.
 
 ```csharp
-// In IProfileService implementation:
-public async Task RequestMatch(int playerCount)
+// Server: services.AddSharedMetaLobby();
+[MetaServiceImpl(typeof(IProfileService), typeof(ProfileState), typeof(ILobbyRequester))]
+public partial class ProfileService : IProfileService
 {
-    var lobbyRequester = Context.ResolveService<ILobbyRequester>();
-    await lobbyRequester.RequestMatchAsync(
-        Context.EntityId, Context.CallerId!, playerCount);
+    public async Task RequestMatch(int playerCount)
+        => State.Searching = await LobbyRequester.RequestMatchAsync(
+            new MatchRequest { GameMode = "duel", PlayerCount = playerCount, MaxWaitSeconds = 60 });
 }
 ```
+
+Reference `LobbyGrain`: arrival order per player count (closest `SkillRating` when given), `MaxWaitSeconds` → `OnMatchCancelled(Timeout)`, `OnMatchmakingUpdate` to the group; callbacks run after the request returns, never back into the caller; in-memory queue (kept active while anyone waits).
 
 **Flow:**
 1. Player calls `RequestMatch` → profile entity calls `LobbyGrain.RequestMatchAsync()`

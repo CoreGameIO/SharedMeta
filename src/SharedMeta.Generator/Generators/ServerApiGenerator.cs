@@ -175,7 +175,7 @@ namespace SharedMeta.Generator.Generators
             {
                 sb.AppendLine($"        public Task {methodName}({parameters})");
                 sb.AppendLine("        {");
-                EmitArgumentPacking(sb, paramNames, transforms, serializer);
+                EmitArgumentPacking(sb, paramNames, transforms, serializer, detach: true);
                 sb.AppendLine($"            return _grain.HandleCallFromEntityOneWayAsync(new RpcCall");
                 sb.AppendLine("            {");
                 sb.AppendLine($"                MethodId = {methodIdConst},");
@@ -223,7 +223,7 @@ namespace SharedMeta.Generator.Generators
         /// not the per-RPC hot path the recorder's cached writers exist for.
         /// </summary>
         private static void EmitArgumentPacking(StringBuilder sb, List<string> paramNames,
-            List<ParameterTransform> transforms, DetectedSerializer serializer)
+            List<ParameterTransform> transforms, DetectedSerializer serializer, bool detach = false)
         {
             // Box first: the dispatcher on the other side reads the boxed shape, and it cannot
             // tell a server-originated call from a client one.
@@ -255,7 +255,11 @@ namespace SharedMeta.Generator.Generators
                 sb.AppendLine("            using var __writer = _serializer.CreateWriter();");
                 foreach (var paramName in paramNames)
                     sb.AppendLine($"            __writer.Write({paramName});");
-                sb.AppendLine("            System.ReadOnlyMemory<byte> __argsBytes = __writer.Complete();");
+                // A one-way call returns before the receiver reads the arguments, and the writer's
+                // pooled buffer goes back to the pool on return: those bytes must be a copy.
+                sb.AppendLine(detach
+                    ? "            System.ReadOnlyMemory<byte> __argsBytes = __writer.Complete().ToArray();"
+                    : "            System.ReadOnlyMemory<byte> __argsBytes = __writer.Complete();");
             }
         }
 

@@ -80,17 +80,11 @@ namespace SharedMeta.Server
                 string configType,
                 string version,
                 IConfigByteSource source,
-                IMetaSerializer serializer) =>
+                IMetaSerializer serializer,
+                HttpContext http) =>
             {
-                MetaConfigVersion v;
-                try
-                {
-                    v = MetaConfigVersion.Parse(version);
-                }
-                catch (Exception)
-                {
-                    return Results.BadRequest($"Invalid version: '{version}'. Expected M.m.p.");
-                }
+                if (!MetaConfigVersion.TryParse(version, out var v))
+                    return Results.BadRequest($"Invalid version: '{version}'. Expected M.m or M.m.p.");
 
                 byte[]? bytes;
                 try
@@ -109,6 +103,7 @@ namespace SharedMeta.Server
                     return Results.NotFound($"No config '{configType}' registered.");
                 }
 
+                MarkImmutable(http);
                 return Results.Bytes(bytes, "application/octet-stream");
             }).WithMetaTransportTelemetry(endpoints.ServiceProvider, SharedMeta.Server.Core.Telemetry.TransportTelemetry.Http);
         }
@@ -134,26 +129,26 @@ namespace SharedMeta.Server
             if (endpoints is null) throw new ArgumentNullException(nameof(endpoints));
             var route = NormalizeRoute(routePrefix) + "/{stateType}/{version}";
 
-            return endpoints.MapGet(route, (
+            return endpoints.MapGet(route, async (
                 string stateType,
                 string version,
                 IMetaConfigProvider<TConfig> provider,
-                IMetaSerializer serializer) =>
+                IMetaSerializer serializer,
+                HttpContext http) =>
             {
-                MetaConfigVersion v;
-                try
-                {
-                    v = MetaConfigVersion.Parse(version);
-                }
-                catch (Exception)
-                {
-                    return Results.BadRequest($"Invalid version: '{version}'. Expected M.m.p.");
-                }
+                if (!MetaConfigVersion.TryParse(version, out var v))
+                    return Results.BadRequest($"Invalid version: '{version}'. Expected M.m or M.m.p.");
 
+                // Async: the sync accessor throws on a cold silo cache.
                 TConfig config;
                 try
                 {
-                    config = provider.GetConfig(v);
+                    config = await provider.GetConfigAsync(v);
+                }
+                catch (InvalidOperationException ex)
+                {
+                    // Providers report an unpublished version this way; it is the client's miss.
+                    return Results.NotFound(ex.Message);
                 }
                 catch (Exception ex)
                 {
@@ -166,9 +161,15 @@ namespace SharedMeta.Server
                 // grain-scoped scratch buffer) — required when bytes leave the current method
                 // boundary, as they do here on the HTTP response stream.
                 var bytes = serializer.PackForExternalUsage(config);
+                MarkImmutable(http);
                 return Results.Bytes(bytes, "application/octet-stream");
             }).WithMetaTransportTelemetry(endpoints.ServiceProvider, SharedMeta.Server.Core.Telemetry.TransportTelemetry.Http);
         }
+
+        // A published version's bytes never change (a republish under the same version is an admin
+        // correction that also bumps clients' refresh), so caches and CDNs may keep them.
+        private static void MarkImmutable(HttpContext http)
+            => http.Response.Headers["Cache-Control"] = "public, max-age=31536000, immutable";
 
         private static string NormalizeRoute(string routePrefix)
         {

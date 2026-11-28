@@ -42,7 +42,7 @@ namespace SharedMeta.Orleans.Config.Admin
         public static readonly TimeSpan PollInterval = TimeSpan.FromSeconds(30);
 
         private readonly IGrainFactory _grains;
-        private readonly MetaTransportOptions _transport;
+        private readonly MetaTransportOptions? _transport;
         private readonly ClientVersionOptions _bootstrap;
         private readonly ILogger<DefaultClientVersionService> _logger;
 
@@ -51,10 +51,12 @@ namespace SharedMeta.Orleans.Config.Admin
 
         public DefaultClientVersionService(
             IGrainFactory grains,
-            MetaTransportOptions transport,
             IOptions<ClientVersionOptions> options,
-            ILogger<DefaultClientVersionService>? logger = null)
+            ILogger<DefaultClientVersionService>? logger = null,
+            MetaTransportOptions? transport = null)
         {
+            // Optional like everywhere else: neither ConfigureMeta nor ConfigureConfigs registers
+            // MetaTransportOptions, and requiring it failed host startup.
             _grains = grains;
             _transport = transport;
             _bootstrap = options.Value;
@@ -72,12 +74,15 @@ namespace SharedMeta.Orleans.Config.Admin
             // Mirror appsettings Server/Min/Max into the transport options once. Runtime
             // overrides on Min/Max go through IVersionPolicyGrain (read by ClientVersionPolicy)
             // and never write back through this path.
-            if (!string.IsNullOrEmpty(_bootstrap.Server) && string.IsNullOrEmpty(_transport.ServerVersion))
-                _transport.ServerVersion = _bootstrap.Server;
-            if (!string.IsNullOrEmpty(_bootstrap.Min) && string.IsNullOrEmpty(_transport.MinClientVersion))
-                _transport.MinClientVersion = _bootstrap.Min;
-            if (!string.IsNullOrEmpty(_bootstrap.Max) && string.IsNullOrEmpty(_transport.MaxClientVersion))
-                _transport.MaxClientVersion = _bootstrap.Max;
+            if (_transport != null)
+            {
+                if (!string.IsNullOrEmpty(_bootstrap.Server) && string.IsNullOrEmpty(_transport.ServerVersion))
+                    _transport.ServerVersion = _bootstrap.Server;
+                if (!string.IsNullOrEmpty(_bootstrap.Min) && string.IsNullOrEmpty(_transport.MinClientVersion))
+                    _transport.MinClientVersion = _bootstrap.Min;
+                if (!string.IsNullOrEmpty(_bootstrap.Max) && string.IsNullOrEmpty(_transport.MaxClientVersion))
+                    _transport.MaxClientVersion = _bootstrap.Max;
+            }
 
             var grain = _grains.GetGrain<ICurrentClientVersionGrain>(0);
             var stored = await grain.GetAsync().ConfigureAwait(false);

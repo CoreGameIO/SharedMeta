@@ -43,6 +43,30 @@ namespace SharedMeta.Core
         }
 
         /// <summary>Parse "Major.Minor" or "Major.Minor.Patch". Returns default on failure.</summary>
+        /// <summary>
+        /// Strict form for input that names a version to publish or fetch (admin API, download
+        /// endpoints): exactly <c>M.m</c> or <c>M.m.p</c> of non-negative integers. <see cref="Parse"/>
+        /// is lenient — anything unreadable becomes 0.0.0 — which is right for client app versions
+        /// and wrong for "publish this as …".
+        /// </summary>
+        public static bool TryParse(string? s, out MetaConfigVersion version)
+        {
+            version = default;
+            if (string.IsNullOrWhiteSpace(s)) return false;
+            var parts = s!.Trim().Split('.');
+            if (parts.Length < 2 || parts.Length > 3) return false;
+            var values = new int[3];
+            for (int i = 0; i < parts.Length; i++)
+            {
+                if (parts[i].Length == 0) return false;
+                foreach (var c in parts[i]) if (c < '0' || c > '9') return false;
+                if (!int.TryParse(parts[i], System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out values[i]))
+                    return false;
+            }
+            version = new MetaConfigVersion(values[0], values[1], values[2]);
+            return true;
+        }
+
         public static MetaConfigVersion Parse(string? s)
         {
             if (string.IsNullOrEmpty(s)) return default;

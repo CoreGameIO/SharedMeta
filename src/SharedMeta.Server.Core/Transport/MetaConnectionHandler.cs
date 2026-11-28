@@ -263,6 +263,10 @@ namespace SharedMeta.Server.Core.Transport
 
         private void AdoptPermissions(PlayerPermissions? permissions)
         {
+            // Pushes can overtake each other: a late Grant (older generation) arriving after a
+            // Revoke must not hand the revoked permission back to this connection.
+            if (permissions != null && Permissions != null && permissions.Generation < Permissions.Generation)
+                return;
             Permissions = permissions;
             _permissionNames = permissions?.Names;
         }

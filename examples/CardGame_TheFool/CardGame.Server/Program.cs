@@ -80,10 +80,8 @@ builder.Host.UseOrleans(siloBuilder =>
                 // Register server-side services (IRandomService, etc.)
                 svc.AddTransient<IRandomService, RandomServiceImpl>();
 
-                // Register ILobbyRequester for ProfileService to use
-                // This gets called when ProfileService.LobbyRequester is accessed
-                svc.AddTransient<ILobbyRequester>(sp =>
-                    new OrleansLobbyRequester(sp.GetRequiredService<IGrainFactory>()));
+                // ILobbyRequester for ProfileService (reference LobbyGrain)
+                svc.AddSharedMetaLobby();
             });
         });
 });
