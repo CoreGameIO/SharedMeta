@@ -38,15 +38,6 @@ namespace SharedMeta.Generator.Generators
         /// </summary>
         public int MetaInitParameterCount { get; set; } = 1;
         /// <summary>
-        /// Config type full name from [MetaService(ConfigType = typeof(...))] or resolved default config.
-        /// </summary>
-        public string? ConfigTypeFullName { get; set; }
-        /// <summary>
-        /// True if [MetaService(DefaultConfig = true)] — needs resolution at aggregation time.
-        /// </summary>
-        public bool UsesDefaultConfig { get; set; }
-
-        /// <summary>
         /// Full type names of [ServiceConfig] entries declared on the service
         /// interface, in declaration order — each independently versioned/published.
         /// </summary>
@@ -69,6 +60,13 @@ namespace SharedMeta.Generator.Generators
         /// Multiple conditions with the same StateVersion form an AND gate.
         /// </summary>
         public List<MigrationCondition> MigrationConditions { get; set; } = new();
+
+        /// <summary>
+        /// <c>[MetaStateVersion]</c> declarations on the state the generator could not read — a
+        /// missing config type or a malformed version. Each becomes an <c>#error</c>: dropping one
+        /// silently would leave its schema step ungated.
+        /// </summary>
+        public List<string> InvalidMigrationDeclarations { get; set; } = new();
 
         /// <summary>
         /// <c>EntityScope</c> declared via <c>[EntityScope(EntityScope.X)]</c> on the state
@@ -108,8 +106,8 @@ namespace SharedMeta.Generator.Generators
         public int Major { get; set; }
         /// <summary>Minimum config Minor component.</summary>
         public int Minor { get; set; }
-        /// <summary>Config type full name. Null = primary config of the state.</summary>
-        public string? ConfigTypeFullName { get; set; }
+        /// <summary>Config type full name whose resolved version the condition reads.</summary>
+        public string ConfigTypeFullName { get; set; } = "";
         /// <summary>Safe identifier suffix for field names (e.g. "MyGame_ExpeditionConfig").</summary>
         public string ConfigTypeIdent { get; set; } = "";
         /// <summary>
@@ -202,25 +200,9 @@ namespace SharedMeta.Generator.Generators
                 }
             }
 
-            // Read ConfigType and DefaultConfig from [MetaService] attribute
             if (metaServiceAttr != null)
             {
-                var configTypeArg = metaServiceAttr.NamedArguments.FirstOrDefault(a => a.Key == "ConfigType");
-                if (!configTypeArg.Value.IsNull && configTypeArg.Value.Value is INamedTypeSymbol configType)
-                {
-                    info.ConfigTypeFullName = configType.ToDisplayString();
-                }
-                else
-                {
-                    // Check DefaultConfig flag
-                    var defaultConfigArg = metaServiceAttr.NamedArguments.FirstOrDefault(a => a.Key == "DefaultConfig");
-                    if (!defaultConfigArg.Value.IsNull && defaultConfigArg.Value.Value is true)
-                    {
-                        info.UsesDefaultConfig = true;
-                    }
-                }
-
-                // [ServiceConfig] entries — repeatable, positional, on the service interface.
+                // [ServiceConfig] entries — repeatable, on the service interface.
                 foreach (var scAttr in serviceInterface.GetAttributes()
                     .Where(a => a.AttributeClass?.ToDisplayString() == "SharedMeta.Core.ServiceConfigAttribute"))
                 {
@@ -291,17 +273,25 @@ namespace SharedMeta.Generator.Generators
                 var configTypeSymbol = stateAttr.ConstructorArguments.Length > 2
                     ? stateAttr.ConstructorArguments[2].Value as INamedTypeSymbol
                     : null;
+                if (configTypeSymbol == null)
+                {
+                    info.InvalidMigrationDeclarations.Add(
+                        $"[MetaStateVersion({stateVer}, \"{verStr}\")] on '{stateType.ToDisplayString()}' names no config type. Pass the [MetaConfig] type whose version gates this step: [MetaStateVersion({stateVer}, \"{verStr}\", typeof(TConfig))].");
+                    continue;
+                }
 
                 var parts = verStr.Split('.');
                 if (parts.Length < 2 ||
                     !int.TryParse(parts[0], out var major) ||
                     !int.TryParse(parts[1], out var minor))
+                {
+                    info.InvalidMigrationDeclarations.Add(
+                        $"[MetaStateVersion({stateVer}, \"{verStr}\", ...)] on '{stateType.ToDisplayString()}' has a version that is not \"Major.Minor\".");
                     continue;
+                }
 
-                var configTypeFull = configTypeSymbol?.ToDisplayString();
-                var configTypeIdent = configTypeFull != null
-                    ? new string(configTypeFull.Select(c => char.IsLetterOrDigit(c) ? c : '_').ToArray())
-                    : "";
+                var configTypeFull = configTypeSymbol.ToDisplayString();
+                var configTypeIdent = new string(configTypeFull.Select(c => char.IsLetterOrDigit(c) ? c : '_').ToArray());
 
                 // Breaking named-arg drives the IsClientConfigCompatible gate.
                 // Default false = old clients still subscribe; true = reject with FeatureRequirement.
@@ -467,71 +457,6 @@ namespace SharedMeta.Generator.Generators
             }
 
             return info;
-        }
-
-        /// <summary>
-        /// Resolve DefaultConfig references by finding the class with [MetaConfig(Default = true)]
-        /// in the given compilation or referenced assemblies.
-        /// Call this after collecting all ServiceImplInfos.
-        /// </summary>
-        public static void ResolveDefaultConfigs(IEnumerable<ServiceImplInfo> services, Compilation compilation)
-        {
-            string? defaultConfigType = null;
-
-            // Search for [MetaConfig(Default = true)] in source types
-            defaultConfigType = FindDefaultConfigType(compilation.Assembly.GlobalNamespace);
-
-            // If not found in source, search referenced assemblies
-            if (defaultConfigType == null)
-            {
-                foreach (var reference in compilation.References)
-                {
-                    var assemblySymbol = compilation.GetAssemblyOrModuleSymbol(reference) as IAssemblySymbol;
-                    if (assemblySymbol == null) continue;
-                    var name = assemblySymbol.Name;
-                    if (name.StartsWith("System") || name.StartsWith("Microsoft") ||
-                        name.StartsWith("netstandard") || name.StartsWith("SharedMeta"))
-                        continue;
-
-                    defaultConfigType = FindDefaultConfigType(assemblySymbol.GlobalNamespace);
-                    if (defaultConfigType != null) break;
-                }
-            }
-
-            if (defaultConfigType == null) return;
-
-            foreach (var service in services)
-            {
-                if (service.UsesDefaultConfig && service.ConfigTypeFullName == null)
-                {
-                    service.ConfigTypeFullName = defaultConfigType;
-                }
-            }
-        }
-
-        private static string? FindDefaultConfigType(INamespaceSymbol ns)
-        {
-            foreach (var type in ns.GetTypeMembers())
-            {
-                var attr = type.GetAttributes().FirstOrDefault(a =>
-                    a.AttributeClass?.ToDisplayString() == "SharedMeta.Core.MetaConfigAttribute");
-                if (attr != null)
-                {
-                    var defaultArg = attr.NamedArguments.FirstOrDefault(a => a.Key == "Default");
-                    if (!defaultArg.Value.IsNull && defaultArg.Value.Value is true)
-                    {
-                        return type.ToDisplayString();
-                    }
-                }
-            }
-
-            foreach (var childNs in ns.GetNamespaceMembers())
-            {
-                var result = FindDefaultConfigType(childNs);
-                if (result != null) return result;
-            }
-
-            return null;
         }
 
         /// <summary>
@@ -835,61 +760,70 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("        }");
             sb.AppendLine();
 
-            // Override InitializeConfig to resolve config by version.
-            // Also emit secondary config providers for [MetaStateVersion] conditions that reference
-            // additional config types beyond the primary service config.
-            var configType = services.Select(s => s.ConfigTypeFullName).FirstOrDefault(c => c != null);
+            foreach (var invalid in services.SelectMany(s => s.InvalidMigrationDeclarations).Distinct())
+                sb.AppendLine($"#error SharedMeta: {invalid}");
 
             // Collect all migration conditions (dedup across services sharing the same state).
             var allMigConds = services
                 .SelectMany(s => s.MigrationConditions)
-                .GroupBy(c => $"{c.StateVersion}:{c.ConfigTypeFullName ?? "__primary__"}")
+                .GroupBy(c => $"{c.StateVersion}:{c.ConfigTypeFullName}")
                 .Select(g => g.First())
                 .OrderBy(c => c.StateVersion)
                 .ToList();
 
-            // Secondary config types: referenced in migration conditions but NOT the primary service config.
-            var secondaryProviders = allMigConds
-                .Where(c => c.ConfigTypeFullName != null && c.ConfigTypeFullName != configType)
-                .GroupBy(c => c.ConfigTypeFullName!)
-                .Select(g => (ConfigType: g.Key, Ident: g.First().ConfigTypeIdent))
-                .ToList();
-
-            // [ServiceConfig] entries — aggregated across every [MetaServiceImpl]
-            // sharing this state, deduped by type (first-seen order). Same state-wide collapsing
-            // simplification `configType` above already uses for multi-service states —
-            // Context.Configs is one shared list per entity, not per-service. Each is
-            // independently versioned/published — no pin / EntityScope.Global support yet
-            // (unlike the legacy primary config's GetCachedConfigForClient below); follow-up work.
+            // [ServiceConfig] entries — aggregated across every [MetaServiceImpl] sharing this
+            // state, deduped by type (first-seen order): Context.Configs is one shared list per
+            // entity, not per-service. Each is independently versioned/published.
             var serviceConfigTypes = services
                 .SelectMany(s => s.ServiceConfigTypeFullNames)
                 .Distinct()
                 .Select(t => (ConfigType: t, Ident: new string(t.Select(c => char.IsLetterOrDigit(c) ? c : '_').ToArray())))
                 .ToList();
+            var serviceConfigTypeNames = new HashSet<string>(serviceConfigTypes.Select(sc => sc.ConfigType));
 
-            // Emit OnInitialize when a primary config exists, migration conditions reference
-            // secondary config types, or the state has [ServiceConfig] entries.
-            bool hasAnyConfigProvider = configType != null || secondaryProviders.Count > 0 || serviceConfigTypes.Count > 0;
+            // Gate-only config types: named by a [MetaStateVersion] condition but bound by no
+            // service of the state. Their provider only answers which version a client resolves.
+            var secondaryProviders = allMigConds
+                .Where(c => !serviceConfigTypeNames.Contains(c.ConfigTypeFullName))
+                .GroupBy(c => c.ConfigTypeFullName)
+                .Select(g => (ConfigType: g.Key, Ident: g.First().ConfigTypeIdent))
+                .ToList();
 
-            if (configType != null)
-            {
-                sb.AppendLine($"        private SharedMeta.Server.Core.IMetaConfigProvider<{configType}>? _configProvider;");
-            }
-            // _configVersionResolver is needed by the legacy primary's Global branch AND by
-            // [ServiceConfig]'s Global branch (GetCachedServiceConfigsForClient/Versions below) —
-            // declare/resolve it whenever ANY config provider exists, not just the legacy primary.
+            // Provider field a migration condition resolves its config version through.
+            string ConditionProvider(MigrationCondition c) => serviceConfigTypeNames.Contains(c.ConfigTypeFullName)
+                ? $"_serviceConfigProvider_{c.ConfigTypeIdent}"
+                : $"_configProvider_{c.ConfigTypeIdent}";
+            // Its cached [MetaConfigVersion] rules, so a gate check does not look them up per call.
+            string ConditionPolicy(MigrationCondition c) => serviceConfigTypeNames.Contains(c.ConfigTypeFullName)
+                ? $"_serviceConfigVersionPolicyResolver_{c.ConfigTypeIdent}"
+                : $"_configVersionPolicyResolver_{c.ConfigTypeIdent}";
+
+            bool hasAnyConfigProvider = secondaryProviders.Count > 0 || serviceConfigTypes.Count > 0;
+
+            // _configVersionResolver backs Global resolution, server-originated calls and the
+            // per-entity version hook — needed whenever ANY config provider exists.
             if (hasAnyConfigProvider)
             {
                 sb.AppendLine($"        private SharedMeta.Server.Core.IConfigVersionResolver? _configVersionResolver;");
             }
             foreach (var sec in secondaryProviders)
+            {
                 sb.AppendLine($"        private SharedMeta.Server.Core.IMetaConfigProvider<{sec.ConfigType}>? _configProvider_{sec.Ident};");
+                sb.AppendLine($"        private static readonly SharedMeta.Core.MetaConfigVersionResolver? _configVersionPolicyResolver_{sec.Ident}");
+                sb.AppendLine($"            = SharedMeta.Core.MetaConfigVersionResolver.ForType(typeof({sec.ConfigType}));");
+            }
             foreach (var sc in serviceConfigTypes)
             {
                 sb.AppendLine($"        private SharedMeta.Server.Core.IMetaConfigProvider<{sc.ConfigType}>? _serviceConfigProvider_{sc.Ident};");
                 sb.AppendLine($"        private static readonly SharedMeta.Core.MetaConfigVersionResolver? _serviceConfigVersionPolicyResolver_{sc.Ident}");
                 sb.AppendLine($"            = SharedMeta.Core.MetaConfigVersionResolver.ForType(typeof({sc.ConfigType}));");
                 sb.AppendLine($"        private readonly System.Collections.Generic.Dictionary<string, {sc.ConfigType}> _serviceConfigCacheByClient_{sc.Ident} = new System.Collections.Generic.Dictionary<string, {sc.ConfigType}>();");
+            }
+            if (serviceConfigTypes.Count > 0)
+            {
+                // Same order as every per-config array below; keyed before anything leaves the process.
+                sb.AppendLine($"        private static readonly System.Type[] _serviceConfigTypes = new System.Type[] {{ {string.Join(", ", serviceConfigTypes.Select(sc => $"typeof({sc.ConfigType})"))} }};");
+                sb.AppendLine("        public override System.Type[] ServiceConfigTypes => _serviceConfigTypes;");
             }
 
             if (hasAnyConfigProvider)
@@ -916,10 +850,6 @@ namespace SharedMeta.Generator.Generators
                 sb.AppendLine("        {");
                 sb.AppendLine("            if (ServiceResolver != null)");
                 sb.AppendLine("            {");
-                if (configType != null)
-                {
-                    sb.AppendLine($"                _configProvider = (SharedMeta.Server.Core.IMetaConfigProvider<{configType}>)ServiceResolver(typeof(SharedMeta.Server.Core.IMetaConfigProvider<{configType}>));");
-                }
                 // IConfigVersionResolver is optional server-wide infrastructure (Global-scope
                 // client-version substitution) — most projects never register it, so its absence
                 // is a normal configuration, not a fault. Resolved without throwing: a caught
@@ -955,38 +885,45 @@ namespace SharedMeta.Generator.Generators
                 sb.AppendLine("        }");
                 sb.AppendLine();
 
-                // Phase 5: EstablishConfigPinsFromClientVersion override —
-                // resolves the client's config version for each registered IMetaConfigProvider<>
-                // (primary + secondaries) and pins it. Called from EntityGrain.SubscribeAsync
-                // for Private (and Shared) scopes; Global never reaches here.
+                // Private/Shared default version of each [ServiceConfig] entry: the client's
+                // [MetaConfigVersion] branch, passed through the host's per-entity hook
+                // (IConfigVersionResolver.ResolveVersion — A/B tests, staged rollouts). Global never
+                // takes it: every observer of a Global entity must see the same branch.
+                if (stateScope != 2)
+                {
+                    foreach (var sc in serviceConfigTypes)
+                    {
+                        sb.AppendLine($"        private SharedMeta.Core.MetaConfigVersion ResolveDefaultVersion_{sc.Ident}(string? clientVersion)");
+                        sb.AppendLine("        {");
+                        sb.AppendLine($"            var _v = _serviceConfigProvider_{sc.Ident}!.ResolveForClient(clientVersion, _serviceConfigVersionPolicyResolver_{sc.Ident});");
+                        sb.AppendLine($"            return _configVersionResolver?.ResolveVersion(typeof({sc.ConfigType}).FullName!, \"{stateTypeFullName}\", Context.EntityId, _v) ?? _v;");
+                        sb.AppendLine("        }");
+                        sb.AppendLine();
+                    }
+                }
+
+                // EstablishConfigPinsFromClientVersion override — resolves the client's version of
+                // each registered IMetaConfigProvider<> and pins it. Called from
+                // EntityGrain.SubscribeAsync for Private (and Shared) scopes; Global never reaches here.
                 sb.AppendLine("        public override void EstablishConfigPinsFromClientVersion(string? clientVersion)");
                 sb.AppendLine("        {");
                 sb.AppendLine("            clientVersion = EffectiveClientVersion(clientVersion);");
-                if (configType != null)
-                {
-                    sb.AppendLine("            if (_configProvider != null)");
-                    sb.AppendLine("            {");
-                    sb.AppendLine("                var _pv = _configProvider.ResolveForClient(clientVersion, _configVersionPolicyResolver);");
-                    sb.AppendLine($"                SetConfigPin(typeof({configType}).FullName!, _pv);");
-                    sb.AppendLine("            }");
-                }
                 foreach (var sec in secondaryProviders)
                 {
                     sb.AppendLine($"            if (_configProvider_{sec.Ident} != null)");
                     sb.AppendLine("            {");
-                    sb.AppendLine($"                var _sv = _configProvider_{sec.Ident}.ResolveForClient(clientVersion, null);");
+                    sb.AppendLine($"                var _sv = _configProvider_{sec.Ident}.ResolveForClient(clientVersion, _configVersionPolicyResolver_{sec.Ident});");
                     sb.AppendLine($"                SetConfigPin(typeof({sec.ConfigType}).FullName!, _sv);");
                     sb.AppendLine("            }");
                 }
-                // [ServiceConfig] entries pin the same way the primary does — the pin
-                // dictionary is already keyed by config type full name (type-agnostic), so this
-                // is the same call shape as the primary/secondary loops above, just looped per
-                // declared [ServiceConfig] type.
+                // The pin dictionary is keyed by config type full name.
                 foreach (var sc in serviceConfigTypes)
                 {
                     sb.AppendLine($"            if (_serviceConfigProvider_{sc.Ident} != null)");
                     sb.AppendLine("            {");
-                    sb.AppendLine($"                var _scv = _serviceConfigProvider_{sc.Ident}.ResolveForClient(clientVersion, _serviceConfigVersionPolicyResolver_{sc.Ident});");
+                    sb.AppendLine(stateScope != 2
+                        ? $"                var _scv = ResolveDefaultVersion_{sc.Ident}(clientVersion);"
+                        : $"                var _scv = _serviceConfigProvider_{sc.Ident}.ResolveForClient(clientVersion, _serviceConfigVersionPolicyResolver_{sc.Ident});");
                     sb.AppendLine($"                SetConfigPin(typeof({sc.ConfigType}).FullName!, _scv);");
                     sb.AppendLine("            }");
                 }
@@ -1019,133 +956,10 @@ namespace SharedMeta.Generator.Generators
                 }
             }
 
-            if (configType != null)
-            {
-                // emit InitializeConfigAsync (preferred — uses GetConfigAsync so
-                // BroadcastingConfigProvider et al. can fetch from registry without sync-over-async)
-                // AND a sync InitializeConfig that forwards to the async variant via blocking wait
-                // for code paths that still call it. Most paths go through EntityGrain.SubscribeAsync
-                // which awaits the async variant.
-                sb.AppendLine("        public override async System.Threading.Tasks.Task InitializeConfigAsync(SharedMeta.Core.MetaConfigVersion version)");
-                sb.AppendLine("        {");
-                sb.AppendLine("            if (_configProvider == null) { base.InitializeConfig(version); return; }");
-                sb.AppendLine();
-                sb.AppendLine("            // Resolve version for new entities (persisted version is 0,0).");
-                sb.AppendLine("            // when IConfigVersionResolver IS registered, default version is derived from");
-                sb.AppendLine("            // CurrentClientVersion via ResolveForClient using the config class's [MetaConfigVersion]");
-                sb.AppendLine("            // rules. When NOT registered, fall back to default (0,0,0) for projects without configs.");
-                sb.AppendLine("            if (version.Major == 0 && version.Minor == 0)");
-                sb.AppendLine("            {");
-                sb.AppendLine("                if (_configVersionResolver != null && !string.IsNullOrEmpty(_configVersionResolver.CurrentClientVersion))");
-                sb.AppendLine("                {");
-                sb.AppendLine("                    var defaultVersion = _configProvider.ResolveForClient(_configVersionResolver.CurrentClientVersion, _configVersionPolicyResolver);");
-                sb.AppendLine($"                    version = _configVersionResolver.ResolveVersion(\"{stateTypeFullName}\", Context.EntityId, defaultVersion);");
-                sb.AppendLine("                }");
-                sb.AppendLine("            }");
-                sb.AppendLine();
-                sb.AppendLine("            base.InitializeConfig(version);");
-                sb.AppendLine("            // Async fetch — works with sync providers (returns immediately via Task.FromResult) and");
-                sb.AppendLine("            // with async providers like BroadcastingConfigProvider (registry round-trip on cold cache).");
-                sb.AppendLine("            MetaContext!.Config = await _configProvider.GetConfigAsync(version);");
-                sb.AppendLine("        }");
-                sb.AppendLine();
-
-                // ResolveClientConfigVersion — uses [MetaConfigVersion] rules on the config class
-                // to pick the config branch appropriate for the connecting client's app version.
-                sb.AppendLine($"        private static readonly SharedMeta.Core.MetaConfigVersionResolver? _configVersionPolicyResolver");
-                sb.AppendLine($"            = SharedMeta.Core.MetaConfigVersionResolver.ForType(typeof({configType}));");
-                sb.AppendLine();
-                sb.AppendLine("        public override SharedMeta.Core.MetaConfigVersion ResolveClientConfigVersion(string? clientVersion)");
-                sb.AppendLine("        {");
-                sb.AppendLine("            if (_configProvider == null) return ConfigVersion;");
-                sb.AppendLine("            return _configProvider.ResolveForClient(EffectiveClientVersion(clientVersion), _configVersionPolicyResolver);");
-                sb.AppendLine("        }");
-                sb.AppendLine();
-
-                // scope-aware effective version for the subscribe response — mirrors
-                // GetCachedConfigForClient resolution. Private/Shared returns pin if set;
-                // Global substitutes IConfigVersionResolver.CurrentClientVersion.
-                sb.AppendLine("        public override SharedMeta.Core.MetaConfigVersion ResolveEffectiveConfigVersion(string? clientVersion)");
-                sb.AppendLine("        {");
-                if (stateScope == 2) // Global
-                {
-                    sb.AppendLine("            if (_configProvider == null) return default;");
-                    sb.AppendLine("            if (_configVersionResolver == null || string.IsNullOrEmpty(_configVersionResolver.CurrentClientVersion))");
-                    sb.AppendLine("                return default;");
-                    sb.AppendLine("            return _configProvider.ResolveForClient(_configVersionResolver.CurrentClientVersion, _configVersionPolicyResolver);");
-                }
-                else
-                {
-                    sb.AppendLine($"            if (TryGetConfigPin(typeof({configType}).FullName!, out var _pin))");
-                    sb.AppendLine("                return _pin;");
-                    sb.AppendLine("            return _configProvider?.ResolveForClient(clientVersion, _configVersionPolicyResolver) ?? ConfigVersion;");
-                }
-                sb.AppendLine("        }");
-                sb.AppendLine();
-
-                // GetCachedConfigForClient — per-call config cache:
-                //   1. clientVersion → resolved MetaConfigVersion (via [MetaConfigVersion] rules)
-                //   2. resolved version → TConfig instance (one entry per branch per grain activation)
-                // Cleared on deactivation and whenever a provider's PublishGeneration moves. The sync
-                // GetConfig below cannot fetch, so a dispatch first runs WarmConfigCachesAsync, which
-                // refills these entries through GetConfigAsync; here they are normally a cache hit.
-                sb.AppendLine($"        private readonly System.Collections.Generic.Dictionary<string, {configType}> _configCacheByClient = new System.Collections.Generic.Dictionary<string, {configType}>();");
-                sb.AppendLine();
-                sb.AppendLine("        protected override object? GetCachedConfigForClient(string? clientVersion)");
-                sb.AppendLine("        {");
-                sb.AppendLine("            if (_configProvider == null) return null;");
-                sb.AppendLine("            DropConfigCachesIfRepublished();");
-                if (stateScope == 2) // EntityScope.Global
-                {
-                    sb.AppendLine("            // Phase 7 — EntityScope.Global: ignore the caller's clientVersion and");
-                    sb.AppendLine("            // resolve under IConfigVersionResolver.CurrentClientVersion. Every observer of a");
-                    sb.AppendLine("            // Global entity sees the same config regardless of who triggered the call.");
-                    sb.AppendLine("            if (_configVersionResolver == null || string.IsNullOrEmpty(_configVersionResolver.CurrentClientVersion))");
-                    sb.AppendLine("                throw new System.InvalidOperationException(");
-                    sb.AppendLine($"                    \"[EntityScope(Global)] state '{stateTypeFullName}' requires IConfigVersionResolver.CurrentClientVersion. \" +");
-                    sb.AppendLine("                    \"Register IConfigVersionResolver in DI and ensure CurrentClientVersion is non-empty.\");");
-                    sb.AppendLine("            var effectiveClient = _configVersionResolver.CurrentClientVersion;");
-                    sb.AppendLine("            var key = effectiveClient ?? string.Empty;");
-                    sb.AppendLine("            if (!_configCacheByClient.TryGetValue(key, out var cached))");
-                    sb.AppendLine("            {");
-                    sb.AppendLine("                var resolved = _configProvider.ResolveForClient(effectiveClient, _configVersionPolicyResolver);");
-                    sb.AppendLine("                cached = _configProvider.GetConfig(resolved);");
-                    sb.AppendLine("                _configCacheByClient[key] = cached;");
-                    sb.AppendLine("            }");
-                    sb.AppendLine("            return cached;");
-                }
-                else
-                {
-                    sb.AppendLine("            // Phase 5: pin (if active) overrides per-client resolution at the");
-                    sb.AppendLine("            // dispatch boundary. Subscribe-time validation paths (compat gate, migration");
-                    sb.AppendLine("            // cap) keep using ResolveClientConfigVersion directly — pin only applies to");
-                    sb.AppendLine("            // per-call config materialization. Cache by clientVersion still; cache miss");
-                    sb.AppendLine("            // path resolves: pin first, then ResolveClientConfigVersion.");
-                    sb.AppendLine("            // clientVersion already carries the effective version: the caller's own, or the");
-                    sb.AppendLine("            // entity owner's when the call is server-originated (MetaProviderBase resolves");
-                    sb.AppendLine("            // it). EffectiveClientVersion only backstops an entity that never had a");
-                    sb.AppendLine("            // subscriber, where there is no player to be wrong about.");
-                    sb.AppendLine($"            bool _hasPin = TryGetConfigPin(typeof({configType}).FullName!, out var _pinned);");
-                    sb.AppendLine("            var _effectiveClient = EffectiveClientVersion(clientVersion);");
-                    sb.AppendLine("            var key = _effectiveClient ?? string.Empty;");
-                    sb.AppendLine("            if (!_configCacheByClient.TryGetValue(key, out var cached))");
-                    sb.AppendLine("            {");
-                    sb.AppendLine("                var resolved = _hasPin ? _pinned : ResolveClientConfigVersion(_effectiveClient);");
-                    sb.AppendLine("                cached = _configProvider.GetConfig(resolved);");
-                    sb.AppendLine("                _configCacheByClient[key] = cached;");
-                    sb.AppendLine("            }");
-                    sb.AppendLine("            return cached;");
-                }
-                sb.AppendLine("        }");
-                sb.AppendLine();
-            }
-
             if (hasAnyConfigProvider)
             {
                 sb.AppendLine("        protected override void ClearConfigCache()");
                 sb.AppendLine("        {");
-                if (configType != null)
-                    sb.AppendLine("            _configCacheByClient.Clear();");
                 foreach (var sc in serviceConfigTypes)
                     sb.AppendLine($"            _serviceConfigCacheByClient_{sc.Ident}.Clear();");
                 sb.AppendLine("        }");
@@ -1168,8 +982,6 @@ namespace SharedMeta.Generator.Generators
                 sb.AppendLine("        protected override bool DropConfigCachesIfRepublished()");
                 sb.AppendLine("        {");
                 sb.AppendLine("            int gen = 0;");
-                if (configType != null)
-                    sb.AppendLine("            if (_configProvider != null) gen += _configProvider.PublishGeneration;");
                 foreach (var sc in serviceConfigTypes)
                     sb.AppendLine($"            if (_serviceConfigProvider_{sc.Ident} != null) gen += _serviceConfigProvider_{sc.Ident}.PublishGeneration;");
                 sb.AppendLine("            if (gen == _seenConfigPublishGeneration) return false;");
@@ -1184,39 +996,12 @@ namespace SharedMeta.Generator.Generators
                 // GetConfigAsync. The sync getters can only read what an async-backed provider
                 // already holds — after a publish dropped the grain cache, or for a version never
                 // warmed on this silo, they would throw on every call of a still-active entity.
-                bool warmAwaits = configType != null || serviceConfigTypes.Count > 0;
+                bool warmAwaits = serviceConfigTypes.Count > 0;
                 sb.AppendLine($"        public override {(warmAwaits ? "async " : "")}System.Threading.Tasks.Task WarmConfigCachesAsync(string? clientVersion)");
                 sb.AppendLine("        {");
                 sb.AppendLine("            DropConfigCachesIfRepublished();");
                 if (!warmAwaits)
                     sb.AppendLine("            return System.Threading.Tasks.Task.CompletedTask;");
-                if (configType != null)
-                {
-                    sb.AppendLine("            if (_configProvider != null)");
-                    sb.AppendLine("            {");
-                    if (stateScope == 2) // EntityScope.Global
-                    {
-                        sb.AppendLine("                var _effectiveClient = _configVersionResolver?.CurrentClientVersion;");
-                        sb.AppendLine("                if (!string.IsNullOrEmpty(_effectiveClient) && !_configCacheByClient.ContainsKey(_effectiveClient!))");
-                        sb.AppendLine("                {");
-                        sb.AppendLine("                    var _resolved = _configProvider.ResolveForClient(_effectiveClient, _configVersionPolicyResolver);");
-                        sb.AppendLine("                    _configCacheByClient[_effectiveClient!] = await _configProvider.GetConfigAsync(_resolved);");
-                        sb.AppendLine("                }");
-                    }
-                    else
-                    {
-                        sb.AppendLine($"                bool _hasPin = TryGetConfigPin(typeof({configType}).FullName!, out var _pinned);");
-                        sb.AppendLine("                var _effectiveClient = EffectiveClientVersion(clientVersion);");
-                        sb.AppendLine("                var _key = _effectiveClient ?? string.Empty;");
-                        sb.AppendLine("                // No pin and no version: leave the sync getter to raise its own error.");
-                        sb.AppendLine("                if ((_hasPin || !string.IsNullOrEmpty(_effectiveClient)) && !_configCacheByClient.ContainsKey(_key))");
-                        sb.AppendLine("                {");
-                        sb.AppendLine("                    var _resolved = _hasPin ? _pinned : ResolveClientConfigVersion(_effectiveClient);");
-                        sb.AppendLine("                    _configCacheByClient[_key] = await _configProvider.GetConfigAsync(_resolved);");
-                        sb.AppendLine("                }");
-                    }
-                    sb.AppendLine("            }");
-                }
                 if (serviceConfigTypes.Count > 0)
                     sb.AppendLine("            await InitializeConfigsAsync(clientVersion);");
                 sb.AppendLine("        }");
@@ -1264,7 +1049,7 @@ namespace SharedMeta.Generator.Generators
                         sb.AppendLine("                    var _key = _effectiveClient ?? string.Empty;");
                         sb.AppendLine($"                    if (!_serviceConfigCacheByClient_{sc.Ident}.TryGetValue(_key, out _))");
                         sb.AppendLine("                    {");
-                        sb.AppendLine($"                        var _resolved = _hasPin ? _pinned : _serviceConfigProvider_{sc.Ident}.ResolveForClient(_effectiveClient, _serviceConfigVersionPolicyResolver_{sc.Ident});");
+                        sb.AppendLine($"                        var _resolved = _hasPin ? _pinned : ResolveDefaultVersion_{sc.Ident}(_effectiveClient);");
                         sb.AppendLine($"                        var _cfg = await _serviceConfigProvider_{sc.Ident}.GetConfigAsync(_resolved);");
                         sb.AppendLine($"                        _serviceConfigCacheByClient_{sc.Ident}[_key] = _cfg;");
                         sb.AppendLine("                    }");
@@ -1279,7 +1064,7 @@ namespace SharedMeta.Generator.Generators
                 sb.AppendLine();
 
                 // GetCachedServiceConfigsForClient / GetCachedServiceConfigVersionsForClient —
-                // full parity with GetCachedConfigForClient: pin-first (set by
+                // pin-first (set by
                 // EstablishConfigPinsFromClientVersion above), EntityScope.Global substitutes
                 // IConfigVersionResolver.CurrentClientVersion (every observer of a Global entity
                 // sees the same branch, regardless of who's calling), else per-client resolve+cache.
@@ -1323,7 +1108,7 @@ namespace SharedMeta.Generator.Generators
                         sb.AppendLine("                var _key = _effectiveClient ?? string.Empty;");
                         sb.AppendLine($"                if (!_serviceConfigCacheByClient_{sc.Ident}.TryGetValue(_key, out var _cached))");
                         sb.AppendLine("                {");
-                        sb.AppendLine($"                    var _resolved = _hasPin ? _pinned : _serviceConfigProvider_{sc.Ident}.ResolveForClient(_effectiveClient, _serviceConfigVersionPolicyResolver_{sc.Ident});");
+                        sb.AppendLine($"                    var _resolved = _hasPin ? _pinned : ResolveDefaultVersion_{sc.Ident}(_effectiveClient);");
                         sb.AppendLine($"                    _cached = _serviceConfigProvider_{sc.Ident}.GetConfig(_resolved);");
                         sb.AppendLine($"                    _serviceConfigCacheByClient_{sc.Ident}[_key] = _cached;");
                         sb.AppendLine("                }");
@@ -1354,9 +1139,25 @@ namespace SharedMeta.Generator.Generators
                         sb.AppendLine($"                if (TryGetConfigPin(typeof({sc.ConfigType}).FullName!, out var _pin))");
                         sb.AppendLine($"                    _result[{i}] = _pin;");
                         sb.AppendLine("                else");
-                        sb.AppendLine($"                    _result[{i}] = _serviceConfigProvider_{sc.Ident}.ResolveForClient(clientVersion, _serviceConfigVersionPolicyResolver_{sc.Ident});");
+                        sb.AppendLine($"                    _result[{i}] = ResolveDefaultVersion_{sc.Ident}(clientVersion);");
                     }
                     sb.AppendLine("            }");
+                }
+                sb.AppendLine("            return _result;");
+                sb.AppendLine("        }");
+                sb.AppendLine();
+
+                // The client's natural versions: [MetaConfigVersion] rules alone, no pin, no hook,
+                // no Global substitution — what its code was built to read.
+                sb.AppendLine("        public override SharedMeta.Core.MetaConfigVersion[] ResolveClientServiceConfigVersions(string? clientVersion)");
+                sb.AppendLine("        {");
+                sb.AppendLine("            clientVersion = EffectiveClientVersion(clientVersion);");
+                sb.AppendLine($"            var _result = new SharedMeta.Core.MetaConfigVersion[{serviceConfigTypes.Count}];");
+                for (int i = 0; i < serviceConfigTypes.Count; i++)
+                {
+                    var sc = serviceConfigTypes[i];
+                    sb.AppendLine($"            if (_serviceConfigProvider_{sc.Ident} != null)");
+                    sb.AppendLine($"                _result[{i}] = _serviceConfigProvider_{sc.Ident}.ResolveForClient(clientVersion, _serviceConfigVersionPolicyResolver_{sc.Ident});");
                 }
                 sb.AppendLine("            return _result;");
                 sb.AppendLine("        }");
@@ -1723,12 +1524,15 @@ namespace SharedMeta.Generator.Generators
                 {
                     // Services whose [MetaInit] is not tied to any [MetaStateVersion] condition
                     // keep their own version-counter logic and run once at the end.
-                    var handledConfigTypes = new HashSet<string?>(allMigConds.Select(c => c.ConfigTypeFullName));
+                    // A service is tied to the steps when it binds a config some condition names.
+                    // When the conditions name only gate configs no service binds, the steps are
+                    // the state's as a whole and every [MetaInit] takes them.
+                    var handledConfigTypes = new HashSet<string>(allMigConds.Select(c => c.ConfigTypeFullName));
                     var uncoveredServices = servicesWithInit
-                        .Where(s => !handledConfigTypes.Contains(s.ConfigTypeFullName)
-                                 && !handledConfigTypes.Contains(null)
-                                 && !s.ServiceConfigTypeFullNames.Any(t => handledConfigTypes.Contains(t)))
+                        .Where(s => !s.ServiceConfigTypeFullNames.Any(t => handledConfigTypes.Contains(t)))
                         .ToList();
+                    if (uncoveredServices.Count == servicesWithInit.Count)
+                        uncoveredServices.Clear();
                     var steppedServices = servicesWithInit.Except(uncoveredServices).ToList();
 
                     // Every step runs under the configs MetaProviderBase bound for the client
@@ -1762,13 +1566,8 @@ namespace SharedMeta.Generator.Generators
 
                         // Build null-guard: all providers referenced in this group must be non-null.
                         var providerGuards = new List<string>();
-                        if (conds.Any(c => c.ConfigTypeFullName == null || c.ConfigTypeFullName == configType))
-                            providerGuards.Add("_configProvider != null");
-                        foreach (var sec in conds
-                            .Where(c => c.ConfigTypeFullName != null && c.ConfigTypeFullName != configType)
-                            .Select(c => $"_configProvider_{c.ConfigTypeIdent}")
-                            .Distinct())
-                            providerGuards.Add($"{sec} != null");
+                        foreach (var field in conds.Select(ConditionProvider).Distinct())
+                            providerGuards.Add($"{field} != null");
 
                         // _migrationCap honours [MinStateVersion(N)] on the dispatched method.
                         // int.MaxValue (default) means uncapped, so the && comparison is a no-op.
@@ -1784,13 +1583,14 @@ namespace SharedMeta.Generator.Generators
                         // same service — a second call at the same currentVersion would re-apply
                         // the step.
                         var stepServices = conds
-                            .Select(cond => servicesWithInit.FirstOrDefault(s =>
-                                (cond.ConfigTypeFullName == null && (s.ConfigTypeFullName == null || s.ConfigTypeFullName == configType))
-                                || s.ConfigTypeFullName == cond.ConfigTypeFullName
-                                || (cond.ConfigTypeFullName != null && s.ServiceConfigTypeFullNames.Contains(cond.ConfigTypeFullName))))
+                            .Select(cond => steppedServices.FirstOrDefault(s =>
+                                s.ServiceConfigTypeFullNames.Contains(cond.ConfigTypeFullName)))
                             .Where(s => s != null)
+                            .Select(s => s!)
                             .Distinct()
                             .ToList();
+                        if (stepServices.Count == 0)
+                            stepServices = steppedServices;
 
                         sb.AppendLine($"            if ({guardExpr})");
                         sb.AppendLine("            {");
@@ -1855,12 +1655,8 @@ namespace SharedMeta.Generator.Generators
                         var conds = group.ToList();
 
                         var nullGuards = new List<string>();
-                        if (conds.Any(c => c.ConfigTypeFullName == null || c.ConfigTypeFullName == configType))
-                            nullGuards.Add("_configProvider != null");
-                        foreach (var ident in conds
-                            .Where(c => c.ConfigTypeFullName != null && c.ConfigTypeFullName != configType)
-                            .Select(c => $"_configProvider_{c.ConfigTypeIdent}").Distinct())
-                            nullGuards.Add($"{ident} != null");
+                        foreach (var field in conds.Select(ConditionProvider).Distinct())
+                            nullGuards.Add($"{field} != null");
 
                         var nullGuardExpr = nullGuards.Count > 0
                             ? "if (" + string.Join(" && ", nullGuards) + ")"
@@ -1872,13 +1668,7 @@ namespace SharedMeta.Generator.Generators
                         for (int ci = 0; ci < conds.Count; ci++)
                         {
                             var cond = conds[ci];
-                            bool isPrimary = cond.ConfigTypeFullName == null || cond.ConfigTypeFullName == configType;
-                            var provField = isPrimary ? "_configProvider" : $"_configProvider_{cond.ConfigTypeIdent}";
-                            // Primary configs reuse the cached _configVersionPolicyResolver; secondary
-                            // configs let ResolveForClient pick up rules from their own TConfig via
-                            // MetaConfigVersionResolver.ForType (called once inside ResolveForClient).
-                            var resolverArg = isPrimary ? "_configVersionPolicyResolver" : "null";
-                            sb.AppendLine($"                var _rcv{ci} = {provField}!.ResolveForClient(callerClientVersion, {resolverArg});");
+                            sb.AppendLine($"                var _rcv{ci} = {ConditionProvider(cond)}!.ResolveForClient(callerClientVersion, {ConditionPolicy(cond)});");
                             sb.AppendLine($"                bool _rok{ci} = _rcv{ci}.Major > {cond.Major} || (_rcv{ci}.Major == {cond.Major} && _rcv{ci}.Minor >= {cond.Minor});");
                         }
 
@@ -1945,14 +1735,14 @@ namespace SharedMeta.Generator.Generators
                     // additive fields). Reason: most schema bumps are additive; explicit
                     // Breaking opt-in surfaces real structural breaks as user-actionable
                     // "update required" notifications instead of silent fail-loud on every bump.
-                    // callerClientVersion lets non-primary conditions (whether a plain
-                    // secondary or a [ServiceConfig]-linked type) resolve and check their OWN
-                    // version independently — the AND-gate now covers every declared type, not
-                    // just the primary.
-                    sb.AppendLine("        public override bool IsClientConfigCompatible(SharedMeta.Core.MetaConfigVersion clientConfigVersion, string? callerClientVersion)");
+                    // Each condition resolves and checks its OWN config type's version — the
+                    // AND-gate covers every declared type.
+                    sb.AppendLine("        public override bool IsClientConfigCompatible(string? callerClientVersion, out string? requirement)");
                     sb.AppendLine("        {");
+                    sb.AppendLine("            requirement = null;");
                     sb.AppendLine("            int schema = CurrentStateSchemaVersion;");
                     sb.AppendLine("            if (schema <= 0) return true;");
+                    sb.AppendLine("            callerClientVersion = EffectiveClientVersion(callerClientVersion);");
 
                     foreach (var group in migStepGroups)
                     {
@@ -1969,21 +1759,13 @@ namespace SharedMeta.Generator.Generators
                         for (int ci = 0; ci < conds.Count; ci++)
                         {
                             var cond = conds[ci];
-                            bool isPrimary = cond.ConfigTypeFullName == null || cond.ConfigTypeFullName == configType;
-                            if (isPrimary)
-                            {
-                                sb.AppendLine($"                bool _gc{ci} = clientConfigVersion.Major > {cond.Major} || (clientConfigVersion.Major == {cond.Major} && clientConfigVersion.Minor >= {cond.Minor});");
-                                sb.AppendLine($"                if (!_gc{ci}) return false;");
-                            }
-                            else
-                            {
-                                sb.AppendLine($"                if (_configProvider_{cond.ConfigTypeIdent} != null)");
-                                sb.AppendLine("                {");
-                                sb.AppendLine($"                    var _rc{ci} = _configProvider_{cond.ConfigTypeIdent}.ResolveForClient(callerClientVersion, null);");
-                                sb.AppendLine($"                    bool _gc{ci} = _rc{ci}.Major > {cond.Major} || (_rc{ci}.Major == {cond.Major} && _rc{ci}.Minor >= {cond.Minor});");
-                                sb.AppendLine($"                    if (!_gc{ci}) return false;");
-                                sb.AppendLine("                }");
-                            }
+                            var provider = ConditionProvider(cond);
+                            sb.AppendLine($"                if ({provider} != null)");
+                            sb.AppendLine("                {");
+                            sb.AppendLine($"                    var _rc{ci} = {provider}.ResolveForClient(callerClientVersion, {ConditionPolicy(cond)});");
+                            sb.AppendLine($"                    bool _gc{ci} = _rc{ci}.Major > {cond.Major} || (_rc{ci}.Major == {cond.Major} && _rc{ci}.Minor >= {cond.Minor});");
+                            sb.AppendLine($"                    if (!_gc{ci}) {{ requirement = \"{cond.ConfigTypeFullName} >= {cond.Major}.{cond.Minor}\"; return false; }}");
+                            sb.AppendLine("                }");
                         }
                         sb.AppendLine("            }");
                     }
@@ -2008,8 +1790,7 @@ namespace SharedMeta.Generator.Generators
                     sb.AppendLine("        public override int? ComputeSchemaCapForClient(string? clientVersion)");
                     sb.AppendLine("        {");
                     sb.AppendLine($"            int cap = {capBaseline};");
-                    if (configType != null)
-                        sb.AppendLine("            var resolved = _configProvider != null ? ResolveClientConfigVersion(clientVersion) : default;");
+                    sb.AppendLine("            clientVersion = EffectiveClientVersion(clientVersion);");
                     int capGroupIdx = 0;
                     foreach (var grp in migStepGroups)
                     {
@@ -2019,21 +1800,14 @@ namespace SharedMeta.Generator.Generators
                         for (int ci = 0; ci < conds.Count; ci++)
                         {
                             var cond = conds[ci];
-                            bool isPrimary = cond.ConfigTypeFullName == null || cond.ConfigTypeFullName == configType;
+                            var provider = ConditionProvider(cond);
                             var flag = $"_cap{capGroupIdx}_{ci}";
-                            if (isPrimary)
-                            {
-                                sb.AppendLine($"                bool {flag} = _configProvider != null && (resolved.Major > {cond.Major} || (resolved.Major == {cond.Major} && resolved.Minor >= {cond.Minor}));");
-                            }
-                            else
-                            {
-                                sb.AppendLine($"                bool {flag} = false;");
-                                sb.AppendLine($"                if (_configProvider_{cond.ConfigTypeIdent} != null)");
-                                sb.AppendLine("                {");
-                                sb.AppendLine($"                    var _crv{capGroupIdx}_{ci} = _configProvider_{cond.ConfigTypeIdent}.ResolveForClient(clientVersion, null);");
-                                sb.AppendLine($"                    {flag} = _crv{capGroupIdx}_{ci}.Major > {cond.Major} || (_crv{capGroupIdx}_{ci}.Major == {cond.Major} && _crv{capGroupIdx}_{ci}.Minor >= {cond.Minor});");
-                                sb.AppendLine("                }");
-                            }
+                            sb.AppendLine($"                bool {flag} = false;");
+                            sb.AppendLine($"                if ({provider} != null)");
+                            sb.AppendLine("                {");
+                            sb.AppendLine($"                    var _crv{capGroupIdx}_{ci} = {provider}.ResolveForClient(clientVersion, {ConditionPolicy(cond)});");
+                            sb.AppendLine($"                    {flag} = _crv{capGroupIdx}_{ci}.Major > {cond.Major} || (_crv{capGroupIdx}_{ci}.Major == {cond.Major} && _crv{capGroupIdx}_{ci}.Minor >= {cond.Minor});");
+                            sb.AppendLine("                }");
                             checkParts.Add(flag);
                         }
                         var combined = string.Join(" && ", checkParts);
@@ -2138,58 +1912,9 @@ namespace SharedMeta.Generator.Generators
                 sb.AppendLine();
             }
 
-            // GetSchemaFloorConfig / GetSchemaFloorConfigVersion — used when [NoMigrate] is in
-            // play. Resolve to the lowest config version that satisfies all migration thresholds
-            // for the current state schema (so the call sees the same config branch the entity
-            // was last persisted under). Only emitted when both:
-            //   1. The state declares [MetaStateVersion] migration breakpoints, AND
-            //   2. At least one method on the provider's services carries [NoMigrate].
-            // Single primary-config path only — secondary configs use their own provider's
-            // CurrentVersion (no per-schema floor for now).
-            if (allSkipMigrationMethods.Count > 0 && configType != null)
-            {
-                var primaryStepGroups = allMigConds
-                    .Where(c => c.ConfigTypeFullName == null || c.ConfigTypeFullName == configType)
-                    .GroupBy(c => c.StateVersion)
-                    .OrderBy(g => g.Key)
-                    .ToList();
-
-                sb.AppendLine($"        protected override SharedMeta.Core.MetaConfigVersion GetSchemaFloorConfigVersion(int stateSchema)");
-                sb.AppendLine("        {");
-                if (primaryStepGroups.Count > 0)
-                {
-                    sb.AppendLine("            return stateSchema switch");
-                    sb.AppendLine("            {");
-                    foreach (var grp in primaryStepGroups)
-                    {
-                        // Threshold for schema N is the MinConfigVersion of any one of its conditions
-                        // (AND group, but they target the same step — pick any primary one).
-                        var primaryCond = grp.First();
-                        sb.AppendLine($"                {grp.Key} => new SharedMeta.Core.MetaConfigVersion({primaryCond.Major}, {primaryCond.Minor}, 0),");
-                    }
-                    // For schemas below first threshold, use (1, 0, 0) — the legacy 1.x branch.
-                    sb.AppendLine("                _ => new SharedMeta.Core.MetaConfigVersion(1, 0, 0)");
-                    sb.AppendLine("            };");
-                }
-                else
-                {
-                    sb.AppendLine("            return new SharedMeta.Core.MetaConfigVersion(1, 0, 0);");
-                }
-                sb.AppendLine("        }");
-                sb.AppendLine();
-
-                sb.AppendLine($"        protected override object? GetSchemaFloorConfig(int stateSchema)");
-                sb.AppendLine("        {");
-                sb.AppendLine("            if (_configProvider == null) return null;");
-                sb.AppendLine("            return _configProvider.GetConfig(GetSchemaFloorConfigVersion(stateSchema));");
-                sb.AppendLine("        }");
-                sb.AppendLine();
-            }
-
-            // Per-[ServiceConfig]-type equivalent of GetSchemaFloorConfig/Version above —
-            // same "[NoMigrate] sees the schema-consistent branch" guarantee, but per declared
-            // entry instead of just the legacy primary. An entry with no [MetaStateVersion]
-            // condition referencing it falls back to (1,0,0), same default the primary uses.
+            // [NoMigrate] calls see, per [ServiceConfig] entry, the lowest branch that satisfies the
+            // migration thresholds of the current state schema — the branch the entity was last
+            // persisted under. An entry no [MetaStateVersion] condition names falls back to (1,0,0).
             if (allSkipMigrationMethods.Count > 0 && serviceConfigTypes.Count > 0)
             {
                 sb.AppendLine("        protected override SharedMeta.Core.MetaConfigVersion[] GetSchemaFloorServiceConfigVersionsForClient(int stateSchema)");
@@ -2235,6 +1960,21 @@ namespace SharedMeta.Generator.Generators
                     sb.AppendLine($"                _result[{i}] = _serviceConfigProvider_{sc.Ident}.GetConfig(_versions[{i}]);");
                 }
                 sb.AppendLine("            return _result;");
+                sb.AppendLine("        }");
+                sb.AppendLine();
+
+                // The floor branch is typically one no live client resolves to, so an async-backed
+                // provider has never materialized it; GetConfigAsync fills the provider's cache for
+                // the sync accessor above.
+                sb.AppendLine("        protected override async System.Threading.Tasks.Task WarmSchemaFloorConfigsAsync(int stateSchema)");
+                sb.AppendLine("        {");
+                sb.AppendLine("            var _versions = GetSchemaFloorServiceConfigVersionsForClient(stateSchema);");
+                for (int i = 0; i < serviceConfigTypes.Count; i++)
+                {
+                    var sc = serviceConfigTypes[i];
+                    sb.AppendLine($"            if (_serviceConfigProvider_{sc.Ident} != null)");
+                    sb.AppendLine($"                await _serviceConfigProvider_{sc.Ident}.GetConfigAsync(_versions[{i}]);");
+                }
                 sb.AppendLine("        }");
                 sb.AppendLine();
             }
@@ -2522,19 +2262,11 @@ namespace SharedMeta.Generator.Generators
             // backends) skip the Orleans wiring.
             if (hasOrleansConfig)
             {
-                // fix: this used to collect only the legacy ConfigTypeFullName, so any
-                // config declared solely via [ServiceConfig] (no legacy primary anywhere on the
-                // state) never got a BroadcastingConfigProvider<T> auto-registered at all —
-                // ServiceResolver(typeof(IMetaConfigProvider<T>)) then throws in the generated
-                // OnInitialize(), silently caught, leaving that config's resolved version pinned
-                // at default(0,0,0) with no visible error. Same root pattern as the 0.33.0
-                // config-download-multi-config-identity fix — the 0.33.0 [ServiceConfig] rework
-                // added a second way to declare a config type without updating every place that
-                // still assumed "legacy ConfigType is the only source".
-                var configTypesForRegistration = byStateType
-                    .SelectMany(kvp => kvp.Value
-                        .SelectMany(s => (s.ConfigTypeFullName != null ? new[] { s.ConfigTypeFullName! } : System.Array.Empty<string>())
-                            .Concat(s.ServiceConfigTypeFullNames)))
+                // Every type a provider of the state resolves — a missing registration makes
+                // ServiceResolver(typeof(IMetaConfigProvider<T>)) throw in the generated
+                // OnInitialize(), leaving that config's version at default(0,0,0).
+                var configTypesForRegistration = byStateType.Values
+                    .SelectMany(StateConfigTypes)
                     .Distinct()
                     .ToList();
                 if (configTypesForRegistration.Count > 0)
@@ -2694,13 +2426,26 @@ namespace SharedMeta.Generator.Generators
         }
 
         /// <summary>
-        /// One row per (state, configType) pair a state exposes — the legacy primary
-        /// <c>[MetaService(ConfigType=...)]</c> (state-wide first-non-null, same simplification
-        /// used elsewhere for the legacy primary) PLUS every <c>[ServiceConfig]</c> entry across
-        /// every service sharing the state (deduped by type). Replaces the pre-0.33.0
-        /// "one config per state" assumption in <see cref="GenerateConfigByteSource"/> /
-        /// <see cref="GenerateConfigDownloadUrlResolver"/>, which silently exposed only the
-        /// legacy primary (or nothing at all for [ServiceConfig]-only states).
+        /// Every config type a state's providers resolve: each <c>[ServiceConfig]</c> entry across
+        /// the services sharing the state, then each type a <c>[MetaStateVersion]</c> gate names —
+        /// a gate-only type still needs a registered, published provider to answer which version a
+        /// client resolves. Deduped, first-seen order.
+        /// </summary>
+        private static List<string> StateConfigTypes(List<ServiceImplInfo> services)
+        {
+            var result = new List<string>();
+            foreach (var t in services.SelectMany(s => s.ServiceConfigTypeFullNames)
+                         .Concat(services.SelectMany(s => s.MigrationConditions).Select(c => c.ConfigTypeFullName)))
+            {
+                if (!result.Contains(t)) result.Add(t);
+            }
+            return result;
+        }
+
+        /// <summary>
+        /// One row per (state, configType) pair a state exposes (see <see cref="StateConfigTypes"/>).
+        /// Feeds <see cref="GenerateConfigByteSource"/> / <see cref="GenerateConfigDownloadUrlResolver"/>
+        /// and the config catalog.
         /// </summary>
         private static List<(string StateTypeFullName, string StateTypeName, string ConfigTypeFullName)> CollectStateConfigPairs(
             Dictionary<string, List<ServiceImplInfo>> byStateType)
@@ -2708,38 +2453,15 @@ namespace SharedMeta.Generator.Generators
             var result = new List<(string, string, string)>();
             foreach (var kvp in byStateType)
             {
-                var stateTypeFullName = kvp.Key;
                 var stateTypeName = kvp.Value.First().StateTypeName;
-
-                var configTypes = new List<string>();
-                var legacy = kvp.Value.Select(s => s.ConfigTypeFullName).FirstOrDefault(c => c != null);
-                if (legacy != null)
-                    configTypes.Add(legacy);
-                foreach (var t in kvp.Value.SelectMany(s => s.ServiceConfigTypeFullNames).Distinct())
-                {
-                    if (!configTypes.Contains(t)) configTypes.Add(t);
-                }
-
-                foreach (var configType in configTypes)
-                    result.Add((stateTypeFullName, stateTypeName, configType));
+                foreach (var configType in StateConfigTypes(kvp.Value))
+                    result.Add((kvp.Key, stateTypeName, configType));
             }
             return result;
         }
 
         private static HashSet<string/*ConfigTypeFullName*/> CollectConfigs(Dictionary<string, List<ServiceImplInfo>> byStateType)
-        {
-            var result = new HashSet<string>();
-            foreach (var kvp in byStateType) {
-                var legacy = kvp.Value.Select(s => s.ConfigTypeFullName).FirstOrDefault(c => c != null);
-                if (legacy != null)
-                    result.Add(legacy);
-                foreach (var t in kvp.Value.SelectMany(s => s.ServiceConfigTypeFullNames).Distinct())
-                {
-                    result.Add(t);
-                }
-            }
-            return result;
-        }
+            => new HashSet<string>(byStateType.Values.SelectMany(StateConfigTypes));
 
         // Field identifier is per CONFIG TYPE (not per state) — several states commonly share
         // one config type (e.g. a SessionConfig used by many services), and DI resolves the
@@ -2841,8 +2563,7 @@ namespace SharedMeta.Generator.Generators
             // framework callers invoke HandleAsync<TConfig> through IConfigCatalogHandler.
             // The catalog is per [MetaConfig] TYPE, but stateConfigPairs holds one record per
             // (state, configType) pair. Dedup by ConfigTypeFullName so N states/services sharing
-            // one config type (or a state exposing one config as both legacy primary and via
-            // [ServiceConfig]) don't produce duplicate catalog rows — ConfigAdminGrain.ListConfigsAsync
+            // one config type don't produce duplicate catalog rows — ConfigAdminGrain.ListConfigsAsync
             // would otherwise show N sections for the same config and ForEachAsync would warm the
             // same provider N times. OwnerStateType takes the first pair's state (optional
             // metadata only — dispatch is by HandleAsync<TConfig>, not by state).

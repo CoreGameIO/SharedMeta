@@ -275,12 +275,9 @@ namespace SharedMeta.Core.Transport
         public byte[]? OptimisticRandomBytes { get; set; }
         public byte[]? NamedRandomsBytes { get; set; }
         /// <summary>
-        /// Resolved config version(s) — index 0 is the entity's legacy primary config when
-        /// declared, remaining indices are <see cref="SharedMeta.Core.ServiceConfigAttribute"/>
-        /// entries in declaration order. Null/empty means "no config system". 0.33.0+ (was a
-        /// single scalar <c>ConfigVersion</c> pre-0.33).
+        /// Resolved config versions, one keyed entry per config type of the entity's state.
         /// </summary>
-        public List<MetaConfigVersion>? ConfigVersions { get; set; }
+        public List<ConfigVersionEntry>? ConfigVersions { get; set; }
         /// <summary>
         /// 0.24.0+ Current entity sequence number at subscribe time. Client seeds its per-entity
         /// seq tracker with this value so the next Resume's <c>SubscriptionClaim.LastKnownEntitySequence</c>

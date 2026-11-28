@@ -39,7 +39,7 @@ namespace SharedMeta.Test.Meta1
     [MemoryPackable]
     public partial class SharedScopeState : ISharedState
     {
-        /// <summary>(Major, Minor, Patch) of <c>Context.Config</c> seen at each RecordConfig call.</summary>
+        /// <summary>(Major, Minor, Patch) of the bound config seen at each RecordConfig call.</summary>
         [MemoryPackOrder(0)] public List<(int Major, int Minor, int Patch)> ConfigsSeen { get; set; } = new();
     }
 
@@ -113,7 +113,7 @@ namespace SharedMeta.Test.Meta1
     {
         /// <summary>Marker: 1 = schema-1 base init ran, 2 = schema-2 migration ran.</summary>
         [MemoryPackOrder(0)] public int Value { get; set; }
-        /// <summary>(Major, Minor) of <c>Context.Config</c> at the last <c>[MetaInit]</c> step.</summary>
+        /// <summary>(Major, Minor) of the bound config at the last <c>[MetaInit]</c> step.</summary>
         [MemoryPackOrder(1)] public int InitConfigMajor { get; set; }
         [MemoryPackOrder(2)] public int InitConfigMinor { get; set; }
     }

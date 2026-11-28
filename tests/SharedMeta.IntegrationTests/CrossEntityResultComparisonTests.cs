@@ -29,15 +29,25 @@ public class CrossEntityResultComparisonTests
         public Task<StateComparisonResult> CompareFullStateAsync(string entityId) => Task.FromResult(new StateComparisonResult());
     }
 
-    private static CrossEntityOperationInfo Server(string entityId, object? result) => new()
+    private static CrossEntityOperationInfo Server(string entityId, object? result, ushort methodId = 1) => new()
     {
         EntityId = entityId,
-        MethodId = 1,
+        MethodId = methodId,
         ResultBytes = result == null ? ReadOnlyMemory<byte>.Empty : Serializer.Pack(result.GetType(), result).ToArray(),
     };
 
-    private static CrossEntityLocalResult Local(string entityId, object? result)
-        => new() { EntityId = entityId, ServiceName = "IWallet", MethodName = "TrySpend", Result = result };
+    private static CrossEntityOperationInfo ServerTyped<T>(string entityId, T? result, ushort methodId = 1) where T : class => new()
+    {
+        EntityId = entityId,
+        MethodId = methodId,
+        ResultBytes = Serializer.Pack(typeof(T), result!).ToArray(),
+    };
+
+    private static CrossEntityLocalResult Local(string entityId, object? result, ushort methodId = 1)
+        => new() { EntityId = entityId, MethodId = methodId, ServiceName = "IWallet", MethodName = "TrySpend", ResultType = result?.GetType(), Result = result };
+
+    private static CrossEntityLocalResult LocalTyped<T>(string entityId, T? result, ushort methodId = 1) where T : class
+        => new() { EntityId = entityId, MethodId = methodId, ServiceName = "IWallet", MethodName = "Find", ResultType = typeof(T), Result = result };
 
     [Fact]
     public void MatchingResults_ReportNoMismatch()
@@ -88,5 +98,55 @@ public class CrossEntityResultComparisonTests
             Serializer, null);
 
         Assert.Equal(0, mismatches);
+    }
+
+    [Fact]
+    public void NullLocalResult_OfANonVoidMethod_IsComparedByDeclaredType()
+    {
+        var diagnostics = new Recorder();
+        var mismatches = OptimisticSend.CompareCrossEntityResults("IShop", "Buy",
+            new() { ServerTyped<string>("w1", "found") },
+            new() { LocalTyped<string>("w1", null) },
+            Serializer, diagnostics);
+
+        Assert.Equal(1, mismatches);
+        Assert.Equal("w1", Assert.Single(diagnostics.Mismatches).Target);
+    }
+
+    [Fact]
+    public void NullOnBothSides_OfANonVoidMethod_Matches()
+    {
+        var mismatches = OptimisticSend.CompareCrossEntityResults("IShop", "Buy",
+            new() { ServerTyped<string>("w1", null) },
+            new() { LocalTyped<string>("w1", null) },
+            Serializer, null);
+
+        Assert.Equal(0, mismatches);
+    }
+
+    [Fact]
+    public void SameEntity_DifferentMethods_PairByMethodId()
+    {
+        // The server's list has a method-2 call on w1 the client has no record of; the client's
+        // method-1 result must pair with the server's method-1 result, not with method 2's.
+        var mismatches = OptimisticSend.CompareCrossEntityResults("IShop", "Buy",
+            new() { Server("w1", 999, methodId: 2), Server("w1", 10, methodId: 1) },
+            new() { Local("w1", 10, methodId: 1) },
+            Serializer, null);
+
+        Assert.Equal(0, mismatches);
+    }
+
+    [Fact]
+    public void LocalCallWithoutAServerCounterpart_IsAMismatch()
+    {
+        var diagnostics = new Recorder();
+        var mismatches = OptimisticSend.CompareCrossEntityResults("IShop", "Buy",
+            null,
+            new() { Local("w1", 10) },
+            Serializer, diagnostics);
+
+        Assert.Equal(1, mismatches);
+        Assert.Empty(Assert.Single(diagnostics.Mismatches).Server);
     }
 }

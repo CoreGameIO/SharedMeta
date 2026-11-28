@@ -45,7 +45,7 @@ namespace SharedMeta.Generator.Generators
 
             var stateType = NamedArgument(service, "StateType") as INamedTypeSymbol;
             if (stateType == null || !IsGlobal(stateType)) yield break;
-            if (!DeclaresConfig(serviceInterface, service)) yield break;
+            if (!DeclaresConfig(serviceInterface)) yield break;
 
             // Same surface every other generator assigns ids to: interface members plus contract
             // methods whose [MetaMethod] sits on the impl class.
@@ -83,14 +83,8 @@ namespace SharedMeta.Generator.Generators
                 .Any(f => f.Name == "Global" && f.HasConstantValue && f.ConstantValue is int v && v == value);
         }
 
-        private static bool DeclaresConfig(INamedTypeSymbol serviceInterface, AttributeData service)
-        {
-            if (serviceInterface.GetAttributes().Any(a => a.AttributeClass?.ToDisplayString() == ServiceConfigAttribute))
-                return true;
-            // Legacy primary config (obsolete but functional).
-            if (NamedArgument(service, "ConfigType") is ITypeSymbol) return true;
-            return NamedArgument(service, "DefaultConfig") is true;
-        }
+        private static bool DeclaresConfig(INamedTypeSymbol serviceInterface)
+            => serviceInterface.GetAttributes().Any(a => a.AttributeClass?.ToDisplayString() == ServiceConfigAttribute);
 
         private static object? NamedArgument(AttributeData attribute, string name)
         {

@@ -148,10 +148,9 @@ public class MetaGameClient : IDisposable
             cd.DiagnosticsLog = msg => { try { writerCapture?.WriteLine(msg); } catch { } };
 
         // Pull ExpeditionConfig from the server's /meta/config/{major}/{minor} endpoint so the
-        // client receives the actual branch configured for its clientVersion (lean v1 vs boosted v2)
-        // — without this the auto-registered StaticConfigProvider<ExpeditionConfig>(new()) would
-        // hand out the C# field defaults and the v1/v2 difference wouldn't surface in gameplay.
-        // RegisterConfigProvider clobbers, so order vs. RegisterAllServices doesn't matter.
+        // client receives the actual branch configured for its clientVersion (lean v1 vs boosted v2).
+        // Without a registered provider the first subscribe throws. Order vs. RegisterAllServices
+        // doesn't matter.
         Client.UnityRegisterDownloadingConfigProvider<ExpeditionConfig>();
 
         Client.Resolver.RegisterAllServices();

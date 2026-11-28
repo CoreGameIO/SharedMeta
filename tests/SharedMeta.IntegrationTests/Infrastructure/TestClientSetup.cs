@@ -99,6 +99,10 @@ public class TestClientSetup : IAsyncDisposable
         // never observed by test assertions (server-authoritative) — a fixed instance is fine.
         _client.Resolver.RegisterConfigProvider(
             new SharedMeta.Client.StaticConfigProvider<SharedMeta.Test.Meta1.MigrationConfig>(new SharedMeta.Test.Meta1.MigrationConfig()));
+        // The AND-gate fixture only asserts through Query (server-authoritative), so a fixed
+        // client instance is enough.
+        _client.Resolver.RegisterConfigProvider(
+            new SharedMeta.Client.StaticConfigProvider<SharedMeta.Test.Meta1.MultiConfigA>(new SharedMeta.Test.Meta1.MultiConfigA()));
 
         // In-process tests run single-threaded — process broadcasts immediately
         _client.Dispatcher.ImmediateMode = true;

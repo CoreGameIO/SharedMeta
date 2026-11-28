@@ -122,38 +122,15 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("        }");
             sb.AppendLine();
 
-            // Config accessor — same as original
             if (serviceInterfaceSymbol != null)
             {
-                var metaServiceAttr = serviceInterfaceSymbol.GetAttributes().FirstOrDefault(a =>
-                    a.AttributeClass?.ToDisplayString() == "SharedMeta.Core.MetaServiceAttribute");
-                if (metaServiceAttr != null)
-                {
-                    string? configTypeName = null;
-                    var configTypeArg = metaServiceAttr.NamedArguments.FirstOrDefault(a => a.Key == "ConfigType");
-                    if (!configTypeArg.Value.IsNull && configTypeArg.Value.Value is INamedTypeSymbol configTypeSymbol)
-                        configTypeName = configTypeSymbol.ToDisplayString();
-                    else
-                    {
-                        var defaultConfigArg = metaServiceAttr.NamedArguments.FirstOrDefault(a => a.Key == "DefaultConfig");
-                        if (!defaultConfigArg.Value.IsNull && defaultConfigArg.Value.Value is true)
-                            configTypeName = FindDefaultConfigType(compilation);
-                    }
-                    if (configTypeName != null)
-                    {
-                        sb.AppendLine($"        protected {configTypeName} Config => ({configTypeName})Context.Config!;");
-                        sb.AppendLine();
-                    }
-                }
-
                 // [ServiceConfig] accessors. The copy is a separate class and inherits
                 // nothing, so every name a method body can mention has to exist here too —
                 // without these, a service declaring [ServiceConfig] simply fails to compile the
                 // moment it asks for patch tracking.
                 //
                 // Read-only, unlike the original's settable pair: only the raw impl is pinned by
-                // Get{Iface}SiblingAsync, and the copy reads the shared Context — the same
-                // contract the legacy Config accessor above already follows.
+                // Get{Iface}SiblingAsync, and the copy reads the shared Context.
                 foreach (var scAttr in serviceInterfaceSymbol.GetAttributes())
                 {
                     if (scAttr.AttributeClass?.ToDisplayString() != "SharedMeta.Core.ServiceConfigAttribute")
@@ -231,52 +208,6 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("}");
 
             return sb.ToString();
-        }
-
-        private static string? FindDefaultConfigType(Compilation compilation)
-        {
-            // Walk current compilation AND referenced assemblies. Prior to 0.20.2 this only
-            // scanned compilation.SyntaxTrees, so a config class declared in a referenced
-            // project was invisible — see the matching fix in ServiceRegistrationGenerator.
-            var result = FindDefaultConfigTypeInNamespace(compilation.Assembly.GlobalNamespace);
-            if (result != null) return result;
-
-            foreach (var reference in compilation.References)
-            {
-                if (compilation.GetAssemblyOrModuleSymbol(reference) is not IAssemblySymbol asm) continue;
-                var name = asm.Name;
-                if (name.StartsWith("System") || name.StartsWith("Microsoft") ||
-                    name.StartsWith("netstandard") || name == "mscorlib" ||
-                    name.StartsWith("Orleans") || name == "MemoryPack" ||
-                    name == "MemoryPack.Core" || name == "MessagePack" ||
-                    name == "MessagePack.Annotations")
-                    continue;
-
-                result = FindDefaultConfigTypeInNamespace(asm.GlobalNamespace);
-                if (result != null) return result;
-            }
-            return null;
-        }
-
-        private static string? FindDefaultConfigTypeInNamespace(INamespaceSymbol ns)
-        {
-            foreach (var type in ns.GetTypeMembers())
-            {
-                var attr = type.GetAttributes().FirstOrDefault(a =>
-                    a.AttributeClass?.ToDisplayString() == "SharedMeta.Core.MetaConfigAttribute");
-                if (attr != null)
-                {
-                    var defaultArg = attr.NamedArguments.FirstOrDefault(a => a.Key == "Default");
-                    if (!defaultArg.Value.IsNull && defaultArg.Value.Value is true)
-                        return type.ToDisplayString();
-                }
-            }
-            foreach (var childNs in ns.GetNamespaceMembers())
-            {
-                var result = FindDefaultConfigTypeInNamespace(childNs);
-                if (result != null) return result;
-            }
-            return null;
         }
     }
 }

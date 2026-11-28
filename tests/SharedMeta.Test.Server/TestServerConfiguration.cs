@@ -72,7 +72,7 @@ public static class TestServerConfiguration
         services.AddSingleton<IMetaConfigProvider<GlobalScopeConfig>>(new TestGlobalScopeConfigProvider());
         services.AddSingleton<IMetaConfigProvider<MultiConfigA>>(new TestMultiConfigAProvider());
         services.AddSingleton<IMetaConfigProvider<MultiConfigB>>(new TestMultiConfigBProvider());
-        // 0.33.0 [ServiceConfig] fixture: legacy primary + two independently-versioned entries.
+        // 0.33.0 [ServiceConfig] fixture: three independently-versioned entries.
         services.AddSingleton<IMetaConfigProvider<AdditionalFixturePrimaryConfig>>(new TestAdditionalFixturePrimaryConfigProvider());
         services.AddSingleton<IMetaConfigProvider<AdditionalFixtureBalanceConfig>>(new TestAdditionalFixtureBalanceConfigProvider());
         services.AddSingleton<IMetaConfigProvider<AdditionalFixtureSeasonConfig>>(new TestAdditionalFixtureSeasonConfigProvider());
@@ -94,6 +94,9 @@ public static class TestServerConfiguration
         services.AddSingleton<IMetaConfigProvider<FreshInitConfig>>(FreshInitProvider);
         // Config-aware argument transformer fixture.
         services.AddSingleton<IMetaConfigProvider<ItemCatalogConfig>>(new TestItemCatalogConfigProvider());
+        // Config pool fixture: two services on one state, each with its own config.
+        services.AddSingleton<IMetaConfigProvider<PoolShopConfig>>(new TestPoolShopConfigProvider());
+        services.AddSingleton<IMetaConfigProvider<PoolVaultConfig>>(new TestPoolVaultConfigProvider());
         // _PatchTracked copy dependency fixture: the [ServerMetaService] bridge.
         services.AddTransient<IPatchCopyBridge, TestPatchCopyBridge>();
         services.AddSingleton<IConfigVersionResolver>(ConfigVersionResolver);
@@ -109,14 +112,17 @@ public class TestConfigVersionResolver : IConfigVersionResolver
 {
     public string CurrentClientVersion { get; set; } = "1.0.0";
 
-    public MetaConfigVersion ResolveVersion(string stateTypeName, string entityId, MetaConfigVersion defaultVersion)
-        => defaultVersion;
+    /// <summary>Per-(config type, entity) override for A/B tests; absent → the default.</summary>
+    public Dictionary<(string ConfigType, string EntityId), MetaConfigVersion> Overrides { get; } = new();
+
+    public MetaConfigVersion ResolveVersion(string configTypeName, string stateTypeName, string entityId, MetaConfigVersion defaultVersion)
+        => Overrides.TryGetValue((configTypeName, entityId), out var v) ? v : defaultVersion;
 }
 
 /// <summary>
 /// Provider for <see cref="SharedScopeConfig"/>: returns a config whose Major/Minor/Patch
 /// fields mirror the requested version. Tests assert which version got pinned by reading
-/// these fields back from <c>Context.Config</c> via the service's RecordConfig method.
+/// these fields back from the bound config via the service's RecordConfig method.
 /// </summary>
 public class TestSharedScopeConfigProvider : IMetaConfigProvider<SharedScopeConfig>
 {
@@ -201,6 +207,18 @@ public class TestCounterAltConfigProvider : IMetaConfigProvider<CounterAltConfig
     private readonly CounterAltConfig _instance = new() { MaxValue = 7777 };
     public MetaConfigVersion CurrentVersion => new(1, 0);
     public CounterAltConfig GetConfig(MetaConfigVersion version) => _instance;
+}
+
+/// <summary>Echoes the version: <c>Price = Major * 100</c>.</summary>
+public class TestPoolShopConfigProvider : IMetaConfigProvider<PoolShopConfig>
+{
+    public PoolShopConfig GetConfig(MetaConfigVersion version) => new() { Price = version.Major * 100 };
+}
+
+/// <summary>Echoes the version: <c>Capacity = Major * 1000</c>.</summary>
+public class TestPoolVaultConfigProvider : IMetaConfigProvider<PoolVaultConfig>
+{
+    public PoolVaultConfig GetConfig(MetaConfigVersion version) => new() { Capacity = version.Major * 1000 };
 }
 
 /// <summary>Provider for <see cref="AdditionalFixturePrimaryConfig"/> — fixed value, not version-dependent.</summary>

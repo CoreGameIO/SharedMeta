@@ -123,6 +123,22 @@ namespace SharedMeta.Client.Network
                 triggers[i].MethodId = TranslateIncomingMethodId(triggers[i].MethodId);
         }
 
+        // Cross-entity results are paired with the client's local records by method id, which are
+        // client ids. Only the method id is rewritten; the seq bookkeeping that also reads these
+        // ops keys on StateTypeId.
+        private System.Collections.Generic.List<CrossEntityOperationInfo>? TranslateCrossEntityMethodIds(
+            System.Collections.Generic.List<CrossEntityOperationInfo>? ops)
+        {
+            if (ops == null) return null;
+            for (int i = 0; i < ops.Count; i++)
+            {
+                var op = ops[i];
+                op.MethodId = TranslateIncomingMethodId(op.MethodId);
+                ops[i] = op;
+            }
+            return ops;
+        }
+
         private void RaiseStateResync(MetaOperation op)
         {
             OnStateResync?.Invoke(new NetworkStateResync
@@ -370,7 +386,7 @@ namespace SharedMeta.Client.Network
                 Result = result,
                 ReplayContext = op.ReplayPayload.ToArray(),
                 TriggerOperations = op.Triggers,
-                CrossEntityOperations = sessionOp.CrossEntityOperations,
+                CrossEntityOperations = TranslateCrossEntityMethodIds(sessionOp.CrossEntityOperations),
                 ServerTimeTicks = op.ServerTimeTicks,
                 RandomScrollDelta = op.RandomScrollDelta,
                 NamedRandomScrollDeltas = op.NamedRandomScrollDeltas,
@@ -410,7 +426,7 @@ namespace SharedMeta.Client.Network
             {
                 ReplayContext = op.ReplayPayload.ToArray(),
                 TriggerOperations = op.Triggers,
-                CrossEntityOperations = sessionOp.CrossEntityOperations,
+                CrossEntityOperations = TranslateCrossEntityMethodIds(sessionOp.CrossEntityOperations),
                 ServerTimeTicks = op.ServerTimeTicks,
                 RandomScrollDelta = op.RandomScrollDelta,
                 NamedRandomScrollDeltas = op.NamedRandomScrollDeltas,
@@ -451,7 +467,7 @@ namespace SharedMeta.Client.Network
                 ResultBytes = op.ResultBytes.ToArray(),
                 ReplayContext = op.ReplayPayload.ToArray(),
                 TriggerOperations = op.Triggers,
-                CrossEntityOperations = sessionOp.CrossEntityOperations,
+                CrossEntityOperations = TranslateCrossEntityMethodIds(sessionOp.CrossEntityOperations),
                 ServerTimeTicks = op.ServerTimeTicks,
                 RandomScrollDelta = op.RandomScrollDelta,
                 NamedRandomScrollDeltas = op.NamedRandomScrollDeltas,
@@ -574,11 +590,13 @@ namespace SharedMeta.Client.Network
         /// what the server recorded for them, and reports each divergence. Returns the mismatch count.
         /// </summary>
         /// <remarks>
-        /// Pairing is by order and target entity, not by index: the client records only calls it
-        /// executed locally — a call to an entity it is not subscribed to returns default without a
-        /// record — while the server lists every call. Comparison is on serialized bytes, the form
-        /// the server shipped, so DTO results without a value <c>Equals</c> compare correctly. A null
-        /// local result is a void call and has nothing to compare.
+        /// Pairing is by order and (target entity, method id), not by index: the client records only
+        /// calls it executed locally — a call to an entity it is not subscribed to returns default
+        /// without a record — while the server lists every call. A local call with no server
+        /// counterpart means the two sides took different branches and counts as a mismatch.
+        /// Comparison is on bytes packed by the declared result type, the form the server shipped,
+        /// so DTO results without a value <c>Equals</c> and null results compare correctly. Void
+        /// calls have nothing to compare.
         /// </remarks>
         public static int CompareCrossEntityResults(
             string serviceName,
@@ -588,20 +606,37 @@ namespace SharedMeta.Client.Network
             IMetaSerializer serializer,
             SharedMeta.Core.Diagnostics.IDesyncDiagnostics? diagnostics)
         {
-            if (serverOps == null || serverOps.Count == 0 || localResults == null) return 0;
+            if (localResults == null || localResults.Count == 0) return 0;
+            serverOps ??= new System.Collections.Generic.List<CrossEntityOperationInfo>();
 
             int mismatches = 0, s = 0;
             foreach (var local in localResults)
             {
-                while (s < serverOps.Count && serverOps[s].EntityId != local.EntityId) s++;
-                if (s == serverOps.Count) break;
-                var server = serverOps[s++];
+                var match = s;
+                while (match < serverOps.Count
+                       && (serverOps[match].EntityId != local.EntityId || serverOps[match].MethodId != local.MethodId))
+                    match++;
+
+                if (match == serverOps.Count)
+                {
+                    mismatches++;
+                    var localOnly = local.ResultType == null ? System.Array.Empty<byte>() : serializer.Pack(local.ResultType, local.Result!).ToArray();
+                    diagnostics?.OnCrossEntityResultMismatch(serviceName, methodAlias, local.EntityId, local.MethodId, System.Array.Empty<byte>(), localOnly);
+                    SharedMeta.Core.Logging.MetaLog.Error(
+                        $"[Desync] {serviceName}.{methodAlias}: cross-entity call {local.ServiceName}.{local.MethodName} on '{local.EntityId}' " +
+                        "ran locally but the server made no matching call.");
+                    continue;
+                }
+
+                var server = serverOps[match];
+                s = match + 1;
 
                 diagnostics?.OnCrossEntityResult(server.EntityId, server.MethodId,
                     server.ResultBytes.IsEmpty ? null : server.ResultBytes.ToArray());
 
-                if (local.Result == null) continue;
-                var localBytes = serializer.Pack(local.Result.GetType(), local.Result);
+                if (local.ResultType == null) continue;
+                // Both serializers pack a null as the type's nil marker, which is what the server shipped.
+                var localBytes = serializer.Pack(local.ResultType, local.Result!);
                 if (localBytes.Span.SequenceEqual(server.ResultBytes.Span)) continue;
 
                 mismatches++;

@@ -17,11 +17,11 @@ namespace SharedMeta.Server.Core.Session
         [Id(2)] public ReadOnlyMemory<byte> StateBytes { get; set; }
         [Id(3)] public long EntitySequenceNumber { get; set; }
         [Id(4)] public byte[]? OptimisticRandomBytes { get; set; }
-        // 0.33.0+ Id 5 (ConfigVersion, single MetaConfigVersion) retired — see ConfigVersions below.
+        // Ids 5 and 9 (single / positional config versions) are retired — never reuse.
         [Id(6)] public byte[]? NamedRandomsBytes { get; set; }
 
-        /// <summary>Resolved config version(s) — index 0 legacy primary when declared, remaining <see cref="ServiceConfigAttribute"/> entries.</summary>
-        [Id(9)] public List<MetaConfigVersion>? ConfigVersions { get; set; }
+        /// <summary>Resolved config versions, keyed by <see cref="ConfigTypeKey"/>.</summary>
+        [Id(10)] public List<ConfigVersionEntry>? ConfigVersions { get; set; }
         /// <summary>
         /// Structured rejection details when Success=false and the failure is a
         /// version-compatibility mismatch (Breaking schema gate, RejectedMethods entry, etc.).

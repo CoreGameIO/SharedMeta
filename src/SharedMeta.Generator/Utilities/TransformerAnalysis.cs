@@ -58,7 +58,7 @@ namespace SharedMeta.Generator.Utilities
         /// <summary>Generated ApiClient: its own entity's state and resolved service configs.</summary>
         public static TransformScope ApiClient { get; } = new(
             _ => "_state",
-            t => $"(global::SharedMeta.Core.ServiceConfigLookup.Find<{t.ConfigType}>(_serviceConfigs)"
+            t => $"(_configs?.Get<{t.ConfigType}>()"
                  + MissingConfig(t, "is not resolved for this entity (is its client config provider registered?)"));
 
         /// <summary>Code running with a <c>MetaContext</c> in scope (dispatchers).</summary>

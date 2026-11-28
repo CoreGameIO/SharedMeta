@@ -68,11 +68,11 @@ namespace SharedMeta.Generator.Generators
         /// which is per-fully-qualified-method (includes service + method names).</summary>
         public ulong ArgHash { get; set; }
 
-        /// <summary>0.22.0+ Fully-qualified config class this method's service is bound to.
-        /// Mirrors <see cref="DiscoveredServiceInfo.ConfigTypeFullName"/>. Used by
+        /// <summary>Fully-qualified <c>[ServiceConfig]</c> classes this method's service binds.
+        /// Mirrors <see cref="DiscoveredServiceInfo.ConfigTypeFullNames"/>. Used by
         /// <c>EntityGrain</c>'s per-entity boundary compute to find services affected by a
         /// <c>[MetaConfigStructureBoundary]</c> trigger.</summary>
-        public string ConfigTypeFullName { get; set; } = "";
+        public List<string> ConfigTypeFullNames { get; set; } = new();
 
         /// <summary>0.24.2+ Service-level: the server can produce a patch for this method under
         /// force-patch (the <c>{Impl}_PatchTracked</c> copy exists). Projected from
@@ -104,16 +104,15 @@ namespace SharedMeta.Generator.Generators
         public string Namespace { get; set; } = "";
         public List<MethodSignatureInfo> MethodSignatures { get; set; } = new();
 
-        /// <summary>0.22.0+ Fully-qualified config class bound to this service via
-        /// <c>[MetaService(ConfigType = X)]</c>. Empty if no config (or default-config
-        /// resolution not implemented yet at this point in the pipeline). Used by
-        /// <c>ServerMethodEntry.ConfigTypeFullName</c> emit so EntityGrain can map
-        /// config-boundary triggers back to affected services.</summary>
-        public string ConfigTypeFullName { get; set; } = "";
+        /// <summary>Fully-qualified config classes bound to this service via
+        /// <c>[ServiceConfig]</c>, in declaration order. Emitted onto
+        /// <c>ServerMethodEntry.ConfigTypeFullNames</c> so EntityGrain can map config-boundary
+        /// triggers back to affected services.</summary>
+        public List<string> ConfigTypeFullNames { get; set; } = new();
 
-        /// <summary>0.22.0+ <c>[MetaConfigStructureBoundary]</c> declarations harvested from
-        /// the service's bound config class (when one is resolvable from <c>[MetaService]</c>
-        /// attribute args). Each entry contributes a row to <c>MetaServerSignature.ConfigBoundaries</c>.</summary>
+        /// <summary><c>[MetaConfigStructureBoundary]</c> declarations harvested from every config
+        /// class the service binds. Each entry contributes a row to
+        /// <c>MetaServerSignature.ConfigBoundaries</c>.</summary>
         public List<ConfigBoundaryInfo> ConfigBoundaries { get; set; } = new();
 
         /// <summary>0.24.2+ Service is force-patch-able and did not opt out of patch tracking, so
@@ -166,13 +165,18 @@ namespace SharedMeta.Generator.Generators
                 info.StateTypeFullName = stateType.ToDisplayString();
             }
 
-            // harvest [MetaConfigStructureBoundary] from the service's bound config
-            // class. Used for force-ServerPatch decisions when a client's resolved config
+            // Harvest [MetaConfigStructureBoundary] from every config class the service binds.
+            // Used for force-ServerPatch decisions when a client's resolved version of that config
             // sits below the declared structural break.
-            var configTypeArg = attr.NamedArguments.FirstOrDefault(a => a.Key == "ConfigType");
-            if (configTypeArg.Value.Value is INamedTypeSymbol configType)
+            foreach (var scAttr in symbol.GetAttributes()
+                .Where(a => a.AttributeClass?.ToDisplayString() == "SharedMeta.Core.ServiceConfigAttribute"))
             {
-                info.ConfigTypeFullName = configType.ToDisplayString();
+                if (scAttr.ConstructorArguments.Length == 0
+                    || scAttr.ConstructorArguments[0].Value is not INamedTypeSymbol configType)
+                    continue;
+                var configTypeName = configType.ToDisplayString();
+                if (info.ConfigTypeFullNames.Contains(configTypeName)) continue;
+                info.ConfigTypeFullNames.Add(configTypeName);
                 foreach (var boundary in configType.GetAttributes()
                     .Where(a => a.AttributeClass?.ToDisplayString() == "SharedMeta.Core.MetaConfigStructureBoundaryAttribute"))
                 {
@@ -183,7 +187,7 @@ namespace SharedMeta.Generator.Generators
                     var reason = !reasonArg.Value.IsNull && reasonArg.Value.Value is string r ? r : "";
                     info.ConfigBoundaries.Add(new ConfigBoundaryInfo
                     {
-                        ConfigTypeFullName = configType.ToDisplayString(),
+                        ConfigTypeFullName = configTypeName,
                         MinConfigVersion = minVer,
                         Reason = reason,
                     });
@@ -262,7 +266,7 @@ namespace SharedMeta.Generator.Generators
                     MinCompatibleVersion = minCompatibleVersion,
                     ArgHash = argHash,
                     GenerateClientApi = generateClientApi,
-                    ConfigTypeFullName = info.ConfigTypeFullName,
+                    ConfigTypeFullNames = info.ConfigTypeFullNames,
                     PatchTrackingAvailable = info.PatchTrackingAvailable,
                     DeepStateCheck = deepStateCheck,
                     RequiredPermissions = MetaMethodFacts.ReadRequiredPermissions(member, symbol).Names,
@@ -582,7 +586,7 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("        /// config class. Consumed by the Stage 6 capabilities compute pipeline.");
             sb.AppendLine("        /// </summary>");
             // Server signature hash: canonical string includes per-method server-only
-            // fields (MinCompatibleVersion, GenerateClientApi, ConfigTypeFullName) plus the
+            // fields (MinCompatibleVersion, GenerateClientApi, ConfigTypeFullNames) plus the
             // config-boundary tuples. Any of these changing across server builds invalidates the
             // client-side ClientSignatureAnnotated cache via SessionConnectResponse.ServerSignatureHash.
             var serverCanonicalSb = new StringBuilder();
@@ -594,7 +598,7 @@ namespace SharedMeta.Generator.Generators
                     .Append('#').Append(s.ArgHash.ToString("X16"))
                     .Append('!').Append(s.MinCompatibleVersion)
                     .Append('?').Append(s.GenerateClientApi ? '1' : '0')
-                    .Append('~').Append(s.ConfigTypeFullName ?? "")
+                    .Append('~').Append(string.Join(",", s.ConfigTypeFullNames))
                     .Append('^').Append(s.PatchTrackingAvailable ? '1' : '0');
             }
             // Boundary tuples folded in after method list, sorted same as we emit them below.
@@ -645,7 +649,8 @@ namespace SharedMeta.Generator.Generators
                 sb.AppendLine($"                        MinCompatibleVersion = {s.MinCompatibleVersion},");
                 sb.AppendLine($"                        ArgHash = {SignatureHashGenerator.FormatHashLiteral(s.ArgHash)},");
                 sb.AppendLine($"                        GenerateClientApi = {(s.GenerateClientApi ? "true" : "false")},");
-                sb.AppendLine($"                        ConfigTypeFullName = \"{s.ConfigTypeFullName}\",");
+                if (s.ConfigTypeFullNames.Count > 0)
+                    sb.AppendLine($"                        ConfigTypeFullNames = new string[] {{ {string.Join(", ", s.ConfigTypeFullNames.Select(t => "\"" + t + "\""))} }},");
                 sb.AppendLine($"                        PatchTrackingAvailable = {(s.PatchTrackingAvailable ? "true" : "false")},");
                 sb.AppendLine($"                        DeepStateCheck = (global::SharedMeta.Core.SnapshotTiming){s.DeepStateCheck},");
                 // Mode and Metrics are telemetry-only: deliberately absent from serverCanonicalSb.

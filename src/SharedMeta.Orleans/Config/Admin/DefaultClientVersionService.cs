@@ -64,7 +64,7 @@ namespace SharedMeta.Orleans.Config.Admin
 
         public string CurrentClientVersion => _current;
 
-        public MetaConfigVersion ResolveVersion(string stateTypeName, string entityId, MetaConfigVersion defaultVersion)
+        public MetaConfigVersion ResolveVersion(string configTypeName, string stateTypeName, string entityId, MetaConfigVersion defaultVersion)
             => defaultVersion;
 
         public async Task StartAsync(CancellationToken cancellationToken)

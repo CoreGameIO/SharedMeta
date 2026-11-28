@@ -190,37 +190,22 @@ namespace SharedMeta.Core
         public Type LocalServiceType { get; init; } = null!;
 
         /// <summary>
-        /// The config type for this service (from [MetaService(ConfigType=...)] or DefaultConfig).
-        /// Null if no config is configured. The resolver looks up an
-        /// <see cref="SharedMeta.Client.IClientMetaConfigProvider{TConfig}"/> registered for
-        /// this type via <see cref="IMetaServiceResolver.RegisterConfigProvider{TConfig}"/>
-        /// to materialize the config when subscribing to entities.
-        /// </summary>
-        public Type? ConfigType { get; init; }
-
-        /// <summary>
-        /// Declared order of <see cref="SharedMeta.Core.ServiceConfigAttribute"/> types on this
-        /// service's interface (0.33.0+). Empty when the service has none. The resolver looks up
-        /// an <see cref="SharedMeta.Client.IClientMetaConfigProvider{TConfig}"/> per entry (same
-        /// registry as <see cref="ConfigType"/>) to materialize each one at subscribe time,
-        /// positionally parallel to <c>ConfigVersions[1..]</c> on the subscribe response when a
-        /// legacy <see cref="ConfigType"/> is also present, or <c>ConfigVersions[..]</c> when not.
+        /// <see cref="SharedMeta.Core.ServiceConfigAttribute"/> types declared on this service's
+        /// interface. The resolver materializes the union over every service of the same
+        /// <see cref="StateType"/> into one <see cref="EntityConfigSet"/> per entity, through the
+        /// <see cref="SharedMeta.Client.IClientMetaConfigProvider{TConfig}"/> registered per type.
         /// </summary>
         public IReadOnlyList<Type>? ServiceConfigTypes { get; init; }
 
         /// <summary>
         /// Factory to create the API client.
-        /// Parameters: (network, serializer, state, modeProvider, diagnostics, crossEntityResolver, optimisticRandom, config, namedRandoms, configResolver, serviceConfigs)
+        /// Parameters: (network, serializer, state, modeProvider, diagnostics, crossEntityResolver,
+        /// optimisticRandom, namedRandoms, configs).
         /// namedRandoms: positional list of MetaRandom declared via [NamedRandom] on the state, or null if state has none.
-        /// configResolver (0.21.0+): optional function that materializes a config object for a specific
-        ///   <see cref="MetaConfigVersion"/>. When the server's <c>ExecutedConfigVersions[0]</c> on a
-        ///   broadcast/response differs from the session-pinned version, the client's replay path
-        ///   calls this to resolve the right config branch. Wired by <c>MetaServiceResolver</c> to
-        ///   <c>EntityConnection.ResolveConfigForBroadcast</c>.
-        /// serviceConfigs (0.33.0+): resolved <see cref="ServiceConfigAttribute"/> values,
-        ///   positional, parallel to <see cref="ServiceConfigTypes"/>. Null/empty when none declared.
+        /// configs: the entity's config pool, shared with every other service on the entity; null
+        /// when no service of the state declares a config.
         /// </summary>
-        public Func<INetwork, IMetaSerializer, object, IExecutionModeProvider, IDesyncDiagnostics?, ICrossEntityResolver?, MetaRandom?, object?, IReadOnlyList<MetaRandom>?, Func<MetaConfigVersion, object?>?, IReadOnlyList<object>?, object> ApiClientFactory { get; init; } = null!;
+        public Func<INetwork, IMetaSerializer, object, IExecutionModeProvider, IDesyncDiagnostics?, ICrossEntityResolver?, MetaRandom?, IReadOnlyList<MetaRandom>?, EntityConfigSet?, object> ApiClientFactory { get; init; } = null!;
 
         /// <summary>
         /// Factory to create the local service instance.
@@ -281,14 +266,14 @@ namespace SharedMeta.Core
         /// </para>
         /// <para>
         /// Parameters: (state, methodId, argsBytes, replayContext, callerId, serverTimeTicks,
-        /// serializer, optimisticRandom, namedRandoms, config, crossEntityResolver, serviceConfigs).
-        /// 0.24.0+ <c>methodId</c> is the client-local index from <c>GameMethodIds</c>; the
+        /// serializer, optimisticRandom, namedRandoms, crossEntityResolver, configs).
+        /// <c>methodId</c> is the client-local index from <c>GameMethodIds</c>; the
         /// generator emits a <c>switch (methodId)</c> with one case per method's const.
-        /// serviceConfigs (0.33.0+): resolved <see cref="ServiceConfigAttribute"/> values,
-        /// positional, parallel to <see cref="ServiceConfigTypes"/>. Null/empty when none declared.
+        /// configs: the entity's config instances at the versions the call executed under
+        /// (<see cref="EntityConfigSet.ForExecuted"/>), looked up by type.
         /// </para>
         /// </summary>
-        public Action<object, ushort, byte[], byte[], string?, long, IMetaSerializer, SharedMeta.Core.Random.MetaRandom?, IReadOnlyList<SharedMeta.Core.Random.MetaRandom>?, object?, ICrossEntityResolver?, IReadOnlyList<object>?>? EntityReplayDispatcher { get; init; }
+        public Action<object, ushort, byte[], byte[], string?, long, IMetaSerializer, SharedMeta.Core.Random.MetaRandom?, IReadOnlyList<SharedMeta.Core.Random.MetaRandom>?, ICrossEntityResolver?, IReadOnlyList<object>?>? EntityReplayDispatcher { get; init; }
 
         /// <summary>
         /// 0.20.0: Factory that creates a transient impl of this service bound to the calling

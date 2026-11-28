@@ -76,7 +76,7 @@ namespace SharedMeta.Server.Core
         /// framework's per-call dispatch path. <see cref="EntityScope.Private"/> /
         /// <see cref="EntityScope.Shared"/> entities use the pinned version once a real
         /// subscriber has joined; cold-call dispatch substitutes <c>CurrentClientVersion</c>
-        /// inside the generated <c>GetCachedConfigForClient</c>.
+        /// inside the generated <c>GetCachedServiceConfigsForClient</c>.
         /// </para>
         /// <para>
         /// When no <c>[MetaConfigVersion]</c> rule matches the supplied version, returns

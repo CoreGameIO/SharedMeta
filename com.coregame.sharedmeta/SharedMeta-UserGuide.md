@@ -291,7 +291,7 @@ Define read-only config data (balance, level design, etc.) separately from entit
 ### 1. Define Config
 
 ```csharp
-[MetaConfig(Default = true)]
+[MetaConfig]
 [MemoryPackable, MessagePackObject]
 public partial class GameConfig
 {
@@ -317,7 +317,7 @@ public interface IGameService : IMetaService { ... }
 public interface IGameService : IMetaService { ... }
 ```
 
-The older `[MetaService(ConfigType = typeof(GameConfig))]` / `DefaultConfig = true` still work (marked `[Obsolete]` — a compiler warning nudging you toward `[ServiceConfig]`, not a break).
+`[ServiceConfig]` is the only way to bind a config (the older `[MetaService(ConfigType = …)]` / `DefaultConfig = true` were removed in 0.50.0). Register a client provider for each config type — `RegisterConfigProvider<GameConfig>(…)` — before subscribing.
 
 ### 3. Access in Code
 
@@ -461,14 +461,14 @@ Cross-silo propagation: the admin grain pushes through to `ICurrentClientVersion
 Declare on the config class which client app version maps to which config:
 
 ```csharp
-[MetaConfig(Default = true)]
+[MetaConfig]
 [MemoryPackable, MessagePackObject]
 [MetaConfigVersion(Client = "1.x.*", Config = "1.x.*")]   // 1.x clients → 1.x configs
 [MetaConfigVersion(Client = "2.x.*", Config = "2.x.*")]   // 2.x clients → 2.x configs
 public partial class GameConfig { … }
 ```
 
-Pattern grammar — `Major.Minor.Patch` with `x` (capture, propagates to Config), `N+` (range), `*` (wildcard), or literal values. The framework resolves each connecting client per-RPC and pins `Context.Config` to the matching branch.
+Pattern grammar — `Major.Minor.Patch` with `x` (capture, propagates to Config), `N+` (range), `*` (wildcard), or literal values. The framework resolves each connecting client per-RPC and binds each config to the matching branch.
 
 #### Schema migration breakpoints
 
@@ -485,7 +485,7 @@ Migration is **client-aware** — a 1.x client connecting to a fresh entity gets
 
 #### Per-method controls
 
-- **`[NoMigrate]`** — skip lazy migration; pin `Context.Config` to the schema-floor branch. Use for cross-entity "administrative" calls (gift sending) so the recipient isn't force-upgraded.
+- **`[NoMigrate]`** — skip lazy migration; pin each gated config to its schema-floor branch. Use for cross-entity "administrative" calls (gift sending) so the recipient isn't force-upgraded.
 - **`[MinStateVersion(N)]`** — cap migration target at schema N for this method.
 
 ```csharp
@@ -550,7 +550,8 @@ services.AddSingleton<IConfigVersionResolver>(new MyResolver());
 public class MyResolver : IConfigVersionResolver
 {
     public string CurrentClientVersion => "2.0.0";
-    public MetaConfigVersion ResolveVersion(string stateTypeName, string entityId, MetaConfigVersion defaultVersion)
+    // Per config type, Private/Shared entities only; return another branch for A/B tests.
+    public MetaConfigVersion ResolveVersion(string configTypeName, string stateTypeName, string entityId, MetaConfigVersion defaultVersion)
         => defaultVersion;
 }
 ```

@@ -28,13 +28,7 @@ namespace SharedMeta.Core.Transport
         /// </summary>
         [Id(2), Key(2)] public byte[]? OptimisticRandomBytes { get; set; }
 
-        // 0.33.0+ Id/Key 3/4/6 (ConfigMajor/Minor/PatchVersion ints) retired — a service can now
-        // declare multiple independently-versioned configs ([ServiceConfig]), so a single
-        // Major/Minor/Patch triple can no longer represent "the" resolved version. Never reuse
-        // ids 3/4/6. Replaced by ConfigVersions below: index 0 is the legacy primary ConfigType's
-        // resolved version when declared (what ids 3/4/6 used to carry alone), remaining indices
-        // are [ServiceConfig] entries in declaration order. MetaConfigVersion is already fully
-        // wire-serializable, so no int-triple packing is needed for the new field.
+        // Ids 3/4/6 (config version ints) and 8 (positional version list) are retired — never reuse.
 
         /// <summary>Serialized named-random states (packed positional list) for deterministic replay.</summary>
         [Id(5), Key(5)] public byte[]? NamedRandomsBytes { get; set; }
@@ -48,11 +42,10 @@ namespace SharedMeta.Core.Transport
         [Id(7), Key(7)] public EntityAugmentedCapabilities? AugmentedCapabilities { get; set; }
 
         /// <summary>
-        /// Resolved <see cref="MetaConfigVersion"/> for the entity's legacy primary config
-        /// (index 0, when declared) and every <see cref="SharedMeta.Core.ServiceConfigAttribute"/>
-        /// entry (remaining indices, declaration order). Null/empty means "no config system".
+        /// Resolved config versions for every config type of the entity, keyed by
+        /// <see cref="SharedMeta.Core.ConfigTypeKey"/>. Null/empty means "no configs".
         /// </summary>
-        [Id(8), Key(8)] public System.Collections.Generic.List<MetaConfigVersion>? ConfigVersions { get; set; }
+        [Id(9), Key(9)] public System.Collections.Generic.List<ConfigVersionEntry>? ConfigVersions { get; set; }
     }
 
     /// <summary>

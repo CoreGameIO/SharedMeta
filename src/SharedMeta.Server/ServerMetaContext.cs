@@ -318,8 +318,8 @@ namespace SharedMeta.Server
             var info = await EntityQueryHandler(targetEntityId, methodId, argsBytes, ServerTimeTicks);
 
             // Listed alongside full calls even though the target's sequence did not move
-            // (EntitySequenceNumber = 0): CrossOptimistic clients pair server cross-entity
-            // results with their local ones by position, and every local call records one.
+            // (EntitySequenceNumber = 0): CrossOptimistic clients pair every local call with a
+            // server entry by order and (entity, method), and report a local call with none.
             _crossEntityCalls ??= new();
             _crossEntityCalls.Add(info);
 

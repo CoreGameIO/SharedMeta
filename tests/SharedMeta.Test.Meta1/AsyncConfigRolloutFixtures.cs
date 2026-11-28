@@ -29,9 +29,8 @@ namespace SharedMeta.Test.Meta1
         [MemoryPackOrder(0)] public int Last { get; set; }
     }
 
-#pragma warning disable CS0618 // ConfigType is Obsolete — the legacy primary has its own cache path and must be covered too.
-    [MetaService(StateType = typeof(AsyncRolloutState), ConfigType = typeof(AsyncRolloutPrimaryConfig))]
-#pragma warning restore CS0618
+    [MetaService(StateType = typeof(AsyncRolloutState))]
+    [ServiceConfig(typeof(AsyncRolloutPrimaryConfig), "Config")]
     [ServiceConfig(typeof(AsyncRolloutExtraConfig), "Extra")]
     public interface IAsyncRolloutService : IMetaService
     {

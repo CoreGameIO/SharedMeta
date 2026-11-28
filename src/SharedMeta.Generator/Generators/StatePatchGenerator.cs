@@ -666,31 +666,21 @@ namespace SharedMeta.Generator.Generators
         }
 
         /// <summary>
-        /// Expression for the state's list that never yields null: a null list is replaced by an
-        /// empty one and the replacement is recorded, so a server that reads a null collection
-        /// through the wrapper and adds to it ships a patch the client can apply to its own null.
+        /// The wrapper reads exactly what the raw state holds: a null collection reads as null and
+        /// records nothing. The same method body runs against the raw state in Optimistic and
+        /// against this wrapper in ServerPatch / DeepDesync, so `State.X == null` and `State.X?.…`
+        /// must branch the same way on both, and a pure read must not ship a patch.
         /// </summary>
-        private static string MaterializedList(PatchFieldInfo field) => $"(_state.{field.Name} ?? Materialize{field.Name}())";
+        private static string NullPreservingGet(PatchFieldInfo field, string fieldVar, string construct)
+            => $"_state.{field.Name} == null ? null{(field.IsNullable ? "" : "!")} : ({fieldVar} ??= {construct})";
 
-        private static void EmitMaterializeHelper(StringBuilder sb, PatchFieldInfo field, string ii)
-        {
-            sb.AppendLine($"{ii}private {field.CollectionBaseType} Materialize{field.Name}()");
-            sb.AppendLine($"{ii}{{");
-            sb.AppendLine($"{ii}    var list = new {field.CollectionBaseType}();");
-            sb.AppendLine($"{ii}    _state.{field.Name} = list;");
-            sb.AppendLine($"{ii}    _node?.MarkChildFullReplace({field.FieldId}, _serializer.Pack(list));");
-            sb.AppendLine($"{ii}    return list;");
-            sb.AppendLine($"{ii}}}");
-            sb.AppendLine();
-        }
+        private static string InnerOf(PatchFieldInfo field) => field.IsNullable ? "value?.Inner" : "value?.Inner!";
 
         private static void GenerateCollectionProp(StringBuilder sb, PatchFieldInfo field, string ii)
         {
             var fieldVar = "_" + char.ToLower(field.Name[0]) + field.Name.Substring(1);
+            var nullableSuffix = field.IsNullable ? "?" : "";
             string patchableType;
-
-            if (field.CollectionWrapperType == "PatchableList")
-                EmitMaterializeHelper(sb, field, ii);
 
             // Element-sub-wrappable List<T>: use a specialized list class that hands
             // out element-level PatchWrappers and tracks mutations into per-element
@@ -702,14 +692,14 @@ namespace SharedMeta.Generator.Generators
 
                 sb.AppendLine($"{ii}/// <summary>[Id({field.FieldId})] {field.Name} — element-level patch tracking via {elementWrapper}.</summary>");
                 sb.AppendLine($"{ii}private {listClassName}? {fieldVar};");
-                sb.AppendLine($"{ii}public {listClassName} {field.Name}");
+                sb.AppendLine($"{ii}public {listClassName}{nullableSuffix} {field.Name}");
                 sb.AppendLine($"{ii}{{");
-                sb.AppendLine($"{ii}    get => {fieldVar} ??= new {listClassName}({MaterializedList(field)}, _node?.GetOrCreateChild({field.FieldId}), _serializer);");
+                sb.AppendLine($"{ii}    get => {NullPreservingGet(field, fieldVar, $"new {listClassName}(_state.{field.Name}, _node?.GetOrCreateChild({field.FieldId}), _serializer)")};");
                 // Setter records a FullReplace structural op rather than a terminal Value.
                 // Keeps the invariant: list nodes never have Value; subsequent in-place
                 // mutations (Add, indexer Set, etc.) chain in submission order with the
                 // replacement instead of being silently dropped by the receiver.
-                sb.AppendLine($"{ii}    set {{ _state.{field.Name} = value.Inner; _node?.MarkChildFullReplace({field.FieldId}, _serializer.Pack(value.Inner)); {fieldVar} = null; }}");
+                sb.AppendLine($"{ii}    set {{ _state.{field.Name} = {InnerOf(field)}; _node?.MarkChildFullReplace({field.FieldId}, _serializer.Pack(_state.{field.Name})); {fieldVar} = null; }}");
                 sb.AppendLine($"{ii}}}");
                 sb.AppendLine();
                 sb.AppendLine($"{ii}/// <summary>Replace the entire {field.Name} collection.</summary>");
@@ -750,11 +740,10 @@ namespace SharedMeta.Generator.Generators
 
             sb.AppendLine($"{ii}/// <summary>[Id({field.FieldId})] {field.Name} — auto-tracks mutations.</summary>");
             sb.AppendLine($"{ii}private {patchableType}? {fieldVar};");
-            sb.AppendLine($"{ii}public {patchableType} {field.Name}");
+            sb.AppendLine($"{ii}public {patchableType}{nullableSuffix} {field.Name}");
             sb.AppendLine($"{ii}{{");
-            var initial = field.CollectionWrapperType == "PatchableList" ? MaterializedList(field) : $"_state.{field.Name}";
-            sb.AppendLine($"{ii}    get => {fieldVar} ??= new {patchableType}({initial}, _node, {field.FieldId}, _serializer);");
-            sb.AppendLine($"{ii}    set {{ _state.{field.Name} = value.Inner; _node?.{replaceCall}({field.FieldId}, _serializer.Pack(value.Inner)); {fieldVar} = null; }}");
+            sb.AppendLine($"{ii}    get => {NullPreservingGet(field, fieldVar, $"new {patchableType}(_state.{field.Name}, _node, {field.FieldId}, _serializer)")};");
+            sb.AppendLine($"{ii}    set {{ _state.{field.Name} = {InnerOf(field)}; _node?.{replaceCall}({field.FieldId}, _serializer.Pack(_state.{field.Name})); {fieldVar} = null; }}");
             sb.AppendLine($"{ii}}}");
             sb.AppendLine();
             sb.AppendLine($"{ii}/// <summary>Replace the entire {field.Name} collection.</summary>");

@@ -88,53 +88,10 @@ namespace SharedMeta.Generator.Generators
                 sb.AppendLine($"        protected IMetaRandom {n}Random => Context.NamedRandoms![{i}];");
             }
 
-            // Typed Config accessor — if the service has a ConfigType
             var serviceInterfaceSymbol = attr.ConstructorArguments[0].Value as INamedTypeSymbol;
-            string? configTypeName = null;
-            if (serviceInterfaceSymbol != null)
-            {
-                var metaServiceAttr = serviceInterfaceSymbol.GetAttributes().FirstOrDefault(a =>
-                    a.AttributeClass?.ToDisplayString() == "SharedMeta.Core.MetaServiceAttribute");
-                if (metaServiceAttr != null)
-                {
-                    var configTypeArg = metaServiceAttr.NamedArguments.FirstOrDefault(a => a.Key == "ConfigType");
-                    if (!configTypeArg.Value.IsNull && configTypeArg.Value.Value is INamedTypeSymbol configTypeSymbol)
-                    {
-                        configTypeName = configTypeSymbol.ToDisplayString();
-                    }
-                    else
-                    {
-                        // Check DefaultConfig flag — resolve from compilation
-                        var defaultConfigArg = metaServiceAttr.NamedArguments.FirstOrDefault(a => a.Key == "DefaultConfig");
-                        if (!defaultConfigArg.Value.IsNull && defaultConfigArg.Value.Value is true)
-                        {
-                            configTypeName = FindDefaultConfigType(compilation);
-                        }
-                    }
-                }
-            }
-            if (configTypeName != null)
-            {
-                sb.AppendLine();
-                sb.AppendLine($"        /// <summary>");
-                sb.AppendLine($"        /// Static game configuration for this service. 0.20.0: typed instance");
-                sb.AppendLine($"        /// field, set by the provider per-call against the caller's resolved");
-                sb.AppendLine($"        /// config branch — independent of any other sibling service's Config,");
-                sb.AppendLine($"        /// so multi-config sibling-calls each see their own type. Falls back to");
-                sb.AppendLine($"        /// the shared <c>Context.Config</c> on client paths that haven't been");
-                sb.AppendLine($"        /// migrated to per-service typed Config (Optimistic / CrossOptimistic /");
-                sb.AppendLine($"        /// Server replay flows continue to set Context.Config the legacy way).");
-                sb.AppendLine($"        /// </summary>");
-                sb.AppendLine($"        private {configTypeName}? _config;");
-                sb.AppendLine($"        public {configTypeName} Config");
-                sb.AppendLine($"        {{");
-                sb.AppendLine($"            get => _config ?? ({configTypeName})Context.Config!;");
-                sb.AppendLine($"            set => _config = value;");
-                sb.AppendLine($"        }}");
-            }
 
             // [ServiceConfig] accessors — one named property per declared entry, resolved by type.
-            // Symmetric/independent — never merged with the legacy Config or with each other's branch.
+            // Symmetric/independent — never merged with each other's branch.
             if (serviceInterfaceSymbol != null)
             {
                 var serviceConfigs = serviceInterfaceSymbol.GetAttributes()
@@ -149,10 +106,8 @@ namespace SharedMeta.Generator.Generators
                     var (scType, scName) = serviceConfigs[i];
                     var scTypeName = scType!.ToDisplayString();
                     sb.AppendLine();
-                    // Settable backing field mirrors the legacy Config property's shape —
-                    // needed so Get{Iface}SiblingAsync() (multi-config sibling resolution) can
-                    // pin THIS instance's value without touching the shared Context, exactly
-                    // like it already does for the legacy primary Config.
+                    // Settable backing field so Get{Iface}SiblingAsync() can pin THIS instance's
+                    // value without touching the shared Context.
                     sb.AppendLine($"        private {scTypeName}? _serviceConfig_{scName};");
                     sb.AppendLine($"        /// <summary>Config '{scName}' declared via [ServiceConfig] on {serviceInterfaceSymbol.Name} — independently versioned/published.</summary>");
                     sb.AppendLine($"        protected {scTypeName} {scName}");
@@ -243,9 +198,8 @@ namespace SharedMeta.Generator.Generators
                                 GenerateEntityServiceGetter(sb, depSymbol, stateTypeName, depIsSibling);
                                 if (depIsSibling)
                                 {
-                                    var depConfig = ReadDepConfigType(depSymbol);
                                     var depServiceConfigs = ReadDepServiceConfigTypes(depSymbol);
-                                    GenerateSiblingAsyncGetter(sb, depSymbol, stateTypeName, depConfig, depServiceConfigs);
+                                    GenerateSiblingAsyncGetter(sb, depSymbol, stateTypeName, depServiceConfigs);
                                 }
                             }
                             else if (IsStatelessMetaService(depSymbol))
@@ -487,7 +441,7 @@ namespace SharedMeta.Generator.Generators
         // {Impl}_PatchTracked copy — the copy is a separate class and doesn't inherit the
         // original impl's generated members.
         internal static void GenerateSiblingAsyncGetter(
-            StringBuilder sb, INamedTypeSymbol depSymbol, string callerStateTypeName, string? depConfigTypeName,
+            StringBuilder sb, INamedTypeSymbol depSymbol, string callerStateTypeName,
             List<(string TypeName, string Name)>? depServiceConfigs = null)
         {
             depServiceConfigs ??= new List<(string TypeName, string Name)>();
@@ -508,16 +462,13 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine($"        /// IMetaConfigProvider&lt;TConfig&gt;.GetConfigAsync — supports remote / IO-");
             sb.AppendLine($"        /// backed providers without blocking the entity grain.");
             sb.AppendLine($"        /// </summary>");
-            // multi-config caveat: server-side Config-resolve uses SharedMeta.Server.Core.
-            // IMetaConfigProvider<T>, which lives in the server-side assembly. Shared
-            // [MetaServiceImpl] partials compile into both client and server, so the
-            // server-only path is wrapped in #if SHAREDMETA_SERVER. Client-side falls back to
-            // the impl's typed Config getter (instance _config field if pre-set, else cast
-            // from Context.Config) — multi-config siblings on client require server-only
-            // execution modes (Server / ServerReplace / ServerPatch) so the client never
-            // replays the method body that would otherwise hit a typed-Config cast mismatch.
+            // Server-side config resolve uses SharedMeta.Server.Core.IMetaConfigProvider<T>, which
+            // lives in the server-side assembly. Shared [MetaServiceImpl] partials compile into both
+            // client and server, so the server-only path is wrapped in #if SHAREDMETA_SERVER. The
+            // client sibling reads its accessors from the shared Context.Configs, which holds every
+            // config of the state.
             sb.AppendLine($"#if SHAREDMETA_SERVER");
-            bool hasAnyConfig = depConfigTypeName != null || depServiceConfigs.Count > 0;
+            bool hasAnyConfig = depServiceConfigs.Count > 0;
             string asyncModifierServer = hasAnyConfig ? "async " : "";
             string returnExprServer = hasAnyConfig ? "return sibling;" : "return System.Threading.Tasks.Task.FromResult(sibling);";
             sb.AppendLine($"        protected {asyncModifierServer}System.Threading.Tasks.Task<{interfaceFqn}> Get{interfaceName}SiblingAsync()");
@@ -527,22 +478,10 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine($"                sibling = Context.SiblingServiceResolver(typeof({interfaceFqn})) as {interfaceFqn};");
             sb.AppendLine($"            if (sibling == null)");
             sb.AppendLine($"                sibling = new {implFqn}() {{ Context = Context }};");
-            if (depConfigTypeName != null)
-            {
-                sb.AppendLine($"            var configProvider = Context.ResolveService<SharedMeta.Server.Core.IMetaConfigProvider<{depConfigTypeName}>>();");
-                sb.AppendLine($"            var policyResolver = SharedMeta.Core.MetaConfigVersionResolver.ForType(typeof({depConfigTypeName}));");
-                sb.AppendLine($"            var resolvedVersion = configProvider.ResolveForClient(Context.CallerClientVersion, policyResolver);");
-                sb.AppendLine($"            var typedConfig = await configProvider.GetConfigAsync(resolvedVersion);");
-                // The resolver may hand back the sibling's {Impl}_PatchTracked copy (when patch
-                // tracking is active) — a distinct type with a read-only Config sourced from
-                // Context.Config. Only the raw impl has a settable Config, so guard the set; the
-                // copy uses Context.Config (correct when the sibling shares the caller's config).
-                sb.AppendLine($"            if (sibling is {implFqn} __siblingImpl) __siblingImpl.Config = typedConfig;");
-            }
-            // [ServiceConfig] entries — each resolved independently through its own
-            // provider and pinned to THIS sibling instance's settable backing field (see the
-            // per-entry property emitted in ContextInjectionGenerator's accessor block), same
-            // "don't touch the shared Context" contract the legacy Config branch above uses.
+            // [ServiceConfig] entries — each resolved independently through its own provider and
+            // pinned to THIS sibling instance's settable backing field, without touching the
+            // shared Context. The resolver may hand back the sibling's {Impl}_PatchTracked copy (a
+            // distinct type whose accessors read Context.Configs), so the set is guarded.
             foreach (var (scTypeName, scName) in depServiceConfigs)
             {
                 sb.AppendLine($"            {{");
@@ -570,26 +509,9 @@ namespace SharedMeta.Generator.Generators
         }
 
         /// <summary>
-        /// Read the dep service's ConfigType from <c>[MetaService(ConfigType = typeof(...))]</c>
-        /// on the interface symbol. Returns null when the service has no associated config — the
-        /// generated <c>Get{Iface}SiblingAsync()</c> in that case skips the async config refresh
-        /// and returns the bare sibling instance.
-        /// </summary>
-        internal static string? ReadDepConfigType(INamedTypeSymbol depInterface)
-        {
-            var metaServiceAttr = depInterface.GetAttributes().FirstOrDefault(a =>
-                a.AttributeClass?.ToDisplayString() == "SharedMeta.Core.MetaServiceAttribute");
-            if (metaServiceAttr == null) return null;
-            var configTypeArg = metaServiceAttr.NamedArguments.FirstOrDefault(a => a.Key == "ConfigType");
-            if (configTypeArg.Value.Value is INamedTypeSymbol cfg)
-                return cfg.ToDisplayString();
-            return null;
-        }
-
-        /// <summary>
         /// Read the dep service's <c>[ServiceConfig(typeof(TConfig), "Name")]</c> entries,
-        /// declaration order — the symmetric counterpart to <see cref="ReadDepConfigType"/>.
-        /// Empty when the dep declares none.
+        /// declaration order. Empty when the dep declares none — the generated
+        /// <c>Get{Iface}SiblingAsync()</c> then skips the async config refresh.
         /// </summary>
         internal static List<(string TypeName, string Name)> ReadDepServiceConfigTypes(INamedTypeSymbol depInterface)
         {
@@ -1316,6 +1238,7 @@ namespace SharedMeta.Generator.Generators
 
             // Get method alias from MetaMethod attribute if available
             var methodAlias = methodName;
+            var methodVersion = 0;
             var metaMethodAttr = method.GetAttributes().FirstOrDefault(a =>
                 a.AttributeClass?.ToDisplayString() == "SharedMeta.Core.MetaMethodAttribute");
             if (metaMethodAttr != null)
@@ -1325,6 +1248,22 @@ namespace SharedMeta.Generator.Generators
                 {
                     methodAlias = alias;
                 }
+                var versionArg = metaMethodAttr.NamedArguments.FirstOrDefault(a => a.Key == "Version");
+                if (!versionArg.Value.IsNull && versionArg.Value.Value is int v)
+                {
+                    methodVersion = v;
+                }
+            }
+            var methodIdConst = "global::" + implNamespace + ".Generated.GameMethodIds." + SignatureHashGenerator.MakeMethodIdConstName(interfaceName, methodAlias, methodVersion);
+            // The server packs results by declared type. FullyQualifiedFormat drops nullable
+            // reference annotations, which typeof() rejects.
+            string resultTypeOf = "null";
+            if (innerType != null)
+            {
+                var declared = Utilities.Awaitables.TryUnwrap(method.ReturnType, out var awaited, out _) && awaited != null
+                    ? awaited
+                    : method.ReturnType;
+                resultTypeOf = $"typeof({declared.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat)})";
             }
 
             sb.AppendLine();
@@ -1361,7 +1300,6 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("            ctx.CrossEntityResolver = _resolver;");
             sb.AppendLine("            ctx.ServerTimeTicks = prevCtx?.ServerTimeTicks ?? 0;");
             sb.AppendLine("            ctx.Log = prevCtx?.Log ?? global::Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance;");
-            sb.AppendLine($"            ctx.Config = _resolver.GetEntityConfig(_entityId, typeof({targetStateType}).FullName!);");
             sb.AppendLine($"            ctx.Configs = _resolver.GetEntityConfigs(_entityId, typeof({targetStateType}).FullName!);");
             sb.AppendLine("            MetaContextAccessor.Current = ctx;");
             sb.AppendLine("            try");
@@ -1382,7 +1320,7 @@ namespace SharedMeta.Generator.Generators
                 {
                     sb.AppendLine($"                var result = service.{methodName}({callArgs});");
                 }
-                sb.AppendLine($"                _resolver.RecordCrossEntityResult(_entityId, \"{interfaceName}\", \"{methodAlias}\", result);");
+                sb.AppendLine($"                _resolver.RecordCrossEntityResult(_entityId, {methodIdConst}, \"{interfaceName}\", \"{methodAlias}\", {resultTypeOf}, result);");
                 sb.AppendLine($"                return Task.FromResult(result);");
             }
             else
@@ -1395,7 +1333,7 @@ namespace SharedMeta.Generator.Generators
                 {
                     sb.AppendLine($"                service.{methodName}({callArgs});");
                 }
-                sb.AppendLine($"                _resolver.RecordCrossEntityResult(_entityId, \"{interfaceName}\", \"{methodAlias}\", null);");
+                sb.AppendLine($"                _resolver.RecordCrossEntityResult(_entityId, {methodIdConst}, \"{interfaceName}\", \"{methodAlias}\", null, null);");
                 sb.AppendLine("                return Task.CompletedTask;");
             }
 
@@ -1484,32 +1422,6 @@ namespace SharedMeta.Generator.Generators
         }
 
         /// <summary>
-        /// Check if a type has properties with serialization ordinal attributes
-        /// ([Id], [Key], [MemoryPackOrder]) — same set StatePatchGenerator uses.
-        /// </summary>
-        private static string? FindDefaultConfigType(Compilation compilation)
-        {
-            // Search source types
-            var result = FindDefaultConfigTypeInNamespace(compilation.Assembly.GlobalNamespace);
-            if (result != null) return result;
-
-            // Search referenced assemblies
-            foreach (var reference in compilation.References)
-            {
-                var assemblySymbol = compilation.GetAssemblyOrModuleSymbol(reference) as IAssemblySymbol;
-                if (assemblySymbol == null) continue;
-                var name = assemblySymbol.Name;
-                if (name.StartsWith("System") || name.StartsWith("Microsoft") ||
-                    name.StartsWith("netstandard") || name.StartsWith("SharedMeta"))
-                    continue;
-
-                result = FindDefaultConfigTypeInNamespace(assemblySymbol.GlobalNamespace);
-                if (result != null) return result;
-            }
-            return null;
-        }
-
-        /// <summary>
         /// Read the dep entity-service's TState directly from
         /// <c>[MetaService(StateType = typeof(...))]</c> on the interface symbol — no compilation
         /// scan, attribute is already on the symbol. Every entity service is bound to a TState
@@ -1528,27 +1440,10 @@ namespace SharedMeta.Generator.Generators
             return null;
         }
 
-        private static string? FindDefaultConfigTypeInNamespace(INamespaceSymbol ns)
-        {
-            foreach (var type in ns.GetTypeMembers())
-            {
-                var attr = type.GetAttributes().FirstOrDefault(a =>
-                    a.AttributeClass?.ToDisplayString() == "SharedMeta.Core.MetaConfigAttribute");
-                if (attr != null)
-                {
-                    var defaultArg = attr.NamedArguments.FirstOrDefault(a => a.Key == "Default");
-                    if (!defaultArg.Value.IsNull && defaultArg.Value.Value is true)
-                        return type.ToDisplayString();
-                }
-            }
-            foreach (var childNs in ns.GetNamespaceMembers())
-            {
-                var result = FindDefaultConfigTypeInNamespace(childNs);
-                if (result != null) return result;
-            }
-            return null;
-        }
-
+        /// <summary>
+        /// Check if a type has properties with serialization ordinal attributes
+        /// ([Id], [Key], [MemoryPackOrder]) — same set StatePatchGenerator uses.
+        /// </summary>
         private static bool HasSerializationOrdinalAttributes(INamedTypeSymbol type)
         {
             return type.GetMembers().OfType<IPropertySymbol>().Any(p =>

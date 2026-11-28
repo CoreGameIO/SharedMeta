@@ -460,9 +460,6 @@ namespace SharedMeta.Generator
                     .Any(a => a.Name == "SharedMeta.Server.Core");
                 if (isServerProject) return;
 
-                // Resolve DefaultConfig references
-                ServerMetaConfigurationGenerator.ResolveDefaultConfigs(validImpls!, compilation);
-
                 var rootNamespace = validImpls.First()!.Namespace;
                 // Auto-emit AddSharedMetaConfigProvider<T>() only when the
                 // SharedMeta.Orleans assembly is referenced — pure SharedMeta.Server.Core hosts
@@ -515,9 +512,6 @@ namespace SharedMeta.Generator
                 }
 
                 if (implInfos.Count == 0) return;
-
-                // Resolve DefaultConfig references
-                ServerMetaConfigurationGenerator.ResolveDefaultConfigs(implInfos, compilation);
 
                 var rootNamespace = implInfos.First().Namespace;
                 var hasOrleansConfig = compilation.ReferencedAssemblyNames

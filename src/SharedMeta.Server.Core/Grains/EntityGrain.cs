@@ -264,7 +264,7 @@ namespace SharedMeta.Server.Core.Grains
             foreach (var (playerId, sub) in subscribers.ToList())
             {
                 await RegisterSubscriberAsync(playerId, GrainFactory.GetGrain<ISessionManagerReference>(playerId),
-                    sub.ClientVersion, sub.ClientSignatureHash, ComputePerEntityCapabilities(sub.ClientVersion));
+                    sub.ClientVersion, sub.ClientSignatureHash, ComputePerEntityCapabilities(sub.ClientVersion, out _));
                 _logger.SubscriberRestored(entityId, playerId);
             }
 
@@ -348,15 +348,11 @@ namespace SharedMeta.Server.Core.Grains
             {
                 // Non-Global scope normally drives migration with the subscriber's clientVersion;
                 // when it's missing (resubscribe path where the original version wasn't captured,
-                // legacy callers) fall back to the server's CurrentClientVersion so
-                // ResolveClientConfigVersion doesn't throw "clientAppVersion is required".
+                // legacy callers) fall back to the server's CurrentClientVersion so config
+                // resolution doesn't throw "clientAppVersion is required".
                 var migrationDriverVersion = mpbInit.Scope == EntityScope.Global
                     ? (_configVersionResolver?.CurrentClientVersion ?? clientVersion)
                     : (!string.IsNullOrEmpty(clientVersion) ? clientVersion : _configVersionResolver?.CurrentClientVersion);
-                var clientCfg = mpbInit.ResolveClientConfigVersion(migrationDriverVersion);
-                // Async variant: providers may need to fetch bytes across a grain boundary
-                // (e.g. BroadcastingConfigProvider on cold-cache version).
-                await mpbInit.InitializeConfigAsync(clientCfg);
                 var cap = mpbInit.ComputeSchemaCapForClient(migrationDriverVersion);
                 if (await mpbInit.RunInitOrMigrateAsync(migrationDriverVersion, cap))
                 {
@@ -375,20 +371,19 @@ namespace SharedMeta.Server.Core.Grains
             // and rely on VersionTolerant deserialization to skip new fields.
             if (_provider != null)
             {
-                var resolvedConfigVersion = _provider.ResolveClientConfigVersion(clientVersion);
-                if (!_provider.IsClientConfigCompatible(resolvedConfigVersion, clientVersion))
+                if (!_provider.IsClientConfigCompatible(clientVersion, out var requirement))
                 {
                     _logger.LogWarning(
                         "[EntityGrain] Subscribe rejected (breaking schema): entity={EntityId} player={PlayerId} " +
-                        "clientConfig={ConfigVersion} is below the minimum required for the current state schema.",
-                        _entityId, playerId, resolvedConfigVersion);
+                        "client configs do not meet {Requirement} required by the current state schema.",
+                        _entityId, playerId, requirement);
                     // Throw structured exception so SessionManagerGrain / MetaConnectionHandler
                     // can propagate FeatureRequirement to the client via SubscribeResponse.
                     throw new IncompatibleFeatureException(new FeatureRequirement
                     {
                         FeatureKind = "State",
                         Identifier = typeof(TState).FullName ?? typeof(TState).Name,
-                        MinRequiredVersion = resolvedConfigVersion.ToString(),
+                        MinRequiredVersion = requirement ?? "",
                         Reason = "State schema introduced a structural change ([MetaStateVersion(..., Breaking = true)]). Update the client to use this entity.",
                     });
                 }
@@ -439,7 +434,7 @@ namespace SharedMeta.Server.Core.Grains
             // Per-entity [MetaConfigStructureBoundary] overlay for this subscriber. Computed once
             // here (before any state mutation) so a hard rejection can short-circuit cleanly, then
             // reused below for the force-patch contributions.
-            var augmentedCaps = ComputePerEntityCapabilities(clientVersion);
+            var augmentedCaps = ComputePerEntityCapabilities(clientVersion, out var boundaryRequirements);
             if (augmentedCaps is { RejectedServices.Count: > 0 })
             {
                 // A structural boundary force-patches these services for this old client, but they
@@ -456,7 +451,7 @@ namespace SharedMeta.Server.Core.Grains
                 {
                     FeatureKind = "Service",
                     Identifier = rejectedCsv,
-                    MinRequiredVersion = _provider!.ResolveClientConfigVersion(clientVersion).ToString(),
+                    MinRequiredVersion = string.Join(", ", boundaryRequirements),
                     Reason = "A config structural boundary requires ServerPatch for these services, but they " +
                              "opted out of patch tracking ([MetaService(PatchTracking = false)]). Update the client.",
                 });
@@ -485,10 +480,7 @@ namespace SharedMeta.Server.Core.Grains
                 NamedRandomsBytes = namedBytes is { Length: > 0 } ? namedBytes : null,
                 // Scope-aware effective version: pinned for Private/Shared, resolver-driven
                 // for Global — so the client materializes the same config the server will
-                // dispatch under, not its own natural branch. Index 0 = legacy primary (when
-                // declared); remaining are [ServiceConfig] entries (0.33.0+) — without appending
-                // these, a fresh subscriber's initial Context.Configs would resolve under
-                // default(MetaConfigVersion) instead of the branch matching their app version.
+                // dispatch under, not its own natural branch. One keyed entry per config type.
                 ConfigVersions = BuildConfigVersionsList(clientVersion),
                 AugmentedCapabilities = augmentedCaps,
             };
@@ -618,20 +610,13 @@ namespace SharedMeta.Server.Core.Grains
         }
 
         /// <summary>
-        /// 0.33.0+ Builds the full config-version list for a subscribe snapshot: index 0 is the
-        /// scope-aware effective legacy primary version (mirrors the pre-0.33 single-scalar
-        /// behavior), remaining are <c>[ServiceConfig]</c> entries in declaration order.
+        /// Keyed config versions for a subscribe snapshot: the scope-aware effective version of
+        /// every <c>[ServiceConfig]</c> type of the state (pin, or Global's current version).
         /// </summary>
-        private List<MetaConfigVersion> BuildConfigVersionsList(string? clientVersion)
+        private List<ConfigVersionEntry>? BuildConfigVersionsList(string? clientVersion)
         {
-            var providerBase = _provider as MetaProviderBase<TState>;
-            var primary = providerBase?.ResolveEffectiveConfigVersion(clientVersion)
-                ?? _provider?.ResolveClientConfigVersion(clientVersion)
-                ?? default;
-            var serviceConfigs = providerBase?.ResolveEffectiveServiceConfigVersions(clientVersion) ?? Array.Empty<MetaConfigVersion>();
-            var result = new List<MetaConfigVersion>(1 + serviceConfigs.Length) { primary };
-            result.AddRange(serviceConfigs);
-            return result;
+            if (_provider is not MetaProviderBase<TState> providerBase) return null;
+            return providerBase.ToConfigVersionEntries(providerBase.ResolveEffectiveServiceConfigVersions(clientVersion));
         }
 
         public async Task<SubscriptionResult> ReclaimSubscriptionAsync(
@@ -759,7 +744,7 @@ namespace SharedMeta.Server.Core.Grains
                     return false;
             }
 
-            augmentedCaps = ComputePerEntityCapabilities(clientVersion);
+            augmentedCaps = ComputePerEntityCapabilities(clientVersion, out _);
             return augmentedCaps is not { RejectedServices.Count: > 0 };
         }
 
@@ -768,27 +753,29 @@ namespace SharedMeta.Server.Core.Grains
         private static string StateTypeName => typeof(TState).FullName ?? typeof(TState).Name;
 
         // Delegates the boundary check to ConfigBoundaryEvaluator (pure, unit-tested).
-        // Returns null when no boundaries apply.
-        private SharedMeta.Core.Transport.EntityAugmentedCapabilities? ComputePerEntityCapabilities(string? clientVersion)
+        // Returns null when no boundaries apply; requirements lists every triggered boundary.
+        private SharedMeta.Core.Transport.EntityAugmentedCapabilities? ComputePerEntityCapabilities(
+            string? clientVersion, out List<string> requirements)
         {
+            requirements = new List<string>();
             if (_serverSignature == null
                 || _serverSignature.ConfigBoundaries == null
                 || _serverSignature.ConfigBoundaries.Count == 0
-                || _provider == null)
+                || _provider is not MetaProviderBase<TState> provider
+                || provider.ServiceConfigTypes.Length == 0)
                 return null;
 
-            // Two versions in play:
+            // Two versions per config type:
             //   * pinned     — what the server executes under (Private/Shared pin, or Global's
             //                  CurrentClientVersion resolution). The bytes on the wire reflect this.
             //   * clientCode — what the client's code was built to interpret, derived purely
             //                  from its ClientVersion via [MetaConfigVersion] rules. Unclamped
             //                  by the entity pin — it's the client's natural schema.
-            var pinned = (_provider as MetaProviderBase<TState>)?.ResolveEffectiveConfigVersion(clientVersion)
-                       ?? _provider.ResolveClientConfigVersion(clientVersion);
-            var clientCode = _provider.ResolveClientConfigVersion(clientVersion);
+            var pinned = ByConfigType(provider.ServiceConfigTypes, provider.ResolveEffectiveServiceConfigVersions(clientVersion));
+            var clientCode = ByConfigType(provider.ServiceConfigTypes, provider.ResolveClientServiceConfigVersions(clientVersion));
 
             var services = SharedMeta.Server.Core.Session.ConfigBoundaryEvaluator.ComputeAffectedServices(
-                _serverSignature.ConfigBoundaries, _serverSignature.Methods, pinned, clientCode);
+                _serverSignature.ConfigBoundaries, _serverSignature.Methods, pinned, clientCode, requirements);
             if (services.Count == 0) return null;
 
             // Split by whether the server can actually produce a patch: a boundary force-patching a
@@ -802,6 +789,14 @@ namespace SharedMeta.Server.Core.Grains
                 ForceServerPatchServices = forcePatch,
                 RejectedServices = rejected,
             };
+        }
+
+        private static Dictionary<string, MetaConfigVersion> ByConfigType(Type[] types, MetaConfigVersion[] versions)
+        {
+            var result = new Dictionary<string, MetaConfigVersion>(types.Length, StringComparer.Ordinal);
+            for (int i = 0; i < types.Length && i < versions.Length; i++)
+                result[types[i].FullName ?? types[i].Name] = versions[i];
+            return result;
         }
 
         public async Task UnsubscribeAsync(string playerId)

@@ -445,7 +445,7 @@ Fields marked with `[Tracked]` get generated property setters that record mutati
 - `IConfigVersionResolver` — A/B testing, gradual rollouts
 - Config version pinned per entity on first activation
 - Sent to client on subscribe, materialized by `IClientMetaConfigProvider<TConfig>` registered on the resolver (built-ins: `StaticConfigProvider`, `DownloadingConfigProvider`, `CompositeConfigProvider`; optional `IClientMetaConfigCache<TConfig>` for disk caching)
-- Available in `Context.Config` during all execution modes including `[MetaInit]`
+- Bound per service with `[ServiceConfig(typeof(T), "Name")]`; read through the generated `Name` accessor during all execution modes including `[MetaInit]`
 
 ### 7.1 Per-Client Config Branches via `[MetaConfigVersion]` (0.19.0)
 
@@ -459,7 +459,7 @@ public partial class ExpeditionConfig { ... }
 ```
 
 Each connecting client's app version (sent via `IConnection.ClientVersion` /
-`MetaTransportOptions.ClientVersion`) resolves to a `MetaConfigVersion` through the rules. The server's `IMetaConfigProvider<T>.GetConfigAsync(version)` returns the matching branch. Same entity grain serves multiple clients each with their own pinned branch — `MetaContext.Config` swaps per call so `[MetaInit]` and method bodies see the right branch.
+`MetaTransportOptions.ClientVersion`) resolves to a `MetaConfigVersion` through the rules. The server's `IMetaConfigProvider<T>.GetConfigAsync(version)` returns the matching branch. Same entity grain serves multiple clients each with their own pinned branch — `MetaContext.Configs` swaps per call so `[MetaInit]` and method bodies see the right branch of every config.
 
 ### 7.2 State Schema Migration via `[MetaStateVersion]` (0.19.0)
 
@@ -474,7 +474,7 @@ public partial class ProfileState { ... }
 Generator emits a `RunInitAsync` walker: a fresh entity gets one `[MetaInit]` call targeting the capped schema; a persisted one gets one call per remaining step in ascending order. Configs are bound once by `MetaProviderBase.InitializeStateAsync` for the client driving init — steps never fetch threshold versions. Two caps stack:
 
 - **Per-client cap:** the connecting client's resolved branch limits how far migration runs (a 1.x client doesn't trigger 2.0 migration on a fresh entity).
-- **Per-method cap:** `[MinStateVersion(N)]` on a `[MetaMethod]` caps lazy migration to schema N. `[NoMigrate]` skips migration entirely and pins `Context.Config` to the schema-floor branch (used for cross-entity "administrative" calls like gift sending — the recipient isn't force-upgraded).
+- **Per-method cap:** `[MinStateVersion(N)]` on a `[MetaMethod]` caps lazy migration to schema N. `[NoMigrate]` skips migration entirely and pins each gated config to its schema-floor branch (used for cross-entity "administrative" calls like gift sending — the recipient isn't force-upgraded).
 
 Migration is lazy: `MetaProviderBase.HandleCallAsync` runs `CheckAndRunLazyMigrationAsync` before dispatch when the persisted schema is below the call's effective cap.
 

@@ -45,9 +45,8 @@ public class SubscriptionIntrospectionTests
 
         var infoA = snapshot.Single(s => s.EntityId == entityA);
         Assert.Equal(typeof(CounterState), infoA.StateType);
-        Assert.Equal(typeof(CounterConfig), infoA.ConfigType);
-        Assert.NotNull(infoA.Config);
-        Assert.IsType<CounterConfig>(infoA.Config);
+        var counterConfig = Assert.Single(infoA.Configs, c => c.Type == typeof(CounterConfig));
+        Assert.IsType<CounterConfig>(counterConfig.Instance);
         Assert.Contains("ICounterService", infoA.ServiceNames);
 
         // State reference is live — same instance the typed query returns.

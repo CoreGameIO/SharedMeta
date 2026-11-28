@@ -59,8 +59,8 @@ namespace SharedMeta.Core
         /// <summary>
         /// Caller's client app version (e.g. "1.4.3"). Populated by the transport handler on
         /// the server from the connection's stored client version. Used by the entity grain
-        /// to resolve the per-caller config branch via <c>[MetaConfigVersion]</c> rules and
-        /// set <see cref="ServerMetaContext{TState}.Config"/> for the duration of the call,
+        /// to resolve the per-caller branch of each config via <c>[MetaConfigVersion]</c> rules
+        /// and bind those configs for the duration of the call,
         /// keeping client-side optimistic execution and server-side computation in sync.
         /// </summary>
         [Id(8), Key(8)] public string? CallerClientVersion { get; set; }

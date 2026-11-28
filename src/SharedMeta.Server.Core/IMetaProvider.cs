@@ -212,36 +212,18 @@ namespace SharedMeta.Server.Core
         // signals, or client-callable; it just routes the call and lets the provider validate.
 
         /// <summary>
-        /// Config version for this entity. Returns (0,0) if no config.
-        /// Used by EntityGrain to include in subscribe/snapshot responses.
-        /// </summary>
-        MetaConfigVersion ConfigVersion => default;
-
-        /// <summary>
-        /// Initialize config for this entity with the given version.
-        /// Called by EntityGrain during activation.
-        /// For new entities, version is resolved via IConfigVersionResolver or IMetaConfigProvider.CurrentVersion.
-        /// For existing entities, version comes from persisted grain state.
-        /// </summary>
-        /// <param name="version">The config version to use. (0,0) if no config configured.</param>
-        void InitializeConfig(MetaConfigVersion version) { }
-
-        /// <summary>
-        /// Resolve the config version appropriate for a specific connecting client's app version.
-        /// Called by EntityGrain when building the subscribe snapshot so each subscriber's
-        /// SubscribeResponse carries the correct config branch per <c>[MetaConfigVersion]</c> rules.
-        /// Default returns <see cref="ConfigVersion"/> (entity's primary pinned version).
-        /// </summary>
-        MetaConfigVersion ResolveClientConfigVersion(string? clientVersion) => ConfigVersion;
-
-        /// <summary>
-        /// Returns true when <paramref name="resolvedClientConfigVersion"/> is high enough for
-        /// the entity's current state schema. Called by EntityGrain during SubscribeAsync.
-        /// <paramref name="callerClientVersion"/> (0.33.0+) lets implementations also gate on
-        /// <c>[ServiceConfig]</c>-linked conditions, each resolved independently.
+        /// Returns true when the configs resolved for <paramref name="callerClientVersion"/> are
+        /// high enough for the entity's current state schema, each condition resolved through its
+        /// own config type. Called by EntityGrain during SubscribeAsync; on false,
+        /// <paramref name="requirement"/> names the first unmet condition
+        /// (e.g. <c>"MyGame.ExpeditionConfig &gt;= 2.0"</c>).
         /// Default returns true (no schema requirements declared).
         /// </summary>
-        bool IsClientConfigCompatible(MetaConfigVersion resolvedClientConfigVersion, string? callerClientVersion) => true;
+        bool IsClientConfigCompatible(string? callerClientVersion, out string? requirement)
+        {
+            requirement = null;
+            return true;
+        }
     }
 
     /// <summary>

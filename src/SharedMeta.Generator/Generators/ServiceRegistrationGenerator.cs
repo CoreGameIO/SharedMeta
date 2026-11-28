@@ -45,32 +45,7 @@ namespace SharedMeta.Generator.Generators
                 return null;
             }
 
-            // Get ConfigType from attribute
-            string? configTypeFullName = null;
-            var configTypeArg = attr.NamedArguments.FirstOrDefault(a => a.Key == "ConfigType");
-            if (!configTypeArg.Value.IsNull && configTypeArg.Value.Value is INamedTypeSymbol configType)
-            {
-                configTypeFullName = configType.ToDisplayString();
-            }
-
-            // Handle DefaultConfig = true. Tracked separately from configTypeFullName because
-            // it gates the opt-in auto-default-StaticConfigProvider emission below — explicit
-            // ConfigType = typeof(X) requires a user-registered provider, DefaultConfig = true
-            // is the explicit "I'm OK with new TConfig() as fallback" opt-in.
-            bool usesDefaultConfig = false;
-            var defaultConfigArg = attr.NamedArguments.FirstOrDefault(a => a.Key == "DefaultConfig");
-            if (defaultConfigArg.Value.Value is true)
-            {
-                usesDefaultConfig = true;
-                if (configTypeFullName == null && compilation != null)
-                {
-                    configTypeFullName = FindDefaultConfigType(compilation, symbol.ContainingNamespace);
-                }
-            }
-
-            // [ServiceConfig] entries — independently-versioned configs, symmetric with
-            // each other. Positional: declaration order = list index (after the legacy primary's
-            // index 0 on the wire, when a legacy ConfigType is also declared).
+            // [ServiceConfig] entries — independently-versioned configs, symmetric with each other.
             var serviceConfigAttrs = symbol.GetAttributes()
                 .Where(a => a.AttributeClass?.ToDisplayString() == "SharedMeta.Core.ServiceConfigAttribute")
                 .Select(a => (a.ConstructorArguments.Length > 0 ? a.ConstructorArguments[0].Value as INamedTypeSymbol : null)?.ToDisplayString())
@@ -141,20 +116,8 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("        {");
             sb.AppendLine($"            resolver.RegisterService<{baseName}ApiClient>(new MetaServiceConfig");
             sb.AppendLine("            {");
-            EmitConfigBody(sb, surface, compilation, baseName, stateTypeFullName, stateTypeName, configTypeFullName, interfaceName, namespaceName, serializer, serviceConfigAttrs);
+            EmitConfigBody(sb, surface, compilation, baseName, stateTypeFullName, stateTypeName, interfaceName, namespaceName, serializer, serviceConfigAttrs);
             sb.AppendLine("            });");
-            if (configTypeFullName != null && usesDefaultConfig)
-            {
-                // Auto-default-StaticConfigProvider is opt-in via [MetaService(DefaultConfig = true)].
-                // The flag is the explicit "I am OK with new TConfig() as a fallback" contract —
-                // for services that don't ask for it, MetaServiceResolver throws on first subscribe
-                // when no provider is registered. This used to fire unconditionally for any
-                // ConfigType, which silently substituted an empty default and hid wiring bugs.
-                // TryRegister is non-clobbering — if the user already registered a custom provider
-                // (e.g. DownloadingConfigProvider) via resolver.RegisterConfigProvider<TConfig>(...),
-                // this call is a no-op.
-                sb.AppendLine($"            resolver.TryRegisterConfigProvider<{configTypeFullName}>(new StaticConfigProvider<{configTypeFullName}>(new {configTypeFullName}()));");
-            }
             sb.AppendLine("            return resolver;");
             sb.AppendLine("        }");
             sb.AppendLine();
@@ -165,7 +128,7 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("        {");
             sb.AppendLine($"            return new MetaServiceConfig");
             sb.AppendLine("            {");
-            EmitConfigBody(sb, surface, compilation, baseName, stateTypeFullName, stateTypeName, configTypeFullName, interfaceName, namespaceName, serializer, serviceConfigAttrs);
+            EmitConfigBody(sb, surface, compilation, baseName, stateTypeFullName, stateTypeName, interfaceName, namespaceName, serializer, serviceConfigAttrs);
             sb.AppendLine("            };");
             sb.AppendLine("        }");
             sb.AppendLine("    }");
@@ -181,7 +144,6 @@ namespace SharedMeta.Generator.Generators
             string baseName,
             string stateTypeFullName,
             string stateTypeName,
-            string? configTypeFullName,
             string interfaceName,
             string namespaceName,
             Utilities.DetectedSerializer serializer,
@@ -191,18 +153,14 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine($"                ApiClientType = typeof({baseName}ApiClient),");
             sb.AppendLine($"                StateType = typeof({stateTypeFullName}),");
             sb.AppendLine($"                LocalServiceType = typeof({baseName}),");
-            if (configTypeFullName != null)
-            {
-                sb.AppendLine($"                ConfigType = typeof({configTypeFullName}),");
-            }
             if (serviceConfigTypeNames.Count > 0)
             {
                 var typeofList = string.Join(", ", serviceConfigTypeNames.Select(t => $"typeof({t})"));
                 sb.AppendLine($"                ServiceConfigTypes = new System.Type[] {{ {typeofList} }},");
             }
             EmitMethodIds(sb, surface, compilation, interfaceName, namespaceName);
-            sb.AppendLine($"                ApiClientFactory = (network, serializer, stateContainer, modeProvider, diagnostics, crossResolver, optimisticRandom, config, namedRandoms, configResolver, serviceConfigs) =>");
-            sb.AppendLine($"                    new {baseName}ApiClient(network, serializer, (EntityStateContainer<{stateTypeFullName}>)stateContainer, modeProvider, diagnostics, crossResolver, optimisticRandom, config, namedRandoms, configResolver, serviceConfigs),");
+            sb.AppendLine($"                ApiClientFactory = (network, serializer, stateContainer, modeProvider, diagnostics, crossResolver, optimisticRandom, namedRandoms, configs) =>");
+            sb.AppendLine($"                    new {baseName}ApiClient(network, serializer, (EntityStateContainer<{stateTypeFullName}>)stateContainer, modeProvider, diagnostics, crossResolver, optimisticRandom, namedRandoms, configs),");
             sb.AppendLine($"                StateContainerFactory = state => new EntityStateContainer<{stateTypeFullName}>(({stateTypeFullName})state),");
             sb.AppendLine($"                PatchApplier = (state, patchBytes, ser) =>");
             sb.AppendLine($"                {{");
@@ -240,14 +198,13 @@ namespace SharedMeta.Generator.Generators
             string namespaceName,
             Utilities.DetectedSerializer serializer)
         {
-            sb.AppendLine($"                EntityReplayDispatcher = (state, methodId, argsBytes, replayContext, callerId, serverTimeTicks, ser, optRandom, namedRandoms, cfg, crossResolver, serviceConfigs) =>");
+            sb.AppendLine($"                EntityReplayDispatcher = (state, methodId, argsBytes, replayContext, callerId, serverTimeTicks, ser, optRandom, namedRandoms, crossResolver, serviceConfigs) =>");
             sb.AppendLine($"                {{");
             sb.AppendLine($"                    var ctx = new SharedMeta.Client.ClientMetaContext<{stateTypeFullName}>(({stateTypeFullName})state, ser);");
             sb.AppendLine($"                    ctx.CallerId = callerId;");
             sb.AppendLine($"                    ctx.ServerTimeTicks = serverTimeTicks;");
             sb.AppendLine($"                    ctx.BeginReplay(replayContext ?? System.Array.Empty<byte>());");
             sb.AppendLine($"                    ctx.Random = optRandom;");
-            sb.AppendLine($"                    ctx.Config = cfg;");
             sb.AppendLine($"                    ctx.Configs = serviceConfigs;");
             sb.AppendLine($"                    ctx.ServerRandom = new SharedMeta.Core.Random.MetaRandomReplayer(ctx);");
             sb.AppendLine($"                    ctx.NamedRandoms = namedRandoms;");
@@ -439,73 +396,6 @@ namespace SharedMeta.Generator.Generators
                 }
             }
             return defaultName;
-        }
-
-        private static string? FindDefaultConfigType(Compilation compilation, INamespaceSymbol serviceNamespace)
-        {
-            // Search for [MetaConfig(Default = true)] classes across the current compilation AND
-            // referenced assemblies. Prior to 0.20.2 this only walked compilation.SyntaxTrees, so
-            // a config class declared in a referenced project (typical layout: Models.csproj →
-            // Services.csproj) returned null silently — the generator emitted MetaServiceConfig
-            // without ConfigType, MetaServiceResolver.ResolveConfigAsync's
-            // `if (config.ConfigType == null) return null;` short-circuited, Context.Config stayed
-            // null, and user code NRE'd at the first Config.X access. Mirrors the cross-assembly
-            // scanning convention used by ContextInjectionGenerator and ResultComparerScanner.
-            //
-            // Precedence: same-namespace-in-current > anywhere-in-current > same-namespace-in-refs
-            //           > anywhere-in-refs. Workaround for users who want to short-circuit this:
-            // explicit [MetaService(ConfigType = typeof(...), DefaultConfig = true)] bypasses
-            // discovery entirely (handled at the call site, lines 44-48).
-            var current = new List<INamedTypeSymbol>();
-            CollectDefaultConfigCandidates(compilation.Assembly.GlobalNamespace, current);
-
-            var sameNsCurrent = current.FirstOrDefault(c =>
-                SymbolEqualityComparer.Default.Equals(c.ContainingNamespace, serviceNamespace));
-            if (sameNsCurrent != null) return sameNsCurrent.ToDisplayString();
-            if (current.Count > 0) return current[0].ToDisplayString();
-
-            // Walk references — skip BCL / serialization runtime / Orleans only. Deliberately
-            // do NOT skip `SharedMeta.*` here: a user's product project may legitimately live
-            // under a `SharedMeta.*` namespace (test fixtures within this repo do exactly
-            // that), and those framework assemblies don't carry `[MetaConfig]` types so the
-            // namespace walk below returns empty for them at minor cost.
-            var fromRefs = new List<INamedTypeSymbol>();
-            foreach (var reference in compilation.References)
-            {
-                if (compilation.GetAssemblyOrModuleSymbol(reference) is not IAssemblySymbol asm) continue;
-                var name = asm.Name;
-                if (name.StartsWith("System") || name.StartsWith("Microsoft") ||
-                    name.StartsWith("netstandard") || name == "mscorlib" ||
-                    name.StartsWith("Orleans") || name == "MemoryPack" ||
-                    name == "MemoryPack.Core" || name == "MessagePack" ||
-                    name == "MessagePack.Annotations")
-                    continue;
-
-                CollectDefaultConfigCandidates(asm.GlobalNamespace, fromRefs);
-            }
-
-            var sameNsRef = fromRefs.FirstOrDefault(c =>
-                SymbolEqualityComparer.Default.Equals(c.ContainingNamespace, serviceNamespace));
-            if (sameNsRef != null) return sameNsRef.ToDisplayString();
-            if (fromRefs.Count > 0) return fromRefs[0].ToDisplayString();
-
-            return null;
-        }
-
-        private static void CollectDefaultConfigCandidates(INamespaceSymbol ns, List<INamedTypeSymbol> sink)
-        {
-            foreach (var type in ns.GetTypeMembers())
-            {
-                var metaConfigAttr = type.GetAttributes().FirstOrDefault(a =>
-                    a.AttributeClass?.ToDisplayString() == "SharedMeta.Core.MetaConfigAttribute");
-                if (metaConfigAttr == null) continue;
-
-                var defaultArg = metaConfigAttr.NamedArguments.FirstOrDefault(a => a.Key == "Default");
-                if (defaultArg.Value.Value is true)
-                    sink.Add(type);
-            }
-            foreach (var childNs in ns.GetNamespaceMembers())
-                CollectDefaultConfigCandidates(childNs, sink);
         }
     }
 }

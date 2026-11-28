@@ -158,18 +158,12 @@ namespace SharedMeta.Core
     /// <summary>
     /// Marks a class as static game configuration data.
     /// Config is provided by IMetaConfigProvider on the server and sent to clients on subscribe.
-    /// Access via Context.Config in service methods and [MetaInit].
+    /// A service binds it with <see cref="ServiceConfigAttribute"/> and reads it through the
+    /// generated named accessor in service methods and [MetaInit].
     /// </summary>
     [AttributeUsage(AttributeTargets.Class)]
     public class MetaConfigAttribute : Attribute
     {
-        /// <summary>
-        /// If true, this config type is the default config.
-        /// Services with DefaultConfig = true on [MetaService] will use this config type
-        /// without needing an explicit ConfigType reference.
-        /// Only one config class should be marked as default per assembly.
-        /// </summary>
-        public bool Default { get; set; }
     }
 
     /// <summary>
@@ -225,21 +219,6 @@ namespace SharedMeta.Core
         /// Required for DI registration code generation.
         /// </summary>
         public Type? StateType { get; set; }
-
-        /// <summary>
-        /// Explicit config type for this service.
-        /// The config is provided by IMetaConfigProvider and available via Context.Config.
-        /// Takes priority over DefaultConfig.
-        /// </summary>
-        [Obsolete("Use [ServiceConfig(typeof(TConfig), \"Name\")] on the interface instead — repeatable, symmetric (no privileged \"primary\" config), and supports zero, one, or many configs per service. ConfigType/DefaultConfig still work unchanged.")]
-        public Type? ConfigType { get; set; }
-
-        /// <summary>
-        /// If true, use the config class marked with [MetaConfig(Default = true)].
-        /// No explicit ConfigType reference needed.
-        /// </summary>
-        [Obsolete("Use [ServiceConfig(typeof(TConfig), \"Name\")] on the interface instead — repeatable, symmetric (no privileged \"primary\" config), and supports zero, one, or many configs per service. ConfigType/DefaultConfig still work unchanged.")]
-        public bool DefaultConfig { get; set; }
 
         /// <summary>
         /// Access policy for entities of this service's state type.
@@ -302,17 +281,16 @@ namespace SharedMeta.Core
     /// <summary>
     /// Declares an independently-versioned config type on a <c>[MetaService]</c> interface.
     /// Repeatable — a service can declare zero, one, or many. All declared configs are
-    /// symmetric/equal (no privileged "primary" config); this is the sole config-declaration
-    /// mechanism going forward, replacing <see cref="MetaServiceAttribute.ConfigType"/> /
-    /// <see cref="MetaServiceAttribute.DefaultConfig"/> (obsolete but still functional for
-    /// existing services). Each declared config gets its own
+    /// symmetric/equal (no privileged "primary" config) and this is the only way a service
+    /// binds a config. Each declared config gets its own
     /// <c>IMetaConfigProvider&lt;TConfig&gt;</c> (server) /
     /// <c>IClientMetaConfigProvider&lt;TConfig&gt;</c> (client), resolved and published on its
     /// own <see cref="MetaConfigVersion"/> — never merged with any other declared config's branch.
     /// <para>
     /// Resolved synchronously in every execution mode (Optimistic / Server / CrossOptimistic /
-    /// ServerPatch / ServerReplace) — same per-call resolve-and-cache mechanism as the legacy
-    /// primary <c>Context.Config</c>, just one cache per declared type.
+    /// ServerPatch / ServerReplace), one per-call cache per declared type. Its
+    /// <c>[MetaConfigStructureBoundary]</c> entries, version pins and migration gates apply per
+    /// type.
     /// </para>
     /// <para>
     /// Generator emits a named typed accessor on the service's Context partial (e.g.
@@ -758,9 +736,9 @@ namespace SharedMeta.Core
     /// receiver hasn't asked for. The method body is responsible for being schema-tolerant.
     /// </para>
     /// <para>
-    /// While this method runs, <c>Context.Config</c> is pinned to the config branch that matches
-    /// the entity's current state schema (per the inverse of <see cref="MetaStateVersionAttribute"/>
-    /// thresholds), not the latest provider version.
+    /// While this method runs, each config named by a <see cref="MetaStateVersionAttribute"/>
+    /// gate is pinned to the branch that matches the entity's current state schema (per the
+    /// inverse of the gate thresholds), not the latest provider version.
     /// </para>
     /// </summary>
     [AttributeUsage(AttributeTargets.Method, AllowMultiple = false, Inherited = false)]
@@ -1220,10 +1198,11 @@ namespace SharedMeta.Core
         public string MinConfigVersion { get; }
 
         /// <summary>
-        /// Which config type this threshold applies to.
-        /// <c>null</c> means the state's single primary config.
+        /// The <c>[MetaConfig]</c> type whose resolved version this threshold reads. A
+        /// <see cref="ServiceConfigAttribute"/> of some service on the state, or a config served
+        /// to the entity's providers through this declaration alone.
         /// </summary>
-        public Type? ConfigType { get; }
+        public Type ConfigType { get; }
 
         /// <summary>
         /// When <c>true</c> (0.22.0+), this schema step represents a STRUCTURAL change to
@@ -1242,7 +1221,7 @@ namespace SharedMeta.Core
         /// </summary>
         public bool Breaking { get; set; }
 
-        public MetaStateVersionAttribute(int stateVersion, string minConfigVersion, Type? configType = null)
+        public MetaStateVersionAttribute(int stateVersion, string minConfigVersion, Type configType)
         {
             StateVersion = stateVersion;
             MinConfigVersion = minConfigVersion;

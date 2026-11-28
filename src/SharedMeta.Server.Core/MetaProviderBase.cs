@@ -850,11 +850,9 @@ public abstract class MetaProviderBase<TState> : IMetaProvider<TState>, SharedMe
     /// <see cref="IConfigVersionResolver.CurrentClientVersion"/> for Global). Called once by
     /// <c>EntityGrain.SubscribeAsync</c> per activation.
     /// <para>
-    /// Unlike the legacy primary config — whose version is always fetched via
-    /// <c>InitializeConfigAsync</c> before any sync access is possible — a <c>[ServiceConfig]</c>
-    /// entry only had its version *resolved*, never *fetched*, at subscribe time. The first sync
-    /// <c>GetConfig</c> call (from <c>GetCachedServiceConfigsForClient</c>, invoked on every
-    /// <c>HandleCallAsync</c>) could therefore race an async-backed provider's cache and throw.
+    /// Resolving a version at subscribe time does not fetch it, so the first sync <c>GetConfig</c>
+    /// call (from <c>GetCachedServiceConfigsForClient</c>, invoked on every
+    /// <c>HandleCallAsync</c>) could race an async-backed provider's cache and throw.
     /// This pre-populates the same per-client memoization dictionary
     /// (<c>_serviceConfigCacheByClient_X</c>) that call uses, keyed identically, so the first
     /// real call is guaranteed a cache hit instead of a cold synchronous fetch.
@@ -939,29 +937,19 @@ public abstract class MetaProviderBase<TState> : IMetaProvider<TState>, SharedMe
     protected virtual ExecutionMode GetDeclaredExecutionMode(ushort methodId) => ExecutionMode.Optimistic;
 
     /// <summary>
-    /// For <c>[NoMigrate]</c> calls: returns the config object pinned to the schema-floor
-    /// branch — i.e. the highest config branch that does not require migration past
-    /// the entity's current state schema. Generated providers override when the state
-    /// declares <c>[MetaStateVersion]</c>; default returns null (no pinning).
-    /// </summary>
-    protected virtual object? GetSchemaFloorConfig(int stateSchema) => null;
-
-    /// <summary>
-    /// Returns the resolved <see cref="MetaConfigVersion"/> behind <see cref="GetSchemaFloorConfig"/>
-    /// (so <c>Context.ConfigVersion</c> can stay in sync with <c>Context.Config</c>).
-    /// Default: zero version.
-    /// </summary>
-    protected virtual MetaConfigVersion GetSchemaFloorConfigVersion(int stateSchema) => default;
-
-    /// <summary>
-    /// 0.33.0+ Per-<c>[ServiceConfig]</c>-type equivalent of <see cref="GetSchemaFloorConfig"/>:
-    /// for each declared entry linked to a <c>[MetaStateVersion(N, ..., typeof(TConfig))]</c>
-    /// condition, returns the config object for the branch that does not require migration past
-    /// <paramref name="stateSchema"/> — same schema-consistency guarantee <c>[NoMigrate]</c>
-    /// already gets for the legacy primary. Positional, parallel to the declared
-    /// <c>[ServiceConfig]</c> order. Default returns empty (no entries declared).
+    /// For <c>[NoMigrate]</c> calls: for each <c>[ServiceConfig]</c> entry linked to a
+    /// <c>[MetaStateVersion(N, ..., typeof(TConfig))]</c> condition, the config object for the
+    /// branch that does not require migration past <paramref name="stateSchema"/>. Positional,
+    /// parallel to <see cref="ServiceConfigTypes"/>. Default returns empty (no entries declared).
     /// </summary>
     protected virtual object?[] GetSchemaFloorServiceConfigsForClient(int stateSchema) => System.Array.Empty<object?>();
+
+    /// <summary>
+    /// Async-fetches the <see cref="GetSchemaFloorServiceConfigsForClient"/> branches so the sync
+    /// accessor reads a materialized config. Generated providers override when a method carries
+    /// <c>[NoMigrate]</c>.
+    /// </summary>
+    protected virtual Task WarmSchemaFloorConfigsAsync(int stateSchema) => Task.CompletedTask;
 
     /// <summary>
     /// Resolved <see cref="MetaConfigVersion"/> for each <see cref="GetSchemaFloorServiceConfigsForClient"/>
@@ -989,8 +977,8 @@ public abstract class MetaProviderBase<TState> : IMetaProvider<TState>, SharedMe
         //   ComputeSchemaCapForClient → migrate only up to caller's resolved config branch
         //                                (so a 1.x client doesn't trigger a 2.0 migration on
         //                                 a fresh entity it just activated).
-        // Effective cap = min of the two non-null caps. Per-caller config pin then runs
-        // through GetCachedConfigForClient.
+        // Effective cap = min of the two non-null caps. Per-caller config pins then run
+        // through GetCachedServiceConfigsForClient.
         // 0.24.0+ Migration-policy virtuals are keyed by the ushort MethodId. Generated
         // providers emit a switch (methodId) against GameMethodIds constants — no
         // string-name resolution on the hot path.
@@ -1013,17 +1001,12 @@ public abstract class MetaProviderBase<TState> : IMetaProvider<TState>, SharedMe
 
         if (skipMigration)
         {
-            // Pin to schema-floor config so this call sees the same config branch the entity
-            // was last persisted under — never the latest branch (which would require migration).
-            var floorConfig = GetSchemaFloorConfig(CurrentStateSchemaVersion);
-            if (floorConfig != null)
-            {
-                MetaContext.Config = floorConfig;
-                MetaContext.ConfigVersion = GetSchemaFloorConfigVersion(CurrentStateSchemaVersion);
-            }
-            // 0.33.0+ [ServiceConfig] entries linked to a [MetaStateVersion] condition get the
-            // same schema-floor pinning the legacy primary gets above — entries with no such
-            // condition fall back to (1,0,0), same default the primary uses.
+            // Pin each config to its schema-floor branch so this call sees what the entity was
+            // last persisted under — never the latest branch (which would require migration).
+            // A config no [MetaStateVersion] gate names falls back to (1,0,0). The floor branch is
+            // usually one nobody subscribes under, so an async-backed provider has to fetch it
+            // before the sync accessor can read it.
+            await WarmSchemaFloorConfigsAsync(CurrentStateSchemaVersion);
             // `!`: the floor accessor returns object?[] because a [ServiceConfig] slot with no
             // registered provider stays null, while MetaContext.Configs is IReadOnlyList<object>.
             // The disagreement is benign — ServiceConfigLookup.Find skips non-matching entries,
@@ -1046,22 +1029,14 @@ public abstract class MetaProviderBase<TState> : IMetaProvider<TState>, SharedMe
             // a config must be resolvable for whatever version the call runs as, not only for
             // versions that happen to be cached.
             if (string.IsNullOrEmpty(call.CallerClientVersion))
-            {
-                await InitializeConfigAsync(ResolveClientConfigVersion(callerVersion));
                 await InitializeConfigsAsync(callerVersion);
-            }
             // Client calls too: subscribe-time warming does not survive a config publish, which
             // drops this entity's caches while it stays active.
             await WarmConfigCachesAsync(callerVersion);
 
-            var perCallConfig = GetCachedConfigForClient(callerVersion);
-            if (perCallConfig != null)
-            {
-                MetaContext.Config = perCallConfig;
-                MetaContext.ConfigVersion = ResolveClientConfigVersion(callerVersion);
-            }
-            // 0.33.0+ [ServiceConfig] entries — each independently versioned/published.
+            // Each [ServiceConfig] entry is independently versioned/published.
             MetaContext.Configs = GetCachedServiceConfigsForClient(callerVersion);
+            MetaContext.ConfigVersions = GetCachedServiceConfigVersionsForClient(callerVersion);
         }
 
         // Expose current schema version on the context so service code can branch on it
@@ -1217,12 +1192,10 @@ public abstract class MetaProviderBase<TState> : IMetaProvider<TState>, SharedMe
             _pooledResponseOp.Debug = result.Debug;
             // Clear context.ClientDebug so the next call doesn't see stale data.
             MetaContext.ClientDebug = null;
-            // Caller's optimistic replay materializes the same config branch the server used —
-            // decoupling replay from session-resolved versions (Global scope, mid-rollout).
-            // 0.33.0+ index 0 is the legacy primary, remaining are [ServiceConfig] entries in declaration order.
-            var serviceConfigVersions = GetCachedServiceConfigVersionsForClient(call.CallerClientVersion);
-            var executedConfigVersions = new List<MetaConfigVersion>(1 + serviceConfigVersions.Length) { MetaContext.ConfigVersion };
-            executedConfigVersions.AddRange(serviceConfigVersions);
+            // Replay on every client materializes the config branches the server actually ran under
+            // — decoupled from each client's session versions (Global scope, mid-rollout, a
+            // [NoMigrate] floor). Taken from the call's context, which is exactly what ran.
+            var executedConfigVersions = ToConfigVersionEntries(MetaContext.ConfigVersions);
             _pooledResponseOp.ExecutedConfigVersions = executedConfigVersions;
 
             // Populate pooled broadcast — the form sent to OTHER subscribers. CallerId always
@@ -1550,12 +1523,7 @@ public abstract class MetaProviderBase<TState> : IMetaProvider<TState>, SharedMe
 
         if (skipMigration)
         {
-            var floorConfig = GetSchemaFloorConfig(CurrentStateSchemaVersion);
-            if (floorConfig != null)
-            {
-                MetaContext.Config = floorConfig;
-                MetaContext.ConfigVersion = GetSchemaFloorConfigVersion(CurrentStateSchemaVersion);
-            }
+            await WarmSchemaFloorConfigsAsync(CurrentStateSchemaVersion);
             // `!`: the floor accessor returns object?[] because a [ServiceConfig] slot with no
             // registered provider stays null, while MetaContext.Configs is IReadOnlyList<object>.
             // The disagreement is benign — ServiceConfigLookup.Find skips non-matching entries,
@@ -1570,18 +1538,10 @@ public abstract class MetaProviderBase<TState> : IMetaProvider<TState>, SharedMe
             // owner's, same as a cross-entity HandleCallAsync.
             var callerVersion = fromEntity ? EffectiveCallerVersion(call) : call.CallerClientVersion;
             if (fromEntity && string.IsNullOrEmpty(call.CallerClientVersion))
-            {
-                await InitializeConfigAsync(ResolveClientConfigVersion(callerVersion));
                 await InitializeConfigsAsync(callerVersion);
-            }
             await WarmConfigCachesAsync(callerVersion);
-            var perCallConfig = GetCachedConfigForClient(callerVersion);
-            if (perCallConfig != null)
-            {
-                MetaContext.Config = perCallConfig;
-                MetaContext.ConfigVersion = ResolveClientConfigVersion(callerVersion);
-            }
             MetaContext.Configs = GetCachedServiceConfigsForClient(callerVersion);
+            MetaContext.ConfigVersions = GetCachedServiceConfigVersionsForClient(callerVersion);
         }
 
         MetaContext.Version = CurrentStateSchemaVersion;
@@ -1744,12 +1704,6 @@ public abstract class MetaProviderBase<TState> : IMetaProvider<TState>, SharedMe
         if (!CanResolveConfigsFor(version)) return;
 
         await WarmConfigCachesAsync(version);
-        var config = GetCachedConfigForClient(version);
-        if (config != null)
-        {
-            MetaContext!.Config = config;
-            MetaContext.ConfigVersion = ResolveClientConfigVersion(version);
-        }
         MetaContext!.Configs = GetCachedServiceConfigsForClient(version);
         MetaContext.ConfigVersions = GetCachedServiceConfigVersionsForClient(version);
     }
@@ -1782,11 +1736,6 @@ public abstract class MetaProviderBase<TState> : IMetaProvider<TState>, SharedMe
     public virtual EntityAccessPolicy AccessPolicy => EntityAccessPolicy.Open;
 
     /// <summary>
-    /// Config version for this entity. Set during activation via InitializeConfig.
-    /// </summary>
-    public MetaConfigVersion ConfigVersion { get; private set; }
-
-    /// <summary>
     /// App version of the client this entity belongs to, supplied by <c>EntityGrain</c> from its
     /// persisted subscribers. Stands in for the caller's version on server-originated calls, which
     /// have no client behind them.
@@ -1809,67 +1758,10 @@ public abstract class MetaProviderBase<TState> : IMetaProvider<TState>, SharedMe
         => string.IsNullOrEmpty(call.CallerClientVersion) ? OwnerClientVersion : call.CallerClientVersion;
 
     /// <summary>
-    /// Records the version. Generated providers additionally materialize
-    /// <see cref="MetaContext{TState}.Config"/> from <see cref="IMetaConfigProvider{TConfig}"/>.
-    /// Providers that need async materialization should override
-    /// <see cref="InitializeConfigAsync"/> instead.
-    /// </summary>
-    public virtual void InitializeConfig(MetaConfigVersion version)
-    {
-        ConfigVersion = version;
-        if (MetaContext != null) MetaContext.ConfigVersion = version;
-    }
-
-    /// <summary>
-    /// Async variant of <see cref="InitializeConfig"/> — preferred entry point on grain
-    /// activation when the registered <see cref="IMetaConfigProvider{TConfig}"/> may need
-    /// to fetch bytes across an async boundary (e.g. <c>BroadcastingConfigProvider</c>
-    /// pulling from the per-version <c>IConfigStoreGrain</c>). Default impl delegates to
-    /// the sync <see cref="InitializeConfig"/> for back-compat with providers that have
-    /// only synchronous config materialization.
-    /// <para>
-    /// Generated providers with a registered <see cref="IMetaConfigProvider{TConfig}"/>
-    /// override this and call <see cref="IMetaConfigProvider{TConfig}.GetConfigAsync"/> —
-    /// avoiding sync-over-async on the grain activation path. EntityGrain awaits this
-    /// before the per-entity compat gate.
-    /// </para>
-    /// </summary>
-    public virtual Task InitializeConfigAsync(MetaConfigVersion version)
-    {
-        InitializeConfig(version);
-        return Task.CompletedTask;
-    }
-
-    /// <summary>
-    /// Resolve the config version appropriate for a specific connecting client. Called by
-    /// EntityGrain when returning a subscribe snapshot so each subscriber's
-    /// <c>SubscribeResponse.ConfigVersion</c> reflects the correct config branch for their
-    /// app version per <c>[MetaConfigVersion]</c> rules on the config class.
-    ///
-    /// Generated providers override this when the config class declares
-    /// <see cref="SharedMeta.Core.MetaConfigVersionAttribute"/> rules and a config provider
-    /// is registered. The default falls back to the entity's pinned <see cref="ConfigVersion"/>.
-    /// </summary>
-    public virtual MetaConfigVersion ResolveClientConfigVersion(string? clientVersion)
-        => ConfigVersion;
-
-    /// <summary>
-    /// Per-call config resolution: returns the config object appropriate for the caller
-    /// identified by <paramref name="clientVersion"/>. The default returns null (no config
-    /// system); generated providers override this with a typed two-level cache:
-    ///   1. clientVersion → resolved <see cref="MetaConfigVersion"/> (via [MetaConfigVersion] rules)
-    ///   2. resolved version → TConfig instance (via IMetaConfigProvider.GetConfig)
-    /// Both caches are invalidated when the provider's <c>CurrentVersion</c> advances
-    /// (runtime patch deploy) so the next call picks up the new branch.
-    /// </summary>
-    protected virtual object? GetCachedConfigForClient(string? clientVersion) => null;
-
-    /// <summary>
-    /// 0.33.0+ Per-call resolution of every <c>[ServiceConfig]</c> entry declared on the
-    /// dispatched service, positional (declaration order = index). Default returns empty (no
-    /// configs declared); generated providers override this with one two-level cache per
-    /// declared type, mirroring <see cref="GetCachedConfigForClient"/> — each entry is
-    /// independently versioned/published.
+    /// Per-call resolution of every <c>[ServiceConfig]</c> entry of the state, in
+    /// <see cref="ServiceConfigTypes"/> order. Default returns empty (no configs declared);
+    /// generated providers override this with one two-level cache per declared type
+    /// (client version → resolved version → instance), each independently versioned/published.
     /// </summary>
     protected virtual object[] GetCachedServiceConfigsForClient(string? clientVersion) => System.Array.Empty<object>();
 
@@ -1880,26 +1772,44 @@ public abstract class MetaProviderBase<TState> : IMetaProvider<TState>, SharedMe
     protected virtual MetaConfigVersion[] GetCachedServiceConfigVersionsForClient(string? clientVersion) => System.Array.Empty<MetaConfigVersion>();
 
     /// <summary>
-    /// Scope-aware effective config version the framework will dispatch under for a given
-    /// subscriber. Private/Shared: pin's version when pinned, else the joiner's resolved
-    /// version (becomes the pin on first subscribe). Global: <see cref="IConfigVersionResolver.CurrentClientVersion"/>
-    /// resolution, ignoring the joiner's own version. Populated on the SubscribeResponse so
-    /// the client materializes the same config the server will use.
+    /// The state's <c>[ServiceConfig]</c> types, in the same order as every per-config array this
+    /// provider returns (<see cref="GetCachedServiceConfigVersionsForClient"/>,
+    /// <see cref="MetaContext{TState}.Configs"/>, …). The order is local to this process; it is
+    /// turned into keyed <see cref="ConfigVersionEntry"/> lists before anything leaves it.
     /// </summary>
-    public virtual MetaConfigVersion ResolveEffectiveConfigVersion(string? clientVersion)
-        => ResolveClientConfigVersion(clientVersion);
+    public virtual System.Type[] ServiceConfigTypes => System.Type.EmptyTypes;
+
+    /// <summary>Keys a per-config version array (in <see cref="ServiceConfigTypes"/> order) for the wire.</summary>
+    public List<ConfigVersionEntry>? ToConfigVersionEntries(IReadOnlyList<MetaConfigVersion>? versions)
+    {
+        var types = ServiceConfigTypes;
+        if (versions == null || types.Length == 0) return null;
+        var count = System.Math.Min(types.Length, versions.Count);
+        var entries = new List<ConfigVersionEntry>(count);
+        for (int i = 0; i < count; i++)
+            entries.Add(ConfigVersionEntry.For(types[i], versions[i]));
+        return entries;
+    }
 
     /// <summary>
-    /// 0.33.0+ Effective (subscribe-time) versions for every <c>[ServiceConfig]</c> entry,
-    /// same positional order as <see cref="GetCachedServiceConfigsForClient"/>. Used by
-    /// <c>EntityGrain</c>'s subscribe snapshot to populate <c>ConfigVersions</c> alongside
-    /// the legacy primary (when declared) at index 0 — without this, a fresh subscriber's
-    /// initial <c>Context.Configs</c> would resolve under <c>default(MetaConfigVersion)</c>
-    /// instead of the branch matching their app version. Pin- and
-    /// <see cref="EntityScope.Global"/>-aware, same as <see cref="GetCachedServiceConfigsForClient"/>.
+    /// Effective versions the framework dispatches under for a subscriber, one per
+    /// <c>[ServiceConfig]</c> entry in <see cref="ServiceConfigTypes"/> order. Private/Shared:
+    /// the pin when pinned, else the joiner's resolved version (which becomes the pin on first
+    /// subscribe). Global: <see cref="IConfigVersionResolver.CurrentClientVersion"/> resolution,
+    /// ignoring the joiner's own version. Shipped on the subscribe response so the client
+    /// materializes the configs the server will use.
     /// </summary>
     public virtual MetaConfigVersion[] ResolveEffectiveServiceConfigVersions(string? clientVersion)
         => GetCachedServiceConfigVersionsForClient(clientVersion);
+
+    /// <summary>
+    /// Versions a client's code was built for, one per <c>[ServiceConfig]</c> entry in
+    /// <see cref="ServiceConfigTypes"/> order: resolved from its app version through each
+    /// config's <c>[MetaConfigVersion]</c> rules alone — no pin, no Global substitution. Compared
+    /// with <see cref="ResolveEffectiveServiceConfigVersions"/> by the structure-boundary check.
+    /// </summary>
+    public virtual MetaConfigVersion[] ResolveClientServiceConfigVersions(string? clientVersion)
+        => System.Array.Empty<MetaConfigVersion>();
 
     /// <summary>Called by generated <see cref="OnDeactivating"/> overrides to drop the per-call config cache.</summary>
     protected virtual void ClearConfigCache() { }
@@ -1920,20 +1830,19 @@ public abstract class MetaProviderBase<TState> : IMetaProvider<TState>, SharedMe
     public virtual Task WarmConfigCachesAsync(string? clientVersion) => Task.CompletedTask;
 
     /// <summary>
-    /// Returns true when the client's resolved config version is high enough to be
-    /// compatible with the entity's current state schema. Called by EntityGrain during
-    /// SubscribeAsync — if false the subscribe is rejected so the client knows to upgrade.
-    ///
-    /// Generated providers override this when the state class declares
-    /// <see cref="SharedMeta.Core.MetaStateVersionAttribute"/> attributes.
-    /// <paramref name="callerClientVersion"/> (0.33.0+) lets the override also gate on
-    /// <c>[ServiceConfig]</c>-linked <c>[MetaStateVersion(..., Breaking = true)]</c>
-    /// conditions, each resolved through its own provider — <paramref name="resolvedClientConfigVersion"/>
-    /// alone only carries the legacy primary's resolved version.
+    /// Returns true when the client's resolved configs are high enough for the entity's
+    /// current state schema: every <c>[MetaStateVersion(..., Breaking = true)]</c> condition of a
+    /// reached schema step, each resolved through its own config's provider. Called by
+    /// EntityGrain during SubscribeAsync — if false the subscribe is rejected so the client
+    /// knows to upgrade, and <paramref name="requirement"/> names the first unmet condition
+    /// (e.g. <c>"MyGame.ExpeditionConfig &gt;= 2.0"</c>).
     /// Default returns true (no schema requirements).
     /// </summary>
-    public virtual bool IsClientConfigCompatible(MetaConfigVersion resolvedClientConfigVersion, string? callerClientVersion)
-        => true;
+    public virtual bool IsClientConfigCompatible(string? callerClientVersion, out string? requirement)
+    {
+        requirement = null;
+        return true;
+    }
 
     /// <summary>
     /// Check if a player is authorized to subscribe to this entity.

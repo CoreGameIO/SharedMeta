@@ -1,7 +1,159 @@
+using System;
 using System.Collections.Generic;
+using System.Threading.Tasks;
+using SharedMeta.Core.Logging;
 
 namespace SharedMeta.Core
 {
+    /// <summary>
+    /// The client's configs for one subscribed entity: one instance per <c>[ServiceConfig]</c>
+    /// type declared by any service on the entity's state, at the version the subscribe resolved.
+    /// </summary>
+    /// <remarks>
+    /// Shared by every API client, sibling and foreign-service replay on the entity, and updated in
+    /// place when a resumed subscription refreshes its versions — holders read
+    /// <see cref="Current"/> per use instead of caching the list.
+    /// <para>
+    /// Replay uses <see cref="ForExecuted"/>: the server ships the versions a call actually ran
+    /// under, and the body has to see those configs, not this client's. A version not yet
+    /// materialized here replays under the session instance (replay is synchronous and cannot wait)
+    /// while a background fetch makes the next replay at that version exact.
+    /// </para>
+    /// </remarks>
+    public sealed class EntityConfigSet
+    {
+        private readonly object _gate = new object();
+        private readonly Func<Type, MetaConfigVersion, Task<object?>>? _fetch;
+        private readonly Dictionary<(Type, MetaConfigVersion), object> _byVersion = new Dictionary<(Type, MetaConfigVersion), object>();
+        private readonly HashSet<(Type, MetaConfigVersion)> _inFlight = new HashSet<(Type, MetaConfigVersion)>();
+        private readonly HashSet<(Type, MetaConfigVersion)> _reported = new HashSet<(Type, MetaConfigVersion)>();
+        private ResolvedConfig[] _entries;
+        private object[] _instances;
+
+        /// <param name="entries">One per config type, at the session's version.</param>
+        /// <param name="fetch">Materializes a type at another version for <see cref="ForExecuted"/>.</param>
+        public EntityConfigSet(ResolvedConfig[] entries, Func<Type, MetaConfigVersion, Task<object?>>? fetch)
+        {
+            _entries = entries;
+            _instances = InstancesOf(entries);
+            _fetch = fetch;
+        }
+
+        /// <summary>The session instances, one per config type.</summary>
+        public IReadOnlyList<object> Current { get { lock (_gate) return _instances; } }
+
+        /// <summary>The session entries: type, version and instance.</summary>
+        public IReadOnlyList<ResolvedConfig> Entries { get { lock (_gate) return _entries; } }
+
+        /// <summary>The session instance of <typeparamref name="TConfig"/>, or null.</summary>
+        public TConfig? Get<TConfig>() where TConfig : class => ServiceConfigLookup.Find<TConfig>(Current);
+
+        /// <summary>True when some entry's type is <paramref name="configType"/>.</summary>
+        public bool Contains(Type configType)
+        {
+            lock (_gate)
+            {
+                foreach (var e in _entries)
+                    if (e.Type == configType) return true;
+                return false;
+            }
+        }
+
+        /// <summary>True when every entry is at the version <paramref name="versions"/> lists for its type.</summary>
+        public bool Matches(IReadOnlyList<ConfigVersionEntry>? versions)
+        {
+            lock (_gate)
+            {
+                foreach (var e in _entries)
+                    if ((ConfigTypeKey.Find(versions, e.Type) ?? default) != e.Version) return false;
+                return true;
+            }
+        }
+
+        /// <summary>Replaces the session entries, e.g. after a refreshed subscription.</summary>
+        public void Replace(ResolvedConfig[] entries)
+        {
+            lock (_gate)
+            {
+                _entries = entries;
+                _instances = InstancesOf(entries);
+            }
+        }
+
+        /// <summary>
+        /// The instances to replay a call under: per type, the one at the executed version when the
+        /// server reported a different version than this session's and it is materialized; the
+        /// session instance otherwise.
+        /// </summary>
+        public IReadOnlyList<object> ForExecuted(IReadOnlyList<ConfigVersionEntry>? executed)
+        {
+            lock (_gate)
+            {
+                if (executed == null || executed.Count == 0) return _instances;
+
+                object[]? result = null;
+                for (int i = 0; i < _entries.Length; i++)
+                {
+                    var entry = _entries[i];
+                    var version = ConfigTypeKey.Find(executed, entry.Type);
+                    if (version == null || version.Value == entry.Version) continue;
+
+                    var key = (entry.Type, version.Value);
+                    if (_byVersion.TryGetValue(key, out var exact))
+                    {
+                        result ??= (object[])_instances.Clone();
+                        result[i] = exact;
+                        continue;
+                    }
+                    StartFetch(key);
+                    if (_reported.Add(key))
+                        MetaLog.Warning(
+                            $"[Config] {entry.Type.Name} {version.Value} (executed on the server) is not materialized yet; " +
+                            $"replaying under {entry.Version} once while it is fetched.");
+                }
+                return result ?? _instances;
+            }
+        }
+
+        private static object[] InstancesOf(ResolvedConfig[] entries)
+        {
+            var instances = new object[entries.Length];
+            for (int i = 0; i < entries.Length; i++) instances[i] = entries[i].Instance;
+            return instances;
+        }
+
+        // Caller holds _gate.
+        private void StartFetch((Type Type, MetaConfigVersion Version) key)
+        {
+            if (_fetch == null || !_inFlight.Add(key)) return;
+            _fetch(key.Type, key.Version).ContinueWith(t =>
+            {
+                lock (_gate)
+                {
+                    _inFlight.Remove(key);
+                    if (t.Status == TaskStatus.RanToCompletion && t.Result != null) _byVersion[key] = t.Result;
+                }
+            }, TaskScheduler.Default);
+        }
+    }
+
+    /// <summary>One materialized config of an entity: its type, version and instance.</summary>
+    public sealed class ResolvedConfig
+    {
+        public ResolvedConfig(Type type, MetaConfigVersion version, object instance)
+        {
+            Type = type;
+            Version = version;
+            Instance = instance;
+        }
+
+        public Type Type { get; }
+        public MetaConfigVersion Version { get; }
+        public object Instance { get; }
+
+        public override string ToString() => $"{Type.Name}@{Version}";
+    }
+
     /// <summary>
     /// Resolves a <c>[ServiceConfig]</c> entry out of an entity's config list.
     /// </summary>

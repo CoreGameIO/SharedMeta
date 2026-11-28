@@ -10,8 +10,15 @@ namespace SharedMeta.Core
     public class CrossEntityLocalResult
     {
         public string EntityId { get; set; } = "";
+        /// <summary>Client method id — the server's op ids are translated to the client's before pairing.</summary>
+        public ushort MethodId { get; set; }
         public string ServiceName { get; set; } = "";
         public string MethodName { get; set; } = "";
+        /// <summary>
+        /// Declared result type; null for a void method. The server packs results by declared type,
+        /// so a null result of a non-void method still has bytes to compare.
+        /// </summary>
+        public System.Type? ResultType { get; set; }
         public object? Result { get; set; }
     }
 
@@ -62,18 +69,10 @@ namespace SharedMeta.Core
         void UpdateCachedState(string entityId, string stateTypeName, object newState);
 
         /// <summary>
-        /// Get the config object for a subscribed entity. Returns null if no config.
-        /// Used by generated LocalEntityCaller to propagate Config to cross-entity context.
-        /// </summary>
-        /// <param name="entityId">Entity ID.</param>
-        /// <param name="stateTypeName">Full name of the target state type — see <see cref="IsSubscribed"/>.</param>
-        object? GetEntityConfig(string entityId, string stateTypeName);
-
-        /// <summary>
-        /// 0.33.0+ Get every <c>[ServiceConfig]</c> entry for a subscribed entity, positional
-        /// (declaration order). Returns null/empty if the entity has none. Used by generated
-        /// LocalEntityCaller to propagate Configs to cross-entity context — the
-        /// <see cref="GetEntityConfig"/> counterpart for the symmetric [ServiceConfig] list.
+        /// The <c>[ServiceConfig]</c> instances of a subscribed entity — one per config type
+        /// declared by any service of its state, looked up by type. Null if the entity is not
+        /// subscribed or has none. Used by generated LocalEntityCaller to give the cross-entity
+        /// context the target's configs.
         /// </summary>
         /// <param name="entityId">Entity ID.</param>
         /// <param name="stateTypeName">Full name of the target state type — see <see cref="IsSubscribed"/>.</param>
@@ -88,7 +87,8 @@ namespace SharedMeta.Core
         /// Record a cross-entity call result for desync comparison.
         /// Called by generated LocalEntityCaller after executing a method.
         /// </summary>
-        void RecordCrossEntityResult(string entityId, string serviceName, string methodName, object? result);
+        /// <param name="resultType">Declared result type, null for a void method.</param>
+        void RecordCrossEntityResult(string entityId, ushort methodId, string serviceName, string methodName, System.Type? resultType, object? result);
 
         /// <summary>
         /// Take all recorded results (clears the internal list).

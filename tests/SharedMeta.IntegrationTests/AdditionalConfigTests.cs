@@ -9,11 +9,10 @@ using Xunit;
 namespace SharedMeta.IntegrationTests;
 
 /// <summary>
-/// 0.33.0 [ServiceConfig] coverage — a service with a legacy primary ConfigType plus two
-/// independently-versioned/published [ServiceConfig] entries (Balance, Season), resolved
-/// synchronously in Optimistic mode (client predictive execution AND server confirmation),
-/// unlike multi-config siblings / StatelessMetaService's server-only resolution path. Also
-/// covers the fully symmetric case (no legacy ConfigType, only [ServiceConfig] entries).
+/// [ServiceConfig] coverage — a service with three independently-versioned/published
+/// [ServiceConfig] entries (Config, Balance, Season), resolved synchronously in Optimistic mode
+/// (client predictive execution AND server confirmation), unlike multi-config siblings /
+/// StatelessMetaService's server-only resolution path. Also covers a two-entry service.
 /// Fixture: <see cref="IAdditionalConfigService"/> / <see cref="AdditionalConfigService"/> and
 /// <see cref="ISymmetricConfigService"/> / <see cref="SymmetricConfigService"/> in
 /// SharedMeta.Test.Meta1/AdditionalConfigFixture.cs. Server-side providers in
@@ -31,8 +30,7 @@ public class AdditionalConfigTests
     }
 
     /// <summary>
-    /// Registers matching client-side providers for the legacy primary + both [ServiceConfig]
-    /// entries, mirroring the server's test providers (Major/Minor echo the resolved version) so
+    /// Registers matching client-side providers for all three [ServiceConfig] entries, mirroring the server's test providers (Major/Minor echo the resolved version) so
     /// Optimistic client-side prediction and server confirmation agree (no desync noise).
     /// </summary>
     private static void RegisterClientConfigProviders(TestClientSetup client)
@@ -54,12 +52,11 @@ public class AdditionalConfigTests
     }
 
     /// <summary>
-    /// Optimistic call resolves the legacy primary + both [ServiceConfig] entries synchronously
-    /// on the client (predictive execution) and the server (confirmation) — no
-    /// NotSupportedException, no desync. Balance is pinned to 1.0 regardless of client version
-    /// (its own [MetaConfigVersion] rule); Season tracks the connecting client's version —
-    /// proving the two [ServiceConfig] entries resolve independently of each other and of the
-    /// legacy primary.
+    /// Optimistic call resolves all three [ServiceConfig] entries synchronously on the client
+    /// (predictive execution) and the server (confirmation) — no NotSupportedException, no
+    /// desync. Balance is pinned to 1.0 regardless of client version (its own
+    /// [MetaConfigVersion] rule); Season tracks the connecting client's version — proving the
+    /// entries resolve independently of each other.
     /// </summary>
     [Fact(Timeout = 30_000)]
     public async Task Optimistic_ReadAll_ResolvesIndependentAdditionalConfigs()
@@ -93,12 +90,10 @@ public class AdditionalConfigTests
     /// Two clients on different ClientAppVersion branches, each first-subscribing to their OWN
     /// entity, see independently-resolved Season versions (1.x vs 2.x) while Balance stays
     /// pinned at 1.0 for both — confirming per-entity-first-subscriber resolution, not a global
-    /// shared/frozen value. 0.33.0+: [ServiceConfig] entries are now pinned on first subscribe
-    /// for Private/Shared scope (parity with the legacy primary) — a SECOND subscriber joining
-    /// the SAME already-pinned entity now correctly sees the pin's branch, not their own
-    /// version (see EntityScopeTests.Shared_NewSubscriberAtDifferentPatch_RunsUnderInitialPin
-    /// for the equivalent legacy-primary behavior). Two separate entities isolate each
-    /// client's own first-subscribe pin instead.
+    /// shared/frozen value. [ServiceConfig] entries are pinned on first subscribe for
+    /// Private/Shared scope — a SECOND subscriber joining the SAME already-pinned entity sees
+    /// the pin's branch, not their own version. Two separate entities isolate each client's own
+    /// first-subscribe pin instead.
     /// </summary>
     [Fact(Timeout = 30_000)]
     public async Task DifferentClientVersions_ResolveDifferentSeasonBranchesIndependently()
@@ -131,12 +126,10 @@ public class AdditionalConfigTests
     }
 
     /// <summary>
-    /// 0.33.0+ pin parity: a SECOND subscriber joining an entity a first client already
-    /// subscribed to sees the [ServiceConfig] entry's PINNED branch, not their own client
-    /// version's — same behavior the legacy primary Config already has for Private/Shared
-    /// scope (<see cref="EntityScopeTests.Shared_NewSubscriberAtDifferentPatch_RunsUnderInitialPin"/>).
-    /// This fixture mixes a legacy primary ConfigType with [ServiceConfig] entries, so this
-    /// proves the pin mechanism applies to BOTH independently on the same entity.
+    /// Pins: a SECOND subscriber joining an entity a first client already subscribed to sees
+    /// each [ServiceConfig] entry's PINNED branch, not their own client version's
+    /// (<see cref="EntityScopeTests.Shared_NewSubscriberAtDifferentPatch_RunsUnderInitialPin"/>
+    /// covers the Shared scope).
     /// </summary>
     [Fact(Timeout = 30_000)]
     public async Task SecondSubscriberOnSameEntity_SeesSeasonPinnedToFirstSubscribersBranch()

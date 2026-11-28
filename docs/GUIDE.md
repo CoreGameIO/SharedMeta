@@ -322,14 +322,14 @@ public partial class ProfileState : ISharedState, IStateLoadedHook
 
 ## 3. Static Game Configuration
 
-Static game configuration allows defining balance parameters, level data, and other read-only data separately from entity state. Config is provided by the server and available in service methods via `Config` / `Context.Config`.
+Static game configuration allows defining balance parameters, level data, and other read-only data separately from entity state. Config is provided by the server and available in service methods through the accessor named by the service's `[ServiceConfig]` declaration.
 
 ### Defining a Config Type
 
 Mark a class with `[MetaConfig]`:
 
 ```csharp
-[MetaConfig(Default = true)]
+[MetaConfig]
 [MemoryPackable, MessagePackObject]
 public partial class GameConfig
 {
@@ -338,8 +338,6 @@ public partial class GameConfig
     [Key(2), MemoryPackOrder(2)] public int StarterGold { get; set; } = 500;
 }
 ```
-
-- `Default = true` — marks the assembly's default config (read by the obsolete `DefaultConfig = true`); only one per assembly
 
 ### Linking Config to a Service
 
@@ -351,7 +349,7 @@ Declare it on the interface with `[ServiceConfig]`; the name becomes the generat
 public interface IGameService : IMetaService { ... }
 ```
 
-`[MetaService(DefaultConfig = true)]` / `[MetaService(ConfigType = typeof(...))]` are `[Obsolete]` — still functional, not for new code. A service can declare several configs — see [Multiple Configs](#multiple-configs-serviceconfig--0330).
+`[ServiceConfig]` is the only way to bind a config (the former `[MetaService(ConfigType = …)]`, `DefaultConfig`, `[MetaConfig(Default = true)]` and `Context.Config` were removed in 0.50.0). A service can declare several configs — see [Multiple Configs](#multiple-configs-serviceconfig).
 
 ### Accessing Config in Service Code
 
@@ -454,7 +452,7 @@ Flow on each RPC:
 1. Client sends RPC with its `clientVersion` (carried in `RpcCall.CallerClientVersion`, populated by the connection handler from session state — clients don't set it explicitly).
 2. Generated provider looks up `clientVersion → resolved MetaConfigVersion` via `[MetaConfigVersion]` rules on the config class. **Cached per-grain** by `clientVersion`.
 3. Materializes `resolved version → TConfig instance` through `IMetaConfigProvider<TConfig>.GetConfigAsync(version)` before dispatch (RPCs and queries, client- and server-originated). **Cached per-grain**; the method body then reads it synchronously.
-4. `MetaContext.Config` is set to that instance for the duration of the call.
+4. `MetaContext.Configs` holds that instance (and every other config of the state) for the duration of the call.
 5. The per-grain caches invalidate when the provider's `PublishGeneration` moves (runtime publish / unpublish); the next call re-materializes via step 3, so an active entity picks up a publish without failing a call.
 
 An async-backed provider (registry, DB, blob storage) only needs `GetConfigAsync` to fetch; its sync `GetConfig` may serve already-materialized versions and throw on a miss. `BroadcastingConfigProvider` replaces a republished version's cached instance before announcing it, so its sync reads (`[NoMigrate]` floor configs, migration steps, the HTTP config endpoint) never miss either.
@@ -478,23 +476,22 @@ Methods that read `Config.X` but don't mutate state (queries, cosmetic reactions
 
 ### Config Version Resolver (A/B Tests, Gradual Rollouts)
 
-`IConfigVersionResolver` is the per-server policy point for config-version selection. It owns two decisions: (a) the default *client app version* used by server-internal callers and `[EntityScope(Global)]` entities, and (b) the config version a fresh entity adopts on first activation. Required when the project uses any `IMetaConfigProvider<>` or declares any `[EntityScope(EntityScope.Global)]` state.
+`IConfigVersionResolver` is the per-server policy point for config-version selection. It owns two decisions: (a) the default *client app version* used by server-internal callers and `[EntityScope(Global)]` entities, and (b) which version of each config an entity adopts. Required when the project uses any `IMetaConfigProvider<>` or declares any `[EntityScope(EntityScope.Global)]` state.
 
 ```csharp
 public class AbTestConfigResolver : IConfigVersionResolver
 {
-    // 0.21.0+: required. The framework substitutes this for the calling client
-    // version on server-internal calls (timers, background jobs, server-only
-    // services) and on [EntityScope(Global)] entities. Typically wired to the
-    // host's latest deployed client build via the release pipeline.
+    // The framework substitutes this for the calling client version on server-internal
+    // calls (timers, background jobs, server-only services) and on [EntityScope(Global)]
+    // entities. Typically wired to the host's latest deployed client build.
     public string CurrentClientVersion => "2.0.0";
 
     public MetaConfigVersion ResolveVersion(
-        string stateTypeName, string entityId, MetaConfigVersion defaultVersion)
+        string configTypeName, string stateTypeName, string entityId, MetaConfigVersion defaultVersion)
     {
-        // `defaultVersion` is derived by the framework by resolving CurrentClientVersion
-        // through the config class's [MetaConfigVersion] rules. Override to A/B-test:
-        if (entityId.GetHashCode() % 10 == 0)
+        // `defaultVersion` is the client's branch per the config class's [MetaConfigVersion]
+        // rules. Must be deterministic per entity — the result is cached per client version.
+        if (configTypeName == typeof(BalanceConfig).FullName && StableHash(entityId) % 10 == 0)
             return new MetaConfigVersion(defaultVersion.Major, defaultVersion.Minor + 1);
 
         return defaultVersion;
@@ -504,7 +501,9 @@ public class AbTestConfigResolver : IConfigVersionResolver
 services.AddSingleton<IConfigVersionResolver>(new AbTestConfigResolver());
 ```
 
-### Multiple Configs (`[ServiceConfig]`) — 0.33.0+
+`ResolveVersion` runs for `Private` / `Shared` entities whenever a config resolves without a pin: the first subscriber's pin, and calls made while no pin is held. It is never called for `[EntityScope(Global)]` entities — every observer of a Global entity must see the same branch. The client follows: it materializes each config at the version the server shipped on subscribe.
+
+### Multiple Configs (`[ServiceConfig]`)
 
 A service can declare N configs, each independently versioned/published (own
 `IMetaConfigProvider<TConfig>` / `IClientMetaConfigProvider<TConfig>`, own `[MetaConfigVersion]`
@@ -533,47 +532,47 @@ public partial class ShopServiceImpl : IShopService
 ```
 
 A service can declare zero, one, or many `[ServiceConfig]` entries — there's no minimum, and no
-entry is treated as "the" config. Positional: declaration order = wire/storage index — same
-deliberate-reseed-on-reorder contract `[NamedRandom]` already has. Generator emits one named
-typed accessor per entry: `protected {TConfig} {Name} => ({TConfig})Context.Configs![i]!;`.
+entry is treated as "the" config. The generator emits one named typed accessor per entry,
+resolved **by type** (`Context.GetServiceConfig<TConfig>()`), so reordering the attributes is safe.
 
-**Legacy `[MetaService(ConfigType=...)]` / `Context.Config`:** `[Obsolete]` (compiler warning)
-but fully functional — existing services keep working unchanged. When a service declares both
-the legacy `ConfigType` and one or more `[ServiceConfig]` entries (a migration-in-progress mix),
-the legacy config occupies wire index 0 and `[ServiceConfig]` entries follow at the remaining
-indices; `Context.Config`/`Context.Configs` are independent lists (a service reads whichever it
-declared). New services should use `[ServiceConfig]` exclusively.
+**One pool per entity.** The configs of an entity are the union of the `[ServiceConfig]` types of
+every service on its state. On the server, `Context.Configs` holds all of them; on the client,
+the subscribe materializes all of them once per entity, shared by every API client on it. A
+client holding only `IShopService`'s API still replays a broadcast of a sibling service under that
+sibling's own config. A config type with no registered client provider is skipped with a
+warning; resolving a service that declares it then fails with the registration recipe.
 
-**Wire shape:** config versions travel as a **list**, not a scalar — every per-op / subscribe
-DTO (`MetaOperation.ExecutedConfigVersions`, `CallResponse<T>` family,
-`SubscribeResponse`/`SessionConnectResponse`'s `ConfigVersions`) is `List<MetaConfigVersion>`
-(index 0 = legacy config when declared). This replaced the pre-0.33 single-scalar
-`ExecutedConfigVersion` / `ConfigMajor/Minor/PatchVersion` triple outright — a wire-breaking
-change, not additive.
+**Wire shape:** config versions travel as `List<ConfigVersionEntry>` — `(TypeKey, Version)`, where
+`TypeKey` is FNV-1a 64 over the config type's runtime `FullName` (`ConfigTypeKey.Of`). Receivers
+look versions up by key; list order carries no meaning, and a type the receiver does not know is
+ignored. This covers `MetaOperation.ExecutedConfigVersions`, the `CallResponse<T>` family, and
+`SubscribeResponse` / `SessionConnectResponse`'s `ConfigVersions`.
 
-**Full parity with the legacy primary** — `[ServiceConfig]` entries get the same mechanics the
-legacy `ConfigType` path has, not a reduced subset:
-- **Pin support** — `Private`/`Shared`-scope entities pin each declared entry on first subscribe
-  (`EstablishConfigPinsFromClientVersion`), same as the legacy primary; a later joiner sees the
-  pinned branch, not their own resolved version.
-- **`[EntityScope(Global)]` substitution** — every declared entry resolves under
+**Per config type, uniformly:**
+- **Pins** — `Private`/`Shared`-scope entities pin each config on first subscribe
+  (`EstablishConfigPinsFromClientVersion`); a later joiner sees the pinned branch, not their own
+  resolved version. The pins are runtime-only, keyed by `typeof(TConfig).FullName`.
+- **`[EntityScope(Global)]` substitution** — every config resolves under
   `IConfigVersionResolver.CurrentClientVersion` on a Global entity, so all observers see the
   same branch regardless of who's calling.
-- **`[MetaStateVersion(N, "M.m", typeof(TConfig))]` schema-floor migration** — a
-  `[ServiceConfig]`-declared type can gate a migration step exactly like the legacy primary can;
-  `[NoMigrate]` pins that entry to the schema-floor branch, and the Breaking-schema compat gate
-  rejects old clients the same way.
+- **`[MetaStateVersion(N, "M.m", typeof(TConfig))]`** — the type is required. It may be a config
+  no service binds (a gate-only config); `ConfigureMeta()` still registers and catalogues its
+  provider. `[NoMigrate]` pins each config to its schema-floor branch (fetched asynchronously
+  before the call), and the Breaking-schema compat gate rejects old clients with
+  `FeatureRequirement.MinRequiredVersion = "{ConfigType} >= {M.m}"`.
+- **`[MetaConfigStructureBoundary]`** — evaluated against the pinned and client-natural versions
+  of the config that declares it; force-patches only the services binding that config.
+- **Replay under the executed versions** — the server ships the versions a call ran under; the
+  client replays (`Server` responses, `ServerPatch`/`ServerReplace` fallbacks, broadcasts and
+  trigger ops) under configs at those versions. A version not materialized yet replays once under
+  the session config with a warning while a background fetch makes the next replay exact.
+- **Refreshed subscriptions** — a resumed subscription that comes back at other versions
+  re-materializes the pool in place.
 - **Cross-entity / `CrossOptimistic` propagation** — `GetICounterService(otherEntityId)`-style
-  calls propagate every declared entry into the target entity's context
-  (`ICrossEntityResolver.GetEntityConfigs`), not just the legacy primary.
+  calls give the target entity's context its configs (`ICrossEntityResolver.GetEntityConfigs`).
 - **Multi-config sibling resolution** — `Get{Iface}SiblingAsync()` resolves each sibling's own
   `[ServiceConfig]` entries independently and pins them to that sibling instance's settable
   property, without touching the caller's shared `Context`.
-
-**Known limitation:** when multiple services share one state and declare *different*
-`[ServiceConfig]` sets, they're aggregated into one list on the shared `Context.Configs`
-(state-wide collapsing) — same simplification the legacy `ConfigType` already uses for
-multi-service states sharing one entity.
 
 ### Per-Client Config Branches & State Migration
 
@@ -586,7 +585,7 @@ The problem this solves: you ship config 2.0 with a new feature, your live ops p
 Declare on the config class which client app version maps to which config version. Two grammars are supported on the same attribute, picked by which constructor / properties you use:
 
 ```csharp
-[MetaConfig(Default = true)]
+[MetaConfig]
 [MemoryPackable, MessagePackObject]
 [MetaConfigVersion(Client = "1.x.*", Config = "1.x.*")]   // 1.x clients → 1.x configs (latest patch)
 [MetaConfigVersion(Client = "2.x.*", Config = "2.x.*")]   // 2.x clients → 2.x configs
@@ -612,9 +611,9 @@ On every RPC the generated `MetaProvider` runs:
 
 1. `clientVersion → resolved MetaConfigVersion` via the `[MetaConfigVersion]` resolver. Cached per grain.
 2. `resolved version → TConfig instance` via `IMetaConfigProvider.GetConfig(version)`. Cached per grain.
-3. `MetaContext.Config` and `MetaContext.ConfigVersion` are set for the duration of the call.
+3. `MetaContext.Configs` and `MetaContext.ConfigVersions` are set for the duration of the call.
 
-Both caches invalidate when `_configProvider.CurrentVersion` advances (runtime patch deploy via your live-ops dashboard).
+Both caches invalidate when a provider's `PublishGeneration` moves (runtime publish via your live-ops dashboard).
 
 `RpcCall.CallerClientVersion` carries the version through the wire. `MetaContext.CallerClientVersion` mirrors it for the duration of dispatch — cross-entity calls read it and propagate it forward, so a 1.x session whose Profile cross-calls a fresh Expedition entity sees the same `clientVersion` on both ends.
 
@@ -673,7 +672,7 @@ void DepositGift(GiftItem item);
 void UseSeasonalAbility(int abilityId);
 ```
 
-- **`[NoMigrate]`** — the method skips lazy migration entirely and pins `Context.Config` to the **schema-floor branch** (the highest config branch that does not require migration past the entity's current persisted schema). Use for cross-entity "administrative" calls (inbox/gift sending) — sending a gift to a profile shouldn't force-upgrade that profile if its owner is still on an older client. The method body is responsible for being schema-tolerant.
+- **`[NoMigrate]`** — the method skips lazy migration entirely and pins each config named by a `[MetaStateVersion]` gate to its **schema-floor branch** (the highest config branch that does not require migration past the entity's current persisted schema). Use for cross-entity "administrative" calls (inbox/gift sending) — sending a gift to a profile shouldn't force-upgrade that profile if its owner is still on an older client. The method body is responsible for being schema-tolerant.
 - **`[MinStateVersion(N)]`** — caps migration at schema N. If the entity is below N, migrate up to N (no further); if at or above, no migration runs.
 
 #### Server-side responsibilities
@@ -747,7 +746,7 @@ The pin is *runtime grain state*, not persisted on `EntityGrainState`. It dies w
 
 **Why `Optimistic` is unsafe on `[EntityScope(Global)]`:** the server normalizes to `CurrentClientVersion` for dispatch, so a client on a different config version runs its local-first optimistic pass under a different config branch than the server — a method that reads config desyncs. Use `Server` / `ServerPatch` / `ServerReplace` / `Query` / `Signal` / `LocalQuery` on Global entities.
 
-When the service declares a config (`[ServiceConfig]`, or the legacy `ConfigType` / `DefaultConfig`), the generator fails the build on every `Optimistic` / `CrossOptimistic` method of it with **`SHMETA_OPT_GLOBAL`** — including methods with no `Mode`, since `Optimistic` is the `[MetaMethod]` default. A body that does not read config (or reads only values identical across every live config version) can opt out explicitly:
+When the service declares a config (`[ServiceConfig]`), the generator fails the build on every `Optimistic` / `CrossOptimistic` method of it with **`SHMETA_OPT_GLOBAL`** — including methods with no `Mode`, since `Optimistic` is the `[MetaMethod]` default. A body that does not read config (or reads only values identical across every live config version) can opt out explicitly:
 
 ```csharp
 [MetaMethod(AllowOptimisticOnGlobal = true)]   // body never reads Config
@@ -792,20 +791,16 @@ Prior to 0.26.2 the framework registered the generated `GeneratedConfigDownloadU
 
 ### Client-Side Config Flow (0.15.0+)
 
-1. Client subscribes to entity → server includes `ConfigVersion` in the response.
-2. Resolver looks up the `IClientMetaConfigProvider<TConfig>` registered for the service's `ConfigType`.
-3. The provider materializes the config for that version — caching, downloading, fallback are all internal to the provider.
-4. The resolved instance is cached on the entity's `EntityConnection` and surfaced to all API clients on the entity (`Context.Config`, `client.GetEntityConfig<TConfig>(entityId)`).
+1. Client subscribes to entity → server includes `ConfigVersions` (one keyed entry per config type of the state) in the response.
+2. Resolver looks up the `IClientMetaConfigProvider<TConfig>` registered for each `[ServiceConfig]` type of every service on the state.
+3. Each provider materializes its config at the version the server shipped — caching, downloading, fallback are all internal to the provider.
+4. The instances form the entity's config pool, shared by every API client on the entity (the generated `{Name}` accessors, `client.GetEntityConfig<TConfig>(entityId)`).
 
 #### Registering a provider (required for every `[ServiceConfig]` type)
 
-The generator never auto-registers a provider for `[ServiceConfig]` types — register one per config type before subscribing, or the first subscribe throws `InvalidOperationException`. Unity shortcut for (B): `client.UnityRegisterDownloadingConfigProvider<GameConfig>()`; .NET: `client.RegisterDownloadingConfigProvider<GameConfig>(downloader)`.
+The generator never auto-registers a client provider — register one per config type before subscribing. A subscribe through a service that declares an unregistered type throws `InvalidOperationException` with the recipe; a type only a sibling service declares is skipped with a warning, and resolving that sibling throws. Unity shortcut for (B): `client.UnityRegisterDownloadingConfigProvider<GameConfig>()`; .NET: `client.RegisterDownloadingConfigProvider<GameConfig>(downloader)`.
 
-> **Breaking in 0.17.0** — services that declare `ConfigType = typeof(X)` without `DefaultConfig = true` MUST register a provider before subscribing. The previous "auto-emit `StaticConfigProvider<T>(new T())` for everyone" behavior silently substituted an empty config and is gone. A missing provider now throws `InvalidOperationException` with the actionable recipe at first subscribe.
->
-> Services with `[MetaService(..., DefaultConfig = true)]` retain the auto-default — that flag is now the explicit "an empty `new TConfig()` is acceptable as a fallback" contract.
-
-`RegisterConfigProvider<T>` (without "Try") clobbers any auto-emitted default, so order relative to `RegisterAllServices()` doesn't matter — the explicit call always wins.
+Order relative to `RegisterAllServices()` doesn't matter — providers are looked up at subscribe time.
 
 > **Pick by who owns the config values, not by what looks simplest.** The choice fixes how live-ops updates reach the client — not just bootstrap convenience.
 >
@@ -848,7 +843,7 @@ In Unity, replace `http.GetByteArrayAsync` with `UnityConfigDownloader.DownloadA
 
 #### When `StaticConfigProvider<T>(new T())` is appropriate
 
-Only when `new TConfig()` is genuinely a usable fallback — e.g. configs whose default-constructed values match the gameplay defaults the design assumes when nothing is loaded. For most game configs (item registries, balance numbers, level data), the default ctor produces zeroed nonsense — use a downloading or composite provider. (The obsolete `DefaultConfig = true` registered exactly this fallback automatically.)
+Only when `new TConfig()` is genuinely a usable fallback — e.g. configs whose default-constructed values match the gameplay defaults the design assumes when nothing is loaded. For most game configs (item registries, balance numbers, level data), the default ctor produces zeroed nonsense — use a downloading or composite provider.
 
 ### Accessing Config from Client Code
 
@@ -1631,37 +1626,37 @@ public async Task ApplyDailyBonus()
 }
 ```
 
-The `await` resolves the callee's typed `Config` through its own `IMetaConfigProvider<TConfig>.GetConfigAsync` (server). Multi-config siblings (different `[MetaConfig]` types on the same state) each see their own typed config branch independently of the calling service's primary config.
+The `await` resolves the callee's `[ServiceConfig]` entries through their own `IMetaConfigProvider<TConfig>.GetConfigAsync` (server). Multi-config siblings (different `[MetaConfig]` types on the same state) each see their own typed config branch independently of the calling service's configs.
 
 Use the implicit `GetI{Iface}(entityId)` accessor when the target id is dynamic (potentially self); use `Get{Iface}SiblingAsync()` when the intent is "this entity's own sibling".
 
 #### Multi-config siblings — different `[MetaConfig]` types on one entity
 
-Until 0.20.0, all services on a single `TState` typically shared one config type — either all declared `DefaultConfig = true` (resolving to the project's default `[MetaConfig(Default = true)]` class) or all set the same explicit `ConfigType`. Reading any service's `Config` always cast `Context.Config` to that single shared type.
-
-0.20.0 lets each service on the same state declare its **own** config type. The framework resolves each service's `Config` through its own `IMetaConfigProvider<TConfig>` and sets it on the sibling impl when invoked through `Get{Iface}SiblingAsync()`. This is useful when one entity has multiple independent config domains that release on different schedules — say, an inventory balance config maintained by economy designers vs. a quest text config owned by writers.
+Each service on the same state declares its **own** config types. This is useful when one entity has multiple independent config domains that release on different schedules — say, an inventory balance config maintained by economy designers vs. a quest text config owned by writers. Every config of the state is in the entity's pool, so a service's accessors resolve whether it is dispatched directly or through `Get{Iface}SiblingAsync()`.
 
 ```csharp
 // Two separate config classes — different release cadence, different owners
-[MetaConfig(Default = true)]
-public class ProfileConfig          // primary config for the state (DefaultConfig=true)
+[MetaConfig]
+public class ProfileConfig
 {
     public int StartingEnergy { get; set; } = 100;
 }
 
-[MetaConfig]                         // not Default — explicitly typed
+[MetaConfig]
 public class InventoryBalanceConfig
 {
     public Dictionary<string, int> ItemPrices { get; set; } = new();
     public int MaxStackSize { get; set; } = 99;
 }
 
-// Service #1 — uses ProfileConfig via DefaultConfig
-[MetaService(StateType = typeof(ProfileState), DefaultConfig = true)]
+// Service #1 — uses ProfileConfig
+[MetaService(StateType = typeof(ProfileState))]
+[ServiceConfig(typeof(ProfileConfig), "Config")]
 public interface IProfileService : IMetaService { ... }
 
-// Service #2 — same state, but explicitly typed to InventoryBalanceConfig
-[MetaService(StateType = typeof(ProfileState), ConfigType = typeof(InventoryBalanceConfig))]
+// Service #2 — same state, its own config
+[MetaService(StateType = typeof(ProfileState))]
+[ServiceConfig(typeof(InventoryBalanceConfig), "Config")]
 public interface IInventoryService : IMetaService
 {
     [MetaMethod(Mode = ExecutionMode.Server)]
@@ -1698,10 +1693,7 @@ public partial class ProfileService : IProfileService
 
 Both `IMetaConfigProvider<ProfileConfig>` and `IMetaConfigProvider<InventoryBalanceConfig>` must be registered with DI on the server. Each can have its own `[MetaConfigVersion]` rules, version stream, and download URL — they evolve independently.
 
-**Limitations**:
-
-- The primary config's `_configProvider` field is auto-emitted on the generated `MetaProvider`; secondary-config providers (anything other than the first service's config type) are wired only when referenced by `[MetaStateVersion]` migration conditions or by an explicit sibling-async call. **Direct dispatch** of a secondary-config service (i.e. a top-level RPC into `IInventoryService.Buy(...)` from the client) currently sets `Context.Config` to the primary type and would fail the cast in the secondary impl's `Config` getter. Workaround: route through the primary service via `Get{Iface}SiblingAsync()`. This is a documented 0.20.0 limitation; lifting it requires the generator to emit per-service `Config`-set in `Get{Name}()` plus per-method config dispatch in `HandleCallAsync` — planned for 0.20.x / 0.21.0.
-- On the client, multi-config siblings work through server-only outer modes (`Server` / `ServerReplace` / `ServerPatch`) — the sibling-async getter's async config resolution depends on `IMetaConfigProvider<TConfig>` from `SharedMeta.Server.Core`, which isn't referenceable from shared client-side assemblies. The `#if SHAREDMETA_SERVER` guard in the generated body skips that resolution on client; for `Optimistic` / `CrossOptimistic` outer modes the client would need a parallel `IClientMetaConfigProvider<TConfig>` lookup wired into the sibling resolver — also future work.
+On the client, the sibling reads its accessors from the shared `Context.Configs`, which holds every config of the state — so `Optimistic` / `CrossOptimistic` outer modes work as long as a client provider is registered for each type.
 
 #### What's preserved across the boundary
 
@@ -1716,8 +1708,6 @@ Sibling-bypass is a **typed in-process call** — semantically equivalent to inv
 
 - **`[Transformer]` Box/Unbox** — transformers run on serialization boundaries (the generated argument packing and unpacking). Sibling-bypass skips both, so transformers don't fire. If your method depends on a transformer, the dep can't be a sibling — has to be a real cross-entity dep (different `TState`).
 - **Implicit rollback on exception** — sibling-bypass shares the outer's mutation pipeline. If a sibling throws after a partial mutation, the partial state IS observable to the outer. User code that needs rollback should snapshot state before the sibling call and restore on catch.
-- **Per-service `Config` on direct-dispatch of secondary-config services** — only via the explicit `Get{Iface}SiblingAsync()` path. Direct dispatch of a service whose `ConfigType` differs from the state's primary config falls back to `Context.Config` (the primary's type) and crashes on the cast — so secondary-config services should always be invoked via the sibling-async accessor on the primary service.
-
 #### Runtime safety-net
 
 For dynamic paths that bypass the typed accessor (e.g. raw `Context.CallEntityAsync(...)` with a self-id), `EntityGrain.EntityCallHandler` also checks self-targeting and routes through `MetaProviderBase.HandleNestedCallAsync(...)` — runs `DispatchCall` as a sub-operation under the outer `MetaContext`. New `ServerMetaContext.PushNestedOperation` / `PopNestedOperation` helpers swap the inner replay-buffer and `CrossEntityCalls` list so the outer's recording state survives.
@@ -2479,7 +2469,7 @@ the config (e.g. an owned instance from state joined with its definition from co
 
 - Every service whose meta method takes the transformed type must declare the config with
   `[ServiceConfig(typeof(ItemCatalog), "...")]`; otherwise the build fails with an error naming the
-  method and the config. The legacy `[MetaService(ConfigType = ...)]` is not a source.
+  method and the config.
 - The client uses the entity's resolved configs (its config provider must be registered), the
   server uses the call's resolved configs.
 - Server-originated calls (`GetServerApi`, cross-entity hops) and query proxies box with the
@@ -4715,7 +4705,7 @@ public enum MethodStatus : byte { Ok, ForceServerPatch, Rejected }
 
 **What goes into the signature hashes:**
 - `MetaClientSignature.SignatureHash` = FNV-1a over canonical `{ServiceName}.{MethodAlias}@{Version}#{ArgHash}` lines, sorted.
-- `MetaServerSignature.SignatureHash` = same, plus per-method server-only fields (`MinCompatibleVersion`, `GenerateClientApi`, `ConfigTypeFullName`, `PatchTrackingAvailable`) and `[MetaConfigStructureBoundary]` declarations.
+- `MetaServerSignature.SignatureHash` = same, plus per-method server-only fields (`MinCompatibleVersion`, `GenerateClientApi`, `ConfigTypeFullNames`, `PatchTrackingAvailable`) and `[MetaConfigStructureBoundary]` declarations.
 
 **What the per-method `Statuses[clientId]` verdict can be:**
 - `Ok` (default) — the client's `Version` exactly matches a version the server still declares; call proceeds normally on the wire.
@@ -4791,10 +4781,10 @@ The runtime ignores the attribute. It is purely a marker for downstream tooling.
 | `[MetaConfigStructureBoundary("M.m", Reason = ...)]` | Class (config) | Clients whose resolved config is below `M.m` are forced to ServerPatch for services bound to this config |
 | `[MetaInit]` | Method | State initialization/migration. One- or two-arg form: `Init(int version)` or `Init(int version, int target)` |
 | `[MetaStateVersion(N, "M.m", typeof(TConfig))]` | Class (state) | Schema migration breakpoint — schema N requires `TConfig >= M.m`. Multiple per state form an AND gate. (0.19.0+) |
-| `[NoMigrate]` | Method | Skip lazy migration; pin `Context.Config` to the schema-floor branch. (0.19.0+) |
+| `[NoMigrate]` | Method | Skip lazy migration; pin each gated config to its schema-floor branch. (0.19.0+) |
 | `[MinStateVersion(N)]` | Method | Cap migration target at schema N for this method. (0.19.0+) |
 | `[MetaConfig]` | Class | Marks a class as static game configuration |
-| `[ServiceConfig(typeof(TConfig), "Name")]` | Interface | Independently-versioned config, repeatable, all symmetric (no privileged "primary") — resolves synchronously in every execution mode; replaces `[MetaService].ConfigType`/`DefaultConfig` (obsolete but functional). (0.33.0+) |
+| `[ServiceConfig(typeof(TConfig), "Name")]` | Interface | Independently-versioned config, repeatable, all symmetric (no privileged "primary") — resolves synchronously in every execution mode; the only way to bind a config. (0.33.0+) |
 | `[MetaConfigVersion(Client = …, Config = …)]` | Class (config) | Per-client config branch routing rule. Pattern grammar: literal / `x` capture / `N+` range / `*` wildcard. Multiple per class. (0.19.0+) |
 | `[SharedState]` | Class | Optional readability marker; no effect on generation or runtime — state classes are recognized by `ISharedState` |
 | `[Tracked]` | Field | Push-based change tracking property for UI binding (client-only) |
@@ -4844,8 +4834,6 @@ The runtime ignores the attribute. It is purely a marker for downstream tooling.
 | Property | Type | Default | Description |
 |----------|------|---------|-------------|
 | `StateType` | Type | required | State class type |
-| `ConfigType` | Type | null | Obsolete — declare configs with `[ServiceConfig]` |
-| `DefaultConfig` | bool | false | Obsolete — declare configs with `[ServiceConfig]`. Uses the class with `[MetaConfig(Default = true)]` and opts into the client's auto-`StaticConfigProvider<T>(new T())` fallback |
 | `AccessPolicy` | EntityAccessPolicy | Open | Subscribe access control |
 | `PatchTracking` | bool | true | Generate the patch-tracked copy when the service can be force-patched; `false` rejects force-patched clients instead |
 | `Metrics` | MetaMetrics | Default | Service-wide default for `[MetaMethod(Metrics)]` |
@@ -5380,7 +5368,7 @@ public partial class ExpeditionState : ISharedState
 ### Static Configuration
 
 ```csharp
-[MetaConfig(Default = true)]
+[MetaConfig]
 [MemoryPackable, MessagePackObject]
 public partial class ExpeditionConfig
 {
@@ -5395,7 +5383,7 @@ public partial class ExpeditionConfig
 }
 ```
 
-Balance parameters are served by `IMetaConfigProvider<ExpeditionConfig>` on the server, downloaded and cached by clients.
+Balance parameters are served by `IMetaConfigProvider<ExpeditionConfig>` on the server, downloaded and cached by clients. Each service binds it with `[ServiceConfig(typeof(ExpeditionConfig), "Config")]`.
 
 ### Service Interfaces
 

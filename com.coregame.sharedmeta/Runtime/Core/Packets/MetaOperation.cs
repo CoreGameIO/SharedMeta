@@ -61,20 +61,14 @@ namespace SharedMeta.Core.Packets
 
         // ── Server context for replay ──────────────────────────────────────
         [Id(10), Key(10)] public long ServerTimeTicks { get; set; }
-        // 0.33.0+ Id/Key 11 (ExecutedConfigVersion, single MetaConfigVersion) retired — a service
-        // can now declare multiple independently-versioned configs ([ServiceConfig]), so one
-        // scalar can no longer represent "the" resolved version. Never reuse id 11; old recorded
-        // broadcasts may still carry data there. Replaced by ExecutedConfigVersions below: index 0
-        // is the legacy primary ConfigType's resolved version when declared (what id 11 used to
-        // carry alone), remaining indices are [ServiceConfig] entries in declaration order.
+        // Ids 11 (single executed version) and 18 (positional version list) are retired — never
+        // reuse them; old recorded broadcasts may still carry data there.
         /// <summary>
-        /// Resolved <see cref="MetaConfigVersion"/> for the target service's legacy primary config
-        /// (index 0, when <c>[MetaService(ConfigType=...)]</c> is declared) and every
-        /// <see cref="SharedMeta.Core.ServiceConfigAttribute"/> entry (remaining indices,
-        /// declaration order). Null/empty means "no config system" — client falls back to its
-        /// session-resolved version(s).
+        /// The config versions the server executed this operation under, one entry per config type
+        /// of the entity, keyed by <see cref="ConfigTypeKey"/>. Null/empty means "no configs" — the
+        /// client replays under its session-resolved configs.
         /// </summary>
-        [Id(18), Key(18)] public List<MetaConfigVersion>? ExecutedConfigVersions { get; set; }
+        [Id(21), Key(21)] public List<ConfigVersionEntry>? ExecutedConfigVersions { get; set; }
 
         // ── Method-level error (set when the method body returned an error) ──
         [Id(12), Key(12)] public string? Error { get; set; }

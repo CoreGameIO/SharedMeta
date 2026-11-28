@@ -1358,7 +1358,7 @@ namespace SharedMeta.Editor
         }
 
         /// <summary>
-        /// Emit a minimal <c>[MetaConfig(Default = true)]</c> POCO with a single
+        /// Emit a minimal <c>[MetaConfig]</c> POCO with a single
         /// <paramref name="fieldType"/> <paramref name="fieldName"/> = <paramref name="defaultValue"/>
         /// field. Services reference it via <c>[ServiceConfig(typeof(GameConfig), "Config")]</c>.
         ///
@@ -1388,7 +1388,7 @@ namespace SharedMeta.Editor
             sb.AppendLine("    /// isn't in the registry yet — or upload a new version at runtime via");
             sb.AppendLine("    /// <c>IConfigAdminGrain.UploadAsync</c>.");
             sb.AppendLine("    /// </remarks>");
-            sb.AppendLine("    [MetaConfig(Default = true)]");
+            sb.AppendLine("    [MetaConfig]");
             // [MetaConfigVersion] maps client app version → config version branch. Wildcard
             // "0.1.*" → "0.1.*" means any 0.1.x client picks the latest 0.1.x config the
             // registry holds (default-instance bootstrapper publishes 0.1.0; admin can publish

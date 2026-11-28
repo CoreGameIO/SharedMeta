@@ -152,13 +152,6 @@ namespace SharedMeta.Core
         public Diagnostics.MetaCallContext? Call => Diagnostics.MetaCallContext.Current;
 
         /// <summary>
-        /// Static game configuration for this entity.
-        /// Provided by IMetaConfigProvider on server, sent to client on subscribe.
-        /// Access the typed config via generated Context.Config property in service implementations.
-        /// </summary>
-        public object? Config { get; set; }
-
-        /// <summary>
         /// State schema version of the current entity, as recorded by <c>[MetaInit]</c>.
         /// Set by the framework before each call/init dispatch. <c>0</c> until the entity has
         /// completed its first init. During a migration step, reflects the version <em>before</em>
@@ -167,22 +160,13 @@ namespace SharedMeta.Core
         public int Version { get; set; }
 
         /// <summary>
-        /// Config version currently pinned on this context. Mirrors the resolved
-        /// <see cref="MetaConfigVersion"/> of <see cref="Config"/>:
+        /// Configs declared via <see cref="ServiceConfigAttribute"/>, resolved synchronously in
+        /// every execution mode. Null or empty when no service on this entity declares any.
         /// <list type="bullet">
-        ///   <item>During a regular call, this is the per-caller resolved version (per <c>[MetaConfigVersion]</c> rules).</item>
-        ///   <item>During a <c>[MetaInit]</c> / <c>[MetaStateVersion]</c> step, this is the triggering client's resolved version — steps are not pinned to their threshold config.</item>
-        ///   <item>During a <c>[NoMigrate]</c> call, this is the floor version matching the entity's persisted state schema.</item>
+        ///   <item>During a regular call: the per-caller resolved versions (per <c>[MetaConfigVersion]</c> rules).</item>
+        ///   <item>During a <c>[MetaInit]</c> / <c>[MetaStateVersion]</c> step: the triggering client's resolved versions — steps are not pinned to their threshold config.</item>
+        ///   <item>During a <c>[NoMigrate]</c> call: the floor versions matching the entity's persisted state schema.</item>
         /// </list>
-        /// </summary>
-        public MetaConfigVersion ConfigVersion { get; set; }
-
-        /// <summary>
-        /// Configs declared via <see cref="ServiceConfigAttribute"/> — resolved synchronously in
-        /// every execution mode, same per-call cache mechanism as the legacy <see cref="Config"/>.
-        /// Null or empty when no service on this entity declares any. Independent of
-        /// <see cref="Config"/>/<see cref="ConfigVersion"/>, which stay on the legacy
-        /// <c>[MetaService(ConfigType=...)]</c> path.
         /// <para>
         /// The list is per ENTITY, not per service: several services can share one state, and this
         /// holds the union of their declarations, deduplicated by type. Read it through

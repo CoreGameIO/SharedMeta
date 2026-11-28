@@ -107,4 +107,8 @@ public partial class FuzzState : ISharedState
     // ── Nullable lists (null on either side is a value the patch must carry) ──
     [MemoryPackOrder(14)] public List<string>? OptionalTags { get; set; }
     [MemoryPackOrder(15)] public List<Hero>? OptionalHeroes { get; set; }
+
+    // ── Nullable dictionary + hash set ───────────────────────────────
+    [MemoryPackOrder(16)] public Dictionary<string, int>? OptionalCounters { get; set; }
+    [MemoryPackOrder(17)] public HashSet<int>? OptionalFlags { get; set; }
 }

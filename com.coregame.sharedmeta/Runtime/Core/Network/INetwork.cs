@@ -244,16 +244,10 @@ namespace SharedMeta.Core.Network
         public uint? DeepDesyncCrc { get; set; }
 
         /// <summary>
-        /// The <see cref="MetaConfigVersion"/>s the server actually executed under — index 0 is
-        /// the target service's legacy primary config when declared, remaining indices are
-        /// <see cref="ServiceConfigAttribute"/> entries in declaration order. Subscribers use it
-        /// to pin <c>Context.Config</c> / <c>Context.Configs</c> during broadcast replay, so a
-        /// cross-version observer
-        /// (mid-session config rollout, or <c>[EntityScope(Global)]</c> where the server
-        /// normalized to <c>CurrentClientVersion</c>) replays the same config(s) the server saw.
-        /// Null/empty = no config system, fall back to session-resolved version(s). 0.33.0+ (was
-        /// a single scalar <c>ExecutedConfigVersion</c> pre-0.33).
+        /// The config versions the call executed under on the server, one keyed entry per config type
+        /// of the entity's state. The client replays the broadcast under configs at these versions, so
+        /// a subscriber on another version (or a mid-session rollout) replays what the server ran.
         /// </summary>
-        public List<MetaConfigVersion>? ExecutedConfigVersions { get; set; }
+        public List<ConfigVersionEntry>? ExecutedConfigVersions { get; set; }
     }
 }

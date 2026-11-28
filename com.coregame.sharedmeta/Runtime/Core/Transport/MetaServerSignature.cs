@@ -115,7 +115,7 @@ namespace SharedMeta.Core.Transport
         /// signature hash because it folds in server-only fields that influence the verdict
         /// (<see cref="ServerMethodEntry.MinCompatibleVersion"/>,
         /// <see cref="ServerMethodEntry.GenerateClientApi"/>,
-        /// <see cref="ServerMethodEntry.ConfigTypeFullName"/>,
+        /// <see cref="ServerMethodEntry.ConfigTypeFullNames"/>,
         /// <see cref="ServerMethodEntry.PatchTrackingAvailable"/>, plus
         /// <see cref="ConfigBoundaries"/>). Any server-side change that should invalidate
         /// previously-shipped <c>ClientSignatureAnnotated</c> entries MUST contribute to this
@@ -192,9 +192,10 @@ namespace SharedMeta.Core.Transport
         public bool GenerateClientApi { get; init; } = true;
 
         /// <summary>
-        /// FQN of the config class this service is bound to. Empty when no config bound.
+        /// FQNs of the <c>[ServiceConfig]</c> classes this method's service binds. Empty when
+        /// none.
         /// </summary>
-        public string ConfigTypeFullName { get; init; } = "";
+        public IReadOnlyList<string> ConfigTypeFullNames { get; init; } = System.Array.Empty<string>();
 
         /// <summary>
         /// True when the server can produce a state diff for this method under force-patch — i.e.

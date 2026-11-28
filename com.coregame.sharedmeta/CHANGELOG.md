@@ -2,9 +2,17 @@
 
 ## [Unreleased]
 
-Generator audit: modes read as the compiler sees them, ValueTask everywhere, new build errors. Lockstep client/server deploy.
+Generator audit: modes read as the compiler sees them, ValueTask everywhere, new build errors. One config model: `[ServiceConfig]` only, versions keyed by type. Lockstep client/server deploy.
 
 ### Changed
+
+- **Breaking:** `[ServiceConfig(typeof(T), "Name")]` is the only config declaration. Removed: `[MetaService(ConfigType / DefaultConfig)]`, `[MetaConfig(Default)]`, `Context.Config` / `ConfigVersion`, `MetaServiceConfig.ConfigType`, `ICrossEntityResolver.GetEntityConfig`, the primary-config provider members (`InitializeConfig[Async]`, `ResolveClientConfigVersion`, `ResolveEffectiveConfigVersion`, `GetCachedConfigForClient`, `GetSchemaFloorConfig[Version]`). Migration: `ConfigType = typeof(C)` → `[ServiceConfig(typeof(C), "Config")]`; register the client provider explicitly (no auto-default).
+- **Breaking:** `[MetaStateVersion]` requires the config type; a gate may name a config no service binds.
+- **Breaking:** `IConfigVersionResolver.ResolveVersion(configTypeName, stateTypeName, entityId, defaultVersion)` — called per config on Private/Shared pin and unpinned resolution, never for Global.
+- **Breaking:** `IsClientConfigCompatible(callerClientVersion, out requirement)`; `FeatureRequirement.MinRequiredVersion` names the unmet condition (`"{Config} >= M.m"`).
+- **Breaking (wire):** config versions travel as `List<ConfigVersionEntry>` (type key + version) under new field ids.
+- `SubscribedEntityInfo.Configs` lists every `(type, version, instance)`; `ConfigType` / `ConfigVersion` / `Config` removed.
+- `ServerMethodEntry.ConfigTypeFullNames` replaces `ConfigTypeFullName`.
 
 - **Breaking (behaviour):** a `[MetaMethod]` without `Mode` runs **Optimistic** on the client, as documented. The client generator had used Server since 0.1.0, so `SkipServerOnFalse`, `Sync` and `DeepStateCheck` on such methods had no effect. Check those bodies for determinism.
 - **Breaking (wire):** `SignatureHash` treats `ValueTask[<T>]` as `Task[<T>]`; `ArgHash` includes the transformer of each transformed parameter. Old clients are rejected for affected methods.
@@ -17,15 +25,21 @@ Generator audit: modes read as the compiler sees them, ValueTask everywhere, new
 
 ### Added
 
-- `IDesyncDiagnostics.OnCrossEntityResultMismatch` — CrossOptimistic now compares nested cross-entity results with the server's.
+- `IDesyncDiagnostics.OnCrossEntityResultMismatch` — CrossOptimistic now compares nested cross-entity results with the server's: paired by (entity, method), null results compared by declared type, a local call with no server counterpart reported. `ICrossEntityResolver.RecordCrossEntityResult` takes the method id and declared result type.
 - `CollectionPatchApplier.ApplyToField` — field-level list patching where either side may be null.
 
 ### Fixed
 
+- Configs on a state served by several services: the client read a sibling's config at another service's index; the client now keeps one config pool per entity, so a service it never opened replays under its own config.
+- Replay under the executed config version for every config, not only the primary (`Server` responses, patch fallbacks, broadcasts, trigger ops).
+- `[MetaConfigStructureBoundary]` on a `[ServiceConfig]` config force-patches the services binding it.
+- Executed config versions on normal calls could be stale (`Context.ConfigVersions` was not set).
+- A refreshed subscription re-materializes its configs; `[NoMigrate]` floor configs are fetched asynchronously before the call.
 - `ValueTask` / `ValueTask<T>` on cross-entity callers, Notification, `[ServerMetaService]` bridges and QueryApi.
 - `[ServerMetaService]` bridges with types from other namespaces (`List<T>`, DTOs) compile.
 - Foreign-service replay unboxes `[Transformer]` arguments.
 - A nullable `List<T>` patched while null on the receiver kept its old value; reading it through `PatchState` threw.
+- `PatchState` reads a null collection (list, dictionary, set, array) as null, like the raw state, so `_PatchTracked` and DeepDesync branch the same as Optimistic and a pure read ships no patch; nullable collection properties are nullable on the wrapper and accept null.
 - `[Tracked]` types in several namespaces compile.
 - `using static ExecutionMode` and named constants in `[MetaMethod]`: a `Mode = Signal` method became an RPC; a constant `GenerateClientApi = false` lost the dispatcher gate.
 - `DeepStateCheck` was ignored on the server for parameterless methods.

@@ -53,26 +53,10 @@ namespace SharedMeta.Generator.Generators
                 }
             }
 
-            // Resolve the legacy ConfigType (explicit or [MetaService(DefaultConfig=true)])
-            // and the declared [ServiceConfig] entries so the generated ApiClient can expose typed
-            // Config / named accessors directly on the instance — sidesteps
+            // The declared [ServiceConfig] entries, so the generated ApiClient can expose the named
+            // accessors directly on the instance — sidesteps
             // IMetaServiceResolver.GetEntityConfig<TConfig>(entityId)'s ambiguity question entirely
             // for the common "I already have my api, give me its config" case.
-            string? apiConfigTypeName = null;
-            var apiConfigTypeArg = attr.NamedArguments.FirstOrDefault(a => a.Key == "ConfigType");
-            if (!apiConfigTypeArg.Value.IsNull && apiConfigTypeArg.Value.Value is INamedTypeSymbol apiConfigTypeSymbol)
-            {
-                apiConfigTypeName = apiConfigTypeSymbol.ToDisplayString();
-            }
-            else
-            {
-                var apiDefaultConfigArg = attr.NamedArguments.FirstOrDefault(a => a.Key == "DefaultConfig");
-                if (!apiDefaultConfigArg.Value.IsNull && apiDefaultConfigArg.Value.Value is true && compilation != null)
-                {
-                    apiConfigTypeName = FindDefaultConfigType(compilation);
-                }
-            }
-
             var apiServiceConfigs = symbol.GetAttributes()
                 .Where(a => a.AttributeClass?.ToDisplayString() == "SharedMeta.Core.ServiceConfigAttribute")
                 .Select(a => (
@@ -233,35 +217,19 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("        private readonly ICrossEntityResolver? _crossEntityResolver;");
             sb.AppendLine("        private MetaRandom? _optimisticRandom;");
             sb.AppendLine("        private IReadOnlyList<MetaRandom>? _namedRandoms;");
-            sb.AppendLine("        private readonly object? _config;");
-            // optional version-aware config resolver from EntityConnection. When the
-            // server's ExecutedConfigVersions[0] (carried on each RpcResponse/EntityBroadcast)
-            // differs from this session's pin, the replay path passes the version into
-            // SetContext, which calls this resolver to materialize the right config branch.
-            // Null when the entity has no config system — _config alone is used.
-            sb.AppendLine("        private readonly System.Func<SharedMeta.Core.MetaConfigVersion, object?>? _configResolver;");
-            // Resolved [ServiceConfig] values, positional (parallel to
-            // MetaServiceConfig.ServiceConfigTypes). Null/empty when the service declares none.
-            sb.AppendLine("        private readonly System.Collections.Generic.IReadOnlyList<object>? _serviceConfigs;");
+            // The entity's config pool, shared with every other API client and replay on the
+            // entity, so a refreshed subscription updates them all. Null when no service of the
+            // state declares a config.
+            sb.AppendLine("        private readonly global::SharedMeta.Core.EntityConfigSet? _configs;");
+            sb.AppendLine("        private System.Collections.Generic.IReadOnlyList<object>? CurrentConfigs => _configs?.Current;");
 
-            // Typed config accessors directly on the instance — sidesteps
-            // IMetaServiceResolver.GetEntityConfig<TConfig>(entityId)'s cross-entity ambiguity
-            // question entirely for the common "I already have my api, give me its config" case.
-            if (apiConfigTypeName != null)
-            {
-                sb.AppendLine();
-                sb.AppendLine($"        /// <summary>Resolved config for this entity (from [MetaService(ConfigType=...)] or DefaultConfig).</summary>");
-                sb.AppendLine($"        public {apiConfigTypeName}? Config => ({apiConfigTypeName}?)_config;");
-            }
             for (int i = 0; i < apiServiceConfigs.Count; i++)
             {
                 var (scType, scName) = apiServiceConfigs[i];
                 var scTypeName = scType!.ToDisplayString();
                 sb.AppendLine();
                 sb.AppendLine($"        /// <summary>Config '{scName}' declared via [ServiceConfig] on {interfaceName}.</summary>");
-                // By type, not by index — _serviceConfigs is the entity's union across services,
-                // so this service's declaration order is not that list's order.
-                sb.AppendLine($"        public {scTypeName} {scName} => global::SharedMeta.Core.ServiceConfigLookup.Find<{scTypeName}>(_serviceConfigs)!;");
+                sb.AppendLine($"        public {scTypeName} {scName} => _configs?.Get<{scTypeName}>()!;");
             }
 
             sb.AppendLine($"        private const string ServiceName = \"{interfaceName}\";");
@@ -407,10 +375,8 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine($"            IDesyncDiagnostics? diagnostics = null,");
             sb.AppendLine($"            ICrossEntityResolver? crossEntityResolver = null,");
             sb.AppendLine($"            MetaRandom? optimisticRandom = null,");
-            sb.AppendLine($"            object? config = null,");
             sb.AppendLine($"            IReadOnlyList<MetaRandom>? namedRandoms = null,");
-            sb.AppendLine($"            System.Func<SharedMeta.Core.MetaConfigVersion, object?>? configResolver = null,");
-            sb.AppendLine($"            System.Collections.Generic.IReadOnlyList<object>? serviceConfigs = null)");
+            sb.AppendLine($"            global::SharedMeta.Core.EntityConfigSet? configs = null)");
             sb.AppendLine("        {");
             sb.AppendLine("            _network = network;");
             sb.AppendLine("            _serializer = serializer;");
@@ -420,9 +386,7 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("            _crossEntityResolver = crossEntityResolver;");
             sb.AppendLine("            _optimisticRandom = optimisticRandom;");
             sb.AppendLine("            _namedRandoms = namedRandoms;");
-            sb.AppendLine("            _config = config;");
-            sb.AppendLine("            _configResolver = configResolver;");
-            sb.AppendLine("            _serviceConfigs = serviceConfigs;");
+            sb.AppendLine("            _configs = configs;");
             sb.AppendLine($"            _service = new {namespaceName}.{implClassName}();");
             if (hasDeepDesync)
                 sb.AppendLine($"            _patchTrackedService = new {namespaceName}.{patchTrackedClassName}();");
@@ -1104,7 +1068,7 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("                var _tracker = SharedMeta.Core.Reactive.ChangeTracker.Activate();");
             sb.AppendLine("                try");
             sb.AppendLine("                {");
-            sb.AppendLine("                SetContext(response.ReplayContext, _network.PlayerId, response.ServerTimeTicks);");
+            sb.AppendLine("                SetContext(response.ReplayContext, _network.PlayerId, response.ServerTimeTicks, response.ExecutedConfigVersions);");
             EmitDeepDesyncBegin(sb, "                ", hasDeepDesync, stateTypeName, "MetaContextAccessor.Current!");
             if (!isVoidReturn)
             {
@@ -1359,8 +1323,7 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("            ctx.CallerId = _network.PlayerId;");
             sb.AppendLine("            ctx.ServerTimeTicks = serverTimeTicks;");
             sb.AppendLine("            ctx.Random = _optimisticRandom;");
-            sb.AppendLine("            ctx.Config = _config;");
-            sb.AppendLine("            ctx.Configs = _serviceConfigs;");
+            sb.AppendLine("            ctx.Configs = CurrentConfigs;");
             sb.AppendLine("            ctx.NamedRandoms = _namedRandoms;");
             // set instance Context on impl(s) directly + wire the client-side sibling
             // resolver so user code can call Get{Iface}SiblingAsync() / GetI{Iface}(self) and
@@ -1542,8 +1505,7 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("            ctx.CallerId = _network.PlayerId;");
             sb.AppendLine("            ctx.ServerTimeTicks = serverTimeTicks;");
             sb.AppendLine("            ctx.Random = _optimisticRandom;");
-            sb.AppendLine("            ctx.Config = _config;");
-            sb.AppendLine("            ctx.Configs = _serviceConfigs;");
+            sb.AppendLine("            ctx.Configs = CurrentConfigs;");
             sb.AppendLine("            ctx.NamedRandoms = _namedRandoms;");
             // set instance Context on impl(s) directly + wire the client-side sibling
             // resolver so user code can call Get{Iface}SiblingAsync() / GetI{Iface}(self) and
@@ -1720,8 +1682,7 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("            ctx.ServerTimeTicks = serverTimeTicks;");
             sb.AppendLine("            ctx.CrossEntityResolver = _crossEntityResolver;");
             sb.AppendLine("            ctx.Random = _optimisticRandom;");
-            sb.AppendLine("            ctx.Config = _config;");
-            sb.AppendLine("            ctx.Configs = _serviceConfigs;");
+            sb.AppendLine("            ctx.Configs = CurrentConfigs;");
             sb.AppendLine("            ctx.NamedRandoms = _namedRandoms;");
             // set instance Context on impl(s) directly + wire the client-side sibling
             // resolver so user code can call Get{Iface}SiblingAsync() / GetI{Iface}(self) and
@@ -1894,7 +1855,7 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("                else");
             sb.AppendLine("                {");
             sb.AppendLine("                    // Fallback: server didn't generate patch, replay normally");
-            sb.AppendLine("                    SetContext(response.ReplayContext, _network.PlayerId, response.ServerTimeTicks);");
+            sb.AppendLine("                    SetContext(response.ReplayContext, _network.PlayerId, response.ServerTimeTicks, response.ExecutedConfigVersions);");
             if (isVoidReturn)
             {
                 sb.AppendLine($"                    {awaitPrefix}_service.{methodName}({callArgs});");
@@ -1983,7 +1944,7 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("                else");
             sb.AppendLine("                {");
             sb.AppendLine("                    // Fallback: server didn't send StateBytes, replay normally");
-            sb.AppendLine("                    SetContext(response.ReplayContext, _network.PlayerId, response.ServerTimeTicks);");
+            sb.AppendLine("                    SetContext(response.ReplayContext, _network.PlayerId, response.ServerTimeTicks, response.ExecutedConfigVersions);");
             sb.AppendLine($"                    {awaitPrefix}_service.{methodName}({callArgs});");
             sb.AppendLine("                    ClearContext();");
             sb.AppendLine($"                    ReplayTriggerOperations(response.TriggerOperations, _network.PlayerId, response.ServerTimeTicks);");
@@ -2077,10 +2038,10 @@ namespace SharedMeta.Generator.Generators
         {
             sb.AppendLine("        private void SetContext(byte[] replayContext)");
             sb.AppendLine("        {");
-            sb.AppendLine("            SetContext(replayContext, null, 0, default);");
+            sb.AppendLine("            SetContext(replayContext, null, 0, null);");
             sb.AppendLine("        }");
             sb.AppendLine();
-            sb.AppendLine("        private void SetContext(byte[] replayContext, string? callerId, long serverTimeTicks = 0, SharedMeta.Core.MetaConfigVersion executedConfigVersion = default)");
+            sb.AppendLine("        private void SetContext(byte[] replayContext, string? callerId, long serverTimeTicks = 0, System.Collections.Generic.IReadOnlyList<global::SharedMeta.Core.ConfigVersionEntry>? executedConfigVersions = null)");
             sb.AppendLine("        {");
             sb.AppendLine($"            var ctx = new ClientMetaContext<{stateTypeName}>(_state, _serializer);");
             sb.AppendLine($"            ctx.EntityId = _network.EntityId ?? string.Empty;");
@@ -2088,20 +2049,9 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("            ctx.ServerTimeTicks = serverTimeTicks;");
             sb.AppendLine("            ctx.BeginReplay(replayContext);");
             sb.AppendLine("            ctx.Random = _optimisticRandom;");
-            sb.AppendLine("            // replay under the server's actually-executed config version when it");
-            sb.AppendLine("            // differs from this session's pin (e.g. mid-session admin rollout, Global entity");
-            sb.AppendLine("            // observer at a different version). _configResolver is wired by");
-            sb.AppendLine("            // MetaServiceResolver to EntityConnection.ResolveConfigForBroadcast, which lazily");
-            sb.AppendLine("            // fetches and caches per-version configs. default(MetaConfigVersion) (no config");
-            sb.AppendLine("            // system) and own-session matches skip resolver and use _config directly.");
-            sb.AppendLine("            ctx.Config = (executedConfigVersion.Major == 0 && executedConfigVersion.Minor == 0 && executedConfigVersion.Patch == 0)");
-            sb.AppendLine("                ? _config");
-            sb.AppendLine("                : (_configResolver?.Invoke(executedConfigVersion) ?? _config);");
-            // [ServiceConfig] entries don't participate in per-broadcast drift resolution
-            // (only the legacy primary config does, via _configResolver above) — always the
-            // session's resolved set, same simplification the legacy config's own
-            // EntityReplayDispatcher path already takes for foreign-service replay.
-            sb.AppendLine("            ctx.Configs = _serviceConfigs;");
+            sb.AppendLine("            // Replay under the configs the server executed the call under; they differ from");
+            sb.AppendLine("            // this session's after a mid-session rollout or for a caller on another version.");
+            sb.AppendLine("            ctx.Configs = _configs?.ForExecuted(executedConfigVersions);");
             sb.AppendLine("            ctx.ServerRandom = new MetaRandomReplayer(ctx);");
             sb.AppendLine("            ctx.NamedRandoms = _namedRandoms;");
             // set instance Context on impl(s) directly + wire the client-side sibling
@@ -2137,8 +2087,7 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("            var prev = MetaContextAccessor.Current;");
             sb.AppendLine($"            var ctx = new ClientMetaContext<{stateTypeName}>(_state, _serializer);");
             sb.AppendLine("            ctx.EntityId = _network.EntityId ?? string.Empty;");
-            sb.AppendLine("            ctx.Config = _config;");
-            sb.AppendLine("            ctx.Configs = _serviceConfigs;");
+            sb.AppendLine("            ctx.Configs = CurrentConfigs;");
             sb.AppendLine("            ctx.NamedRandoms = _namedRandoms;");
             sb.AppendLine("            ctx.SiblingServiceResolver = type => _crossEntityResolver?.ResolveSibling(type, ctx);");
             sb.AppendLine("            _service.Context = ctx;");
@@ -2352,7 +2301,7 @@ namespace SharedMeta.Generator.Generators
             // triggerOp.ReplayPayload is ReadOnlyMemory<byte> on the wire DTO; SetContext takes
             // byte[] on the client side. Materialise at the boundary (cold-ish path: only fires
             // when a trigger has no patch/state and needs body replay).
-            sb.AppendLine("                    SetContext(triggerOp.ReplayPayload.IsEmpty ? Array.Empty<byte>() : triggerOp.ReplayPayload.ToArray(), callerId, serverTimeTicks);");
+            sb.AppendLine("                    SetContext(triggerOp.ReplayPayload.IsEmpty ? Array.Empty<byte>() : triggerOp.ReplayPayload.ToArray(), callerId, serverTimeTicks, triggerOp.ExecutedConfigVersions);");
             sb.AppendLine("                    DispatchTrigger(triggerOp.MethodId);");
             sb.AppendLine("                    ClearContext();");
             sb.AppendLine($"                    _stateContainer.NotifyMutated();");
@@ -2530,7 +2479,7 @@ namespace SharedMeta.Generator.Generators
             // disagree with and nothing to verify.
             sb.AppendLine($"{indent}else");
             sb.AppendLine($"{indent}{{");
-            sb.AppendLine($"{indent}    SetContext(broadcast.ReplayContext, broadcast.CallerId, broadcast.ServerTimeTicks, broadcast.ExecutedConfigVersions is {{ Count: > 0 }} ? broadcast.ExecutedConfigVersions[0] : default);");
+            sb.AppendLine($"{indent}    SetContext(broadcast.ReplayContext, broadcast.CallerId, broadcast.ServerTimeTicks, broadcast.ExecutedConfigVersions);");
 
             // A broadcast carries a CRC only when the server happened to build a patch tree for the
             // originating call — which has nothing to do with whether WE are being analysed. Both
@@ -2942,49 +2891,6 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine($"{indent}    MismatchKind = (int)SharedMeta.Core.Transport.DesyncMismatchKind.Random,");
             sb.AppendLine($"{indent}    TraceParent = global::SharedMeta.Core.Diagnostics.MetaCallScope.CurrentTraceParent(),");
             sb.AppendLine($"{indent}}});");
-        }
-
-        // Mirrors ContextInjectionGenerator's helper of the same name — [MetaConfig(Default=true)]
-        // resolution for [MetaService(DefaultConfig=true)] services with no explicit ConfigType.
-        private static string? FindDefaultConfigType(Compilation compilation)
-        {
-            var result = FindDefaultConfigTypeInNamespace(compilation.Assembly.GlobalNamespace);
-            if (result != null) return result;
-
-            foreach (var reference in compilation.References)
-            {
-                var assemblySymbol = compilation.GetAssemblyOrModuleSymbol(reference) as IAssemblySymbol;
-                if (assemblySymbol == null) continue;
-                var name = assemblySymbol.Name;
-                if (name.StartsWith("System") || name.StartsWith("Microsoft") ||
-                    name.StartsWith("netstandard") || name.StartsWith("SharedMeta"))
-                    continue;
-
-                result = FindDefaultConfigTypeInNamespace(assemblySymbol.GlobalNamespace);
-                if (result != null) return result;
-            }
-            return null;
-        }
-
-        private static string? FindDefaultConfigTypeInNamespace(INamespaceSymbol ns)
-        {
-            foreach (var type in ns.GetTypeMembers())
-            {
-                var attr = type.GetAttributes().FirstOrDefault(a =>
-                    a.AttributeClass?.ToDisplayString() == "SharedMeta.Core.MetaConfigAttribute");
-                if (attr != null)
-                {
-                    var defaultArg = attr.NamedArguments.FirstOrDefault(a => a.Key == "Default");
-                    if (!defaultArg.Value.IsNull && defaultArg.Value.Value is true)
-                        return type.ToDisplayString();
-                }
-            }
-            foreach (var childNs in ns.GetNamespaceMembers())
-            {
-                var result = FindDefaultConfigTypeInNamespace(childNs);
-                if (result != null) return result;
-            }
-            return null;
         }
 
         /// <summary>

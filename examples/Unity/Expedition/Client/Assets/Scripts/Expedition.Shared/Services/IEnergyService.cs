@@ -3,11 +3,8 @@ using SharedMeta.Core;
 
 namespace Expedition.Shared
 {
-    // Deliberately kept on the legacy DefaultConfig — no xUnit coverage for this Unity mirror,
-    // migrate together with the main Expedition.Shared copy once verified.
-#pragma warning disable CS0618
-    [MetaService(StateType = typeof(ProfileState), AccessPolicy = EntityAccessPolicy.UserOwned, DefaultConfig = true)]
-#pragma warning restore CS0618
+    [MetaService(StateType = typeof(ProfileState), AccessPolicy = EntityAccessPolicy.UserOwned)]
+    [ServiceConfig(typeof(ExpeditionConfig), "Config")]
     public interface IEnergyService : IMetaService
     {
         [MetaMethod(Alias = "SpendEnergy", Mode = ExecutionMode.Optimistic, GenerateClientApi = false)]
