@@ -119,7 +119,7 @@ SharedMeta is a framework for **shared game meta-logic** between Client and Serv
 | | SignalR (WebSocket) | HTTP Long-Polling |
 |---|---|---|
 | Latency | Low (persistent connection) | Higher (poll interval) |
-| Ordering | FIFO guaranteed (single connection) | Not guaranteed (needs `EnforceRpcOrder`) |
+| Ordering | FIFO guaranteed (single connection) | Not guaranteed on the wire (restored by the session) |
 | Compatibility | Requires WebSocket support | Works everywhere (HTTP only) |
 | Reconnection | Built-in with exponential backoff | Client-side with connectionId |
 | Server | ASP.NET Core Hub | ASP.NET Core Minimal API endpoints |
@@ -280,13 +280,9 @@ Client                              Server
 
 **Problem:** HTTP polling and threadpool scheduling can deliver RPCs to grains out of submission order. Out-of-order execution causes phantom desyncs even when client logic is correct.
 
-**Solution:** `SessionManagerGrain` optionally enforces monotonic `RequestId` ordering via `RpcOrderingBuffer<T>` — an allocation-free ring buffer that parks out-of-order calls and drains them when predecessors arrive.
+**Solution:** `SessionManagerGrain` always enforces monotonic `RequestId` ordering via `RpcOrderingBuffer<T>` — an allocation-free ring buffer that parks out-of-order calls and drains them when predecessors arrive. Every id takes its turn (refused and failed calls become error ops), and the same baseline keeps a resend from running twice.
 
-- Enabled via `SessionManagerOptions.EnforceRpcOrder` (default `false`)
-- SignalR over single WebSocket connection has native FIFO — doesn't need this
-- HTTP polling and custom transports should enable it
-
-**Session health:** Stall diagnostics are lazy — pushed on the next incoming request when a gap exists, and logged on grain deactivation. No periodic grain timers. Client-side auto-retry (`ConnectionHealthOptions.RetryIntervalMs`) is the primary recovery mechanism for lost packets.
+**Session health:** a grain timer runs while a gap is open: `Stalled` / `TimeoutPending` / `Recovered` notices, and the session ends after `MaxStallDuration`. Client-side auto-retry (`ConnectionHealthOptions.RetryIntervalMs`) is the primary recovery mechanism for lost packets.
 
 ### 4.4 Client-Side Connection Health
 

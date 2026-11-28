@@ -406,6 +406,14 @@ namespace SharedMeta.Client
                         LogDiag($"REHANDSHAKE_PENDING reqId={pending.RequestId} (kept for replay after re-handshake)");
                         return;
                     }
+                    // The server could not reach the session; the auto-retry resends this id, and a
+                    // resend of a call that did run returns its cached result. Dropping it would
+                    // leave a hole in the RequestId order that stalls every later call.
+                    if (response.ErrorKind == SessionErrorKind.Retryable)
+                    {
+                        LogDiag($"RETRYABLE_PENDING reqId={pending.RequestId} (kept for the next retry)");
+                        return;
+                    }
 
                     lock (_lock) { _pendingRequests.Remove(pending.RequestId); }
 
@@ -838,6 +846,11 @@ namespace SharedMeta.Client
                     if (response.ErrorKind == SessionErrorKind.SessionNotConnected)
                     {
                         LogDiag($"REHANDSHAKE_RESEND reqId={pending.RequestId} (kept for replay after re-handshake)");
+                        return;
+                    }
+                    if (response.ErrorKind == SessionErrorKind.Retryable)
+                    {
+                        LogDiag($"RETRYABLE_RESEND reqId={pending.RequestId} (kept for the next retry)");
                         return;
                     }
 

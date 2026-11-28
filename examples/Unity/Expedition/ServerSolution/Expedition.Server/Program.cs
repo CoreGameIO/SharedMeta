@@ -162,9 +162,6 @@ builder.Services.AddSingleton<HttpPollingConnectionManager>(sp =>
         sp.GetRequiredService<IMetaConnectionHandlerFactory>(),
         sp.GetRequiredService<ILoggerFactory>()));
 
-// RPC ordering — required for HTTP polling (no wire-level FIFO guarantee).
-// Also safe for SignalR (one extra int comparison in the in-order case).
-builder.Services.Configure<SessionManagerOptions>(o => o.EnforceRpcOrder = true);
 
 // CORS
 builder.Services.AddCors(options =>

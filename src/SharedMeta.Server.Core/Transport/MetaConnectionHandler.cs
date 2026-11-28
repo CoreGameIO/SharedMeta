@@ -500,6 +500,12 @@ namespace SharedMeta.Server.Core.Transport
                 var previousSessionStart = _sessionStartTimestamp;
                 if (request.Mode == SessionConnectMode.StartNew && SessionId != Guid.Empty && SessionId != effectiveSessionId)
                     _expectSelfSupersede = true;
+
+                // The grain attaches the observer inside ConnectAsync, so broadcasts can reach this
+                // handler before the call returns: drop the previous session's queue first, and keep
+                // one observer reference per connection (re-subscribing the same one is idempotent).
+                _broadcastSender.Reset();
+                _observerRef ??= _grainFactory.CreateObjectReference<ISessionObserver>(this);
                 var result = await grain.ConnectAsync(
                     effectiveSessionId,
                     request.LastAcknowledgedSequence,
@@ -507,7 +513,8 @@ namespace SharedMeta.Server.Core.Transport
                     request.LastCompletedRequestId,
                     await ResolveClaimsAsync(request.ClaimedSubscriptions, request.ClientSignatureHash),
                     request.ClientVersion,
-                    request.ClientSignatureHash);
+                    request.ClientSignatureHash,
+                    _observerRef);
 
                 if (result.Success)
                 {
@@ -528,13 +535,6 @@ namespace SharedMeta.Server.Core.Transport
                         _telemetry.SessionStarted(request.PlayerId, _sessionIdText, request.ClientVersion,
                             resumed: !result.IsNewSession);
                     }
-
-                    // Clear queued data from previous session
-                    _broadcastSender.Reset();
-
-                    // Register this handler as observer for async broadcasts
-                    _observerRef = _grainFactory.CreateObjectReference<ISessionObserver>(this);
-                    await grain.SetObserverAsync(SessionId, _observerRef);
 
                     // Start periodic observer renewal to keep subscription alive
                     _observerRenewalTimer?.Dispose();
@@ -784,10 +784,15 @@ namespace SharedMeta.Server.Core.Transport
                     return SessionResponse.ForError("Session not connected — please re-handshake.", SessionErrorKind.SessionNotConnected);
                 }
 
+                // Refusals below still pass through the session in the request's ordering turn.
+                Task<SessionResponse> Refuse(string error, string? stateType = null)
+                    => SessionManagerGrainOrThrow.RejectRequestAsync(SessionId, request.RequestId,
+                        request.EntityId ?? "", stateType ?? "", error, request.LastAcknowledgedSequence);
+
                 if (string.IsNullOrEmpty(request.EntityId))
                 {
                     __m.MarkBadRequest();
-                    return SessionResponse.ForError("EntityId is required");
+                    return await Refuse("EntityId is required");
                 }
 
                 // 0.24.0+ Translate client's MethodId → server's via per-signature mapping.
@@ -803,7 +808,7 @@ namespace SharedMeta.Server.Core.Transport
                 {
                     __m.MarkRejected();
                     MetricEvents.Compat.MethodRejected(tags, "not_negotiated");
-                    return SessionResponse.ForError(
+                    return await Refuse(
                         "Cannot dispatch RPC: client signature not negotiated. Call RegisterClientSignatureAsync first.");
                 }
                 {
@@ -812,7 +817,7 @@ namespace SharedMeta.Server.Core.Transport
                     {
                         __m.MarkRejected();
                         MetricEvents.Compat.MethodRejected(tags, "out_of_range");
-                        return SessionResponse.ForError(
+                        return await Refuse(
                             $"Method id {request.MethodId} is out of range for client signature.");
                     }
                     var mapped = c2s[request.MethodId];
@@ -820,7 +825,7 @@ namespace SharedMeta.Server.Core.Transport
                     {
                         __m.MarkRejected();
                         MetricEvents.Compat.MethodRejected(tags, "not_callable");
-                        return SessionResponse.ForError(
+                        return await Refuse(
                             $"Method id {request.MethodId} is not callable by this client.");
                     }
                     serverMethodId = mapped;
@@ -843,7 +848,7 @@ namespace SharedMeta.Server.Core.Transport
                 {
                     __m.MarkRejected();
                     MetricEvents.Compat.MethodRejected(tags, "rejected");
-                    return SessionResponse.ForError(
+                    return await Refuse(
                         $"Method '{resolvedService}.{resolvedMethod}' (v{resolvedVersion}) is rejected for this client signature.");
                 }
 
@@ -864,7 +869,7 @@ namespace SharedMeta.Server.Core.Transport
                 if (stateTypeName == null)
                 {
                     __m.MarkRejected();
-                    return SessionResponse.ForError(
+                    return await Refuse(
                         $"State type id {request.StateTypeId} is unknown to this server for the client's signature.");
                 }
 
@@ -925,7 +930,10 @@ namespace SharedMeta.Server.Core.Transport
                 __m.MarkError();
                 _logger.HandlerRpcCallError(ex);
                 ReportCall(__ctx, MetaCallOps.Rpc, tags, __m.Result, __m.ErrorKind, __m.ElapsedMs);
-                return SessionResponse.ForError(ex.Message);
+                // The session could not be reached: the client must keep the request and resend
+                // it (a resend of one that did run returns the cached result). A final error here
+                // would drop an id the session may never have seen and stall the ones after it.
+                return SessionResponse.ForError(ex.Message, IsTransient(ex) ? SessionErrorKind.Retryable : SessionErrorKind.Failed);
             }
             finally
             {
@@ -935,6 +943,12 @@ namespace SharedMeta.Server.Core.Transport
                     ReportRejected(MetaCallOps.Rpc, request.TraceParent, request.EntityId, request.RequestId, tags, __m);
             }
         }
+
+        /// <summary>The grain hop failed without an answer from the session — safe to resend.</summary>
+        private static bool IsTransient(Exception ex)
+            => ex is TimeoutException
+            || ex is global::Orleans.Runtime.SiloUnavailableException
+            || ex is global::Orleans.Runtime.OrleansMessageRejectionException;
 
         public async Task<QueryCallResponse> QueryCallAsync(QueryCallRequest request)
         {
@@ -984,8 +998,14 @@ namespace SharedMeta.Server.Core.Transport
                     request.TraceParent, request.EntityId, 0, tags);
                 __ctx = __t.Context;
                 call.TraceParent = __t.Context.Trace.ToTraceParent();
-                var grain = SessionManagerGrainOrThrow;
-                var response = await grain.QueryEntityAsync(request.EntityId, resolvedService, call);
+                // Straight to the entity, not through the session grain: a query does not wait
+                // behind this player's RPCs or an ordering stall. The session check, method-id
+                // translation and caller stamping happened above; access policy and
+                // [RequirePermission] run in the entity's provider.
+                var entityGrain = _entityGrainResolver.GetEntityGrainByService(_grainFactory, resolvedService, request.EntityId);
+                var response = entityGrain == null
+                    ? new QueryCallResponse { Error = $"Cannot resolve entity for service '{resolvedService}'" }
+                    : await entityGrain.HandleQueryAsync(call);
                 var failed = response.Error != null;
                 if (failed) __t.Activity?.SetStatus(ActivityStatusCode.Error);
                 ReportCall(__t.Context, MetaCallOps.Query, tags,
@@ -1066,8 +1086,13 @@ namespace SharedMeta.Server.Core.Transport
                     request.TraceParent, request.EntityId, 0, tags);
                 __ctx = __t.Context;
                 call.TraceParent = __t.Context.Trace.ToTraceParent();
-                var grain = SessionManagerGrainOrThrow;
-                await grain.SignalEntityAsync(request.EntityId, resolvedService, call);
+                // Straight to the entity, as for queries.
+                var entityGrain = _entityGrainResolver.GetEntityGrainByService(_grainFactory, resolvedService, request.EntityId);
+                if (entityGrain == null)
+                    _logger.LogWarning("[Handler] Signal on unresolved entity '{ServiceName}/{EntityId}' — dropped",
+                        resolvedService, request.EntityId);
+                else
+                    await entityGrain.HandleSignalAsync(call);
                 ReportCall(__t.Context, MetaCallOps.Signal, tags, MetaCallResults.Success, null,
                     Stopwatch.GetElapsedTime(start).TotalMilliseconds);
             }
@@ -1255,7 +1280,7 @@ namespace SharedMeta.Server.Core.Transport
                 {
                     report.ServerResultBytes = request.ServerResultBytes;
                     report.LocalResultBytes = request.LocalResultBytes;
-                    textParts.Add($"RESULT: server={BitConverter.ToString(request.ServerResultBytes)} local={BitConverter.ToString(request.LocalResultBytes)}");
+                    textParts.Add($"RESULT: server={(request.ServerResultBytes == null ? "null" : BitConverter.ToString(request.ServerResultBytes))} local={(request.LocalResultBytes == null ? "null" : BitConverter.ToString(request.LocalResultBytes))}");
                 }
 
                 // ── Random mismatch ───────────────────────────────────────

@@ -217,6 +217,33 @@ public class RpcOrderingBufferTests
     }
 
     [Fact]
+    public void AdvanceLastDispatched_WithParkedCalls_KeepsLaterIdsAddressable()
+    {
+        var buf = NewBuffer();
+        Assert.Equal(StashResult.Stashed, buf.TryStash(3, new Item { Tag = "three" }));
+        Assert.Equal(StashResult.Stashed, buf.TryStash(5, new Item { Tag = "five" }));
+
+        // Resume: the client reports 1..3 complete. 3 is dropped, 5 still waits for 4.
+        buf.AdvanceLastDispatched(3);
+        Assert.Equal(1, buf.Count);
+        Assert.False(buf.TryDequeueNext(out _, out _));
+
+        buf.MarkDispatchedInOrder(4);
+        Assert.True(buf.TryDequeueNext(out var id, out var p));
+        Assert.Equal(5, id);
+        Assert.Equal("five", p!.Tag);
+    }
+
+    [Fact]
+    public void AdvanceLastDispatched_ImplausiblyLargeId_IsIgnored()
+    {
+        var buf = NewBuffer();
+        buf.AdvanceLastDispatched(long.MaxValue);
+        Assert.Equal(0, buf.LastDispatchedRequestId);
+        Assert.Equal(RequestPosition.NextExpected, buf.Classify(1));
+    }
+
+    [Fact]
     public void Constructor_RejectsNonPositiveCapacity()
     {
         Assert.Throws<System.ArgumentOutOfRangeException>(() => new RpcOrderingBuffer<Item>(0));

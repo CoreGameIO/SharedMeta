@@ -131,6 +131,55 @@ public class SessionOrderingTests
         await grain.GracefulDisconnectAsync(sessionId);
     }
 
+    [Fact(Timeout = 60_000)]
+    public async Task StallTimer_NotifiesWithoutFurtherRequests_ThenRecovered()
+    {
+        var (sessionId, observer, grain, entityId) = await SetupSessionAsync("ordering-stall-timer");
+
+        // One stashed request and nothing after it: the client went quiet. The timer still reports.
+        await grain.SendToEntityAsync(entityId, typeof(CounterState).FullName!, requestId: 2, BuildAddCall(2), 0, sessionId);
+        Assert.NotNull(await observer.WaitForStallAsync(StallStage.Stalled, TimeSpan.FromSeconds(5)));
+
+        await grain.SendToEntityAsync(entityId, typeof(CounterState).FullName!, requestId: 1, BuildAddCall(1), 0, sessionId);
+        Assert.NotNull(await observer.WaitForStallAsync(StallStage.Recovered, TimeSpan.FromSeconds(5)));
+
+        await grain.GracefulDisconnectAsync(sessionId);
+    }
+
+    [Fact(Timeout = 60_000)]
+    public async Task FailedInOrderRequest_StillTakesItsTurn()
+    {
+        var (sessionId, _, grain, entityId) = await SetupSessionAsync("ordering-failed-turn");
+
+        // Request 1 targets an entity the session is not subscribed to: an error op for 1, and the
+        // baseline moves — request 2 runs at once instead of waiting for a 1 that never comes.
+        var resp1 = await grain.SendToEntityAsync($"not_subscribed_{Guid.NewGuid():N}", typeof(CounterState).FullName!,
+            requestId: 1, BuildAddCall(1), 0, sessionId);
+        Assert.Contains(resp1.Operations, op => op.RequestId == 1 && op.HasError);
+
+        var resp2 = await grain.SendToEntityAsync(entityId, typeof(CounterState).FullName!, requestId: 2, BuildAddCall(2), 0, sessionId);
+        Assert.Contains(resp2.Operations, op => op.RequestId == 2 && !op.HasError);
+
+        await grain.GracefulDisconnectAsync(sessionId);
+    }
+
+    [Fact(Timeout = 60_000)]
+    public async Task RequestRefusedByTheHandler_TakesItsTurn()
+    {
+        var (sessionId, _, grain, entityId) = await SetupSessionAsync("ordering-refused-turn");
+
+        // Request 2 arrives first and waits for 1; 1 is refused before reaching the session
+        // (e.g. a method this client may not call). The refusal still releases 2.
+        var resp2 = await grain.SendToEntityAsync(entityId, typeof(CounterState).FullName!, requestId: 2, BuildAddCall(2), 0, sessionId);
+        Assert.Empty(resp2.Operations);
+
+        var resp1 = await grain.RejectRequestAsync(sessionId, 1, entityId, typeof(CounterState).FullName!, "not callable", 0);
+        Assert.Contains(resp1.Operations, op => op.RequestId == 1 && op.ErrorMessage == "not callable");
+        Assert.Contains(resp1.Operations, op => op.RequestId == 2 && !op.HasError);
+
+        await grain.GracefulDisconnectAsync(sessionId);
+    }
+
     // ─────────────────────────────────────────────────────────────────
     // Helpers
     // ─────────────────────────────────────────────────────────────────

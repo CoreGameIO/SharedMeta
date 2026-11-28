@@ -98,13 +98,12 @@ namespace SharedMeta.Server.Core.Session
         // of truth, no stale push-cache.
 
         // ── RPC ordering / stash ─────────────────────────────────────────
-        // When SessionManagerOptions.EnforceRpcOrder is true, RPC calls that arrive with
-        // RequestId > NextExpected are parked in this ring buffer until the gap is filled.
-        // The buffer also tracks LastDispatchedRequestId so the gate can classify each
-        // incoming call as Stale / NextExpected / OutOfOrder in O(1).
+        // RPC calls that arrive with RequestId > NextExpected are parked in this ring buffer
+        // until the gap is filled. The buffer also tracks LastDispatchedRequestId so the gate can
+        // classify each incoming call as Stale / NextExpected / OutOfOrder in O(1).
         private readonly RpcOrderingBuffer<StashedRpcCall> _orderingBuffer;
 
-        // Stall diagnostics — no timer, checked lazily on next request or grain deactivation
+        // Start of the current ordering gap (0 = none); see the stall section.
         private long _stallStartTicks;
 
         private struct StashedRpcCall
@@ -112,7 +111,9 @@ namespace SharedMeta.Server.Core.Session
             public long RequestId;
             public string EntityId;
             public string StateTypeName;
-            public RpcCall Call;
+            public RpcCall? Call;
+            /// <summary>Refused before reaching the session (handler gate): answered with this error in its turn.</summary>
+            public string? Rejection;
             public long LastAcknowledgedSequence;
             // The call keeps its own TraceParent: a stashed call runs later inside another
             // request's turn and must log under its own call id, not the predecessor's.
@@ -351,7 +352,8 @@ namespace SharedMeta.Server.Core.Session
         {
             _logger.SessionDeactivating(_playerId);
 
-            if (_options.EnforceRpcOrder && !_orderingBuffer.IsEmpty)
+            StopStallTimerOnly();
+            if (!_orderingBuffer.IsEmpty)
             {
                 var elapsed = _stallStartTicks > 0
                     ? TimeSpan.FromMilliseconds(Environment.TickCount64 - _stallStartTicks)
@@ -438,7 +440,7 @@ namespace SharedMeta.Server.Core.Session
 
         #region Session Management
 
-        public async Task<SessionConnectionResult> ConnectAsync(Guid sessionId, long lastAcknowledgedSequence, SessionConnectMode mode, long lastCompletedRequestId, IReadOnlyList<SubscriptionClaim>? claimedSubscriptions, string? clientVersion, ulong clientSignatureHash)
+        public async Task<SessionConnectionResult> ConnectAsync(Guid sessionId, long lastAcknowledgedSequence, SessionConnectMode mode, long lastCompletedRequestId, IReadOnlyList<SubscriptionClaim>? claimedSubscriptions, string? clientVersion, ulong clientSignatureHash, ISessionObserver? observer = null)
         {
             // 0.24.0+ Resume path: sessionId must match the currently-known one. Otherwise the
             // server-side state is gone (grain reactivated without persistent state, or this is
@@ -462,13 +464,7 @@ namespace SharedMeta.Server.Core.Session
                         "[SessionManager:{Player}] Resume baseline check: persisted={Before}, clientReported={Reported}, after={After}",
                         _playerId, baselineBefore, lastCompletedRequestId, _orderingBuffer.LastDispatchedRequestId);
 
-                    var missedPackets = _pendingPackets
-                        .Where(p => p.SequenceNumber > lastAcknowledgedSequence)
-                        .ToList();
-
                     var now = DateTime.UtcNow.Ticks;
-                    foreach (var packet in missedPackets)
-                        packet.ServerTimeTicks = now;
 
                     // 0.24.0+ Client-driven subscription reclaim. For each claimed entity, ask
                     // the entity grain whether it still has us as subscriber AND our seq numbers
@@ -485,6 +481,18 @@ namespace SharedMeta.Server.Core.Session
                         var failed = subscriptionResults.Where(r => r.Status == SubscriptionStatus.Failed).ToList();
                         if (failed.Count > 0)
                         {
+                            // The client falls back to a fresh session; the claims that did
+                            // reclaim must not stay registered and receive broadcasts for it.
+                            foreach (var r in subscriptionResults)
+                            {
+                                if (r.Status == SubscriptionStatus.Failed) continue;
+                                if (RemoveSubscription(r.EntityId, r.StateTypeName, out var reclaimed) && reclaimed.GrainRef != null)
+                                {
+                                    try { await reclaimed.GrainRef.UnsubscribeAsync(_playerId); }
+                                    catch { /* best effort */ }
+                                }
+                            }
+
                             _logger.LogWarning(
                                 "[SessionManager:{Player}] Resume aborted — {FailedCount} of {Total} subscriptions failed reclaim",
                                 _playerId, failed.Count, subscriptionResults.Count);
@@ -499,6 +507,14 @@ namespace SharedMeta.Server.Core.Session
                             };
                         }
                     }
+
+                    // After the reclaim, and with the observer attached in this same turn: packets
+                    // flushed while reclaiming are in the tail, and anything later reaches the
+                    // observer — nothing falls between the response and a separate SetObserver.
+                    var missedPackets = _pendingPackets
+                        .Where(p => p.SequenceNumber > lastAcknowledgedSequence)
+                        .ToList();
+                    if (observer != null) AttachObserver(observer);
 
                     _logger.SessionResumed(_playerId, missedPackets.Count);
 
@@ -560,6 +576,7 @@ namespace SharedMeta.Server.Core.Session
 
             _currentSessionId = sessionId;
             _sequenceNumber = 0;
+            if (observer != null) AttachObserver(observer);
 
             return new SessionConnectionResult
             {
@@ -591,9 +608,14 @@ namespace SharedMeta.Server.Core.Session
         public Task SetObserverAsync(Guid sessionId, ISessionObserver observer)
         {
             if (RejectStale(sessionId, nameof(SetObserverAsync))) return Task.CompletedTask;
+            AttachObserver(observer);
+            return Task.CompletedTask;
+        }
+
+        private void AttachObserver(ISessionObserver observer)
+        {
             _observerManager.Subscribe(observer, observer);
             _logger.ObserverSubscribed(_playerId, _observerManager.Count);
-            return Task.CompletedTask;
         }
 
         public Task ClearObserverAsync(Guid sessionId)
@@ -707,11 +729,7 @@ namespace SharedMeta.Server.Core.Session
                 // Already subscribed - return current state (pass clientVersion for per-client config resolution)
                 var snapshot = await existing.GrainRef.SubscribeAsync(_playerId, this.AsReference<ISessionManagerReference>(), clientVersion, clientSignatureHash);
 
-                // Update entity ordering state
-                SetEntityState(entityId, stateTypeName, new EntityOrderingState
-                {
-                    KnownEntitySequence = snapshot.CurrentSequenceNumber
-                });
+                await AdoptSnapshotSequenceAsync(entityId, stateTypeName, snapshot.CurrentSequenceNumber);
 
                 return new EntitySubscriptionResult
                 {
@@ -752,11 +770,7 @@ namespace SharedMeta.Server.Core.Session
                     clientSignatureHash: clientSignatureHash
                 ));
 
-                // Initialize entity ordering state
-                SetEntityState(entityId, stateTypeName, new EntityOrderingState
-                {
-                    KnownEntitySequence = snapshot.CurrentSequenceNumber
-                });
+                await AdoptSnapshotSequenceAsync(entityId, stateTypeName, snapshot.CurrentSequenceNumber);
 
                 _logger.SubscribedToEntity(_playerId, entityId, snapshot.CurrentSequenceNumber);
 
@@ -822,7 +836,20 @@ namespace SharedMeta.Server.Core.Session
 
         #region RPC Handling
 
-        public async Task<SessionResponse> SendToEntityAsync(string entityId, string stateTypeName, long requestId, RpcCall call, long lastAcknowledgedSequence, Guid sessionId)
+        public Task<SessionResponse> SendToEntityAsync(string entityId, string stateTypeName, long requestId, RpcCall call, long lastAcknowledgedSequence, Guid sessionId)
+            => ProcessRequestAsync(entityId, stateTypeName, requestId, call, rejection: null, lastAcknowledgedSequence, sessionId);
+
+        public Task<SessionResponse> RejectRequestAsync(Guid sessionId, long requestId, string entityId, string stateTypeName, string error, long lastAcknowledgedSequence)
+            => ProcessRequestAsync(entityId, stateTypeName, requestId, call: null, rejection: error, lastAcknowledgedSequence, sessionId);
+
+        /// <summary>
+        /// Every request id the client sends passes through here in order, executed or refused:
+        /// the ordering baseline advances only by dispatch, so an id that is answered without
+        /// passing through would stall every later call of the session.
+        /// </summary>
+        private async Task<SessionResponse> ProcessRequestAsync(
+            string entityId, string stateTypeName, long requestId, RpcCall? call, string? rejection,
+            long lastAcknowledgedSequence, Guid sessionId)
         {
             // Reject calls from superseded sessions
             if (sessionId != _currentSessionId)
@@ -831,31 +858,27 @@ namespace SharedMeta.Server.Core.Session
                 return SessionResponse.ForError("Session superseded", SessionErrorKind.SessionSuperseded);
             }
 
-            if (lastAcknowledgedSequence > 0)
-                CleanupPendingPacketsBySequence(lastAcknowledgedSequence);
+            if (requestId <= 0 || requestId > RpcOrderingBuffer<StashedRpcCall>.MaxRequestId)
+                return SessionResponse.ForError($"Invalid request id {requestId}.");
 
-            // Idempotency: return cached response for duplicate requests (reconnection).
-            if (requestId > 0 && _pendingPackets.Count > 0
-                && PendingResponseIndex().TryGetValue(requestId, out var cached))
+            // Idempotency before the ack cleanup: a resend may carry an ack that covers its own
+            // response, and cleaning first would drop the answer it is asking for.
+            if (_pendingPackets.Count > 0 && PendingResponseIndex().TryGetValue(requestId, out var cached))
             {
                 _logger.CachedResponseReturned(requestId);
                 return cached;
             }
+            // Ran, but its response waits on an entity sequence gap: the real answer comes with
+            // the gap's fill. Same as a stash ack.
+            foreach (var d in _deferredResponses)
+                if (d.RequestId == requestId)
+                    return new SessionResponse { SequenceNumber = 0, Operations = new List<SessionOp>(), ServerTimeTicks = DateTime.UtcNow.Ticks };
 
-            // ── RPC reordering: stash out-of-order requests ──────────────
-            if (_options.EnforceRpcOrder && requestId > 0)
+            if (lastAcknowledgedSequence > 0)
+                CleanupPendingPacketsBySequence(lastAcknowledgedSequence);
+
+            // ── RPC ordering: requests run in RequestId order ──────────────
             {
-                // Lazy stall diagnostics: if there's an existing gap, push notification
-                // on this request arrival instead of using a periodic timer.
-                if (_stallStartTicks > 0 && !_orderingBuffer.IsEmpty)
-                {
-                    var elapsed = TimeSpan.FromMilliseconds(Environment.TickCount64 - _stallStartTicks);
-                    var stage = elapsed >= _options.HardStallNotifyTimeout
-                        ? StallStage.TimeoutPending
-                        : StallStage.Stalled;
-                    _ = PushStallNotification(stage, elapsed);
-                }
-
                 var position = _orderingBuffer.Classify(requestId);
                 if (position == RequestPosition.OutOfOrder)
                 {
@@ -865,6 +888,7 @@ namespace SharedMeta.Server.Core.Session
                         EntityId = entityId,
                         StateTypeName = stateTypeName,
                         Call = call,
+                        Rejection = rejection,
                         LastAcknowledgedSequence = lastAcknowledgedSequence,
                         StashedTimestamp = System.Diagnostics.Stopwatch.GetTimestamp(),
                     };
@@ -881,7 +905,7 @@ namespace SharedMeta.Server.Core.Session
                         case StashResult.Stashed:
                             SharedMeta.Server.Core.Telemetry.MetricEvents.RpcOrder.Stashed();
                             if (_stallStartTicks == 0)
-                                _stallStartTicks = Environment.TickCount64;
+                                StartStallClock();
                             break;
                     }
 
@@ -926,67 +950,28 @@ namespace SharedMeta.Server.Core.Session
                 }
             }
 
-            if (!TryGetSubscription(entityId, stateTypeName, out var sub) || sub.GrainRef == null)
-                return SessionResponse.ForError($"Not subscribed to entity {entityId}");
-
             // Accumulator across the in-order call AND any consecutive stashed calls
             // we drain after it.
             var allOps = new List<SessionOp>();
-            bool anyDeferred = false;
+            var dispatchedBefore = _orderingBuffer.LastDispatchedRequestId;
 
             try
             {
-                using (StartCallHop(call, entityId, requestId, sessionId))
-                {
-                    var entry = _serverSignature?.GetMethodEntry(call.MethodId);
-                    _logger.SendToEntity(_playerId, entityId, requestId, entry?.ServiceName ?? "?", entry?.Alias ?? "?");
-                    anyDeferred |= await ExecuteOneCallAsync(entityId, stateTypeName, requestId, call, sub.GrainRef, allOps);
-                }
-                if (_options.EnforceRpcOrder && requestId > 0)
-                {
-                    // The slot for this RequestId in the ring was conceptually the head;
-                    // since the call came in-order it was never populated, but the head
-                    // still needs to advance so subsequent stash lookups address the
-                    // correct slot.
-                    _orderingBuffer.MarkDispatchedInOrder(requestId);
-                }
+                // Dispatched whatever its outcome: the client takes an error op as final and
+                // never resends, so an id left undispatched would hold every later call forever.
+                await RunOneRequestAsync(entityId, stateTypeName, requestId, call, rejection, sessionId, allOps);
+                _orderingBuffer.MarkDispatchedInOrder(requestId);
 
                 // Drain consecutive stash entries inline. Each successful dequeue advances
                 // the buffer's LastDispatchedRequestId, so the loop walks forward until
                 // either the stash is empty or the next slot is empty (gap remains).
-                if (_options.EnforceRpcOrder)
+                while (_orderingBuffer.TryDequeueNext(out _, out var stashed))
                 {
-                    while (_orderingBuffer.TryDequeueNext(out _, out var stashed))
-                    {
-                        if (!TryGetSubscription(stashed.EntityId, stashed.StateTypeName, out var stashedSub) || stashedSub.GrainRef == null)
-                        {
-                            // Stashed call's entity is gone — surface as an error op.
-                            // Error-only SessionOp: OpBytes empty, Error set. Client sees error,
-                            // doesn't try to deserialize OpBytes.
-                            allOps.Add(new SessionOp
-                            {
-                                EntityId = stashed.EntityId,
-                                RequestId = stashed.RequestId,
-                                Error = $"Not subscribed to entity {stashed.EntityId}",
-                                OpBytes = ReadOnlyMemory<byte>.Empty,
-                                StateTypeId = StateTypeIdOf(stashed.StateTypeName),
-                            });
-                            continue;
-                        }
-
-                        SharedMeta.Server.Core.Telemetry.MetricEvents.RpcOrder.Drained(
-                            System.Diagnostics.Stopwatch.GetElapsedTime(stashed.StashedTimestamp).TotalMilliseconds);
-                        using (StartCallHop(stashed.Call, stashed.EntityId, stashed.RequestId, sessionId))
-                        {
-                            anyDeferred |= await ExecuteOneCallAsync(stashed.EntityId, stashed.StateTypeName, stashed.RequestId, stashed.Call, stashedSub.GrainRef, allOps);
-                        }
-                    }
+                    SharedMeta.Server.Core.Telemetry.MetricEvents.RpcOrder.Drained(
+                        System.Diagnostics.Stopwatch.GetElapsedTime(stashed.StashedTimestamp).TotalMilliseconds);
+                    await RunOneRequestAsync(stashed.EntityId, stashed.StateTypeName, stashed.RequestId,
+                        stashed.Call, stashed.Rejection, sessionId, allOps);
                 }
-            }
-            catch (Exception ex)
-            {
-                _logger.ErrorCallingEntity(ex, entityId);
-                return SessionResponse.ForError(ex.Message);
             }
             finally
             {
@@ -994,16 +979,59 @@ namespace SharedMeta.Server.Core.Session
                 _rpcBroadcastQueue.Clear();
             }
 
-            if (_options.EnforceRpcOrder)
-            {
-                if (_orderingBuffer.IsEmpty)
-                {
-                    _stallStartTicks = 0;
-                }
-            }
+            await OnOrderingProgressAsync(dispatchedBefore);
 
             // Build a single SessionResponse from all accumulated ops.
             return FinalizeAccumulatedResponse(allOps);
+        }
+
+        /// <summary>
+        /// Runs one request in its ordering turn and appends its ops. A refusal, a missing
+        /// subscription or a failed entity call become an error op for that request — the others
+        /// batched with it still run.
+        /// </summary>
+        private async Task RunOneRequestAsync(
+            string entityId, string stateTypeName, long requestId, RpcCall? call, string? rejection,
+            Guid sessionId, List<SessionOp> allOps)
+        {
+            string? error = rejection;
+            IEntityGrainBase? grainRef = null;
+            if (error == null && call == null) error = "Request carries no call.";
+            if (error == null)
+            {
+                if (TryGetSubscription(entityId, stateTypeName, out var sub) && sub.GrainRef != null) grainRef = sub.GrainRef;
+                else error = $"Not subscribed to entity {entityId}";
+            }
+
+            if (error == null)
+            {
+                try
+                {
+                    using (StartCallHop(call!, entityId, requestId, sessionId))
+                    {
+                        var entry = _serverSignature?.GetMethodEntry(call!.MethodId);
+                        _logger.SendToEntity(_playerId, entityId, requestId, entry?.ServiceName ?? "?", entry?.Alias ?? "?");
+                        await ExecuteOneCallAsync(entityId, stateTypeName, requestId, call!, grainRef!, allOps);
+                    }
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    _logger.ErrorCallingEntity(ex, entityId);
+                    error = ex.Message;
+                }
+            }
+
+            // Error-only SessionOp: OpBytes empty, Error set. The client resolves the request as
+            // failed and does not try to deserialize OpBytes.
+            allOps.Add(new SessionOp
+            {
+                EntityId = entityId,
+                RequestId = requestId,
+                Error = error,
+                OpBytes = ReadOnlyMemory<byte>.Empty,
+                StateTypeId = StateTypeIdOf(stateTypeName),
+            });
         }
 
         /// <summary>
@@ -1049,14 +1077,19 @@ namespace SharedMeta.Server.Core.Session
                     if (crossCall.EntitySequenceNumber <= 0)
                         continue;
 
+                    // A target this session does not follow has no broadcasts to order here; a
+                    // bucket and slot marker for it would only accumulate.
+                    var crossStateType = ResolveCrossCallStateType(crossCall.EntityId, crossCall.MethodId);
+                    if (!TryGetSubscription(crossCall.EntityId, crossStateType, out _))
+                        continue;
+
                     // Must land in the SAME (entityId, stateTypeName) bucket the target's own
                     // subscription uses. Keying this anywhere else silently strands the target:
                     // its grain sequence keeps advancing on every cross-call while the session's
                     // tracked value stands still, and the first direct call to that entity then
                     // reads as a sequence gap, defers its response forever, and the client's
                     // request never resolves.
-                    var crossState = GetOrCreateEntityState(
-                        crossCall.EntityId, ResolveCrossCallStateType(crossCall.EntityId, crossCall.MethodId));
+                    var crossState = GetOrCreateEntityState(crossCall.EntityId, crossStateType);
                     if (crossState.KnownEntitySequence == crossCall.EntitySequenceNumber - 1)
                     {
                         crossState.KnownEntitySequence = crossCall.EntitySequenceNumber;
@@ -1203,7 +1236,7 @@ namespace SharedMeta.Server.Core.Session
         private void ResetRpcOrderingState()
         {
             _orderingBuffer.Reset();
-            _stallStartTicks = 0;
+            StopStallClock();
         }
 
         private void LogDuplicateStash(long requestId)
@@ -1223,7 +1256,81 @@ namespace SharedMeta.Server.Core.Session
             }
         }
 
-        // ── Stall diagnostics (lazy, no timer) ────────────────────────────
+        // ── Stall: a gap in RequestId order ───────────────────────────────
+        //
+        // A timer, not a check on the next request: a client that stopped sending must still be
+        // told, and its session closed after MaxStallDuration. Each stage is sent once per gap;
+        // when a drain moves the baseline but a later id is still missing, that is a new gap.
+
+        private IGrainTimer? _stallTimer;
+        private StallStage _stallStageSent;
+
+        private void StartStallClock()
+        {
+            _stallStartTicks = Environment.TickCount64;
+            _stallStageSent = StallStage.None;
+            _stallTimer ??= this.RegisterGrainTimer(StallTickAsync, _options.StallTickInterval, _options.StallTickInterval);
+        }
+
+        private void StopStallClock()
+        {
+            StopStallTimerOnly();
+            _stallStartTicks = 0;
+            _stallStageSent = StallStage.None;
+        }
+
+        private void StopStallTimerOnly()
+        {
+            _stallTimer?.Dispose();
+            _stallTimer = null;
+        }
+
+        private TimeSpan StallElapsed => _stallStartTicks > 0
+            ? TimeSpan.FromMilliseconds(Environment.TickCount64 - _stallStartTicks)
+            : TimeSpan.Zero;
+
+        private async Task StallTickAsync()
+        {
+            if (_orderingBuffer.IsEmpty || _stallStartTicks == 0)
+            {
+                StopStallClock();
+                return;
+            }
+
+            var elapsed = StallElapsed;
+            if (elapsed >= _options.MaxStallDuration)
+            {
+                await TerminateSessionForStall(elapsed);
+                return;
+            }
+
+            var stage = elapsed >= _options.HardStallNotifyTimeout ? StallStage.TimeoutPending
+                : elapsed >= _options.SoftStallNotifyTimeout ? StallStage.Stalled
+                : StallStage.None;
+            if (stage > _stallStageSent)
+            {
+                _stallStageSent = stage;
+                await PushStallNotification(stage, elapsed);
+            }
+        }
+
+        /// <summary>After a dispatch: report a closed gap, or restart the clock for the next one.</summary>
+        private async Task OnOrderingProgressAsync(long dispatchedBefore)
+        {
+            if (_stallStartTicks == 0) return;
+            bool progressed = _orderingBuffer.LastDispatchedRequestId != dispatchedBefore;
+            if (!progressed && !_orderingBuffer.IsEmpty) return;
+
+            if (_stallStageSent != StallStage.None)
+                await PushStallNotification(StallStage.Recovered, StallElapsed);
+
+            if (_orderingBuffer.IsEmpty) StopStallClock();
+            else
+            {
+                _stallStartTicks = Environment.TickCount64;
+                _stallStageSent = StallStage.None;
+            }
+        }
 
         public Task PushPermissionsAsync(SharedMeta.Core.PlayerPermissions permissions)
         {
@@ -1268,6 +1375,14 @@ namespace SharedMeta.Server.Core.Session
             catch { /* best effort */ }
             _observerManager.Clear();
 
+            // The next StartNew finds no current session and would carry these subscriptions over.
+            foreach (var sub in AllSubscriptions())
+            {
+                try { await sub.GrainRef.UnsubscribeAsync(_playerId); }
+                catch { /* best effort */ }
+            }
+            _subscribedEntities.Clear();
+
             // Drop session state — client must reconnect (will get IsNewSession=true).
             ResetRpcOrderingState();
             _previousSessionIds.Add(_currentSessionId);
@@ -1302,13 +1417,29 @@ namespace SharedMeta.Server.Core.Session
         private static List<SessionOp> OrderOps(List<SessionOp> ops)
         {
             if (ops.Count > 1)
-                ops.Sort(SessionOpByEntityIdOrdinal);
+                SortByEntityStable(ops);
             return ops;
         }
 
-        // Cached ordinal comparers — avoid the OrderBy + CultureAwareComparer allocation graph.
-        private static readonly Comparison<SessionOp> SessionOpByEntityIdOrdinal =
-            static (a, b) => string.CompareOrdinal(a.EntityId, b.EntityId);
+        /// <summary>
+        /// Groups ops by entity, keeping their order within an entity — a broadcast and the RPC
+        /// response of one entity must reach the client in the order they happened. Insertion sort:
+        /// stable (List.Sort is not past 16 elements), allocation-free, and batches are small.
+        /// </summary>
+        private static void SortByEntityStable(List<SessionOp> ops)
+        {
+            for (int i = 1; i < ops.Count; i++)
+            {
+                var item = ops[i];
+                int j = i - 1;
+                while (j >= 0 && string.CompareOrdinal(ops[j].EntityId, item.EntityId) > 0)
+                {
+                    ops[j + 1] = ops[j];
+                    j--;
+                }
+                ops[j + 1] = item;
+            }
+        }
 
         private static readonly Comparison<QueuedBroadcast> QueuedBroadcastByEntityThenSequence =
             static (a, b) =>
@@ -1394,7 +1525,7 @@ namespace SharedMeta.Server.Core.Session
             // (`_outgoingBatch` is cleared below; the response keeps its own list since it lives
             // on in _pendingPackets).
             if (_outgoingBatch.Count > 1)
-                _outgoingBatch.Sort(SessionOpByEntityIdOrdinal);
+                SortByEntityStable(_outgoingBatch);
             var response = new SessionResponse
             {
                 SequenceNumber = sessionSeq,
@@ -1512,14 +1643,15 @@ namespace SharedMeta.Server.Core.Session
         {
             var state = GetOrCreateEntityState(entityId, stateTypeName);
 
-            for (int i = _deferredResponses.Count - 1; i >= 0; i--)
+            // Forward, in arrival order: two responses released together keep their request order.
+            for (int i = 0; i < _deferredResponses.Count; i++)
             {
                 var deferred = _deferredResponses[i];
                 if (deferred.EntityId != entityId || deferred.StateTypeName != stateTypeName) continue;
                 if (state.KnownEntitySequence < deferred.RequiredEntitySeq - 1) continue;
 
                 // Gap filled!
-                _deferredResponses.RemoveAt(i);
+                _deferredResponses.RemoveAt(i--);
                 state.KnownEntitySequence = Math.Max(state.KnownEntitySequence, deferred.RequiredEntitySeq);
 
                 var deferredOp = CallResultToSessionOp(entityId, stateTypeName, deferred.RequestId, deferred.Result);
@@ -1596,6 +1728,31 @@ namespace SharedMeta.Server.Core.Session
                 byType[stateTypeName] = state;
             }
             return state;
+        }
+
+        /// <summary>
+        /// Takes a subscribe / reclaim snapshot's sequence as the entity's baseline. The entity
+        /// registers this session before answering, so broadcasts past the snapshot may already be
+        /// held here — merged, not replaced: those at or below the snapshot are in it and dropped,
+        /// later ones drain in order now.
+        /// </summary>
+        private async Task AdoptSnapshotSequenceAsync(string entityId, string stateTypeName, long snapshotSequence)
+        {
+            var state = GetOrCreateEntityState(entityId, stateTypeName);
+            state.KnownEntitySequence = snapshotSequence;
+            if (state.HeldBroadcasts.Count > 0)
+            {
+                List<long>? covered = null;
+                foreach (var key in state.HeldBroadcasts.Keys)
+                {
+                    if (key > snapshotSequence) break;   // SortedDictionary: ascending
+                    (covered ??= new List<long>()).Add(key);
+                }
+                if (covered != null)
+                    foreach (var key in covered) state.HeldBroadcasts.Remove(key);
+            }
+            DrainAndResolve(state, entityId, stateTypeName);
+            await FlushOutgoingBatch();
         }
 
         private void SetEntityState(string entityId, string stateTypeName, EntityOrderingState state)
@@ -1818,10 +1975,7 @@ namespace SharedMeta.Server.Core.Session
                             clientVersion: clientVersion,
                             clientSignatureHash: clientSignatureHash));
 
-                        SetEntityState(claim.EntityId, claim.StateTypeName, new EntityOrderingState
-                        {
-                            KnownEntitySequence = verdict.EntitySequenceNumber
-                        });
+                        await AdoptSnapshotSequenceAsync(claim.EntityId, claim.StateTypeName, verdict.EntitySequenceNumber);
 
                         _logger.SubscribedToEntity(_playerId, claim.EntityId, verdict.EntitySequenceNumber);
                     }

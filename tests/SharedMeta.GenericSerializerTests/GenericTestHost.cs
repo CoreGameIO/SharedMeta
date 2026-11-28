@@ -88,7 +88,6 @@ public class GenericClusterFixture : IAsyncLifetime
                 .ConfigureServices(services =>
                 {
                     services.AddSingleton<IMetaSerializer>(new MemoryPackMetaSerializer());
-                    services.Configure<SessionManagerOptions>(o => o.EnforceRpcOrder = true);
                     services.ConfigureMeta();
                 });
         }

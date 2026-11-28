@@ -2950,16 +2950,15 @@ This ensures the client replays operations in the exact order they were applied 
 
 Every `RpcCallRequest` includes `LastAcknowledgedSequence`, avoiding a separate ack roundtrip. The server prunes `_pendingPackets` for acknowledged sequences.
 
-### Server-Side RPC Reordering (0.8.0+)
+### Server-Side RPC Ordering
 
-Some transports do not preserve the order in which the client invoked RPCs by the time those calls reach the entity grain on the server. SignalR over a single hub connection is fine — it serializes calls at the wire level. **HTTP polling, custom UDP, anything with intermediate `Task.Run`** does not. Concurrent Optimistic calls then race on the threadpool and cause phantom patch desyncs ("the local Add(10) and Add(20) succeeded in order locally, but the server processed them as Add(20)→Add(10)").
+RPC calls of a session always reach entity grains in `RequestId` order — the order the client already ran them in optimistically. Some transports reorder calls on the way (**HTTP polling, parallel resends after a reconnect, custom UDP, anything with intermediate `Task.Run`**); without ordering, `Add(10)` then `Add(20)` could run on the server as `Add(20)` → `Add(10)` and desync. The ordering baseline also refuses to run a request twice (a resend whose cached response is gone gets an error op, not a second execution).
 
-`SessionManagerOptions.EnforceRpcOrder = true` opts in to a per-session reordering gate inside `SessionManagerGrain`. The gate uses a fixed-capacity ring buffer (`RpcOrderingBuffer<T>`) keyed by monotonic `RequestId` (already supplied by `ClientDispatcher`):
+`SessionManagerGrain` keeps a fixed-capacity ring buffer (`RpcOrderingBuffer<T>`) keyed by the monotonic `RequestId` `ClientDispatcher` assigns. Options:
 
 ```csharp
 services.Configure<SessionManagerOptions>(o =>
 {
-    o.EnforceRpcOrder = true;            // default: false
     o.StashCapacity = 256;               // bounded buffer
     o.SoftStallNotifyTimeout = TimeSpan.FromMilliseconds(500);
     o.HardStallNotifyTimeout = TimeSpan.FromSeconds(10);
@@ -2974,8 +2973,9 @@ Flow:
 2. Out-of-order calls return an empty ack response immediately — TCS on the client stays pending.
 3. When the missing predecessor arrives, the gate processes it inline, then drains every consecutive stash entry in the same grain method invocation.
 4. All results — the in-line call + drained stash — are bundled into **one** `SessionResponse` with one sequence number. The client's existing `RequestId` matching dispatches them to the right pending TCS.
+5. Every id takes its turn whatever its outcome: a refused call (unknown method, rejected by the signature — refused by the transport handler via `ISessionManager.RejectRequestAsync`), a call to an entity the session does not follow, or a failed entity call becomes an error op for that id and the following ids still run. When the handler cannot reach the session at all, the response carries `SessionErrorKind.Retryable` and the client keeps the call for its auto-retry.
 
-Client side requires no changes. The grain stays single-threaded; ordering is restored before any state mutation runs.
+The grain stays single-threaded; ordering is restored before any state mutation runs. Queries and signals do not take part — they go from the transport handler straight to the entity grain.
 
 ### Stall Notifications and `ISessionHealthListener` (0.8.0+)
 
@@ -2986,6 +2986,8 @@ When an ordering gap stays open beyond `SoftStallNotifyTimeout`, the server push
 | `StallStage.Stalled` | gap open ≥ `SoftStallNotifyTimeout` (default 500 ms) | low-key "syncing…" indicator |
 | `StallStage.TimeoutPending` | gap open ≥ `HardStallNotifyTimeout` (default 10 s) | "Connection issue. Wait or reconnect?" prompt |
 | `StallStage.Recovered` | gap closed | hide stall UI |
+
+A timer (`StallTickInterval`) drives the stages, so a client that stopped sending is still told. Each stage is sent once per gap; a drain that closes one gap while a later id is still missing starts a new one. A gap open for `MaxStallDuration` (default 5 min) ends the session (`MetaSessionEndReason.Stall`) — the client reconnects with a fresh session.
 
 Client wires it through `MetaClientOptions.SessionHealth`:
 

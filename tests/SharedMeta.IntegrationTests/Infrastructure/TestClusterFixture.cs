@@ -182,7 +182,6 @@ public class TestClusterFixture : IAsyncLifetime
                     // tests don't take long to assert.
                     services.Configure<SessionManagerOptions>(o =>
                     {
-                        o.EnforceRpcOrder = true;
                         o.SoftStallNotifyTimeout = TimeSpan.FromMilliseconds(200);
                         o.HardStallNotifyTimeout = TimeSpan.FromMilliseconds(800);
                         o.MaxStallDuration = TimeSpan.FromSeconds(30);

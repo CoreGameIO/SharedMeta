@@ -157,14 +157,7 @@ namespace SharedMeta.Server.Core.Session
         /// </summary>
         public void Reset()
         {
-            for (int i = 0; i < _slots.Length; i++)
-            {
-                _slots[i].HasValue = false;
-                _slots[i].Payload = default!;
-                _slots[i].RequestId = 0;
-            }
-            _head = 0;
-            _count = 0;
+            ClearSlots();
             _lastDispatchedRequestId = 0;
         }
 
@@ -188,8 +181,51 @@ namespace SharedMeta.Server.Core.Session
         /// </summary>
         public void AdvanceLastDispatched(long requestId)
         {
-            if (requestId > _lastDispatchedRequestId)
-                _lastDispatchedRequestId = requestId;
+            // A value this close to the top would overflow lastDispatched + 1 + capacity; no real
+            // client gets there, so it is a malformed report and is ignored.
+            if (requestId <= _lastDispatchedRequestId || requestId > MaxRequestId - _slots.Length) return;
+
+            // Parked calls at or below the new baseline are ones the client reports complete: drop
+            // them, and move the head with the baseline so later ids still map to their slots.
+            long steps = requestId - _lastDispatchedRequestId;
+            if (_count > 0)
+            {
+                if (steps >= _slots.Length)
+                {
+                    ClearSlots();
+                }
+                else
+                {
+                    for (long i = 0; i < steps; i++)
+                    {
+                        ref var slot = ref _slots[_head];
+                        if (slot.HasValue)
+                        {
+                            slot.HasValue = false;
+                            slot.RequestId = 0;
+                            slot.Payload = default!;
+                            _count--;
+                        }
+                        _head = (_head + 1) % _slots.Length;
+                    }
+                }
+            }
+            _lastDispatchedRequestId = requestId;
+        }
+
+        /// <summary>Largest request id the buffer accepts; see <see cref="AdvanceLastDispatched"/>.</summary>
+        public const long MaxRequestId = long.MaxValue / 2;
+
+        private void ClearSlots()
+        {
+            for (int i = 0; i < _slots.Length; i++)
+            {
+                _slots[i].HasValue = false;
+                _slots[i].Payload = default!;
+                _slots[i].RequestId = 0;
+            }
+            _head = 0;
+            _count = 0;
         }
     }
 

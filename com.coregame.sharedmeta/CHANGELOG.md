@@ -25,6 +25,7 @@ Generator audit: modes read as the compiler sees them, ValueTask everywhere, new
 - **Breaking (wire):** the client signature hash is `MetaClientSignature.ComputeHash()` — SHA-256 of the canonical content — and the server recomputes it on registration, refusing a mismatch, repeated method ids or oversized signatures. Every client re-registers once.
 - **Breaking:** session-bound `ISessionManager` methods take the caller's `sessionId` (`SetObserverAsync`, `ClearObserverAsync`, `OnTransportDisconnectedAsync`, `Subscribe/UnsubscribeFromEntityAsync`, `AcknowledgeSequenceAsync`); a stale or empty id is ignored. `GracefulDisconnectAsync(Guid.Empty)` no longer matches any session.
 - **Breaking:** the debug API is closed unless `MetaTransportOptions.AllowDebugApi = true` is registered (it was open when no options were registered).
+- **Breaking:** RPC ordering is always on; `SessionManagerOptions.EnforceRpcOrder` is removed. Request id 0 is refused. Refusals before the session (`ISessionManager.RejectRequestAsync`), unsubscribed targets and failed calls are error ops in their turn; an unreachable session answers `SessionErrorKind.Retryable` (the client keeps the call). Stall stages run on a timer and `MaxStallDuration` ends the session. Queries and signals go straight to the entity grain. `ConnectAsync` takes the observer.
 - **Breaking (behaviour):** `Context.GetState<T>` returns null for an entity nobody created, as documented (it returned a default state). A cross-entity call back into an entity waiting further up the chain (A → B → A) throws `CrossEntityCycleException` at once instead of timing out; cross-entity calls carry `RpcCall.CallChain`.
 
 ### Added
@@ -48,6 +49,9 @@ Generator audit: modes read as the compiler sees them, ValueTask everywhere, new
 - A force-patched subscriber got the replay of a body that changed nothing instead of an empty patch (method and trigger).
 - Cross-entity calls made by triggers, by a nested self-call, or before the method failed were dropped from the result, leaving the caller's session holding that entity's broadcasts.
 - `AugmentedCapabilities` reached no client (subscribe response, repeat subscribe, Resume verdicts).
+- Ordering: an in-order request that failed or targeted an unsubscribed entity, or was refused by the handler, never advanced the baseline and stalled every later call; `AdvanceLastDispatched` on Resume misaligned the ring; a resend carrying an ack of its own response missed the cache.
+- A subscribe or reclaim overwrote broadcasts already held for the entity; Resume could lose broadcasts between the response and `SetObserver`; ops of one entity could be reordered in batches over 16; deferred responses released together came out reversed.
+- A stash-overflow termination kept the session's subscriptions; a partially failed Resume kept the reclaimed ones; cross-call slot markers were created for entities the session does not follow.
 - Signals bind the caller's configs and version; a nested self-call runs as server-internal; trigger `ForcePersist` is honoured; config pins come back on reactivation and a rejected subscribe releases its pin.
 
 - Configs on a state served by several services: the client read a sibling's config at another service's index; the client now keeps one config pool per entity, so a service it never opened replays under its own config.

@@ -44,6 +44,8 @@ namespace SharedMeta.Server.Core.Session
         /// can drive per-client config branch resolution + force-patch refcount setup on the Refreshed path.</param>
         /// <param name="clientSignatureHash">0.24.0+ Forwarded to <c>ReclaimSubscriptionAsync</c> for signature-aware
         /// reclaim. Mismatch with the entity grain's stored hash triggers Refreshed (force-patch refs recompute).</param>
+        /// <param name="observer">Attached on success in the same turn that computes the missed
+        /// packets, so no broadcast falls between the response and a separate SetObserver.</param>
         /// <returns>Connection result with missed packets, subscription verdicts, new id, or structured failure.</returns>
         Task<SessionConnectionResult> ConnectAsync(
             Guid sessionId,
@@ -52,7 +54,8 @@ namespace SharedMeta.Server.Core.Session
             long lastCompletedRequestId,
             IReadOnlyList<SubscriptionClaim>? claimedSubscriptions,
             string? clientVersion,
-            ulong clientSignatureHash);
+            ulong clientSignatureHash,
+            ISessionObserver? observer = null);
 
         /// <summary>
         /// Set the observer for receiving notifications.
@@ -134,6 +137,14 @@ namespace SharedMeta.Server.Core.Session
         /// <param name="sessionId">Caller's session ID — rejected if it doesn't match the current session.</param>
         /// <returns>SessionResponse with result and sequence numbers.</returns>
         Task<SessionResponse> SendToEntityAsync(string entityId, string stateTypeName, long requestId, RpcCall call, long lastAcknowledgedSequence, Guid sessionId);
+
+        /// <summary>
+        /// Answers a request the transport handler refused before it reached the session
+        /// (unknown method, rejected by the signature, unknown state type) with an error op, in
+        /// its ordering turn. Requests run in RequestId order, so an id answered outside the
+        /// session would leave a hole that holds every later call.
+        /// </summary>
+        Task<SessionResponse> RejectRequestAsync(Guid sessionId, long requestId, string entityId, string stateTypeName, string error, long lastAcknowledgedSequence);
 
         /// <summary>
         /// Execute a query call on an entity without subscribing.

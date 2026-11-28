@@ -2105,25 +2105,20 @@ public void MixedShift(int firstIdxToRemove, int targetHeroId, int expDelta)
 
 ## Session Health & RPC Ordering
 
-### Server-side RPC Reordering (0.8.0+)
+### Server-side RPC Ordering
 
-Some transports (HTTP polling, custom UDP, anything with intermediate `Task.Run`) do not preserve the order in which the client invoked RPCs by the time those calls reach the entity grain on the server. Concurrent Optimistic calls then race on the threadpool and cause phantom patch desyncs.
-
-`SessionManagerOptions.EnforceRpcOrder = true` opts in to a per-session reordering gate inside `SessionManagerGrain`. The gate parks out-of-order calls in a fixed-capacity ring buffer and drains them in monotonic `RequestId` order when their predecessor arrives. All results from the inline call + drained stash are bundled into a single `SessionResponse` so the client sees them atomically.
+RPC calls of a session always reach entity grains in `RequestId` order (the order the client ran them optimistically), whatever the transport does on the way (HTTP polling, parallel resends, `Task.Run` pipelines). `SessionManagerGrain` parks out-of-order calls in a fixed-capacity ring buffer and drains them when their predecessor arrives; the inline call and the drained ones come back in one `SessionResponse`. Every id takes its turn: refused calls (`ISessionManager.RejectRequestAsync` from the handler), calls to unsubscribed entities and failed calls become error ops and the next ids still run. An unreachable session answers `SessionErrorKind.Retryable` and the client resends. A resend never runs twice: cached response, or an error op once the cache is gone. Queries and signals bypass the session and go straight to the entity grain.
 
 ```csharp
 services.Configure<SessionManagerOptions>(o =>
 {
-    o.EnforceRpcOrder = true;            // default: false
     o.StashCapacity = 256;               // default
     o.SoftStallNotifyTimeout = TimeSpan.FromMilliseconds(500);
     o.HardStallNotifyTimeout = TimeSpan.FromSeconds(10);
-    o.MaxStallDuration = TimeSpan.FromMinutes(5);
+    o.MaxStallDuration = TimeSpan.FromMinutes(5);   // then the session ends (Stall)
+    o.StallTickInterval = TimeSpan.FromSeconds(1);
 });
 ```
-
-- **SignalR over a single hub connection**: ordering is preserved by the protocol; you can leave `EnforceRpcOrder = false`.
-- **HTTP polling / multi-channel transports**: should set `EnforceRpcOrder = true`.
 
 ### Stall Notifications
 

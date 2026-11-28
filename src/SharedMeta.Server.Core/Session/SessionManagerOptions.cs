@@ -11,19 +11,10 @@ namespace SharedMeta.Server.Core.Session
     {
         // ── RPC reordering ────────────────────────────────────────────────
 
-        /// <summary>
-        /// When true, the session manager reorders out-of-order RPC calls so they reach the
-        /// entity grain in monotonically increasing <c>RequestId</c> order. Required for
-        /// transports that do not preserve submission order at the wire level (HTTP polling,
-        /// custom UDP, any pipeline with intermediate <c>Task.Run</c>).
-        ///
-        /// SignalR over a single hub connection already preserves order at the wire level,
-        /// but enabling this option costs nothing in the in-order case (one extra integer
-        /// comparison) and provides defense-in-depth.
-        ///
-        /// Default: <c>false</c>.
-        /// </summary>
-        public bool EnforceRpcOrder { get; set; }
+        // RPC calls always reach entity grains in RequestId order: the client already ran them
+        // optimistically in that order, and the ordering baseline is also what refuses to run a
+        // request twice. Transports that reorder (HTTP polling, parallel resends) are absorbed by
+        // the stash below.
 
         /// <summary>
         /// Maximum number of out-of-order RPC calls that can be stashed for one session

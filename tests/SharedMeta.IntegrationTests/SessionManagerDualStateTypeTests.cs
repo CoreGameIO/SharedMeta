@@ -138,10 +138,11 @@ public class SessionManagerDualStateTypeTests
 
         await grain.UnsubscribeFromEntityAsync(sessionId, entityId, typeof(CounterState).FullName!);
 
-        // CounterState's connection is gone — RPC against it fails "not subscribed".
+        // CounterState's connection is gone — RPC against it fails "not subscribed", as an error
+        // op for that request (it still takes its ordering turn).
         var counterResp = await grain.SendToEntityAsync(
             entityId, typeof(CounterState).FullName!, requestId: 1, BuildCounterAddCall(10, 1), 0, sessionId);
-        Assert.True(counterResp.HasError);
+        Assert.Contains(counterResp.Operations, op => op.RequestId == 1 && op.HasError);
 
         // DesyncTestState's sibling connection survives untouched.
         var desyncResp = await grain.SendToEntityAsync(
