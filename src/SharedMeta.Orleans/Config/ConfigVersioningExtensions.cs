@@ -1,5 +1,6 @@
 using System.Threading.Tasks;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using SharedMeta.Server.Core;
 using SharedMeta.Server.Core.Config;
 
@@ -34,7 +35,7 @@ namespace SharedMeta.Orleans.Config
         /// </summary>
         public static IServiceCollection AddSharedMetaConfigVersioning(this IServiceCollection services)
         {
-            services.AddSingleton<IConfigRegistry, GrainConfigRegistry>();
+            services.TryAddSingleton<IConfigRegistry, GrainConfigRegistry>();
             return services;
         }
 

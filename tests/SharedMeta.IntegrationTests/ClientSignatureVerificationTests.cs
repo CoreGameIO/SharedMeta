@@ -49,6 +49,32 @@ public class ClientSignatureVerificationTests
     }
 
     [Fact]
+    public async Task Register_SeparatorInjection_IsRefused()
+    {
+        // Two real methods folded into one entry whose name carries the separator: same canonical
+        // string, same hash, different method table.
+        var real = GameServiceDiscoveryBase.ClientSignature;
+        var a = real.KnownMethods[0];
+        var b = real.KnownMethods[1];
+        var forged = new MetaClientSignature
+        {
+            KnownMethods = new List<KnownMethodEntry>
+            {
+                new()
+                {
+                    ServiceName = $"{a.ServiceName}.{a.Alias}@{a.Version}#{a.ArgHash:X16}|{b.ServiceName}",
+                    Alias = b.Alias, Version = b.Version, ArgHash = b.ArgHash, GlobalIndex = 0,
+                },
+            },
+            KnownStateTypes = new List<string> { string.Join(";", real.KnownStateTypes) },
+        };
+        forged.SignatureHash = forged.ComputeHash();
+        var registry = new ClientSignatureRegistry(_fixture.GrainFactory, GameServiceDiscoveryBase.ServerSignature);
+
+        await Assert.ThrowsAsync<ArgumentException>(() => registry.RegisterAsync(forged));
+    }
+
+    [Fact]
     public async Task Register_RepeatedMethodId_IsRefused()
     {
         var real = GameServiceDiscoveryBase.ClientSignature;

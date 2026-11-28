@@ -3200,12 +3200,13 @@ Usage: `[Transform(typeof(Vector3Transformer))]` or `[SkipTransform]` on paramet
 ## Matchmaking (Lobby)
 
 ```csharp
-// In IProfileService implementation:
-public async Task RequestMatch(int playerCount)
+// Server: services.AddSharedMetaLobby();
+[MetaServiceImpl(typeof(IProfileService), typeof(ProfileState), typeof(ILobbyRequester))]
+public partial class ProfileService : IProfileService
 {
-    var lobbyRequester = Context.ResolveService<ILobbyRequester>();
-    await lobbyRequester.RequestMatchAsync(
-        Context.EntityId, Context.CallerId!, playerCount);
+    public async Task RequestMatch(int playerCount)
+        => State.Searching = await LobbyRequester.RequestMatchAsync(
+            new MatchRequest { GameMode = ""duel"", PlayerCount = playerCount, MaxWaitSeconds = 60 });
 }
 ```
 

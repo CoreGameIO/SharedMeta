@@ -59,6 +59,13 @@ Generator audit: modes read as the compiler sees them, ValueTask everywhere, new
 - `FileGrainStorage`: two grain ids differing in case shared a file on case-insensitive file systems; ETag checks missed blind writes, writes after delete and same-tick writes; clear ignored the ETag.
 - Config download endpoints reject malformed versions (they became 0.0.0), the typed one no longer 500s on a cold silo and answers 404 for an unpublished version; both send `Cache-Control: immutable`. The admin grain refuses malformed versions instead of publishing 0.0.0.
 - A permission push older than the connection's current set is ignored. `ServerApi` notifications with the generic serializer no longer hand the receiver a returned pool buffer.
+- Resume verdicts dropped `AugmentedCapabilities` on the wire, clearing the client's per-entity overlay on every reconnect.
+- A superseded or terminated connection stayed bound and kept serving queries and signals under its last permissions; a `SessionConnect` kept a higher-generation permission set from the connection's previous player.
+- Client signatures with separators in names, repeated (service, alias, version) or empty state types are refused (they could reproduce another build's hash).
+- A method that changed nothing sends an empty patch, not a missing one, to a force-patched caller's own response too.
+- A `Retryable` answer is resent by the dispatcher itself (it waited for `ProcessPendingBroadcasts`).
+- Broadcasts arriving while a subscribe / reclaim snapshot is in flight are held until it lands; the snapshot never moves the baseline back.
+- Persisted subscribers whose config can no longer resolve no longer block activation; queries carry the call chain; multi-hop CrossOptimistic calls report every entity they moved; a migration whose call failed is written by the next successful call; lobby deliveries run in order; a refresh that lost to an unpublish no longer resurrects the version; the multi-config download endpoint answers 404 for an unpublished version.
 - Signals bind the caller's configs and version; a nested self-call runs as server-internal; trigger `ForcePersist` is honoured; config pins come back on reactivation and a rejected subscribe releases its pin.
 
 - Configs on a state served by several services: the client read a sibling's config at another service's index; the client now keeps one config pool per entity, so a service it never opened replays under its own config.

@@ -96,7 +96,7 @@ namespace SharedMeta.Orleans.Grains
 
             UpdateTimer();
             // After the response: the requester is waiting on this grain right now.
-            _ = DeliverAsync(matches, updateGroup: request.PlayerCount);
+            Enqueue(() => DeliverAsync(matches, updateGroup: request.PlayerCount));
             return Task.FromResult(result);
         }
 
@@ -112,7 +112,7 @@ namespace SharedMeta.Orleans.Grains
 
             // The caller asked and gets the answer here; no OnMatchCancelled back into it — that
             // entity is waiting on this call. The rest of its group hears the queue changed.
-            _ = DeliverAsync(null, updateGroup: player.PlayerCount);
+            Enqueue(() => DeliverAsync(null, updateGroup: player.PlayerCount));
             return Task.FromResult(true);
         }
 
@@ -221,22 +221,38 @@ namespace SharedMeta.Orleans.Grains
             }
         }
 
-        private async Task ProcessTimeoutsAsync(CancellationToken cancellationToken)
+        private Task ProcessTimeoutsAsync(CancellationToken cancellationToken)
         {
             var now = DateTime.UtcNow.Ticks;
             var expired = _waitingPlayers
                 .Where(p => p.MaxWaitSeconds > 0 && now - p.EnqueuedAtUtcTicks >= TimeSpan.FromSeconds(p.MaxWaitSeconds).Ticks)
                 .ToList();
-            if (expired.Count == 0) return;
+            if (expired.Count == 0) return Task.CompletedTask;
 
             foreach (var p in expired) _waitingPlayers.Remove(p);
             UpdateTimer();
 
-            var cancelled = new MatchCancelledEvent { Reason = MatchCancelReason.Timeout, Message = "No match within the wait limit." };
-            foreach (var p in expired)
-                await NotifyAsync(p.ProfileEntityId, nameof(MatchCancelledEvent), l => l.OnMatchCancelledAsync(p.ProfileEntityId, cancelled));
-            foreach (var group in expired.Select(p => p.PlayerCount).Distinct())
-                await NotifyGroupUpdateAsync(group);
+            Enqueue(async () =>
+            {
+                var cancelled = new MatchCancelledEvent { Reason = MatchCancelReason.Timeout, Message = "No match within the wait limit." };
+                foreach (var p in expired)
+                    await NotifyAsync(p.ProfileEntityId, nameof(MatchCancelledEvent), l => l.OnMatchCancelledAsync(p.ProfileEntityId, cancelled));
+                foreach (var group in expired.Select(p => p.PlayerCount).Distinct())
+                    await NotifyGroupUpdateAsync(group);
+            });
+            return Task.CompletedTask;
+        }
+
+        // Deliveries run one after another in the order the queue changed: a fire-and-forget each
+        // would let an older OnMatchmakingUpdate land after a newer OnMatchFound / cancel.
+        private Task _deliveries = Task.CompletedTask;
+
+        private void Enqueue(Func<Task> delivery) => _deliveries = RunAfterAsync(_deliveries, delivery);
+
+        private static async Task RunAfterAsync(Task previous, Func<Task> delivery)
+        {
+            try { await previous; } catch { /* each delivery logs its own failures */ }
+            await delivery();
         }
 
         private int PositionInGroup(LobbyWaitingPlayer entry)

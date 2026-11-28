@@ -783,9 +783,7 @@ app.MapMetaConfigDownload<BalanceConfig>("/meta/config/balance");
 
 The generic form binds one TConfig per route. Use the non-generic overload (default) for the typical case where one endpoint covers everything.
 
-> **Critical DI boundary.** Both helpers register on **ASP.NET DI** (`builder.Services`), not on the silo's `services.ConfigureMeta(...)`. `MetaHub` resolves `IConfigDownloadUrlResolver` from ASP.NET DI; the minimal endpoint resolves `IMetaConfigProvider<TConfig>` and `IMetaSerializer` from there too. Registrations placed inside `siloBuilder.ConfigureServices(...)` go into the **Orleans silo's** independent container and are invisible to ASP.NET-side resolution. The two containers don't share singletons.
->
-> If you need the provider on both sides (Orleans grain DI for server-side meta logic, ASP.NET DI for the download endpoint), register the same instance / call the same `AddSharedMetaConfigProvider<T>()` extension in both places.
+> **DI.** Both helpers resolve from the host's service provider (`MetaHub` needs `IConfigDownloadUrlResolver`; the minimal endpoint needs `IMetaConfigProvider<TConfig>` and `IMetaSerializer`). With `builder.Host.UseOrleans(...)` (Orleans 7+) the silo and ASP.NET share one `IServiceCollection`, so a registration made in `siloBuilder.ConfigureServices(...)` or `ConfigureMeta(...)` is visible to the endpoints too — register each provider once. Only a silo hosted in a separate process/host needs its own registrations.
 
 Prior to 0.26.2 the framework registered the generated `GeneratedConfigDownloadUrlResolver` with `AddSingleton` — it won over any host registration unless you used `RemoveAll<IConfigDownloadUrlResolver>` first. As of 0.26.2 it uses `TryAddSingleton`; a host-side `AddSingleton<IConfigDownloadUrlResolver>(...)` (whether via `AddMetaConfigPublicUrl` or a custom class) wins automatically.
 
@@ -3569,14 +3567,14 @@ File-based Orleans grain persistence for development and small deployments. Seri
 siloBuilder.AddFileGrainStorage("Default", o => o.RootDirectory = "./data");
 ```
 
-File layout: `{RootDirectory}/{encoded stateName}/g-{encoded grainId}.bin`. Names keep `[a-z0-9_-]` and turn everything else — upper case included — into `%XX`, so grain ids differing only in case stay separate on Windows / macOS; overlong names end in a hash (`FileGrainStorage.EncodeName`).
+File layout: `{RootDirectory}/s-{encoded stateName}/g-{encoded grainId}.bin`. Names keep `[a-z0-9_-]` and turn everything else — upper case included — into `%XX`, so grain ids differing only in case stay separate on Windows / macOS; overlong names end in a hash (`FileGrainStorage.EncodeName`).
 
 Features:
 - Atomic writes (temp file + move)
 - ETag in a file header (random per write): a write over a record never read, over a changed record, or after a delete fails with `InconsistentStateException`; clear checks it too
 - Fixed set of striped locks
 
-**Migrating from before 0.50.0.** The layout and file format changed; old files are not read (the provider logs one warning naming the first old file it meets). For development data delete the `RootDirectory`. To keep records, run the old and new provider side by side once: read each grain's state through the old build's provider, write it through the new one (the new path is `EncodeName(stateName)/g-EncodeName(grainId.ToString()).bin`).
+**Migrating from before 0.50.0.** The layout and file format changed; old files are not read (the provider logs one warning naming the first old file it meets). For development data delete the `RootDirectory`. To keep records, run the old and new provider side by side once: read each grain's state through the old build's provider, write it through the new one (the new path is `s-EncodeName(stateName)/g-EncodeName(grainId.ToString()).bin`).
 
 ### Persistence Policy
 

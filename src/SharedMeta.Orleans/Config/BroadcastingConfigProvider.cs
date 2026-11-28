@@ -215,17 +215,21 @@ namespace SharedMeta.Orleans.Config
             // is [OneWay], so the directory grain's fan-out never waits on this fetch.
             var seq = Interlocked.Increment(ref _refreshSeq);
             _latestRefresh[version] = seq;
+            bool published = true;
             try
             {
                 var bytes = await _registry.GetAsync(typeof(TConfig), version);
                 if (bytes == null)
+                {
                     _cache.TryRemove(version, out _);
+                    published = false;   // gone again by the time we looked
+                }
                 else
                 {
                     var config = _serializer.Unpack<TConfig>(bytes);
                     // Overlapping republishes of one version: only the newest refresh may write,
                     // otherwise a slow older fetch would pin stale bytes until the next publish.
-                    if (_latestRefresh.TryGetValue(version, out var latest) && latest == seq)
+                    if (IsLatest(version, seq))
                         _cache[version] = config;
                 }
             }
@@ -237,9 +241,14 @@ namespace SharedMeta.Orleans.Config
                     "[BroadcastingConfigProvider:{Type}] refresh of v{Version} on publish failed — entry invalidated",
                     typeof(TConfig).Name, version);
             }
-            Mutate(known => known.Add(version));
+            // An unpublish that overtook this refresh is newer: the version stays unknown.
+            if (published && IsLatest(version, seq))
+                Mutate(known => known.Add(version));
             Interlocked.Increment(ref _publishGeneration);
         }
+
+        private bool IsLatest(MetaConfigVersion version, long seq)
+            => _latestRefresh.TryGetValue(version, out var latest) && latest == seq;
 
         public Task OnConfigUnpublished(MetaConfigVersion version)
         {

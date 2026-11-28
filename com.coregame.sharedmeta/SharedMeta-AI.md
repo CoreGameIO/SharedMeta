@@ -676,7 +676,7 @@ app.MapMetaConfigDownload();   // non-generic — recommended; serves every [Met
 
 **Generic overload** `MapMetaConfigDownload<TConfig>(routePrefix)` is kept for single-config dedicated routes; multiple generic calls require distinct route prefixes to avoid collisions. Prefer the non-generic form for typical multi-config setups.
 
-**DI-container boundary trap.** `MetaHub` and minimal endpoints resolve from **ASP.NET DI** (`builder.Services`). The silo's `services.ConfigureMeta(svc => ...)` block populates the **Orleans silo container** — invisible to ASP.NET-side resolution. If you need the same provider on both sides, register on both: `builder.Services.AddSharedMetaConfigProvider<T>()` AND inside `ConfigureMeta(...)`.
+**DI.** `MetaHub` and the minimal endpoints resolve from the host provider. With `builder.Host.UseOrleans(...)` the silo and ASP.NET share one `IServiceCollection`, so a provider registered once (in `ConfigureMeta(...)` or `builder.Services`) is visible to both; only a silo in a separate host needs its own registrations.
 
 **0.26.2 unblocks host-overrides for free.** Generator-emitted `GeneratedConfigDownloadUrlResolver` is now registered with `TryAddSingleton`, so a host-side `AddSingleton<IConfigDownloadUrlResolver>(...)` wins without `RemoveAll`/ordering tricks. Pre-0.26.2 hosts that customized the resolver had to `services.RemoveAll<IConfigDownloadUrlResolver>()` first.
 

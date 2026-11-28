@@ -91,6 +91,11 @@ namespace SharedMeta.Server
                 {
                     bytes = await source.GetBytesAsync(serializer, configType, v);
                 }
+                catch (InvalidOperationException ex)
+                {
+                    // Providers report an unpublished version this way; it is the client's miss.
+                    return Results.NotFound(ex.Message);
+                }
                 catch (Exception ex)
                 {
                     return Results.Problem(

@@ -1173,6 +1173,13 @@ public abstract class MetaProviderBase<TState> : IMetaProvider<TState>, SharedMe
                 else
                 {
                     deepDesyncCrc = 0; // executed, changed nothing — a real answer, not "unknown"
+                    // A force-patched audience (a legacy caller's own _ServerPatch path included) runs
+                    // a diverged body, so it gets a no-op patch: no patch means "run the body".
+                    // Not under plain ServerPatch: there an empty tree can also mean changes the
+                    // tracker did not see (sibling hops, untracked members), and every client
+                    // has the same body — replay is the safe fallback.
+                    if (requirePatchForFanOut)
+                        patchBytes = EmptyPatchBytes;
                 }
                 MetaContext.PatchWrapper = null;
             }
@@ -1478,6 +1485,9 @@ public abstract class MetaProviderBase<TState> : IMetaProvider<TState>, SharedMe
             MetaContextAccessor.Current = null;
         }
     }
+
+    /// <summary>Adds cross-entity calls a callee made in turn to the running operation's list.</summary>
+    public void AppendCrossEntityCalls(List<CrossEntityOperationInfo> calls) => MetaContext?.AppendCrossEntityCalls(calls);
 
     /// <summary>
     /// Self-call dispatcher: a cross-entity call whose target resolves to this grain runs

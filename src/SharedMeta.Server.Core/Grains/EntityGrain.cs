@@ -263,16 +263,27 @@ namespace SharedMeta.Server.Core.Grains
             // After provider init: the service-level overlay reads the provider's config versions.
             foreach (var (playerId, sub) in subscribers.ToList())
             {
-                // Pins are runtime-only and died with the old activation. A surviving subscriber is
-                // still running under the branch it pinned, so the first one re-pins as its subscribe
-                // did — otherwise lazy migration could move the state off that branch under it.
-                if (_provider is MetaProviderBase<TState> mpbPin && mpbPin.Scope != EntityScope.Global
-                    && mpbPin.ActiveConfigPins.Count == 0)
-                    mpbPin.EstablishConfigPinsFromClientVersion(sub.ClientVersion);
+                try
+                {
+                    // Pins are runtime-only and died with the old activation. A surviving subscriber
+                    // is still running under the branch it pinned, so the first one re-pins as its
+                    // subscribe did — otherwise lazy migration could move the state off that branch.
+                    if (_provider is MetaProviderBase<TState> mpbPin && mpbPin.Scope != EntityScope.Global
+                        && mpbPin.ActiveConfigPins.Count == 0)
+                        mpbPin.EstablishConfigPinsFromClientVersion(sub.ClientVersion);
 
-                await RegisterSubscriberAsync(playerId, GrainFactory.GetGrain<ISessionManagerReference>(playerId),
-                    sub.ClientVersion, sub.ClientSignatureHash, ComputePerEntityCapabilities(sub.ClientVersion, out _));
-                _logger.SubscriberRestored(entityId, playerId);
+                    await RegisterSubscriberAsync(playerId, GrainFactory.GetGrain<ISessionManagerReference>(playerId),
+                        sub.ClientVersion, sub.ClientSignatureHash, ComputePerEntityCapabilities(sub.ClientVersion, out _));
+                    _logger.SubscriberRestored(entityId, playerId);
+                }
+                catch (Exception ex)
+                {
+                    // A stale record (no version, its config branch unpublished since) must not keep
+                    // the entity from activating. Dropped: the client resubscribes or gets a
+                    // structured refusal on its next call.
+                    Subscribers.Remove(playerId);
+                    _logger.LogWarning(ex, "[EntityGrain] Dropped persisted subscriber {PlayerId} of {EntityId}: its config could not be resolved", playerId, entityId);
+                }
             }
 
             ResetPersistenceTracking();
@@ -1145,6 +1156,7 @@ namespace SharedMeta.Server.Core.Grains
                     EntitySequenceNumber = operationSequence,
                     ResultBytes = resultPayload,
                     Error = providerResult.Error,
+                    NestedCrossEntityCalls = providerResult.CrossEntityCalls,
                 };
             }
             catch (Exception ex)
@@ -1235,6 +1247,8 @@ namespace SharedMeta.Server.Core.Grains
             using var __t = StartHop(SharedMeta.Server.Core.Telemetry.SharedMetaActivities.SpanEntityQuery,
                 SharedMeta.Core.Diagnostics.MetaCallOps.CrossEntity, tags, call.CallerId, call.TraceParent);
             using var __m = SharedMeta.Server.Core.Telemetry.CrossEntityCallMeasurement.Start(tags, "query", __t.Activity);
+            // A query may still reach other entities (sibling hops): the chain must carry on.
+            _incomingCallChain = call.CallChain;
             try
             {
                 var response = await _provider.HandleQueryFromEntityAsync(call);
@@ -1246,6 +1260,10 @@ namespace SharedMeta.Server.Core.Grains
                 __m.MarkError();
                 _logger.ErrorHandlingCrossEntityCall(ex);
                 return new QueryCallResponse { Error = ex.Message };
+            }
+            finally
+            {
+                _incomingCallChain = null;
             }
         }
 
@@ -1337,6 +1355,7 @@ namespace SharedMeta.Server.Core.Grains
         /// </summary>
         private ValueTask PersistIfNeeded(bool forcePersist)
         {
+            forcePersist |= _migrationNotPersisted;
             _requestsSinceLastSave++;
             _isDirty = true;
 
@@ -1367,6 +1386,7 @@ namespace SharedMeta.Server.Core.Grains
 
         private void ResetPersistenceTracking()
         {
+            _migrationNotPersisted = false;
             _requestsSinceLastSave = 0;
             _lastSaveTime = DateTime.UtcNow;
             _isDirty = false;
@@ -1550,6 +1570,11 @@ namespace SharedMeta.Server.Core.Grains
             if (result.HasError)
                 throw new InvalidOperationException($"Cross-entity call failed: {result.Error}");
 
+            // Entities the target reached in turn join this call's list, ahead of the target's own
+            // entry (which the caller's recorder adds on return).
+            if (result.NestedCrossEntityCalls is { Count: > 0 } nested)
+                _activeProviderBase?.AppendCrossEntityCalls(nested);
+
             // Cross-entity result: target grain produced ResultBytes as GC byte[]
             // (PackForExternalUsage on the wire-exit boundary). The Orleans [Immutable] marker on
             // CrossEntityCallReturn shared the ROM by reference on this in-silo hop; we can use
@@ -1728,8 +1753,13 @@ namespace SharedMeta.Server.Core.Grains
             if (_provider is not MetaProviderBase<TState> mpb || !mpb.LazyMigrationCompleted) return false;
             _persistentState.State.Version = mpb.LazyMigrationNewVersion;
             mpb.LazyMigrationCompleted = false;
+            _migrationNotPersisted = true;
             return true;
         }
+
+        // A migration whose call then failed writes nothing (failed calls never persist); the next
+        // successful call must still write it at once, whatever the persistence policy.
+        private bool _migrationNotPersisted;
 
         private void PersistRandomBytes()
         {

@@ -261,11 +261,13 @@ namespace SharedMeta.Server.Core.Transport
         // the two never disagree about what this session may do.
         private string[]? _permissionNames;
 
-        private void AdoptPermissions(PlayerPermissions? permissions)
+        /// <param name="fromPush">A mid-session push: pushes can overtake each other, so one older
+        /// than the held set is dropped (a late Grant after a Revoke must not restore the right). A
+        /// SessionConnect read is authoritative — the connection may now belong to another player,
+        /// or the record was recreated at generation 0.</param>
+        private void AdoptPermissions(PlayerPermissions? permissions, bool fromPush = false)
         {
-            // Pushes can overtake each other: a late Grant (older generation) arriving after a
-            // Revoke must not hand the revoked permission back to this connection.
-            if (permissions != null && Permissions != null && permissions.Generation < Permissions.Generation)
+            if (fromPush && permissions != null && Permissions != null && permissions.Generation < Permissions.Generation)
                 return;
             Permissions = permissions;
             _permissionNames = permissions?.Names;
@@ -362,6 +364,7 @@ namespace SharedMeta.Server.Core.Transport
                     ConfigVersions = v.ConfigVersions,
                     StateTypeId = _serverSignature?.StateTypeIdOrUnknown(v.StateTypeName)
                                   ?? ClientSignatureAnnotated.UnknownClientStateTypeId,
+                    AugmentedCapabilities = v.AugmentedCapabilities,
                 });
             }
             return wire;
@@ -555,9 +558,8 @@ namespace SharedMeta.Server.Core.Transport
                 }
                 else
                 {
-                    PlayerId = string.Empty; // Clear on failure
+                    ReleaseSession();
                     DeepDesyncActive = false;
-                    AdoptPermissions(null);
                     _expectSelfSupersede = false;
                 }
 
@@ -617,6 +619,7 @@ namespace SharedMeta.Server.Core.Transport
             catch (Exception ex)
             {
                 _logger.HandlerSessionConnectError(ex);
+                ReleaseSession();
                 __scResponse = new SessionConnectResponse { Success = false, Error = ex.Message };
                 return __scResponse;
             }
@@ -910,20 +913,29 @@ namespace SharedMeta.Server.Core.Transport
                 // Cache server patch for desync reporting (if enabled). OpBytes is the
                 // pre-serialized MetaOperation; we deserialize lazily only for this
                 // diagnostic path — production has DesyncReporting off.
+                // The request already ran: a diagnostic failure here must not turn its response
+                // into an error.
                 if (_transportOptions?.DesyncReportingEnabled == true && response.Operations != null && _serializer != null
                     && resolvedService != null && resolvedMethod != null)
                 {
-                    foreach (var op in response.Operations)
+                    try
                     {
-                        if (op.RequestId == request.RequestId && op.OpBytes.Length > 0)
+                        foreach (var op in response.Operations)
                         {
-                            var meta = _serializer.Unpack<MetaOperation>(op.OpBytes);
-                            if (meta != null && !meta.PatchBytes.IsEmpty)
+                            if (op.RequestId == request.RequestId && op.OpBytes.Length > 0)
                             {
-                                CachePatch(request.EntityId, resolvedService, resolvedMethod, meta.PatchBytes);
+                                var meta = _serializer.Unpack<MetaOperation>(op.OpBytes);
+                                if (meta != null && !meta.PatchBytes.IsEmpty)
+                                {
+                                    CachePatch(request.EntityId, resolvedService, resolvedMethod, meta.PatchBytes);
+                                }
+                                break;
                             }
-                            break;
                         }
+                    }
+                    catch (Exception cacheEx)
+                    {
+                        _logger.LogDebug(cacheEx, "[Handler] Desync patch cache skipped for request {RequestId}", request.RequestId);
                     }
                 }
 
@@ -937,7 +949,24 @@ namespace SharedMeta.Server.Core.Transport
                 // The session could not be reached: the client must keep the request and resend
                 // it (a resend of one that did run returns the cached result). A final error here
                 // would drop an id the session may never have seen and stall the ones after it.
-                return SessionResponse.ForError(ex.Message, IsTransient(ex) ? SessionErrorKind.Retryable : SessionErrorKind.Failed);
+                if (IsTransient(ex))
+                    return SessionResponse.ForError(ex.Message, SessionErrorKind.Retryable);
+                // Anything else failed before or around the session hop: let the id take its turn
+                // as a refusal (a resend of an id that did run finds the cache or Stale).
+                if (IsSessionConnected)
+                {
+                    try
+                    {
+                        return await SessionManagerGrainOrThrow.RejectRequestAsync(SessionId, request.RequestId,
+                            request.EntityId ?? "", "", ex.Message, request.LastAcknowledgedSequence);
+                    }
+                    catch (Exception rejectEx) when (IsTransient(rejectEx))
+                    {
+                        return SessionResponse.ForError(ex.Message, SessionErrorKind.Retryable);
+                    }
+                    catch { /* fall through */ }
+                }
+                return SessionResponse.ForError(ex.Message, SessionErrorKind.Failed);
             }
             finally
             {
@@ -952,7 +981,10 @@ namespace SharedMeta.Server.Core.Transport
         private static bool IsTransient(Exception ex)
             => ex is TimeoutException
             || ex is global::Orleans.Runtime.SiloUnavailableException
-            || ex is global::Orleans.Runtime.OrleansMessageRejectionException;
+            || ex is global::Orleans.Runtime.OrleansMessageRejectionException
+            || ex is global::Orleans.Runtime.GatewayTooBusyException
+            || ex is global::Orleans.Runtime.LimitExceededException
+            || ex is global::Orleans.Runtime.OrleansLifecycleCanceledException;
 
         public async Task<QueryCallResponse> QueryCallAsync(QueryCallRequest request)
         {
@@ -1488,7 +1520,7 @@ namespace SharedMeta.Server.Core.Transport
             // is what makes a mid-session grant or revocation take effect without a reconnect —
             // every call stamped after this point carries the new set.
             if (notice.Permissions != null)
-                AdoptPermissions(notice.Permissions);
+                AdoptPermissions(notice.Permissions, fromPush: true);
 
             _broadcastSender.SendNotice(notice);
             return Task.CompletedTask;
@@ -1509,12 +1541,25 @@ namespace SharedMeta.Server.Core.Transport
             else
             {
                 RecordEndReason(reason);
-                // The session moved on without this connection: stop re-attaching its observer.
-                _observerRenewalTimer?.Dispose();
-                _observerRenewalTimer = null;
+                ReleaseSession();
             }
             _broadcastSender.SendSessionTerminated(message);
             return Task.CompletedTask;
+        }
+
+        /// <summary>
+        /// The session went on without this connection (superseded, terminated, failed connect):
+        /// unbind it. Queries and signals go straight to entity grains, so a still-bound handler
+        /// would keep serving them under permissions no revocation can reach any more. Telemetry
+        /// keeps its own copies (<c>_sessionPlayerId</c>, <c>_sessionIdText</c>).
+        /// </summary>
+        private void ReleaseSession()
+        {
+            _observerRenewalTimer?.Dispose();
+            _observerRenewalTimer = null;
+            PlayerId = string.Empty;
+            SessionId = Guid.Empty;
+            AdoptPermissions(null);
         }
 
         #endregion

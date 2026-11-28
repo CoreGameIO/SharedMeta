@@ -463,7 +463,7 @@ namespace SharedMeta.Generator.Generators
                 canonicalSb.Append(st).Append(';');
             // Ids are part of the cached annotation (id translation tables): ids other than 0..N-1
             // are listed, so a moved range is a new signature and the default range keeps its hash.
-            if (idStart != 0)
+            if (idStart != 0 && sorted.Count > 0)   // no methods: no ids to differ, as at runtime
             {
                 canonicalSb.Append("||ids=");
                 for (int i = 0; i < sorted.Count; i++)

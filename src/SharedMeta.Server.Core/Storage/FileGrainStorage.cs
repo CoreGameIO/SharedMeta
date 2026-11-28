@@ -23,7 +23,7 @@ namespace SharedMeta.Server.Core.Storage
     /// MessagePack) is used, which requires the corresponding transport attributes on the
     /// grain state type.
     ///
-    /// <para>File layout: <c>{RootDirectory}/{encoded stateName}/g-{encoded grainId}.bin</c>.
+    /// <para>File layout: <c>{RootDirectory}/s-{encoded stateName}/g-{encoded grainId}.bin</c>.
     /// Names are encoded so that two grain ids differing only in case — distinct grains in
     /// Orleans — never share a file on a case-insensitive file system (Windows, macOS): anything
     /// outside <c>[a-z0-9_-]</c> becomes <c>%XX</c> (UTF-8), overlong names end in a hash, and the
@@ -239,7 +239,7 @@ namespace SharedMeta.Server.Core.Storage
         }
 
         private string GetFilePath(string stateName, GrainId grainId)
-            => Path.Combine(_options.RootDirectory, EncodeName(stateName), "g-" + EncodeName(grainId.ToString()) + ".bin");
+            => Path.Combine(_options.RootDirectory, "s-" + EncodeName(stateName), "g-" + EncodeName(grainId.ToString()) + ".bin");
 
         /// <summary>
         /// Case-preserving, file-system-safe, bounded: lowercase letters, digits, '_' and '-' stay;

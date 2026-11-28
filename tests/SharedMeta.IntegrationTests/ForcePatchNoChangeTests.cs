@@ -50,6 +50,26 @@ public class ForcePatchNoChangeTests
         Assert.True(op.ReplayPayload.IsEmpty);
     }
 
+    [Fact(Timeout = 60_000)]
+    public async Task NoChangeBody_LegacyCallerGetsAnEmptyPatchInItsResponse()
+    {
+        var legacyHash = await RegisterLegacySignatureAsync();
+        var entityId = $"fp_nochange_self_{Guid.NewGuid():N}";
+
+        var legacy = _fixture.GrainFactory.GetGrain<ISessionManager>($"fp-nochange-self-{Guid.NewGuid():N}");
+        var session = Guid.NewGuid();
+        Assert.True((await legacy.ConnectAsync(session, 0, SessionConnectMode.StartNew, 0, null, "1.0.0", legacyHash)).Success);
+        Assert.True((await legacy.SubscribeToEntityAsync(session, entityId, StateType, "1.0.0", legacyHash)).Success);
+
+        // The legacy client's gate sends Touch down its _ServerPatch path; with no patch in the
+        // response it would run its own diverged body.
+        var call = new RpcCall { MethodId = TouchId, Payload = Array.Empty<byte>(), CallerId = "test", CallerClientVersion = "1.0.0" };
+        var resp = await legacy.SendToEntityAsync(entityId, StateType, 1, call, 0, session);
+        var own = resp.Operations.Single(o => o.RequestId == 1);
+        var op = _fixture.Serializer.Unpack<MetaOperation>(own.OpBytes.ToArray())!;
+        Assert.False(op.PatchBytes.IsEmpty);
+    }
+
     private async Task<ulong> RegisterLegacySignatureAsync()
     {
         var current = GameServiceDiscoveryBase.ClientSignature;

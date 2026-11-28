@@ -412,6 +412,7 @@ namespace SharedMeta.Client
                     if (response.ErrorKind == SessionErrorKind.Retryable)
                     {
                         LogDiag($"RETRYABLE_PENDING reqId={pending.RequestId} (kept for the next retry)");
+                        ScheduleRetry(pending);
                         return;
                     }
 
@@ -831,6 +832,39 @@ namespace SharedMeta.Client
             }
         }
 
+        private readonly HashSet<long> _scheduledRetries = new();
+
+        /// <summary>
+        /// A Retryable answer comes over a live connection: no reconnect follows, and the health
+        /// check that would resend runs only when the game pumps ProcessPendingBroadcasts (not in
+        /// immediate mode, not before the game loop). The resend is scheduled here instead, once
+        /// per request; it no-ops if the request resolved meanwhile.
+        /// </summary>
+        private void ScheduleRetry(PendingRequest pending)
+        {
+            lock (_lock)
+            {
+                if (!_scheduledRetries.Add(pending.RequestId)) return;
+            }
+            _ = RetryAfterDelayAsync(pending);
+        }
+
+        private async Task RetryAfterDelayAsync(PendingRequest pending)
+        {
+            var delayMs = ConnectionHealthOptions.RetryIntervalMs > 0 ? ConnectionHealthOptions.RetryIntervalMs : 1000;
+            try
+            {
+                await Task.Delay(delayMs);
+            }
+            finally
+            {
+                lock (_lock) { _scheduledRetries.Remove(pending.RequestId); }
+            }
+            bool stillPending;
+            lock (_lock) { stillPending = _pendingRequests.ContainsKey(pending.RequestId); }
+            if (stillPending) await ResendRequestAsync(pending);
+        }
+
         private async Task ResendRequestAsync(PendingRequest pending)
         {
             try
@@ -851,6 +885,7 @@ namespace SharedMeta.Client
                     if (response.ErrorKind == SessionErrorKind.Retryable)
                     {
                         LogDiag($"RETRYABLE_RESEND reqId={pending.RequestId} (kept for the next retry)");
+                        ScheduleRetry(pending);
                         return;
                     }
 
@@ -1615,6 +1650,8 @@ namespace SharedMeta.Client
                         OptimisticRandomBytes = sub.OptimisticRandomBytes,
                         NamedRandomsBytes = sub.NamedRandomsBytes,
                         ConfigVersions = sub.ConfigVersions,
+                        // The verdict replaces the entity's overlay; dropping it would clear it.
+                        AugmentedCapabilities = sub.AugmentedCapabilities,
                     });
                     MetaLog.Info($"[ClientDispatcher] Re-subscribed to {entityId}");
                 }

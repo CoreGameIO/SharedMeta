@@ -42,7 +42,6 @@ namespace SharedMeta.Core
             Patch = patch;
         }
 
-        /// <summary>Parse "Major.Minor" or "Major.Minor.Patch". Returns default on failure.</summary>
         /// <summary>
         /// Strict form for input that names a version to publish or fetch (admin API, download
         /// endpoints): exactly <c>M.m</c> or <c>M.m.p</c> of non-negative integers. <see cref="Parse"/>
@@ -67,6 +66,7 @@ namespace SharedMeta.Core
             return true;
         }
 
+        /// <summary>Parse "Major.Minor" or "Major.Minor.Patch". Returns default on failure.</summary>
         public static MetaConfigVersion Parse(string? s)
         {
             if (string.IsNullOrEmpty(s)) return default;

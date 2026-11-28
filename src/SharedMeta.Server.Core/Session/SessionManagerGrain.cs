@@ -186,6 +186,12 @@ namespace SharedMeta.Server.Core.Session
         {
             public long KnownEntitySequence { get; set; }
             public SortedDictionary<long, EntityBroadcast> HeldBroadcasts { get; } = new();
+            /// <summary>
+            /// A subscribe / reclaim snapshot is in flight: the baseline is not known yet, so every
+            /// broadcast is held — one taken "in order" against a stale baseline would reach the
+            /// client before (or instead of) the snapshot that already contains it.
+            /// </summary>
+            public int PendingSnapshots { get; set; }
         }
 
         private struct QueuedBroadcast
@@ -727,7 +733,17 @@ namespace SharedMeta.Server.Core.Session
             if (TryGetSubscription(entityId, stateTypeName, out var existing))
             {
                 // Already subscribed - return current state (pass clientVersion for per-client config resolution)
-                var snapshot = await existing.GrainRef.SubscribeAsync(_playerId, this.AsReference<ISessionManagerReference>(), clientVersion, clientSignatureHash);
+                EntitySnapshot snapshot;
+                BeginSnapshot(entityId, stateTypeName);
+                try
+                {
+                    snapshot = await existing.GrainRef.SubscribeAsync(_playerId, this.AsReference<ISessionManagerReference>(), clientVersion, clientSignatureHash);
+                }
+                catch (Exception ex)
+                {
+                    AbandonSnapshot(entityId, stateTypeName);
+                    return new EntitySubscriptionResult { Success = false, Error = ex.Message };
+                }
 
                 await AdoptSnapshotSequenceAsync(entityId, stateTypeName, snapshot.CurrentSequenceNumber);
 
@@ -760,7 +776,17 @@ namespace SharedMeta.Server.Core.Session
                 // IClientSignatureRegistry. Zero hash = no negotiation, no caps.
                 // The per-entity capability overlay (snapshot.AugmentedCapabilities) is
                 // forwarded to the client unchanged. Broadcast tailoring lives on EntityGrain.
-                var snapshot = await entityGrain.SubscribeAsync(_playerId, this.AsReference<ISessionManagerReference>(), clientVersion, clientSignatureHash);
+                EntitySnapshot snapshot;
+                BeginSnapshot(entityId, stateTypeName);
+                try
+                {
+                    snapshot = await entityGrain.SubscribeAsync(_playerId, this.AsReference<ISessionManagerReference>(), clientVersion, clientSignatureHash);
+                }
+                catch
+                {
+                    AbandonSnapshot(entityId, stateTypeName);
+                    throw;
+                }
 
                 SetSubscription(entityId, stateTypeName, new EntitySubscriptionInfo(
                     entityId: entityId,
@@ -852,7 +878,7 @@ namespace SharedMeta.Server.Core.Session
             long lastAcknowledgedSequence, Guid sessionId)
         {
             // Reject calls from superseded sessions
-            if (sessionId != _currentSessionId)
+            if (!IsCurrentSession(sessionId))
             {
                 _logger.RpcSessionSuperseded(requestId, sessionId, _currentSessionId);
                 return SessionResponse.ForError("Session superseded", SessionErrorKind.SessionSuperseded);
@@ -1269,7 +1295,9 @@ namespace SharedMeta.Server.Core.Session
         {
             _stallStartTicks = Environment.TickCount64;
             _stallStageSent = StallStage.None;
-            _stallTimer ??= this.RegisterGrainTimer(StallTickAsync, _options.StallTickInterval, _options.StallTickInterval);
+            // First tick no later than the soft threshold, so Stalled is not a whole interval late.
+            var due = _options.SoftStallNotifyTimeout < _options.StallTickInterval ? _options.SoftStallNotifyTimeout : _options.StallTickInterval;
+            _stallTimer ??= this.RegisterGrainTimer(StallTickAsync, due, _options.StallTickInterval);
         }
 
         private void StopStallClock()
@@ -1475,7 +1503,11 @@ namespace SharedMeta.Server.Core.Session
 
             var expectedNext = state.KnownEntitySequence + 1;
 
-            if (entitySequenceNumber == expectedNext)
+            if (state.PendingSnapshots > 0)
+            {
+                state.HeldBroadcasts[entitySequenceNumber] = broadcast;
+            }
+            else if (entitySequenceNumber == expectedNext)
             {
                 // In order — buffer for batch delivery
                 state.KnownEntitySequence = entitySequenceNumber;
@@ -1736,10 +1768,22 @@ namespace SharedMeta.Server.Core.Session
         /// held here — merged, not replaced: those at or below the snapshot are in it and dropped,
         /// later ones drain in order now.
         /// </summary>
+        /// <summary>Marks a snapshot in flight for the entity; pair with <see cref="AdoptSnapshotSequenceAsync"/> or <see cref="AbandonSnapshot"/>.</summary>
+        private void BeginSnapshot(string entityId, string stateTypeName)
+            => GetOrCreateEntityState(entityId, stateTypeName).PendingSnapshots++;
+
+        private void AbandonSnapshot(string entityId, string stateTypeName)
+        {
+            var state = GetOrCreateEntityState(entityId, stateTypeName);
+            if (state.PendingSnapshots > 0) state.PendingSnapshots--;
+        }
+
         private async Task AdoptSnapshotSequenceAsync(string entityId, string stateTypeName, long snapshotSequence)
         {
             var state = GetOrCreateEntityState(entityId, stateTypeName);
-            state.KnownEntitySequence = snapshotSequence;
+            if (state.PendingSnapshots > 0) state.PendingSnapshots--;
+            // Never backwards: a later snapshot of the same entity may already have moved it on.
+            if (snapshotSequence > state.KnownEntitySequence) state.KnownEntitySequence = snapshotSequence;
             if (state.HeldBroadcasts.Count > 0)
             {
                 List<long>? covered = null;
@@ -1962,11 +2006,23 @@ namespace SharedMeta.Server.Core.Session
                         continue;
                     }
 
-                    var verdict = await entityGrain.ReclaimSubscriptionAsync(
-                        _playerId, sessionRef, claim.LastKnownEntitySequence,
-                        clientVersion, clientSignatureHash);
+                    SubscriptionResult verdict;
+                    BeginSnapshot(claim.EntityId, claim.StateTypeName);
+                    try
+                    {
+                        verdict = await entityGrain.ReclaimSubscriptionAsync(
+                            _playerId, sessionRef, claim.LastKnownEntitySequence,
+                            clientVersion, clientSignatureHash);
+                    }
+                    catch
+                    {
+                        AbandonSnapshot(claim.EntityId, claim.StateTypeName);
+                        throw;
+                    }
 
-                    if (verdict.Status != SubscriptionStatus.Failed)
+                    if (verdict.Status == SubscriptionStatus.Failed)
+                        AbandonSnapshot(claim.EntityId, claim.StateTypeName);
+                    else
                     {
                         SetSubscription(claim.EntityId, claim.StateTypeName, new EntitySubscriptionInfo(
                             entityId: claim.EntityId,

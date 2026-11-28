@@ -26,6 +26,11 @@ namespace SharedMeta.Server.Core.Grains
         /// non-null to propagate the failure back to its own caller.</summary>
         [Id(2)] public string? Error { get; set; }
 
+        /// <summary>Cross-entity calls the target made in turn (A → B → C: C's entry, seen by B).
+        /// The source adds them to its own list so the originating session learns every entity
+        /// the call moved on, not only the first hop.</summary>
+        [Id(3)] public System.Collections.Generic.List<SharedMeta.Core.Packets.CrossEntityOperationInfo>? NestedCrossEntityCalls { get; set; }
+
         /// <summary>True when a top-level error was reported.</summary>
         public bool HasError => Error != null;
     }

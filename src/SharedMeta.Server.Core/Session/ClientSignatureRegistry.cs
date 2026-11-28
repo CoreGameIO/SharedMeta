@@ -75,6 +75,10 @@ namespace SharedMeta.Server.Core.Session
         /// <summary>Most state types a registered signature may declare.</summary>
         public const int MaxKnownStateTypes = 1024;
 
+        private static readonly char[] ServiceNameForbidden = { '.', '@', '#', '|', ';' };
+        private static readonly char[] AliasForbidden = { '@', '#', '|', ';' };
+        private static readonly char[] StateTypeForbidden = { ';', '|' };
+
         public async Task<ClientSignatureAnnotated> RegisterAsync(MetaClientSignature signature)
         {
             // Fast path: another connect (or this same connect's earlier handshake) already
@@ -110,14 +114,25 @@ namespace SharedMeta.Server.Core.Session
             if (signature.KnownMethods.Count > MaxKnownMethods || signature.KnownStateTypes.Count > MaxKnownStateTypes)
                 throw new System.ArgumentException("Client signature exceeds the size limits.");
 
+            // The canonical hash string joins fields with these separators unescaped: a name carrying
+            // one could shift field boundaries and reproduce another build's string — and hash —
+            // with different content. Real C# identifiers and type names never contain them.
             var ids = new HashSet<ushort>();
+            var keys = new HashSet<(string, string, int)>();
             foreach (var m in signature.KnownMethods)
             {
-                if (m == null || m.ServiceName == null || m.Alias == null)
+                if (m == null || string.IsNullOrEmpty(m.ServiceName) || string.IsNullOrEmpty(m.Alias))
                     throw new System.ArgumentException("Client signature has an incomplete method entry.");
+                if (m.ServiceName.IndexOfAny(ServiceNameForbidden) >= 0 || m.Alias.IndexOfAny(AliasForbidden) >= 0)
+                    throw new System.ArgumentException($"Client signature method '{m.ServiceName}.{m.Alias}' contains a separator character.");
                 if (m.GlobalIndex == ClientSignatureAnnotated.UnknownClientMethodId || !ids.Add(m.GlobalIndex))
                     throw new System.ArgumentException($"Client signature method id {m.GlobalIndex} is reserved or repeated.");
+                if (!keys.Add((m.ServiceName, m.Alias, m.Version)))
+                    throw new System.ArgumentException($"Client signature declares {m.ServiceName}.{m.Alias}@{m.Version} twice.");
             }
+            foreach (var st in signature.KnownStateTypes)
+                if (string.IsNullOrEmpty(st) || st.IndexOfAny(StateTypeForbidden) >= 0)
+                    throw new System.ArgumentException("Client signature has an empty state type or one containing a separator.");
 
             if (signature.ComputeHash() != signature.SignatureHash)
                 throw new System.ArgumentException("Client signature hash does not match its content.");
