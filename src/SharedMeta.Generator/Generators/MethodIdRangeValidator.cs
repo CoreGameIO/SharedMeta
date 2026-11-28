@@ -31,16 +31,26 @@ namespace SharedMeta.Generator.Generators
             defaultSeverity: DiagnosticSeverity.Error,
             isEnabledByDefault: true);
 
+        public static readonly DiagnosticDescriptor SharedNamespace = new DiagnosticDescriptor(
+            id: "SHMETA_SERVICE_NS",
+            title: "Service assemblies share a namespace",
+            messageFormat: "'{0}' and '{1}' both declare [MetaService] interfaces in namespace '{2}'. Each service assembly generates GameMethodIds, GameServiceDiscoveryBase and client aggregates per interface namespace, so the two would clash; move one assembly's interfaces to its own namespace.",
+            category: "SharedMeta",
+            defaultSeverity: DiagnosticSeverity.Error,
+            isEnabledByDefault: true);
+
         internal readonly struct Range
         {
             public readonly string Assembly;
             public readonly int First;
             public readonly int Count;
             public readonly string DiscoveryNamespace;
+            public readonly IReadOnlyList<string> ServiceNamespaces;
 
-            public Range(string assembly, int first, int count, string discoveryNamespace)
+            public Range(string assembly, int first, int count, string discoveryNamespace, IReadOnlyList<string> serviceNamespaces)
             {
                 Assembly = assembly; First = first; Count = count; DiscoveryNamespace = discoveryNamespace;
+                ServiceNamespaces = serviceNamespaces;
             }
 
             public override string ToString() => Count == 0 ? $"no methods" : $"{First}..{First + Count - 1}";
@@ -67,11 +77,17 @@ namespace SharedMeta.Generator.Generators
                 foreach (var attr in assembly.GetAttributes())
                 {
                     if (attr.AttributeClass?.ToDisplayString() != MarkerAttribute) continue;
-                    if (attr.ConstructorArguments.Length != 3) continue;
+                    if (attr.ConstructorArguments.Length != 4) continue;
                     if (attr.ConstructorArguments[0].Value is ushort first
                         && attr.ConstructorArguments[1].Value is ushort count
                         && attr.ConstructorArguments[2].Value is string ns)
-                        result.Add(new Range(assembly.Name, first, count, ns));
+                    {
+                        var arg = attr.ConstructorArguments[3];
+                        var serviceNamespaces = arg.Kind == TypedConstantKind.Array
+                            ? arg.Values.Select(v => v.Value as string).Where(v => v != null).Select(v => v!).ToList()
+                            : new List<string>();
+                        result.Add(new Range(assembly.Name, first, count, ns, serviceNamespaces));
+                    }
                 }
             }
             return result;
@@ -92,6 +108,18 @@ namespace SharedMeta.Generator.Generators
                     yield return Diagnostic.Create(Overlap, Location.None, prev.Assembly, prev.ToString(), cur.Assembly, cur.ToString());
                 if (cur.First + cur.Count > prev.First + prev.Count) widest = i;
             }
+
+            var owner = new Dictionary<string, string>(System.StringComparer.Ordinal);
+            foreach (var r in ranges.OrderBy(r => r.Assembly, System.StringComparer.Ordinal))
+                foreach (var ns in r.ServiceNamespaces.Distinct())
+                {
+                    if (owner.TryGetValue(ns, out var other))
+                    {
+                        if (other != r.Assembly)
+                            yield return Diagnostic.Create(SharedNamespace, Location.None, other, r.Assembly, ns);
+                    }
+                    else owner[ns] = r.Assembly;
+                }
         }
     }
 }

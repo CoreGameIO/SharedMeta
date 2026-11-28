@@ -25,7 +25,7 @@ Generator audit: modes read as the compiler sees them, ValueTask everywhere, new
 
 ### Added
 
-- Several service assemblies in one process: `[assembly: MetaMethodIdRange(start)]` gives an assembly its own method-id range; overlapping ranges fail the build (`SHMETA_ID_RANGE`, `SHMETA_ID_OVERFLOW`). The server registers `MetaServerSignature.Merge(...)` over all of them; `ClientSignatureDefault.Add` merges client signatures. One service assembly needs nothing — ids and hashes are unchanged.
+- Several service assemblies in one process: `[assembly: MetaMethodIdRange(start)]` gives an assembly its own method-id range; overlapping ranges or a shared interface namespace fail the build (`SHMETA_ID_RANGE`, `SHMETA_ID_OVERFLOW`, `SHMETA_SERVICE_NS`). Services of one state may come from different assemblies. The server registers `MetaServerSignature.Merge(...)` over all of them; `ClientSignatureDefault.Add` merges client signatures (`ClientSignatureDefault.Value` is now read-only — pin through `MetaClientOptions.ClientSignature`). One service assembly needs nothing — ids and hashes are unchanged.
 - `MetaServerSignature.MethodIdCapacity` — size for tables indexed by method id.
 - `IDesyncDiagnostics.OnCrossEntityResultMismatch` — CrossOptimistic now compares nested cross-entity results with the server's: paired by (entity, method), null results compared by declared type, a local call with no server counterpart reported. `ICrossEntityResolver.RecordCrossEntityResult` takes the method id and declared result type.
 - `CollectionPatchApplier.ApplyToField` — field-level list patching where either side may be null.

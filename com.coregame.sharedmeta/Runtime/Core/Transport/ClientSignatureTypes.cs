@@ -50,7 +50,9 @@ namespace SharedMeta.Core.Transport
         private static readonly object _lock = new object();
         private static readonly List<MetaClientSignature> _parts = new List<MetaClientSignature>();
 
-        public static MetaClientSignature? Value { get; set; }
+        /// <summary>Merge of every added signature. Read-only: pin a specific signature with
+        /// <c>MetaClientOptions.ClientSignature</c>, which takes precedence.</summary>
+        public static MetaClientSignature? Value { get; private set; }
 
         /// <summary>
         /// Adds one assembly's compile-time signature; adding the same instance again is a no-op.
@@ -130,7 +132,13 @@ namespace SharedMeta.Core.Transport
                 }
                 foreach (var s in part.KnownStateTypes) states.Add(s);
                 hashes.Add(part.SignatureHash);
-                clientVersion ??= part.ClientVersion;
+                if (!string.IsNullOrEmpty(part.ClientVersion))
+                {
+                    if (clientVersion != null && clientVersion != part.ClientVersion)
+                        throw new InvalidOperationException(
+                            $"Client signatures to merge carry different ClientVersion values ('{clientVersion}' and '{part.ClientVersion}').");
+                    clientVersion = part.ClientVersion;
+                }
             }
             methods.Sort((a, b) =>
             {

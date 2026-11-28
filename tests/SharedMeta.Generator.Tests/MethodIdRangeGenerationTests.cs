@@ -42,7 +42,7 @@ public class MethodIdRangeGenerationTests
         Assert.Contains("public const ushort IAlphaService_Bump_v0 = 1000;", discovery);
         Assert.Contains("public const ushort IAlphaService_Get_v0 = 1001;", discovery);
         Assert.Contains("GlobalIndex = 1001,", discovery);
-        Assert.Contains("[assembly: global::SharedMeta.Core.MetaServiceAssembly(1000, 2, \"Alpha\")]", discovery);
+        Assert.Contains("[assembly: global::SharedMeta.Core.MetaServiceAssembly(1000, 2, \"Alpha\", \"Alpha\")]", discovery);
     }
 
     [Fact]
@@ -99,9 +99,68 @@ public class MethodIdRangeGenerationTests
     }
 
     [Fact]
-    public void RangePastTheIdSpace_FailsWithOverflow()
+    public void RangePastTheIdSpace_FailsWithOverflowOnly()
     {
         var result = RunShared(Assembly("Alpha", "[assembly: MetaMethodIdRange(65534)]"));
-        Assert.Contains(result.GeneratorErrors, d => d.Id == "SHMETA_ID_OVERFLOW");
+        var error = Assert.Single(result.GeneratorErrors);
+        Assert.Equal("SHMETA_ID_OVERFLOW", error.Id);
+        Assert.True(result.Errors.Count == 0, result.ErrorText);
+    }
+
+    [Fact]
+    public void TwoAssembliesInOneNamespace_FailWithServiceNamespace()
+    {
+        var second = GenericHeader + "[assembly: MetaMethodIdRange(100)]" + """
+
+            namespace Alpha
+            {
+                [MessagePack.MessagePackObject]
+                public partial class OtherState : ISharedState { [MessagePack.Key(0)] public int V { get; set; } }
+
+                [MetaService(StateType = typeof(OtherState))]
+                public interface IOtherService : IMetaService { [MetaMethod(Mode = ExecutionMode.Optimistic)] void Bump(); }
+
+                [MetaServiceImpl(typeof(IOtherService), typeof(OtherState))]
+                public partial class OtherService : IOtherService { public void Bump() { State.V++; } }
+            }
+            """;
+        var result = RunMulti(new[] { Assembly("Alpha", ""), second });
+
+        var error = Assert.Single(result.GeneratorErrors);
+        Assert.Equal("SHMETA_SERVICE_NS", error.Id);
+        Assert.Contains("'Alpha'", error.GetMessage());
+    }
+
+    [Fact]
+    public void ServicesOfOneStateFromTwoAssemblies_UseTheirOwnIdTables()
+    {
+        // Beta adds a service over Alpha's state: the provider's gates name each method's id
+        // through its own interface namespace.
+        var beta = GenericHeader + "[assembly: MetaMethodIdRange(100)]" + """
+
+            namespace Beta
+            {
+                [MetaService(StateType = typeof(Alpha.AlphaState))]
+                public interface IBetaExtra : IMetaService
+                {
+                    [MetaMethod(Mode = ExecutionMode.Signal)] void Ping(int x);
+                    [MetaMethod(Mode = ExecutionMode.ServerPatch)] void Patch();
+                }
+
+                [MetaServiceImpl(typeof(IBetaExtra), typeof(Alpha.AlphaState))]
+                public partial class BetaExtra : IBetaExtra
+                {
+                    public void Ping(int x) { }
+                    public void Patch() { State.V++; }
+                }
+            }
+            """;
+        var result = RunMulti(new[] { Assembly("Alpha", ""), beta }, chain: true);
+
+        Assert.Empty(result.GeneratorErrors);
+        Assert.True(result.Errors.Count == 0, result.ErrorText);
+        var config = result.File("ServerMetaConfiguration.g.cs");
+        Assert.Contains("global::Beta.Generated.GameMethodIds.IBetaExtra_Ping_v0", config);
+        Assert.Contains("global::Beta.Generated.GameMethodIds.IBetaExtra_Patch_v0 => global::SharedMeta.Core.ExecutionMode.ServerPatch", config);
     }
 }

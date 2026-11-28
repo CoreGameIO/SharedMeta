@@ -373,7 +373,8 @@ namespace SharedMeta.Generator
                 var ranges = MethodIdRangeValidator.Referenced(compilation);
                 if (validServices.Count > 0)
                     ranges.Add(new MethodIdRangeValidator.Range(compilation.AssemblyName ?? "this assembly", ownStart,
-                        validServices.SelectMany(s => s!.MethodSignatures).Count(), validServices.First()!.Namespace));
+                        validServices.SelectMany(s => s!.MethodSignatures).Count(), validServices.First()!.Namespace,
+                        validServices.Select(s => s!.Namespace).Distinct().ToList()));
                 foreach (var diagnostic in MethodIdRangeValidator.Check(ranges))
                     spc.ReportDiagnostic(diagnostic);
 

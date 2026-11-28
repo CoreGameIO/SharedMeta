@@ -994,8 +994,8 @@ namespace SharedMeta.Core
 
     /// <summary>
     /// Emitted by the generator on every assembly with <c>[MetaService]</c> interfaces — do not
-    /// apply by hand. Lets an assembly that references it check method-id ranges and find its
-    /// <c>GameServiceDiscoveryBase</c>.
+    /// apply by hand. Lets an assembly that references it check method-id ranges and namespace
+    /// clashes, and find its <c>GameServiceDiscoveryBase</c>.
     /// </summary>
     [AttributeUsage(AttributeTargets.Assembly)]
     public sealed class MetaServiceAssemblyAttribute : Attribute
@@ -1006,12 +1006,19 @@ namespace SharedMeta.Core
         public ushort MethodCount { get; }
         /// <summary>Namespace of the assembly's <c>GameServiceDiscoveryBase</c>.</summary>
         public string DiscoveryNamespace { get; }
+        /// <summary>
+        /// Namespaces of the assembly's <c>[MetaService]</c> interfaces — where its per-assembly
+        /// generated types (<c>GameMethodIds</c>, discovery, client aggregates) live.
+        /// </summary>
+        public string[] ServiceNamespaces { get; }
 
-        public MetaServiceAssemblyAttribute(ushort firstMethodId, ushort methodCount, string discoveryNamespace)
+        public MetaServiceAssemblyAttribute(ushort firstMethodId, ushort methodCount, string discoveryNamespace,
+            params string[] serviceNamespaces)
         {
             FirstMethodId = firstMethodId;
             MethodCount = methodCount;
             DiscoveryNamespace = discoveryNamespace;
+            ServiceNamespaces = serviceNamespaces ?? Array.Empty<string>();
         }
     }
 

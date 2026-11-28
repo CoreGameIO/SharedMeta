@@ -1276,11 +1276,6 @@ namespace SharedMeta.Generator.Generators
                 .Where(x => x.Sig.IsSignal)
                 .ToList();
 
-            // GameMethodIds is emitted into every namespace of the assembly that declares a
-            // service interface, all copies identical — so any service's interface namespace
-            // qualifies it. Not the impl's namespace: impls may live elsewhere.
-            var idsNs = services.FirstOrDefault()?.InterfaceNamespace ?? "";
-
             // [RequirePermission] gates. The caller's set rides on the call (stamped by the
             // transport handler from what it resolved at SessionConnect), so the check is a string
             // comparison — no read of the entitlements store, no grain hop, nothing to await.
@@ -1288,9 +1283,7 @@ namespace SharedMeta.Generator.Generators
             // before any argument is deserialized, so a refused call touches nothing.
             string PermissionFieldName(MethodSignatureInfo m) =>
                 "_perm_" + SignatureHashGenerator.MakeMethodIdConstName(m.ServiceName, m.MethodAlias, m.Version);
-            string MethodIdConst(MethodSignatureInfo m) =>
-                "global::" + idsNs + ".Generated.GameMethodIds." +
-                SignatureHashGenerator.MakeMethodIdConstName(m.ServiceName, m.MethodAlias, m.Version);
+            string MethodIdConst(MethodSignatureInfo m) => MethodIdConstFor(services, m);
 
             var gatedMethods = services
                 .SelectMany(s => s.MethodSignatures)
@@ -1350,7 +1343,7 @@ namespace SharedMeta.Generator.Generators
                 sb.AppendLine("            bool isQuery = call.MethodId switch");
                 sb.AppendLine("            {");
                 foreach (var m in allQueryMethods)
-                    sb.AppendLine($"                global::{idsNs}.Generated.GameMethodIds.{SignatureHashGenerator.MakeMethodIdConstName(m.ServiceName, m.MethodAlias, m.Version)} => true,");
+                    sb.AppendLine($"                {MethodIdConst(m)} => true,");
                 sb.AppendLine("                _ => false");
                 sb.AppendLine("            };");
                 sb.AppendLine("            if (!isQuery)");
@@ -1364,7 +1357,7 @@ namespace SharedMeta.Generator.Generators
                         sb.AppendLine("            bool isOpenAccess = call.MethodId switch");
                         sb.AppendLine("            {");
                         foreach (var m in openAccessMethods)
-                            sb.AppendLine($"                global::{idsNs}.Generated.GameMethodIds.{SignatureHashGenerator.MakeMethodIdConstName(m.ServiceName, m.MethodAlias, m.Version)} => true,");
+                            sb.AppendLine($"                {MethodIdConst(m)} => true,");
                         sb.AppendLine("                _ => false");
                         sb.AppendLine("            };");
                         sb.AppendLine("            if (!isOpenAccess && AccessPolicy != SharedMeta.Core.EntityAccessPolicy.Open)");
@@ -1412,7 +1405,7 @@ namespace SharedMeta.Generator.Generators
                 sb.AppendLine("            bool isQuery = call.MethodId switch");
                 sb.AppendLine("            {");
                 foreach (var m in allQueryMethods)
-                    sb.AppendLine($"                global::{idsNs}.Generated.GameMethodIds.{SignatureHashGenerator.MakeMethodIdConstName(m.ServiceName, m.MethodAlias, m.Version)} => true,");
+                    sb.AppendLine($"                {MethodIdConst(m)} => true,");
                 sb.AppendLine("                _ => false");
                 sb.AppendLine("            };");
                 sb.AppendLine("            if (!isQuery)");
@@ -1433,7 +1426,7 @@ namespace SharedMeta.Generator.Generators
                 sb.AppendLine("            bool isSignal = call.MethodId switch");
                 sb.AppendLine("            {");
                 foreach (var x in allSignalMethods)
-                    sb.AppendLine($"                global::{idsNs}.Generated.GameMethodIds.{SignatureHashGenerator.MakeMethodIdConstName(x.Sig.ServiceName, x.Sig.MethodAlias, x.Sig.Version)} => true,");
+                    sb.AppendLine($"                {MethodIdConst(x.Sig)} => true,");
                 sb.AppendLine("                _ => false");
                 sb.AppendLine("            };");
                 sb.AppendLine("            if (!isSignal)");
@@ -1499,9 +1492,7 @@ namespace SharedMeta.Generator.Generators
                 foreach (var x in allSignalMethods)
                 {
                     var baseName = GetBaseName(x.Impl.InterfaceName);
-                    var idConst = "global::" + idsNs + ".Generated.GameMethodIds." +
-                        SignatureHashGenerator.MakeMethodIdConstName(x.Sig.ServiceName, x.Sig.MethodAlias, x.Sig.Version);
-                    sb.AppendLine($"                case {idConst}:");
+                    sb.AppendLine($"                case {MethodIdConst(x.Sig)}:");
                     sb.AppendLine($"                    await {x.Impl.InterfaceName}SignalDispatcher.Dispatch(Get{baseName}(), methodId, payload, Context.Serializer);");
                     sb.AppendLine("                    break;");
                 }
@@ -1864,10 +1855,6 @@ namespace SharedMeta.Generator.Generators
                 .SelectMany(s => s.MethodSignatures.Where(m => m.MinStateVersion.HasValue).Select(m => m))
                 .ToList();
 
-            // GameMethodIds lives in {rootNamespace}.Generated — same per-assembly root for
-            // every service in this provider (they all compile into one assembly).
-            var migrationIdsNs = services.FirstOrDefault()?.InterfaceNamespace ?? "";
-
             if (allSkipMigrationMethods.Count > 0)
             {
                 // Keyed by client-local MethodId. Generator emits GameMethodIds constants
@@ -1878,7 +1865,7 @@ namespace SharedMeta.Generator.Generators
                 sb.AppendLine("            return methodId switch");
                 sb.AppendLine("            {");
                 foreach (var m in allSkipMigrationMethods)
-                    sb.AppendLine($"                global::{migrationIdsNs}.Generated.GameMethodIds.{SignatureHashGenerator.MakeMethodIdConstName(m.ServiceName, m.MethodAlias, m.Version)} => true,");
+                    sb.AppendLine($"                {MethodIdConstFor(services, m)} => true,");
                 sb.AppendLine("                _ => false");
                 sb.AppendLine("            };");
                 sb.AppendLine("        }");
@@ -1892,7 +1879,7 @@ namespace SharedMeta.Generator.Generators
                 sb.AppendLine("            return methodId switch");
                 sb.AppendLine("            {");
                 foreach (var m in allMinStateMethods)
-                    sb.AppendLine($"                global::{migrationIdsNs}.Generated.GameMethodIds.{SignatureHashGenerator.MakeMethodIdConstName(m.ServiceName, m.MethodAlias, m.Version)} => {m.MinStateVersion!.Value},");
+                    sb.AppendLine($"                {MethodIdConstFor(services, m)} => {m.MinStateVersion!.Value},");
                 sb.AppendLine("                _ => null");
                 sb.AppendLine("            };");
                 sb.AppendLine("        }");
@@ -1912,7 +1899,7 @@ namespace SharedMeta.Generator.Generators
                 sb.AppendLine("            return methodId switch");
                 sb.AppendLine("            {");
                 foreach (var m in serverComputedMethods)
-                    sb.AppendLine($"                global::{migrationIdsNs}.Generated.GameMethodIds.{SignatureHashGenerator.MakeMethodIdConstName(m.ServiceName, m.MethodAlias, m.Version)} => global::SharedMeta.Core.ExecutionMode.{m.DeclaredMode},");
+                    sb.AppendLine($"                {MethodIdConstFor(services, m)} => global::SharedMeta.Core.ExecutionMode.{m.DeclaredMode},");
                 sb.AppendLine("                _ => global::SharedMeta.Core.ExecutionMode.Optimistic");
                 sb.AppendLine("            };");
                 sb.AppendLine("        }");
@@ -2130,6 +2117,17 @@ namespace SharedMeta.Generator.Generators
                 sb.AppendLine("    }");
                 sb.AppendLine();
             }
+        }
+
+        /// <summary>
+        /// The method's <c>GameMethodIds</c> constant, qualified by its own interface's namespace:
+        /// services of one state may come from different service assemblies, each with its own table.
+        /// </summary>
+        private static string MethodIdConstFor(List<ServiceImplInfo> services, MethodSignatureInfo m)
+        {
+            var owner = services.FirstOrDefault(s => s.MethodSignatures.Any(x => ReferenceEquals(x, m)));
+            return "global::" + (owner?.InterfaceNamespace ?? "") + ".Generated.GameMethodIds." +
+                SignatureHashGenerator.MakeMethodIdConstName(m.ServiceName, m.MethodAlias, m.Version);
         }
 
         private static IReadOnlyList<string> DiscoveryOrRoot(IReadOnlyList<string>? discoveryNamespaces, string rootNamespace)
