@@ -480,8 +480,10 @@ namespace SharedMeta.Generator.Generators
         /// Generate all server-side configuration code for Server projects.
         /// This version does NOT use #if SHAREDMETA_SERVER since it runs directly in the Server project.
         /// </summary>
+        /// <param name="discoveryNamespace">Namespace of the shared assembly's GameServiceDiscoveryBase
+        /// (the first service interface's namespace, not an impl's); defaults to <paramref name="rootNamespace"/>.</param>
         public static string? GenerateForServerProject(string rootNamespace, IEnumerable<ServiceImplInfo> serviceImpls, bool hasOrleansConfig = true,
-            bool emitCallTap = false)
+            bool emitCallTap = false, string? discoveryNamespace = null)
         {
             var allServices = serviceImpls.Where(s => s != null).ToList();
             if (allServices.Count == 0) return null;
@@ -521,10 +523,12 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("using Microsoft.Extensions.Logging;");
 
             // Collect all unique namespaces
+            // Interfaces, dispatchers ({iface ns}.Server) and impls are referenced by short name.
             var namespaces = services
-                .Select(s => s.Namespace)
+                .SelectMany(s => new[] { s.Namespace, s.InterfaceNamespace })
                 .Distinct()
-                .OrderBy(n => n);
+                .OrderBy(n => n)
+                .ToList();
             foreach (var ns in namespaces)
             {
                 sb.AppendLine($"using {ns};");
@@ -567,7 +571,7 @@ namespace SharedMeta.Generator.Generators
             GenerateContractApis(sb, services);
 
             // 4. Generate ConfigureMeta extension method
-            GenerateConfigureMetaExtension(sb, byStateType, allServerDeps, rootNamespace, hasOrleansConfig, emitCallTap);
+            GenerateConfigureMetaExtension(sb, byStateType, allServerDeps, discoveryNamespace ?? rootNamespace, hasOrleansConfig, emitCallTap);
             sb.AppendLine();
 
             sb.AppendLine("}");
@@ -578,7 +582,8 @@ namespace SharedMeta.Generator.Generators
         /// Generate all server-side configuration code.
         /// Uses #if SHAREDMETA_SERVER wrapper (legacy mode for Shared project generation).
         /// </summary>
-        public static string? Generate(string rootNamespace, IEnumerable<ServiceImplInfo> serviceImpls, bool hasOrleansConfig = true)
+        public static string? Generate(string rootNamespace, IEnumerable<ServiceImplInfo> serviceImpls, bool hasOrleansConfig = true,
+            string? discoveryNamespace = null)
         {
             var allServices = serviceImpls.Where(s => s != null).ToList();
             if (allServices.Count == 0) return null;
@@ -619,10 +624,12 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine();
 
             // Collect all unique namespaces
+            // Interfaces, dispatchers ({iface ns}.Server) and impls are referenced by short name.
             var namespaces = services
-                .Select(s => s.Namespace)
+                .SelectMany(s => new[] { s.Namespace, s.InterfaceNamespace })
                 .Distinct()
-                .OrderBy(n => n);
+                .OrderBy(n => n)
+                .ToList();
             foreach (var ns in namespaces)
             {
                 sb.AppendLine($"using {ns};");
@@ -663,7 +670,7 @@ namespace SharedMeta.Generator.Generators
             GenerateContractApis(sb, services);
 
             // 4. Generate ConfigureMeta extension method
-            GenerateConfigureMetaExtension(sb, byStateType, allServerDeps, rootNamespace, hasOrleansConfig);
+            GenerateConfigureMetaExtension(sb, byStateType, allServerDeps, discoveryNamespace ?? rootNamespace, hasOrleansConfig);
             sb.AppendLine();
 
             sb.AppendLine("}");
@@ -1188,7 +1195,7 @@ namespace SharedMeta.Generator.Generators
                 // here and from the per-service dispatcher switch — no server dispatch case at all.
                 foreach (var ms in service.MethodSignatures.Where(m => !m.IsSignal && !m.IsLocalQuery))
                 {
-                    var idConst = "global::" + service.Namespace + ".Generated.GameMethodIds." + SignatureHashGenerator.MakeMethodIdConstName(ms.ServiceName, ms.MethodAlias, ms.Version);
+                    var idConst = "global::" + service.InterfaceNamespace + ".Generated.GameMethodIds." + SignatureHashGenerator.MakeMethodIdConstName(ms.ServiceName, ms.MethodAlias, ms.Version);
                     if (service.GeneratePatchTrackedCopy)
                     {
                         sb.AppendLine($"                {idConst} => MetaContext!.PatchWrapper != null");
@@ -1268,11 +1275,10 @@ namespace SharedMeta.Generator.Generators
                 .Where(x => x.Sig.IsSignal)
                 .ToList();
 
-            // GameMethodIds lives at {assemblyRoot}.Generated.GameMethodIds. Each
-            // [MetaService] assembly has its own table; here we pick the first service's
-            // namespace as the assembly-shared root (mirrors the GameServiceDiscoveryGenerator
-            // convention). The is-query / is-signal switches below qualify ids by this prefix.
-            var idsNs = services.FirstOrDefault()?.Namespace ?? "";
+            // GameMethodIds is emitted into every namespace of the assembly that declares a
+            // service interface, all copies identical — so any service's interface namespace
+            // qualifies it. Not the impl's namespace: impls may live elsewhere.
+            var idsNs = services.FirstOrDefault()?.InterfaceNamespace ?? "";
 
             // [RequirePermission] gates. The caller's set rides on the call (stamped by the
             // transport handler from what it resolved at SessionConnect), so the check is a string
@@ -1859,7 +1865,7 @@ namespace SharedMeta.Generator.Generators
 
             // GameMethodIds lives in {rootNamespace}.Generated — same per-assembly root for
             // every service in this provider (they all compile into one assembly).
-            var migrationIdsNs = services.FirstOrDefault()?.Namespace ?? "";
+            var migrationIdsNs = services.FirstOrDefault()?.InterfaceNamespace ?? "";
 
             if (allSkipMigrationMethods.Count > 0)
             {
@@ -2129,7 +2135,7 @@ namespace SharedMeta.Generator.Generators
             StringBuilder sb,
             Dictionary<string, List<ServiceImplInfo>> byStateType,
             List<string> serverDeps,
-            string rootNamespace,
+            string discoveryNamespace,
             bool hasOrleansConfig,
             bool emitCallTap = false)
         {
@@ -2226,7 +2232,7 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("            // Register the generated MetaServerSignature singleton so EntityGrain can");
             sb.AppendLine("            // resolve server-side method ids for the wire MetaOperation.MethodId field, and");
             sb.AppendLine("            // ClientSignatureRegistry can compute per-client capability + method-id maps.");
-            sb.AppendLine($"            services.AddSingleton<SharedMeta.Core.Transport.MetaServerSignature>(global::{rootNamespace}.GameServiceDiscoveryBase.ServerSignature);");
+            sb.AppendLine($"            services.AddSingleton<SharedMeta.Core.Transport.MetaServerSignature>(global::{discoveryNamespace}.GameServiceDiscoveryBase.ServerSignature);");
             sb.AppendLine();
             sb.AppendLine("            // Per-silo client-signature registry — idempotent (TryAddSingleton).");
             sb.AppendLine("            SharedMeta.Server.Core.Session.ClientSignatureRegistryExtensions.AddSharedMetaClientSignatureRegistry(services);");

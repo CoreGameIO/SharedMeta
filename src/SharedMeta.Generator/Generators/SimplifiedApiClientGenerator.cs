@@ -65,45 +65,16 @@ namespace SharedMeta.Generator.Generators
                 .Where(e => e.Type != null && !string.IsNullOrEmpty(e.Name))
                 .ToList();
 
-            // Remove leading 'I' for class names
-            var baseName2 = interfaceName;
-            if (baseName2.StartsWith("I") && baseName2.Length > 1 && char.IsUpper(baseName2[1]))
-            {
-                baseName2 = baseName2.Substring(1);
-            }
-
+            // Generated type names (ApiClient etc.) stay derived from the interface; the impl is
+            // whatever class [MetaServiceImpl] names, in whatever namespace.
+            var baseName2 = ImplLocator.ConventionName(interfaceName);
             var implClassName = baseName2;
-            var patchTrackedClassName = implClassName + "_PatchTracked";
+            var implFullName = ImplLocator.FullName(symbol, compilation);
+            var patchTrackedFullName = implFullName + "_PatchTracked";
 
-            // Check if implementation has DeepDesync = true
-            bool hasDeepDesync = false;
-            if (compilation != null)
-            {
-                foreach (var syntaxTree in compilation.SyntaxTrees)
-                {
-                    var root = syntaxTree.GetRoot();
-                    foreach (var classDecl in root.DescendantNodes().OfType<ClassDeclarationSyntax>())
-                    {
-                        var model = compilation.GetSemanticModel(syntaxTree);
-                        var classSymbol = model.GetDeclaredSymbol(classDecl);
-                        if (classSymbol == null) continue;
-                        var implAttr = classSymbol.GetAttributes().FirstOrDefault(a =>
-                            a.AttributeClass?.ToDisplayString() == "SharedMeta.Core.MetaServiceImplAttribute");
-                        if (implAttr == null) continue;
-                        // Match the interface by symbol: two services with the same short name in
-                        // different namespaces must not read each other's DeepDesync flag.
-                        if (implAttr.ConstructorArguments.Length >= 1 &&
-                            implAttr.ConstructorArguments[0].Value is INamedTypeSymbol ifaceType &&
-                            SymbolEqualityComparer.Default.Equals(ifaceType, symbol))
-                        {
-                            var ddArg = implAttr.NamedArguments.FirstOrDefault(a => a.Key == "DeepDesync");
-                            hasDeepDesync = !ddArg.Value.IsNull && ddArg.Value.Value is true;
-                            break;
-                        }
-                    }
-                    if (hasDeepDesync) break;
-                }
-            }
+            var implAttr = ImplLocator.ImplAttributeData(symbol, compilation);
+            var ddArg = implAttr?.NamedArguments.FirstOrDefault(a => a.Key == "DeepDesync");
+            bool hasDeepDesync = ddArg.HasValue && !ddArg.Value.Value.IsNull && ddArg.Value.Value.Value is true;
 
             var methods = PartialDeclarations.Methods(node, symbol);
 
@@ -209,9 +180,9 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine($"        // _state delegates to the shared container so all API clients on the same entity");
             sb.AppendLine($"        // observe the same instance — including after a wholesale ServerReplace.");
             sb.AppendLine($"        private {stateTypeName} _state => _stateContainer.State;");
-            sb.AppendLine($"        private readonly {namespaceName}.{implClassName} _service;");
+            sb.AppendLine($"        private readonly {implFullName} _service;");
             if (hasDeepDesync)
-                sb.AppendLine($"        private readonly {namespaceName}.{patchTrackedClassName} _patchTrackedService;");
+                sb.AppendLine($"        private readonly {patchTrackedFullName} _patchTrackedService;");
             sb.AppendLine("        private readonly IExecutionModeProvider _modeProvider;");
             sb.AppendLine("        private readonly IDesyncDiagnostics? _diagnostics;");
             sb.AppendLine("        private readonly ICrossEntityResolver? _crossEntityResolver;");
@@ -387,9 +358,9 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("            _optimisticRandom = optimisticRandom;");
             sb.AppendLine("            _namedRandoms = namedRandoms;");
             sb.AppendLine("            _configs = configs;");
-            sb.AppendLine($"            _service = new {namespaceName}.{implClassName}();");
+            sb.AppendLine($"            _service = new {implFullName}();");
             if (hasDeepDesync)
-                sb.AppendLine($"            _patchTrackedService = new {namespaceName}.{patchTrackedClassName}();");
+                sb.AppendLine($"            _patchTrackedService = new {patchTrackedFullName}();");
             sb.AppendLine();
             sb.AppendLine("            _network.OnBroadcast += HandleBroadcast;");
             if (anyPreReplayEvent)

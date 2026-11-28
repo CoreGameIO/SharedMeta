@@ -192,7 +192,7 @@ namespace SharedMeta.Generator.Generators
             // Dependency accessors come from the same emitter as the raw impl's Context partial:
             // the copy inherits nothing, and a separately maintained set drifted (a bridge
             // dependency produced a call to a method MetaContext never had).
-            ContextInjectionGenerator.GenerateDependencyAccessors(sb, symbol, attr, stateTypeName);
+            ContextInjectionGenerator.GenerateDependencyAccessors(sb, symbol, attr, stateTypeName, compilation);
 
             // Every method body is copied, server-only and [MetaInit] included: the copy must satisfy
             // the service interface and serve cross-entity calls. Attributes are stripped so markers

@@ -63,6 +63,8 @@ namespace SharedMeta.Generator.Generators
                 baseName = baseName.Substring(1);
             }
 
+            var implFullName = Utilities.ImplLocator.FullName(symbol, compilation);
+
             // Service surface: interface declarations plus contract methods whose [MetaMethod] sits on
             // the impl — the same set discovery assigns ids to. Without the impl-declared ones their
             // broadcasts fall outside MethodIds and a client not subscribed to this service drops them.
@@ -116,7 +118,7 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("        {");
             sb.AppendLine($"            resolver.RegisterService<{baseName}ApiClient>(new MetaServiceConfig");
             sb.AppendLine("            {");
-            EmitConfigBody(sb, surface, compilation, baseName, stateTypeFullName, stateTypeName, interfaceName, namespaceName, serializer, serviceConfigAttrs);
+            EmitConfigBody(sb, surface, compilation, baseName, implFullName, stateTypeFullName, stateTypeName, interfaceName, namespaceName, serializer, serviceConfigAttrs);
             sb.AppendLine("            });");
             sb.AppendLine("            return resolver;");
             sb.AppendLine("        }");
@@ -128,7 +130,7 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("        {");
             sb.AppendLine($"            return new MetaServiceConfig");
             sb.AppendLine("            {");
-            EmitConfigBody(sb, surface, compilation, baseName, stateTypeFullName, stateTypeName, interfaceName, namespaceName, serializer, serviceConfigAttrs);
+            EmitConfigBody(sb, surface, compilation, baseName, implFullName, stateTypeFullName, stateTypeName, interfaceName, namespaceName, serializer, serviceConfigAttrs);
             sb.AppendLine("            };");
             sb.AppendLine("        }");
             sb.AppendLine("    }");
@@ -142,6 +144,7 @@ namespace SharedMeta.Generator.Generators
             List<MethodDeclarationSyntax> surface,
             Compilation? compilation,
             string baseName,
+            string implFullName,
             string stateTypeFullName,
             string stateTypeName,
             string interfaceName,
@@ -152,7 +155,7 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine($"                ServiceName = \"{interfaceName}\",");
             sb.AppendLine($"                ApiClientType = typeof({baseName}ApiClient),");
             sb.AppendLine($"                StateType = typeof({stateTypeFullName}),");
-            sb.AppendLine($"                LocalServiceType = typeof({baseName}),");
+            sb.AppendLine($"                LocalServiceType = typeof({implFullName}),");
             if (serviceConfigTypeNames.Count > 0)
             {
                 var typeofList = string.Join(", ", serviceConfigTypeNames.Select(t => $"typeof({t})"));
@@ -167,14 +170,14 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine($"                    var patch = ser.Unpack<PatchNode>(patchBytes);");
             sb.AppendLine($"                    {stateTypeFullName}PatchApplier.Apply(({stateTypeFullName})state, patch, ser);");
             sb.AppendLine($"                }},");
-            EmitEntityReplayDispatcher(sb, surface, compilation, baseName, interfaceName, stateTypeFullName, namespaceName, serializer);
+            EmitEntityReplayDispatcher(sb, surface, compilation, implFullName, interfaceName, stateTypeFullName, namespaceName, serializer);
             // Client-side sibling factory. When user code calls Get{Iface}SiblingAsync()
             // or GetI{Iface}(self) on the client, the framework asks the resolver to produce
             // a transient impl bound to the calling client-side MetaContext. Typed cast — no
             // reflection. Returns a fresh impl every call (impls are stateless w.r.t. fields,
             // they read State/Random through Context).
             sb.AppendLine($"                ClientSiblingFactory = ctx =>");
-            sb.AppendLine($"                    new {namespaceName}.{baseName}() {{ Context = (MetaContext<{stateTypeFullName}>)ctx }},");
+            sb.AppendLine($"                    new {implFullName}() {{ Context = (MetaContext<{stateTypeFullName}>)ctx }},");
             sb.AppendLine($"                StateRefresher = (apiClient, state, random, namedRandoms) =>");
             sb.AppendLine($"                    (({baseName}ApiClient)apiClient).RefreshState(({stateTypeFullName})state, random, namedRandoms)");
         }
@@ -192,7 +195,7 @@ namespace SharedMeta.Generator.Generators
             StringBuilder sb,
             List<MethodDeclarationSyntax> surface,
             Compilation? compilation,
-            string baseName,
+            string implFullName,
             string interfaceName,
             string stateTypeFullName,
             string namespaceName,
@@ -220,7 +223,7 @@ namespace SharedMeta.Generator.Generators
             // also set Context as instance field on the transient impl so it doesn't
             // depend on the AsyncLocal fallback in the impl partial's Context getter. Accessor
             // remains set for framework internals (signal/trigger dispatchers and the like).
-            sb.AppendLine($"                        var svc = new {baseName}() {{ Context = ctx }};");
+            sb.AppendLine($"                        var svc = new {implFullName}() {{ Context = ctx }};");
             sb.AppendLine($"#pragma warning disable CS1522 // empty switch block when all methods are Query/Signal");
             sb.AppendLine($"                        switch (methodId)");
             sb.AppendLine($"                        {{");
@@ -306,7 +309,7 @@ namespace SharedMeta.Generator.Generators
                 {
                     // Every awaitable, result-bearing or not: the validator observes the task, so an
                     // exception from an async body reaches the replay error path instead of being lost.
-                    sb.AppendLine($"                                SharedMeta.Core.BroadcastValidator.EnsureSyncCompletion(svc.{methodName}({callArgs}), \"{baseName}\", \"{alias}\");");
+                    sb.AppendLine($"                                SharedMeta.Core.BroadcastValidator.EnsureSyncCompletion(svc.{methodName}({callArgs}), \"{interfaceName}\", \"{alias}\");");
                 }
                 else
                 {

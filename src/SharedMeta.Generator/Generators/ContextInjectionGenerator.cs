@@ -143,7 +143,7 @@ namespace SharedMeta.Generator.Generators
                 sb.AppendLine("        }");
             }
 
-            GenerateDependencyAccessors(sb, symbol, attr, stateTypeName);
+            GenerateDependencyAccessors(sb, symbol, attr, stateTypeName, compilation);
 
             sb.AppendLine("    }");
 
@@ -166,7 +166,7 @@ namespace SharedMeta.Generator.Generators
         /// Shared with the <c>_PatchTracked</c> copy: method bodies are copied verbatim and compile
         /// against these names, so both classes must get the same set, classified the same way.
         /// </remarks>
-        internal static void GenerateDependencyAccessors(StringBuilder sb, INamedTypeSymbol symbol, AttributeData attr, string stateTypeName)
+        internal static void GenerateDependencyAccessors(StringBuilder sb, INamedTypeSymbol symbol, AttributeData attr, string stateTypeName, Compilation? compilation)
         {
             if (attr.ConstructorArguments.Length > 2)
             {
@@ -195,11 +195,11 @@ namespace SharedMeta.Generator.Generators
                                     continue;
                                 }
                                 bool depIsSibling = depStateFqn == stateTypeName;
-                                GenerateEntityServiceGetter(sb, depSymbol, stateTypeName, depIsSibling);
+                                GenerateEntityServiceGetter(sb, depSymbol, stateTypeName, depIsSibling, compilation);
                                 if (depIsSibling)
                                 {
                                     var depServiceConfigs = ReadDepServiceConfigTypes(depSymbol);
-                                    GenerateSiblingAsyncGetter(sb, depSymbol, stateTypeName, depServiceConfigs);
+                                    GenerateSiblingAsyncGetter(sb, depSymbol, stateTypeName, depServiceConfigs, compilation);
                                 }
                             }
                             else if (IsStatelessMetaService(depSymbol))
@@ -207,7 +207,7 @@ namespace SharedMeta.Generator.Generators
                                 // [StatelessMetaService] dependency — no entity, resolution is
                                 // just Config materialization. Server-only, same constraint as
                                 // multi-config sibling resolution (see GenerateSiblingAsyncGetter).
-                                GenerateStatelessServiceGetter(sb, depSymbol);
+                                GenerateStatelessServiceGetter(sb, depSymbol, compilation);
                             }
                             else
                             {
@@ -255,7 +255,7 @@ namespace SharedMeta.Generator.Generators
             GenerateEntityCallerInterface(sb, depInterface, consumerNamespace, surface);
             GenerateEntityRecorderClass(sb, depInterface, consumerNamespace, serializer, compilation, surface);
             GenerateEntityReplayerClass(sb, depInterface, consumerNamespace, surface);
-            GenerateLocalEntityCallerClass(sb, depInterface, consumerNamespace, "", surface);
+            GenerateLocalEntityCallerClass(sb, depInterface, consumerNamespace, "", surface, compilation);
             GenerateSiblingCallerClass(sb, depInterface, surface);
             sb.AppendLine("}");
             return sb.ToString();
@@ -283,7 +283,7 @@ namespace SharedMeta.Generator.Generators
         /// A stateless service is never grain-hosted, so there is no sibling-resolver lookup —
         /// always construct fresh with the resolved Config.
         /// </summary>
-        private static void GenerateStatelessServiceGetter(StringBuilder sb, INamedTypeSymbol depSymbol)
+        private static void GenerateStatelessServiceGetter(StringBuilder sb, INamedTypeSymbol depSymbol, Compilation? compilation)
         {
             var interfaceName = depSymbol.Name;
             var interfaceFqn = depSymbol.ToDisplayString();
@@ -291,7 +291,7 @@ namespace SharedMeta.Generator.Generators
             var baseName = interfaceName;
             if (baseName.StartsWith("I") && baseName.Length > 1 && char.IsUpper(baseName[1]))
                 baseName = baseName.Substring(1);
-            var implFqn = $"{depNamespace}.{baseName}";
+            var implFqn = ImplLocator.FullName(depSymbol, compilation);
 
             var svcAttr = depSymbol.GetAttributes().FirstOrDefault(a =>
                 a.AttributeClass?.ToDisplayString() == "SharedMeta.Core.StatelessMetaServiceAttribute");
@@ -355,7 +355,7 @@ namespace SharedMeta.Generator.Generators
         /// Generate getter for entity services (cross-entity calls).
         /// Returns the async EntityCaller interface, not the original service interface.
         /// </summary>
-        private static void GenerateEntityServiceGetter(StringBuilder sb, INamedTypeSymbol depSymbol, string callerStateTypeName, bool depIsSibling)
+        private static void GenerateEntityServiceGetter(StringBuilder sb, INamedTypeSymbol depSymbol, string callerStateTypeName, bool depIsSibling, Compilation? compilation)
         {
             var interfaceName = depSymbol.Name;
             var interfaceFqn = depSymbol.ToDisplayString();
@@ -417,7 +417,7 @@ namespace SharedMeta.Generator.Generators
                 sb.AppendLine($"            // (e.g. gift-to-self: outer deducts, inner add-back is invisible).");
                 sb.AppendLine($"            if (entityId == Context.EntityId)");
                 sb.AppendLine("            {");
-                sb.AppendLine($"                var transient = new {depNamespace}.{baseName}() {{ Context = Context }};");
+                sb.AppendLine($"                var transient = new {ImplLocator.FullName(depSymbol, compilation)}() {{ Context = Context }};");
                 sb.AppendLine($"                return new {baseName}SiblingCaller(transient);");
                 sb.AppendLine("            }");
                 sb.AppendLine();
@@ -442,7 +442,7 @@ namespace SharedMeta.Generator.Generators
         // original impl's generated members.
         internal static void GenerateSiblingAsyncGetter(
             StringBuilder sb, INamedTypeSymbol depSymbol, string callerStateTypeName,
-            List<(string TypeName, string Name)>? depServiceConfigs = null)
+            List<(string TypeName, string Name)>? depServiceConfigs = null, Compilation? compilation = null)
         {
             depServiceConfigs ??= new List<(string TypeName, string Name)>();
             var interfaceName = depSymbol.Name;
@@ -451,7 +451,7 @@ namespace SharedMeta.Generator.Generators
             var baseName = interfaceName;
             if (baseName.StartsWith("I") && baseName.Length > 1 && char.IsUpper(baseName[1]))
                 baseName = baseName.Substring(1);
-            var implFqn = $"{depNamespace}.{baseName}";
+            var implFqn = ImplLocator.FullName(depSymbol, compilation);
 
             sb.AppendLine();
             sb.AppendLine($"        /// <summary>");
@@ -1113,7 +1113,7 @@ namespace SharedMeta.Generator.Generators
         /// Generate local entity caller class for CrossOptimistic mode.
         /// Executes methods locally on the target entity's state and records results.
         /// </summary>
-        private static void GenerateLocalEntityCallerClass(StringBuilder sb, INamedTypeSymbol interfaceSymbol, string containingNamespace, string callerStateTypeName, IReadOnlyList<IMethodSymbol> surface)
+        private static void GenerateLocalEntityCallerClass(StringBuilder sb, INamedTypeSymbol interfaceSymbol, string containingNamespace, string callerStateTypeName, IReadOnlyList<IMethodSymbol> surface, Compilation? compilation)
         {
             var interfaceName = interfaceSymbol.Name;
             var interfaceFqn = interfaceSymbol.ToDisplayString();
@@ -1175,7 +1175,7 @@ namespace SharedMeta.Generator.Generators
             {
                 if (member.MethodKind == MethodKind.Ordinary)
                 {
-                    GenerateLocalEntityCallerMethod(sb, member, interfaceName, interfaceFqn, baseName, targetStateType, implNamespace);
+                    GenerateLocalEntityCallerMethod(sb, member, interfaceName, interfaceFqn, baseName, targetStateType, implNamespace, ImplLocator.FullName(interfaceSymbol, compilation));
                 }
             }
 
@@ -1183,7 +1183,7 @@ namespace SharedMeta.Generator.Generators
         }
 
         private static void GenerateLocalEntityCallerMethod(StringBuilder sb, IMethodSymbol method,
-            string interfaceName, string interfaceFqn, string baseName, string targetStateType, string implNamespace)
+            string interfaceName, string interfaceFqn, string baseName, string targetStateType, string implNamespace, string implFullName)
         {
             var methodName = method.Name;
             var returnType = method.ReturnType.ToDisplayString();
@@ -1304,7 +1304,7 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("            MetaContextAccessor.Current = ctx;");
             sb.AppendLine("            try");
             sb.AppendLine("            {");
-            sb.AppendLine($"                var service = new {implNamespace}.{baseName}() {{ Context = ctx }};");
+            sb.AppendLine($"                var service = new {implFullName}() {{ Context = ctx }};");
 
             if (innerType != null)
             {
