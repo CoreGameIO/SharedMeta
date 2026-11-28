@@ -1613,7 +1613,11 @@ The SharedMeta source generator (`CoreGame.SharedMeta.Generator`) produces:
 
 **Do not write** dispatcher, API client, or context injection code manually — it's all generated.
 
-**Build diagnostics:** `SHMETA_OPT_GLOBAL` (Optimistic / CrossOptimistic, including a missing `Mode`, on a Global service with a config) and `SHMETA_DSC_MODE` (`DeepStateCheck` outside Optimistic) are errors; other misconfigurations surface as `#error` in the generated file. `[MetaMethod]` arguments are read through the compiler, so `using static SharedMeta.Core.ExecutionMode;` and named constants are fine.
+**Impl class:** any name and namespace — generators locate it through `[MetaServiceImpl(typeof(IService), …)]`.
+
+**Several service assemblies in one process** (server hosting two shared assemblies, client using both, shared referencing shared): give each its own `[assembly: MetaMethodIdRange(start)]` — method ids are compile-time constants per assembly. One service assembly needs nothing (range starts at 0). The server registers `MetaServerSignature.Merge(...)`; clients merge through `ClientSignatureDefault.Add`. Ranges may move between releases: the handshake matches methods by (service, alias, version).
+
+**Build diagnostics:** `SHMETA_OPT_GLOBAL` (Optimistic / CrossOptimistic, including a missing `Mode`, on a Global service with a config), `SHMETA_DSC_MODE` (`DeepStateCheck` outside Optimistic), `SHMETA_ID_RANGE` (two service assemblies' method-id ranges overlap) and `SHMETA_ID_OVERFLOW` (range past 0xFFFE) are errors; other misconfigurations surface as `#error` in the generated file. `[MetaMethod]` arguments are read through the compiler, so `using static SharedMeta.Core.ExecutionMode;` and named constants are fine.
 
 ### Method Signature Validation
 

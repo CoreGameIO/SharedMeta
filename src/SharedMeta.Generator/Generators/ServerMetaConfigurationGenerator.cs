@@ -480,10 +480,11 @@ namespace SharedMeta.Generator.Generators
         /// Generate all server-side configuration code for Server projects.
         /// This version does NOT use #if SHAREDMETA_SERVER since it runs directly in the Server project.
         /// </summary>
-        /// <param name="discoveryNamespace">Namespace of the shared assembly's GameServiceDiscoveryBase
-        /// (the first service interface's namespace, not an impl's); defaults to <paramref name="rootNamespace"/>.</param>
+        /// <param name="discoveryNamespaces">Namespaces of the GameServiceDiscoveryBase of every service
+        /// assembly (an interface namespace, not an impl's); their server signatures are merged.
+        /// Defaults to <paramref name="rootNamespace"/>.</param>
         public static string? GenerateForServerProject(string rootNamespace, IEnumerable<ServiceImplInfo> serviceImpls, bool hasOrleansConfig = true,
-            bool emitCallTap = false, string? discoveryNamespace = null)
+            bool emitCallTap = false, IReadOnlyList<string>? discoveryNamespaces = null)
         {
             var allServices = serviceImpls.Where(s => s != null).ToList();
             if (allServices.Count == 0) return null;
@@ -571,7 +572,7 @@ namespace SharedMeta.Generator.Generators
             GenerateContractApis(sb, services);
 
             // 4. Generate ConfigureMeta extension method
-            GenerateConfigureMetaExtension(sb, byStateType, allServerDeps, discoveryNamespace ?? rootNamespace, hasOrleansConfig, emitCallTap);
+            GenerateConfigureMetaExtension(sb, byStateType, allServerDeps, DiscoveryOrRoot(discoveryNamespaces, rootNamespace), hasOrleansConfig, emitCallTap);
             sb.AppendLine();
 
             sb.AppendLine("}");
@@ -583,7 +584,7 @@ namespace SharedMeta.Generator.Generators
         /// Uses #if SHAREDMETA_SERVER wrapper (legacy mode for Shared project generation).
         /// </summary>
         public static string? Generate(string rootNamespace, IEnumerable<ServiceImplInfo> serviceImpls, bool hasOrleansConfig = true,
-            string? discoveryNamespace = null)
+            IReadOnlyList<string>? discoveryNamespaces = null)
         {
             var allServices = serviceImpls.Where(s => s != null).ToList();
             if (allServices.Count == 0) return null;
@@ -670,7 +671,7 @@ namespace SharedMeta.Generator.Generators
             GenerateContractApis(sb, services);
 
             // 4. Generate ConfigureMeta extension method
-            GenerateConfigureMetaExtension(sb, byStateType, allServerDeps, discoveryNamespace ?? rootNamespace, hasOrleansConfig);
+            GenerateConfigureMetaExtension(sb, byStateType, allServerDeps, DiscoveryOrRoot(discoveryNamespaces, rootNamespace), hasOrleansConfig);
             sb.AppendLine();
 
             sb.AppendLine("}");
@@ -2131,11 +2132,14 @@ namespace SharedMeta.Generator.Generators
             }
         }
 
+        private static IReadOnlyList<string> DiscoveryOrRoot(IReadOnlyList<string>? discoveryNamespaces, string rootNamespace)
+            => discoveryNamespaces != null && discoveryNamespaces.Count > 0 ? discoveryNamespaces : new[] { rootNamespace };
+
         private static void GenerateConfigureMetaExtension(
             StringBuilder sb,
             Dictionary<string, List<ServiceImplInfo>> byStateType,
             List<string> serverDeps,
-            string discoveryNamespace,
+            IReadOnlyList<string> discoveryNamespaces,
             bool hasOrleansConfig,
             bool emitCallTap = false)
         {
@@ -2232,7 +2236,11 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("            // Register the generated MetaServerSignature singleton so EntityGrain can");
             sb.AppendLine("            // resolve server-side method ids for the wire MetaOperation.MethodId field, and");
             sb.AppendLine("            // ClientSignatureRegistry can compute per-client capability + method-id maps.");
-            sb.AppendLine($"            services.AddSingleton<SharedMeta.Core.Transport.MetaServerSignature>(global::{discoveryNamespace}.GameServiceDiscoveryBase.ServerSignature);");
+            var signatureExpr = discoveryNamespaces.Count == 1
+                ? $"global::{discoveryNamespaces[0]}.GameServiceDiscoveryBase.ServerSignature"
+                : "SharedMeta.Core.Transport.MetaServerSignature.Merge("
+                    + string.Join(", ", discoveryNamespaces.Select(n => $"global::{n}.GameServiceDiscoveryBase.ServerSignature")) + ")";
+            sb.AppendLine($"            services.AddSingleton<SharedMeta.Core.Transport.MetaServerSignature>({signatureExpr});");
             sb.AppendLine();
             sb.AppendLine("            // Per-silo client-signature registry — idempotent (TryAddSingleton).");
             sb.AppendLine("            SharedMeta.Server.Core.Session.ClientSignatureRegistryExtensions.AddSharedMetaClientSignatureRegistry(services);");

@@ -4743,6 +4743,21 @@ Each version is a separate dispatcher case, so the server routes an old client's
 1. **Signature negotiation** catches accidental breaking changes at connection time
 2. **Method versions** enable intentional coexistence of old and new method signatures
 
+### Several Service Assemblies (`[MetaMethodIdRange]`)
+
+Method ids are compile-time constants inside each assembly that declares `[MetaService]` interfaces. A process that loads two such assemblies (a server hosting `Auth.Shared` and `Gameplay.Shared`, a client using both, or a shared assembly that references another) needs them to number methods in disjoint ranges:
+
+```csharp
+// Gameplay.Shared/AssemblyInfo.cs — Auth.Shared keeps the default range from 0
+[assembly: SharedMeta.Core.MetaMethodIdRange(1000)]
+```
+
+- Without the attribute an assembly numbers from 0, so a single service assembly needs nothing.
+- Any build that sees two overlapping ranges fails with `SHMETA_ID_RANGE`; a range running past `0xFFFE` fails with `SHMETA_ID_OVERFLOW`. Each service assembly records its range in a generated `[assembly: MetaServiceAssembly(...)]`, which is what referencing builds check.
+- The server registers `MetaServerSignature.Merge(...)` over every referenced service assembly; on the client each assembly adds its signature to `ClientSignatureDefault` and the default is their merge (`MetaClientSignature.Merge` for an explicit `MetaClientOptions.ClientSignature`).
+- Ranges may move or grow between releases. The handshake matches client and server methods by `(service, alias, version)`, never by number; the start is folded into the signature hashes, so a moved range re-registers once.
+- Server-side tables indexed by method id are sized by `MetaServerSignature.MethodIdCapacity` (highest id + 1), not `Methods.Count`.
+
 ### `[GeneratedFromMetaMethod]` — IDE-tool linkback (0.16.0+)
 
 Every method emitted as a mirror of a `[MetaMethod]` is stamped with `[GeneratedFromMetaMethod(typeof(IFoo), "Bar")]`. The attribute appears on:
@@ -4774,7 +4789,7 @@ The runtime ignores the attribute. It is purely a marker for downstream tooling.
 |-----------|--------|-------------|
 | `[MetaService]` | Interface | Marks shared service for code generation |
 | `[MetaMethod]` | Method | Configures execution mode, alias, versioning (see properties below). Read through the compiler, so `using static SharedMeta.Core.ExecutionMode;` and named constants work |
-| `[MetaServiceImpl(typeof(IService), typeof(TState), params Type[] deps)]` | Class | Marks service implementation for context injection; `deps` declares cross-entity / sibling / bridge / stateless dependencies. `DeepDesync = true` forces the patch-tracked copy |
+| `[MetaServiceImpl(typeof(IService), typeof(TState), params Type[] deps)]` | Class | Marks service implementation for context injection; `deps` declares cross-entity / sibling / bridge / stateless dependencies. `DeepDesync = true` forces the patch-tracked copy. The class may have any name and namespace |
 | `[MetaServiceContract]` | Interface | Contract a service may inherit; generates `I{Contract}ServerApi` so server code can call any implementing service through it. Inherited contract methods get `[MetaMethod]` on the impl class |
 | `[EntityScope(EntityScope.X)]` | Class (state) | `Private` (default), `Shared` or `Global` — governs config pinning and who may join (§3) |
 | `[NamedRandom("Name")]` | Class (state) | Independent deterministic random stream, exposed as `{Name}Random` (§5). `Seed = "..."` pins a fixed seed |
@@ -4801,6 +4816,8 @@ The runtime ignores the attribute. It is purely a marker for downstream tooling.
 | `[SkipTransform]` | Parameter | Disable auto-transformation |
 | `[ResultComparer]` | Class | Optional marker on an `IMetaResultComparer<T>` (auto-discovered without it): `NoAutoRegister`, `Priority` |
 | `[MetaSerializer]` | Assembly | Serializer type configuration |
+| `[MetaMethodIdRange(start)]` | Assembly | First method id of this service assembly; needed only when one process loads several service assemblies (§20) |
+| `[MetaServiceAssembly]` | Assembly | Generated on every service assembly (id range + discovery namespace) — not applied by hand |
 | `[SharedMetaCompatibilityOptions(Enabled = false)]` | Assembly | Drop the signature-negotiation surface (client signature, capability gates) from generated code |
 | `[SharedMetaDiagnosticsOptions(DesyncValues = ...)]` | Assembly | Detail level of generated desync value dumps (`MetaDescribe`) |
 | `[MetaCallTapProvider]` | Assembly | Marks an `IMetaCallTap` implementation (e.g. `SharedMeta.Inspector`); referencing it makes the server generator wrap dispatch with the tap |

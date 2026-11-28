@@ -1343,12 +1343,12 @@ namespace SharedMeta.Server.Core.Grains
         }
 
         // Force-patch refcount helpers — indexed by server-side global MethodId.
-        // The array is sized to <c>_serverSignature.Methods.Count</c> on first subscribe.
+        // Sized by the highest method id, not the method count: ids are sparse across service assemblies.
 
         private void EnsureForcePatchRefs()
         {
             if (_forcePatchMethodRefs == null && _serverSignature != null)
-                _forcePatchMethodRefs = new int[_serverSignature.Methods.Count];
+                _forcePatchMethodRefs = new int[_serverSignature.MethodIdCapacity];
         }
 
         private void IncrementMethodRef(ushort methodId)

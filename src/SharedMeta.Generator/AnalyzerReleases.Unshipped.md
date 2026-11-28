@@ -7,3 +7,5 @@ Rule ID | Category | Severity | Notes
 --------|----------|----------|-------
 SHMETA_OPT_GLOBAL | SharedMeta | Error | GlobalScopeModeValidator
 SHMETA_DSC_MODE | SharedMeta | Error | DeepStateCheckModeValidator
+SHMETA_ID_RANGE | SharedMeta | Error | MethodIdRangeValidator
+SHMETA_ID_OVERFLOW | SharedMeta | Error | MethodIdRangeValidator

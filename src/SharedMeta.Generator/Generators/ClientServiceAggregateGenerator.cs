@@ -130,7 +130,7 @@ namespace SharedMeta.Generator.Generators
             // Publish this assembly's client signature as the process default so MetaClient
             // auto-negotiates without manual wiring. Primary mechanism on Unity (the net5+ module
             // initializer doesn't exist there); always runs before ConnectAsync in the normal flow.
-            sb.AppendLine($"            global::SharedMeta.Core.Transport.ClientSignatureDefault.Value = global::{rootNamespace}.GameServiceDiscoveryBase.ClientSignature;");
+            sb.AppendLine($"            global::SharedMeta.Core.Transport.ClientSignatureDefault.Add(global::{rootNamespace}.GameServiceDiscoveryBase.ClientSignature);");
 
             // Declare which services can report a deep desync. Registered here rather than from the
             // ApiClients themselves because this runs before the first connect, and the coverage

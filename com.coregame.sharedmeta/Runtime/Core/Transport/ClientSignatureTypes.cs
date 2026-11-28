@@ -41,12 +41,31 @@ namespace SharedMeta.Core.Transport
     /// <c>GameServiceDiscoveryBase.ClientSignature</c> here from <c>RegisterAllServices()</c> and,
     /// on net5+, a module initializer — so consumers don't have to wire
     /// <c>MetaClientOptions.ClientSignature</c> by hand. The client dispatcher falls back to this
-    /// at connect time when the option is left null. Last writer wins if more than one
-    /// signature-bearing assembly is loaded; set the option explicitly to pin a specific one.
+    /// at connect time when the option is left null. Each loaded service assembly adds its own
+    /// signature through <see cref="Add"/> and <see cref="Value"/> is their merge, whatever the
+    /// load order; set the option explicitly to pin a specific one.
     /// </summary>
     public static class ClientSignatureDefault
     {
+        private static readonly object _lock = new object();
+        private static readonly List<MetaClientSignature> _parts = new List<MetaClientSignature>();
+
         public static MetaClientSignature? Value { get; set; }
+
+        /// <summary>
+        /// Adds one assembly's compile-time signature; adding the same instance again is a no-op.
+        /// </summary>
+        public static void Add(MetaClientSignature signature)
+        {
+            if (signature == null) return;
+            lock (_lock)
+            {
+                foreach (var p in _parts)
+                    if (ReferenceEquals(p, signature)) return;
+                _parts.Add(signature);
+                Value = MetaClientSignature.Merge(_parts.ToArray());
+            }
+        }
     }
 
     [MemoryPackable, MessagePackObject, GenerateSerializer]
@@ -78,6 +97,57 @@ namespace SharedMeta.Core.Transport
         /// translates method ids.
         /// </summary>
         [Id(3), Key(3), MemoryPackOrder(3)] public List<string> KnownStateTypes { get; set; } = new();
+
+        /// <summary>
+        /// One signature over several service assemblies: methods keep the ids their assembly
+        /// assigned (ranges must not overlap), state types are unioned by name. Order-independent;
+        /// a single part is returned as is.
+        /// </summary>
+        public static MetaClientSignature Merge(params MetaClientSignature[] parts)
+        {
+            if (parts == null || parts.Length == 0) return new MetaClientSignature();
+            if (parts.Length == 1) return parts[0];
+
+            var methods = new List<KnownMethodEntry>();
+            var byId = new Dictionary<ushort, KnownMethodEntry>();
+            var byKey = new HashSet<(string, string, int)>();
+            var states = new SortedSet<string>(StringComparer.Ordinal);
+            var hashes = new List<ulong>();
+            string? clientVersion = null;
+            foreach (var part in parts)
+            {
+                foreach (var m in part.KnownMethods)
+                {
+                    if (byId.TryGetValue(m.GlobalIndex, out var other))
+                        throw new InvalidOperationException(
+                            $"Method id {m.GlobalIndex} is used by both {other.ServiceName}.{other.Alias} and {m.ServiceName}.{m.Alias}: " +
+                            "give each service assembly its own [assembly: MetaMethodIdRange(start)].");
+                    if (!byKey.Add((m.ServiceName, m.Alias, m.Version)))
+                        throw new InvalidOperationException(
+                            $"{m.ServiceName}.{m.Alias}@{m.Version} is declared by more than one service assembly.");
+                    byId[m.GlobalIndex] = m;
+                    methods.Add(m);
+                }
+                foreach (var s in part.KnownStateTypes) states.Add(s);
+                hashes.Add(part.SignatureHash);
+                clientVersion ??= part.ClientVersion;
+            }
+            methods.Sort((a, b) =>
+            {
+                var c = string.CompareOrdinal(a.ServiceName, b.ServiceName);
+                if (c != 0) return c;
+                c = string.CompareOrdinal(a.Alias, b.Alias);
+                return c != 0 ? c : a.Version.CompareTo(b.Version);
+            });
+
+            return new MetaClientSignature
+            {
+                SignatureHash = SignatureHashes.Combine(hashes),
+                ClientVersion = clientVersion,
+                KnownMethods = methods,
+                KnownStateTypes = new List<string>(states),
+            };
+        }
     }
 
     /// <summary>
@@ -233,7 +303,7 @@ namespace SharedMeta.Core.Transport
         /// <summary>
         /// server method id → client method id translation. Indexed by
         /// <c>serverMethodId</c> (= server's <c>GlobalIndex</c>); length =
-        /// server's method count. Value <see cref="UnknownClientMethodId"/>
+        /// server's highest method id + 1. Value <see cref="UnknownClientMethodId"/>
         /// (0xFFFF) means "client doesn't know this method" — used for
         /// server-only methods or methods the client retired. Client uses this on
         /// inbound broadcasts to translate the server's id into its own dispatch
@@ -243,7 +313,7 @@ namespace SharedMeta.Core.Transport
 
         /// <summary>
         /// Per-method verdict indexed by client method id (= client's
-        /// <c>GlobalIndex</c>); length = client's method count. Consulted by
+        /// <c>GlobalIndex</c>); length = client's highest method id + 1. Consulted by
         /// <c>CapabilitiesGate</c> at every RPC: O(1) array index replaces the old
         /// <c>HashSet&lt;MethodIdentity&gt;</c> lookup over four parallel lists.
         /// <c>ForceServerPatchServices</c> (service-level) is folded in here per

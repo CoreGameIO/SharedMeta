@@ -362,15 +362,27 @@ namespace SharedMeta.Generator
 
             var collectedServices = discoveryPipeline.Collect();
 
-            context.RegisterSourceOutput(collectedServices, (spc, services) =>
+            context.RegisterSourceOutput(collectedServices.Combine(context.CompilationProvider), (spc, tuple) =>
             {
+                var (services, compilation) = tuple;
                 var validServices = services.Where(s => s != null && s!.StateTypeFullName != null).ToList()!;
+
+                // Method-id ranges: this assembly's own (when it declares services) against every
+                // referenced service assembly. Runs in servers and clients too, which declare none.
+                var ownStart = MethodIdRangeValidator.OwnStart(compilation);
+                var ranges = MethodIdRangeValidator.Referenced(compilation);
+                if (validServices.Count > 0)
+                    ranges.Add(new MethodIdRangeValidator.Range(compilation.AssemblyName ?? "this assembly", ownStart,
+                        validServices.SelectMany(s => s!.MethodSignatures).Count(), validServices.First()!.Namespace));
+                foreach (var diagnostic in MethodIdRangeValidator.Check(ranges))
+                    spc.ReportDiagnostic(diagnostic);
+
                 if (validServices.Count == 0) return;
 
                 // Use the first namespace as the root namespace for the discovery class
                 var rootNamespace = validServices.First()!.Namespace;
 
-                var source = GameServiceDiscoveryGenerator.Generate(rootNamespace, validServices!);
+                var source = GameServiceDiscoveryGenerator.Generate(rootNamespace, validServices!, ownStart);
                 if (!string.IsNullOrEmpty(source))
                 {
                     spc.AddSource("GameServiceDiscovery.g.cs", source);
@@ -469,7 +481,8 @@ namespace SharedMeta.Generator
                 var hasOrleansConfig = compilation.ReferencedAssemblyNames
                     .Any(a => a.Name == "SharedMeta.Orleans");
                 var discoveryNamespace = discovered.FirstOrDefault(s => s != null && s.StateTypeFullName != null)?.Namespace;
-                var source = ServerMetaConfigurationGenerator.Generate(rootNamespace, validImpls!, hasOrleansConfig, discoveryNamespace);
+                var source = ServerMetaConfigurationGenerator.Generate(rootNamespace, validImpls!, hasOrleansConfig,
+                    discoveryNamespace == null ? null : new[] { discoveryNamespace });
                 if (!string.IsNullOrEmpty(source))
                 {
                     spc.AddSource("ServerMetaConfiguration.g.cs", source!);
@@ -486,7 +499,6 @@ namespace SharedMeta.Generator
                 if (!isServerProject) return;
 
                 var implInfos = new List<ServiceImplInfo>();
-                var discoveryNamespaces = new List<string>();
                 var metaServiceImplAttrName = "SharedMeta.Core.MetaServiceImplAttribute";
 
                 // Scan all referenced assemblies for [MetaServiceImpl] types
@@ -505,7 +517,6 @@ namespace SharedMeta.Generator
 
                     // Find all types with [MetaServiceImpl] attribute
                     var typesWithAttr = GetTypesWithAttribute(assemblySymbol.GlobalNamespace, metaServiceImplAttrName);
-                    var countBefore = implInfos.Count;
                     foreach (var typeSymbol in typesWithAttr)
                     {
                         var info = ServerMetaConfigurationGenerator.Analyze(typeSymbol, compilation);
@@ -513,14 +524,6 @@ namespace SharedMeta.Generator
                         {
                             implInfos.Add(info);
                         }
-                    }
-                    // The assembly's GameServiceDiscoveryBase sits in the namespace its discovery
-                    // pass picked (an interface namespace); look it up rather than guess from impls.
-                    if (implInfos.Count > countBefore)
-                    {
-                        var discovery = FindTypeByName(assemblySymbol.GlobalNamespace, "GameServiceDiscoveryBase");
-                        if (discovery != null && !discovery.ContainingNamespace.IsGlobalNamespace)
-                            discoveryNamespaces.Add(discovery.ContainingNamespace.ToDisplayString());
                     }
                 }
 
@@ -530,8 +533,15 @@ namespace SharedMeta.Generator
                 var hasOrleansConfig = compilation.ReferencedAssemblyNames
                     .Any(a => a.Name == "SharedMeta.Orleans");
                 var emitCallTap = CallTapEmitter.IsTapReferenced(compilation);
+                // Every referenced service assembly contributes its signature; each names the
+                // namespace of its GameServiceDiscoveryBase in the marker its generator wrote.
+                var discoveryNamespaces = MethodIdRangeValidator.Referenced(compilation)
+                    .Select(r => r.DiscoveryNamespace)
+                    .Distinct()
+                    .OrderBy(n => n, System.StringComparer.Ordinal)
+                    .ToList();
                 var source = ServerMetaConfigurationGenerator.GenerateForServerProject(rootNamespace, implInfos, hasOrleansConfig, emitCallTap,
-                    discoveryNamespaces.FirstOrDefault());
+                    discoveryNamespaces);
                 if (!string.IsNullOrEmpty(source))
                 {
                     spc.AddSource("ServerMetaConfiguration.g.cs", source!);
@@ -669,18 +679,6 @@ namespace SharedMeta.Generator
         /// <summary>
         /// Recursively find all types with a specific attribute in a namespace.
         /// </summary>
-        private static INamedTypeSymbol? FindTypeByName(INamespaceSymbol ns, string name)
-        {
-            foreach (var type in ns.GetTypeMembers(name))
-                return type;
-            foreach (var child in ns.GetNamespaceMembers())
-            {
-                var found = FindTypeByName(child, name);
-                if (found != null) return found;
-            }
-            return null;
-        }
-
         private static IEnumerable<INamedTypeSymbol> GetTypesWithAttribute(INamespaceSymbol ns, string attributeFullName)
         {
             foreach (var type in ns.GetTypeMembers())

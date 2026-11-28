@@ -15,6 +15,8 @@
   <ItemGroup>
     <!-- Shared meta services (project reference — generator scans assembly for [MetaServiceImpl]) -->
     <ProjectReference Include="..\SharedMeta.Test.Meta1\SharedMeta.Test.Meta1.csproj" />
+    <!-- A second service assembly on the same server (its own method-id range) -->
+    <ProjectReference Include="..\SharedMeta.Test.SplitConfig.Services\SharedMeta.Test.SplitConfig.Services.csproj" />
     <!-- Server-side infrastructure -->
     <ProjectReference Include="..\..\src\SharedMeta.Server.Core\SharedMeta.Server.Core.csproj" />
     <ProjectReference Include="..\..\src\SharedMeta.Serialization.MemoryPack\SharedMeta.Serialization.MemoryPack.csproj" />

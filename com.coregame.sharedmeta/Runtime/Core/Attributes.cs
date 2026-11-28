@@ -972,6 +972,50 @@ namespace SharedMeta.Core
     }
 
     /// <summary>
+    /// First method id of this assembly's <c>GameMethodIds</c>. Needed only when one process (a
+    /// server, a client, or a shared assembly referencing another) loads more than one assembly
+    /// with <c>[MetaService]</c> interfaces: their ids are compile-time constants, so each
+    /// assembly must number its methods in its own range. Without it the range starts at 0.
+    /// </summary>
+    /// <remarks>
+    /// Ranges may move between releases: client and server ids are matched by
+    /// (service, alias, version) at the handshake, never by number. A build that sees two
+    /// overlapping ranges fails with <c>SHMETA_ID_RANGE</c>.
+    /// </remarks>
+    /// <example>
+    /// [assembly: SharedMeta.Core.MetaMethodIdRange(1000)]
+    /// </example>
+    [AttributeUsage(AttributeTargets.Assembly)]
+    public sealed class MetaMethodIdRangeAttribute : Attribute
+    {
+        public ushort Start { get; }
+        public MetaMethodIdRangeAttribute(ushort start) => Start = start;
+    }
+
+    /// <summary>
+    /// Emitted by the generator on every assembly with <c>[MetaService]</c> interfaces — do not
+    /// apply by hand. Lets an assembly that references it check method-id ranges and find its
+    /// <c>GameServiceDiscoveryBase</c>.
+    /// </summary>
+    [AttributeUsage(AttributeTargets.Assembly)]
+    public sealed class MetaServiceAssemblyAttribute : Attribute
+    {
+        /// <summary>First method id the assembly uses.</summary>
+        public ushort FirstMethodId { get; }
+        /// <summary>Number of method ids, contiguous from <see cref="FirstMethodId"/>.</summary>
+        public ushort MethodCount { get; }
+        /// <summary>Namespace of the assembly's <c>GameServiceDiscoveryBase</c>.</summary>
+        public string DiscoveryNamespace { get; }
+
+        public MetaServiceAssemblyAttribute(ushort firstMethodId, ushort methodCount, string discoveryNamespace)
+        {
+            FirstMethodId = firstMethodId;
+            MethodCount = methodCount;
+            DiscoveryNamespace = discoveryNamespace;
+        }
+    }
+
+    /// <summary>
     /// Specifies the serializer type for code generation.
     /// Apply to the assembly to control generated serialization code.
     /// If not specified, auto-detection is used (MemoryPack if available, otherwise Generic).

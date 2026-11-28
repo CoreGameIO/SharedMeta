@@ -157,8 +157,8 @@ namespace SharedMeta.Server.Core.Session
         /// </summary>
         protected virtual (ClientSignatureAnnotated, ushort[]) ComputeAnnotatedAndMap(MetaClientSignature signature)
         {
-            // Size statuses by max client GlobalIndex + 1 to defensively cover any sparse
-            // index space (production generator emits dense 0..N-1 though).
+            // Sized by max client GlobalIndex + 1: with several service assemblies the ids are
+            // sparse (each assembly numbers from its own [MetaMethodIdRange] start).
             int statusLen = 0;
             foreach (var m in signature.KnownMethods)
                 if (m.GlobalIndex + 1 > statusLen) statusLen = m.GlobalIndex + 1;
@@ -180,7 +180,7 @@ namespace SharedMeta.Server.Core.Session
                 }, clientToServer);
             }
 
-            var serverToClient = new ushort[_serverSignature.Methods.Count];
+            var serverToClient = new ushort[_serverSignature.MethodIdCapacity];
             for (int i = 0; i < serverToClient.Length; i++)
                 serverToClient[i] = ClientSignatureAnnotated.UnknownClientMethodId;
 

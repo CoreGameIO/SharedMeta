@@ -25,6 +25,8 @@ Generator audit: modes read as the compiler sees them, ValueTask everywhere, new
 
 ### Added
 
+- Several service assemblies in one process: `[assembly: MetaMethodIdRange(start)]` gives an assembly its own method-id range; overlapping ranges fail the build (`SHMETA_ID_RANGE`, `SHMETA_ID_OVERFLOW`). The server registers `MetaServerSignature.Merge(...)` over all of them; `ClientSignatureDefault.Add` merges client signatures. One service assembly needs nothing — ids and hashes are unchanged.
+- `MetaServerSignature.MethodIdCapacity` — size for tables indexed by method id.
 - `IDesyncDiagnostics.OnCrossEntityResultMismatch` — CrossOptimistic now compares nested cross-entity results with the server's: paired by (entity, method), null results compared by declared type, a local call with no server counterpart reported. `ICrossEntityResolver.RecordCrossEntityResult` takes the method id and declared result type.
 - `CollectionPatchApplier.ApplyToField` — field-level list patching where either side may be null.
 
@@ -37,6 +39,8 @@ Generator audit: modes read as the compiler sees them, ValueTask everywhere, new
 - A refreshed subscription re-materializes its configs; `[NoMigrate]` floor configs are fetched asynchronously before the call.
 - `ValueTask` / `ValueTask<T>` on cross-entity callers, Notification, `[ServerMetaService]` bridges and QueryApi.
 - `[ServerMetaService]` bridges with types from other namespaces (`List<T>`, DTOs) compile.
+- A `[MetaServiceImpl]` class with any name, or in another namespace than its interface, compiles on client and server (it had to be `{interface namespace}.{interface name without I}`).
+- With several service assemblies the server registered the first one's signature only and the client kept the last one loaded.
 - Foreign-service replay unboxes `[Transformer]` arguments.
 - A nullable `List<T>` patched while null on the receiver kept its old value; reading it through `PatchState` threw.
 - `PatchState` reads a null collection (list, dictionary, set, array) as null, like the raw state, so `_PatchTracked` and DeepDesync branch the same as Optimistic and a pure read ships no patch; nullable collection properties are nullable on the wrapper and accept null.

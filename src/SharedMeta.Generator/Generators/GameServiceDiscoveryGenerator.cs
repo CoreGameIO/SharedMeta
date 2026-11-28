@@ -281,7 +281,7 @@ namespace SharedMeta.Generator.Generators
         /// <summary>
         /// Generate the GameServiceDiscovery abstract class and concrete implementations.
         /// </summary>
-        public static string Generate(string rootNamespace, IEnumerable<DiscoveredServiceInfo> services)
+        public static string Generate(string rootNamespace, IEnumerable<DiscoveredServiceInfo> services, ushort idStart = 0)
         {
             var serviceList = services.Where(s => s.StateTypeFullName != null).ToList();
             if (serviceList.Count == 0) return "";
@@ -306,6 +306,11 @@ namespace SharedMeta.Generator.Generators
                     sb.AppendLine($"using {ns};");
                 }
             }
+
+            // Read by assemblies that reference this one: id-range overlap check, and where the
+            // discovery class lives.
+            var methodCount = serviceList.SelectMany(s => s.MethodSignatures).Count();
+            sb.AppendLine($"[assembly: global::SharedMeta.Core.MetaServiceAssembly({idStart}, {methodCount}, \"{rootNamespace}\")]");
 
             sb.AppendLine();
             sb.AppendLine($"namespace {rootNamespace}");
@@ -409,7 +414,7 @@ namespace SharedMeta.Generator.Generators
             // Emit the per-service signatures consumed by the 0.22+ negotiation flow.
             // Legacy "MethodSignatures dictionary + GetMethodSignatures()" emit was removed —
             // SessionConnectRequest no longer carries that field; the validator path was dead.
-            EmitClientSignature(sb, serviceList.SelectMany(s => s.MethodSignatures).ToList(), serviceList, rootNamespace);
+            EmitClientSignature(sb, serviceList.SelectMany(s => s.MethodSignatures).ToList(), serviceList, rootNamespace, idStart);
             sb.AppendLine("    }");
 
             sb.AppendLine("}");
@@ -424,7 +429,7 @@ namespace SharedMeta.Generator.Generators
         /// <c>RegisterClientSignatureRequest.Signature</c> (phase-2). Identical bits across
         /// every client build that ships the same set of <c>[MetaMethod]</c> declarations.
         /// </summary>
-        private static void EmitClientSignature(StringBuilder sb, List<MethodSignatureInfo> allSignatures, List<DiscoveredServiceInfo> services, string rootNamespace)
+        private static void EmitClientSignature(StringBuilder sb, List<MethodSignatureInfo> allSignatures, List<DiscoveredServiceInfo> services, string rootNamespace, ushort idStart)
         {
             // Sort by (ServiceName, Alias, Version) for canonical form. Signal/query methods are
             // included — they're still part of the client's protocol surface and the server may
@@ -452,6 +457,9 @@ namespace SharedMeta.Generator.Generators
             canonicalSb.Append("||states=");
             foreach (var st in stateTypes)
                 canonicalSb.Append(st).Append(';');
+            // Ids are part of the cached annotation (id translation tables), so a moved range must
+            // be a new signature. Omitted at 0 so single-assembly hashes stay as they were.
+            if (idStart != 0) canonicalSb.Append("||idstart=").Append(idStart);
             var signatureHash = SignatureHashGenerator.ComputeFnv1aHash(canonicalSb.ToString());
 
             sb.AppendLine("        /// <summary>");
@@ -469,7 +477,7 @@ namespace SharedMeta.Generator.Generators
             // Client-side global index — stable per client build, canonical sort order.
             // Used as wire identifier in RpcCall.MethodId; server translates to its own
             // server-side index via the per-signature clientToServer map.
-            ushort cIdx = 0;
+            ushort cIdx = idStart;
             foreach (var s in sorted)
             {
                 sb.AppendLine("                    new global::SharedMeta.Core.Transport.KnownMethodEntry");
@@ -535,7 +543,7 @@ namespace SharedMeta.Generator.Generators
                 sb.AppendLine("    /// </summary>");
                 sb.AppendLine("    public static class GameMethodIds");
                 sb.AppendLine("    {");
-                ushort kIdx = 0;
+                ushort kIdx = idStart;
                 foreach (var s in sorted)
                 {
                     var safeName = SignatureHashGenerator.MakeMethodIdConstName(s.ServiceName, s.MethodAlias, s.Version);
@@ -555,7 +563,7 @@ namespace SharedMeta.Generator.Generators
             // RegisterAllServices instead — called before ConnectAsync, and the dispatcher resolves
             // the default at connect time. Layer-neutral (SharedMeta.Core), so it also compiles into
             // the server assembly where it just sets an unused static. Explicit option still wins;
-            // last writer wins across multiple signature-bearing assemblies.
+            // several service assemblies each add theirs and the default is their merge.
             sb.AppendLine("#if NET5_0_OR_GREATER");
             sb.AppendLine($"namespace {rootNamespace}.Generated");
             sb.AppendLine("{");
@@ -563,7 +571,7 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("    {");
             sb.AppendLine("        [global::System.Runtime.CompilerServices.ModuleInitializer]");
             sb.AppendLine("        internal static void Register()");
-            sb.AppendLine($"            => global::SharedMeta.Core.Transport.ClientSignatureDefault.Value = global::{rootNamespace}.GameServiceDiscoveryBase.ClientSignature;");
+            sb.AppendLine($"            => global::SharedMeta.Core.Transport.ClientSignatureDefault.Add(global::{rootNamespace}.GameServiceDiscoveryBase.ClientSignature);");
             sb.AppendLine("    }");
             sb.AppendLine("}");
             sb.AppendLine("#endif");
@@ -616,6 +624,7 @@ namespace SharedMeta.Generator.Generators
             serverCanonicalSb.Append("||states=");
             foreach (var st in stateTypes)
                 serverCanonicalSb.Append(st).Append(';');
+            if (idStart != 0) serverCanonicalSb.Append("||idstart=").Append(idStart);
             var serverSignatureHash = SignatureHashGenerator.ComputeFnv1aHash(serverCanonicalSb.ToString());
 
             sb.AppendLine("        public static readonly global::SharedMeta.Core.Transport.MetaServerSignature ServerSignature =");
@@ -637,7 +646,7 @@ namespace SharedMeta.Generator.Generators
             // Global index assigned in canonical sort order — stable per server build.
             // Used as the server-side dispatch key (jump table on ushort) and as the
             // wire identifier after capability negotiation translates client local ids.
-            ushort gIdx = 0;
+            ushort gIdx = idStart;
             foreach (var s in sorted)
             {
                 sb.AppendLine("                    new global::SharedMeta.Core.Transport.ServerMethodEntry");

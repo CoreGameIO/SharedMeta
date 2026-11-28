@@ -97,6 +97,8 @@ public static class TestServerConfiguration
         // Config pool fixture: two services on one state, each with its own config.
         services.AddSingleton<IMetaConfigProvider<PoolShopConfig>>(new TestPoolShopConfigProvider());
         services.AddSingleton<IMetaConfigProvider<PoolVaultConfig>>(new TestPoolVaultConfigProvider());
+        // Second service assembly on this server (SharedMeta.Test.SplitConfig.Services).
+        services.AddSingleton<IMetaConfigProvider<SharedMeta.Test.SplitConfig.Models.SplitConsumerConfig>>(new TestSplitConsumerConfigProvider());
         // _PatchTracked copy dependency fixture: the [ServerMetaService] bridge.
         services.AddTransient<IPatchCopyBridge, TestPatchCopyBridge>();
         services.AddSingleton<IConfigVersionResolver>(ConfigVersionResolver);
@@ -213,6 +215,13 @@ public class TestCounterAltConfigProvider : IMetaConfigProvider<CounterAltConfig
 public class TestPoolShopConfigProvider : IMetaConfigProvider<PoolShopConfig>
 {
     public PoolShopConfig GetConfig(MetaConfigVersion version) => new() { Price = version.Major * 100 };
+}
+
+/// <summary>Fixed instance for the second service assembly's config.</summary>
+public class TestSplitConsumerConfigProvider : IMetaConfigProvider<SharedMeta.Test.SplitConfig.Models.SplitConsumerConfig>
+{
+    private readonly SharedMeta.Test.SplitConfig.Models.SplitConsumerConfig _instance = new();
+    public SharedMeta.Test.SplitConfig.Models.SplitConsumerConfig GetConfig(MetaConfigVersion version) => _instance;
 }
 
 /// <summary>Echoes the version: <c>Capacity = Major * 1000</c>.</summary>

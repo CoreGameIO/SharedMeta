@@ -94,6 +94,12 @@ public class TestClusterFixture : IAsyncLifetime
     /// cluster's own <c>Forced</c> so existing tests keep the coverage they had; per-mode tests
     /// pass their own.
     /// </param>
+    /// <summary>Server signature over both service assemblies the silo hosts.</summary>
+    public static readonly SharedMeta.Core.Transport.MetaServerSignature ServerSignature =
+        SharedMeta.Core.Transport.MetaServerSignature.Merge(
+            SharedMeta.Test.Meta1.GameServiceDiscoveryBase.ServerSignature,
+            SharedMeta.Test.SplitConfig.Services.GameServiceDiscoveryBase.ServerSignature);
+
     public IMetaConnectionHandlerFactory CreateHandlerFactory(
         MetaTransportOptions? transportOptions = null,
         IPlayerIdentityValidator? identityValidator = null,
@@ -103,9 +109,9 @@ public class TestClusterFixture : IAsyncLifetime
         // 0.24.0+ Construct IClientSignatureRegistry + MetaServerSignature outside the silo
         // DI graph so MetaConnectionHandler can translate client→server MethodId on every RPC.
         // (TestCluster's SiloHandle does not expose ServiceProvider in Orleans 8, so we recreate
-        // the same wiring ConfigureMeta would have done.) The shared GameServiceDiscoveryBase
-        // is the codegen singleton for the SharedMeta.Test.Meta1 assembly.
-        var serverSignature = SharedMeta.Test.Meta1.GameServiceDiscoveryBase.ServerSignature;
+        // the same wiring ConfigureMeta would have done.) The silo hosts two service assemblies,
+        // so the signature is their merge — what the generated ConfigureMeta registers.
+        var serverSignature = ServerSignature;
         var sigRegistry = new SharedMeta.Server.Core.Session.ClientSignatureRegistry(GrainFactory, serverSignature);
 
         return new MetaConnectionHandlerFactory(

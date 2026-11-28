@@ -30,6 +30,10 @@ internal static class GeneratorHarness
 
         public string ErrorText => string.Join(Environment.NewLine, Errors.Take(20));
 
+        /// <summary>Errors the generator reported itself (ReportDiagnostic), not compile errors.</summary>
+        public List<Diagnostic> GeneratorErrors => GeneratorDiagnostics
+            .Where(d => d.Severity == DiagnosticSeverity.Error).ToList();
+
         public bool HasFile(string suffix)
             => Run.GeneratedTrees.Any(t => t.FilePath.EndsWith(suffix, StringComparison.Ordinal));
 
@@ -80,6 +84,39 @@ internal static class GeneratorHarness
             s_references.Value.Append(image),
             new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, nullableContextOptions: NullableContextOptions.Enable));
         return Drive(server);
+    }
+
+    /// <summary>
+    /// Compiles each shared source as its own assembly (referencing the ones before it when
+    /// <paramref name="chain"/>, otherwise independent of each other), then
+    /// runs <paramref name="consumerSource"/> as a final assembly referencing all of them (a server
+    /// project: the harness references SharedMeta.Server.Core everywhere).
+    /// </summary>
+    public static Result RunMulti(string[] sharedSources, bool chain = false, string consumerSource = "namespace GenTest.Host { internal static class Anchor { } }")
+    {
+        var images = new List<MetadataReference>();
+        for (int i = 0; i < sharedSources.Length; i++)
+        {
+            var shared = Drive(CSharpCompilation.Create(
+                $"GenTest.Shared{i}",
+                new[] { CSharpSyntaxTree.ParseText(sharedSources[i], new CSharpParseOptions(LanguageVersion.Latest)) },
+                chain ? s_references.Value.Concat(images) : s_references.Value,
+                new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, nullableContextOptions: NullableContextOptions.Enable)));
+            if (shared.Errors.Count > 0 || shared.GeneratorErrors.Count > 0)
+                throw new InvalidOperationException($"Shared assembly {i} failed:" + Environment.NewLine
+                    + shared.ErrorText + string.Join(Environment.NewLine, shared.GeneratorErrors));
+            using var stream = new MemoryStream();
+            var emit = shared.Output.Emit(stream);
+            if (!emit.Success)
+                throw new InvalidOperationException($"Shared assembly {i} failed to emit.");
+            images.Add(MetadataReference.CreateFromImage(ImmutableArray.Create(stream.ToArray())));
+        }
+
+        return Drive(CSharpCompilation.Create(
+            "GenTest.Consumer",
+            new[] { CSharpSyntaxTree.ParseText(consumerSource, new CSharpParseOptions(LanguageVersion.Latest)) },
+            s_references.Value.Concat(images),
+            new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, nullableContextOptions: NullableContextOptions.Enable)));
     }
 
     private static Result Drive(Compilation compilation)
