@@ -99,9 +99,15 @@ namespace SharedMeta.Server.Core.Grains
         Task HandleSignalAsync(RpcCall call);
 
         /// <summary>
-        /// Get the current serialized state of this entity (read-only).
-        /// Returns null if the entity hasn't been activated or has no state.
+        /// Get the current serialized state of this entity (read-only). Returns null for an entity
+        /// that was never written and has no in-memory changes.
+        /// <para>
+        /// <c>[AlwaysInterleave]</c>: it only packs the current state, so it may run while the
+        /// grain awaits inside another call — that is what lets A → B → <c>GetState(A)</c> answer
+        /// instead of waiting for A's own call to finish. The reader sees A's state as of that await.
+        /// </para>
         /// </summary>
+        [AlwaysInterleave]
         Task<byte[]?> GetEntityStateAsync();
 
         /// <summary>

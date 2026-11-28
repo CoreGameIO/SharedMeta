@@ -286,5 +286,12 @@ namespace SharedMeta.Core.Transport
         /// dispatcher after translating <see cref="StateTypeId"/>. Never on the wire.
         /// </summary>
         [Id(12), IgnoreMember, MemoryPackIgnore] public string StateTypeName { get; set; } = "";
+
+        /// <summary>
+        /// Per-entity capability overlay for this client, as on a subscribe. A resumed client
+        /// replaces the overlay it held, so an entity that now force-patches or rejects one of its
+        /// services takes effect without a resubscribe. Null when nothing applies.
+        /// </summary>
+        [Id(14), Key(14)] public EntityAugmentedCapabilities? AugmentedCapabilities { get; set; }
     }
 }

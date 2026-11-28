@@ -121,6 +121,11 @@ public abstract class MetaProviderBase<TState> : IMetaProvider<TState>, SharedMe
         return serializer.PackForExternalUsage(op);
     }
 
+    private byte[]? _emptyPatchBytes;
+
+    /// <summary>A patch root with no changes: applying it does nothing, unlike "no patch", which means replay.</summary>
+    private byte[] EmptyPatchBytes => _emptyPatchBytes ??= Context.Serializer.PackForExternalUsage(new PatchNode(-1));
+
     /// <summary>
     /// Service resolver for dependency injection (e.g., IRandomService).
     /// Set via constructor or before Initialize is called.
@@ -1043,6 +1048,12 @@ public abstract class MetaProviderBase<TState> : IMetaProvider<TState>, SharedMe
         // (e.g. inside [NoMigrate] methods that must be schema-tolerant).
         MetaContext.Version = CurrentStateSchemaVersion;
 
+        // Cross-entity calls of the method and of triggers already run. Kept outside the try: a
+        // call that fails after another entity committed must still report it, or the caller's
+        // session holds that entity's later broadcasts forever.
+        List<CrossEntityOperationInfo>? crossEntityCalls = null;
+        bool inTrigger = false;
+
         try
         {
             MetaContext.CallerId = call.CallerId;
@@ -1171,7 +1182,7 @@ public abstract class MetaProviderBase<TState> : IMetaProvider<TState>, SharedMe
             var namedRandomScrollDeltas = ComputeNamedScrollDeltas(namedScrollsBefore);
 
             // Capture cross-entity calls made during this operation
-            var crossEntityCalls = MetaContext.CrossEntityCalls;
+            crossEntityCalls = MetaContext.CrossEntityCalls;
 
             // Populate pooled response — the originator's RPC reply shape. Carries both
             // ReplayPayload and PatchBytes when both are available; the client picks the
@@ -1229,6 +1240,7 @@ public abstract class MetaProviderBase<TState> : IMetaProvider<TState>, SharedMe
             // 0.24.0+ TriggersToExecute carries client-local MethodIds directly (emitted by the
             // dispatcher as GameMethodIds constants). No runtime alias-to-id lookup or string
             // plumbing — DispatchCall takes the id straight through.
+            bool anyTriggerForcePersist = false;
             if (result.TriggersToExecute is { Count: > 0 } triggers)
             {
                 _pooledTriggerSlice.Clear();
@@ -1258,7 +1270,17 @@ public abstract class MetaProviderBase<TState> : IMetaProvider<TState>, SharedMe
 
                     MetaContext.BeginOperation();
                     DispatchKind = SharedMeta.Server.Core.Diagnostics.MetaDispatchKind.Trigger;
+                    inTrigger = true;
                     var triggerResult = await DispatchCall(triggerMethodId, default(ReadOnlyMemory<byte>));
+                    anyTriggerForcePersist |= triggerResult.ForcePersist;
+                    // BeginOperation started a fresh list for this trigger; its cross-entity calls
+                    // belong to the RPC's result like the method's own.
+                    if (MetaContext.CrossEntityCalls is { Count: > 0 } triggerCalls)
+                    {
+                        crossEntityCalls ??= new List<CrossEntityOperationInfo>(triggerCalls.Count);
+                        crossEntityCalls.AddRange(triggerCalls);
+                    }
+                    inTrigger = false;
                     // triggerResult.ResultBytes is byte[]-backed (dispatcher no longer pools).
                     // Embedded into the trigger op below; GC reclaims when the op resets.
 
@@ -1289,6 +1311,12 @@ public abstract class MetaProviderBase<TState> : IMetaProvider<TState>, SharedMe
                             _intermediateWriter.Reset(); var w = _intermediateWriter;
                             Context.Serializer.Pack(triggerPatchRoot, w);
                             triggerPatchBytes = w.WrittenMemory;
+                        }
+                        else if (triggerPatchForFanOut && executionMode != ExecutionMode.ServerPatch)
+                        {
+                            // Same as the method: the force-patch audience takes a no-op patch,
+                            // never the trigger body it must not run.
+                            triggerPatchBytes = EmptyPatchBytes;
                         }
                         MetaContext.PatchWrapper = null;
                     }
@@ -1378,11 +1406,17 @@ public abstract class MetaProviderBase<TState> : IMetaProvider<TState>, SharedMe
             // Variant 2: patch-eligible audience — subscribers that must take the method or one
             // of its triggers as a patch. The method's replay is swapped for its patch only when
             // the method itself needs it; each trigger's, when that trigger has a patch.
-            bool methodPatchVariant = requirePatchForFanOut && !origPatch.IsEmpty;
+            // A body that changed nothing still owes this audience a patch — an empty one: without
+            // it the subscriber falls back to replaying the body it must not run.
+            bool methodPatchVariant = requirePatchForFanOut && patchRoot != null;
             if (!patchForAll && (methodPatchVariant || anyTriggerPatch))
             {
                 var origReplay = _pooledBroadcastOp.ReplayPayload;
-                if (methodPatchVariant) _pooledBroadcastOp.ReplayPayload = default;
+                if (methodPatchVariant)
+                {
+                    _pooledBroadcastOp.ReplayPayload = default;
+                    if (origPatch.IsEmpty) _pooledBroadcastOp.PatchBytes = EmptyPatchBytes;
+                }
                 else _pooledBroadcastOp.PatchBytes = default;
                 if (anyTriggerPatch) StashTriggerPayloads(fanOutTriggers!, patch: false);
                 broadcastPatchBytes = PackBytes(Context.Serializer, _pooledBroadcastOp);
@@ -1403,7 +1437,7 @@ public abstract class MetaProviderBase<TState> : IMetaProvider<TState>, SharedMe
                 BroadcastReplayBytes = broadcastReplayBytes,
                 BroadcastPatchBytes = broadcastPatchBytes,
                 CrossEntityCalls = crossEntityCalls,
-                ForcePersist = result.ForcePersist,
+                ForcePersist = result.ForcePersist || anyTriggerForcePersist,
                 Error = null,
             };
         }
@@ -1418,15 +1452,29 @@ public abstract class MetaProviderBase<TState> : IMetaProvider<TState>, SharedMe
             _pooledResponseOp.Error = ex.Message;
             var errBytes = PackBytes(Context.Serializer, _pooledResponseOp);
             _outgoingResponse = errBytes;
+
+            // Before the capture the method's own list is still the context's; a trigger that threw
+            // still holds its calls there, not yet appended.
+            var committed = crossEntityCalls ?? MetaContext.CrossEntityCalls;
+            if (inTrigger && MetaContext.CrossEntityCalls is { Count: > 0 } triggerCalls && !ReferenceEquals(committed, triggerCalls))
+            {
+                committed = committed == null ? new List<CrossEntityOperationInfo>() : new List<CrossEntityOperationInfo>(committed);
+                committed.AddRange(triggerCalls);
+            }
             return new HandleCallResult
             {
                 ResponseBytes = errBytes,
                 Error = ex.Message,
                 Rejected = IsRejection(ex),
+                CrossEntityCalls = committed,
             };
         }
         finally
         {
+            // A method or trigger that threw left its patch wrapper set; the next call would
+            // otherwise run through the patch-tracked copy into a dead patch tree.
+            MetaContext.PatchWrapper = null;
+            MetaContext.ClientDebug = null;
             MetaContextAccessor.Current = null;
         }
     }
@@ -1452,17 +1500,23 @@ public abstract class MetaProviderBase<TState> : IMetaProvider<TState>, SharedMe
 
         DispatchResult result;
         var outerKind = DispatchKind;
+        // Server-internal like any cross-entity hop: a GenerateClientApi = false target is reachable.
+        var outerIsClientCall = MetaContext.IsClientCall;
         try
         {
             // Sibling nested call.
             DispatchKind = SharedMeta.Server.Core.Diagnostics.MetaDispatchKind.Nested;
+            MetaContext.IsClientCall = false;
             result = await DispatchCall(methodId, argsBytes);
         }
         finally
         {
+            MetaContext.IsClientCall = outerIsClientCall;
             DispatchKind = outerKind;
-            // Always pop, even on exception, to keep outer recorder state coherent.
-            MetaContext.PopNestedOperation(frame, out _);
+            // Always pop, even on exception, to keep outer recorder state coherent. Calls the
+            // nested op made to other entities join the outer list, ahead of the self-call entry.
+            MetaContext.PopNestedOperation(frame, out var nestedCrossEntityCalls);
+            MetaContext.AppendCrossEntityCalls(nestedCrossEntityCalls);
         }
 
         return new CrossEntityOperationInfo {
@@ -1555,6 +1609,10 @@ public abstract class MetaProviderBase<TState> : IMetaProvider<TState>, SharedMe
             MetaContext.ServerTimeTicks = fromEntity ? call.ServerTimeTicks : DateTime.UtcNow.Ticks;
             MetaContext.IsClientCall = !fromEntity;
             MetaContextAccessor.Current = MetaContext;
+            // A query records no replay, but the recorders around cross-entity queries,
+            // GetState<T> and [ServerMetaService] bridges still write — into a null writer, as for
+            // a signal, instead of failing on a writer with no operation in progress.
+            MetaContext.SignalMode = true;
 
             // Reclaim any pool buffers / outgoing tokens left over from the previous call.
             FlushPendingNamedScrollReturns();
@@ -1581,6 +1639,7 @@ public abstract class MetaProviderBase<TState> : IMetaProvider<TState>, SharedMe
         }
         finally
         {
+            MetaContext.SignalMode = false;
             MetaContextAccessor.Current = null;
         }
     }
@@ -1612,8 +1671,15 @@ public abstract class MetaProviderBase<TState> : IMetaProvider<TState>, SharedMe
         try
         {
             MetaContext.CallerId = call.CallerId;
+            MetaContext.CallerClientVersion = call.CallerClientVersion;
             MetaContext.ServerTimeTicks = DateTime.UtcNow.Ticks;
             MetaContext.IsClientCall = true; // signals always come from clients
+            // A signal reads [ServiceConfig] and config-aware transformers like any call: bind the
+            // caller's configs, or it reads null on a cold grain and the last call's on a warm one.
+            await WarmConfigCachesAsync(call.CallerClientVersion);
+            MetaContext.Configs = GetCachedServiceConfigsForClient(call.CallerClientVersion);
+            MetaContext.ConfigVersions = GetCachedServiceConfigVersionsForClient(call.CallerClientVersion);
+            MetaContext.Version = CurrentStateSchemaVersion;
             // Enable signal mode so any bridge Recorder's Writer.Write becomes a no-op
             // (the payload produced during signal execution has no consumer).
             MetaContext.SignalMode = true;

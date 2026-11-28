@@ -1026,19 +1026,23 @@ namespace SharedMeta.Client
             {
                 foreach (var v in verdicts)
                 {
-                    if (v.Status == Core.Transport.SubscriptionStatus.Continued)
-                        continue; // server confirmed our view; nothing to apply
-
                     if (v.Status == Core.Transport.SubscriptionStatus.Failed)
                         continue; // defensive — Resume should have aborted upstream
 
-                    // 0.33.0+ StateTypeName disambiguates verdicts when two state types share an
+                    // StateTypeName disambiguates verdicts when two state types share an
                     // entityId (e.g. Inventory/Profile/Wallet keyed by playerId) — without it a
                     // verdict couldn't be correlated back to the right connection on Resume.
                     if (string.IsNullOrEmpty(v.StateTypeName)
                         || !_byStateTypeName.TryGetValue(v.StateTypeName, out var stateEntry)
                         || !TryGetConnection(v.EntityId, stateEntry.Config.StateType, out var connection))
                         continue;
+
+                    // The per-entity overlay is recomputed on every reclaim: a config boundary
+                    // crossed while the client was away force-patches or rejects services now.
+                    connection.Network.EntityCapabilities = v.AugmentedCapabilities;
+
+                    if (v.Status == Core.Transport.SubscriptionStatus.Continued)
+                        continue; // server confirmed our state view; nothing else to apply
 
                     if (v.StateBytes is not { Length: > 0 })
                         continue; // Refreshed without bytes — malformed, skip

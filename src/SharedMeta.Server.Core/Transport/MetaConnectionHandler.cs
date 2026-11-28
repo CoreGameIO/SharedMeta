@@ -730,6 +730,7 @@ namespace SharedMeta.Server.Core.Transport
                     NamedRandomsBytes = result.NamedRandomsBytes,
                     ConfigVersions = result.ConfigVersions,
                     FeatureRequirement = result.FeatureRequirement,
+                    AugmentedCapabilities = result.AugmentedCapabilities,
                 };
             }
             catch (Exception ex)

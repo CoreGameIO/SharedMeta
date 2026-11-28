@@ -32,6 +32,10 @@ namespace SharedMeta.Test.Meta1
         [MetaMethod(Alias = "BumpRandom", Mode = ExecutionMode.Optimistic, Version = 1)]
         int BumpRandom();
 
+        /// <summary>Changes nothing — a force-patched subscriber must still get a (no-op) patch.</summary>
+        [MetaMethod(Alias = "Touch", Mode = ExecutionMode.Optimistic, Version = 1)]
+        int Touch();
+
         [MetaMethod(Mode = ExecutionMode.ServerReplace)]
         int BumpReplace(int amount);
 
@@ -75,6 +79,8 @@ namespace SharedMeta.Test.Meta1
             State.Value += Context.Random!.Next(1, 100);
             return State.Value;
         }
+
+        public int Touch() => State.Value;
 
         public int BumpReplace(int amount)
         {

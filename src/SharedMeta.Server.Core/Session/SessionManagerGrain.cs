@@ -720,7 +720,8 @@ namespace SharedMeta.Server.Core.Session
                     EntitySequenceNumber = snapshot.CurrentSequenceNumber,
                     OptimisticRandomBytes = snapshot.OptimisticRandomBytes,
                     NamedRandomsBytes = snapshot.NamedRandomsBytes,
-                    ConfigVersions = snapshot.ConfigVersions
+                    ConfigVersions = snapshot.ConfigVersions,
+                    AugmentedCapabilities = snapshot.AugmentedCapabilities,
                 };
             }
 

@@ -52,7 +52,7 @@ public class GetStateTests
     }
 
     [Fact(Timeout = 60_000)]
-    public async Task GetState_ReturnsDefaultForNewEntity()
+    public async Task GetState_ReturnsNullForEntityNobodyCreated()
     {
         // Arrange
         var server = new InProcessServer(_fixture.CreateHandlerFactory());
@@ -65,12 +65,12 @@ public class GetStateTests
 
         var apiA = await resolver.GetServiceAsync<CounterServiceApiClient>(entityA);
 
-        // Act — read state of an entity that has never been used
-        // Orleans will activate it with default state (Sum = 0)
+        // Act — read state of an entity that has never been used. The grain activates, but with
+        // no stored record and no changes there is no state to return.
         var result = await apiA.ReadOtherEntityStateAsync(nonExistentEntity);
 
-        // Assert — returns default Sum (0), not -1 (null)
-        Assert.Equal(0, result);
+        // Assert — null (the service maps it to -1), not a default-constructed state
+        Assert.Equal(-1, result);
         Assert.Empty(client.DetectedIssues);
     }
 

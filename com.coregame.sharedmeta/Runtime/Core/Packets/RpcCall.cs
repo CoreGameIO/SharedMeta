@@ -89,5 +89,14 @@ namespace SharedMeta.Core
         /// handler and by cross-entity dispatch; null for calls with no trace (the receiver starts one).
         /// </summary>
         [Id(10), Key(10)] public string? TraceParent { get; set; }
+
+        /// <summary>
+        /// Entities whose calls are waiting on this one, outermost first, each as
+        /// <c>"{state type full name}|{entity id}"</c>. Server-set on cross-entity hops. An entity
+        /// grain handles one call at a time, so calling back into any of them would wait for its
+        /// own caller: the sender refuses the call instead of blocking both until the timeout.
+        /// Null for calls from a client or from server code outside an entity call.
+        /// </summary>
+        [Id(11), Key(11)] public string[]? CallChain { get; set; }
     }
 }

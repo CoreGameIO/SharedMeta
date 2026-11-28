@@ -111,6 +111,10 @@ namespace SharedMeta.Test.Meta1
         [MetaMethod(Alias = "AddOtherSumViaQuery", Mode = ExecutionMode.Server)]
         Task<long> AddOtherSumViaQuery(string otherEntityId);
 
+        /// <summary>A query that reads another counter through Context.GetState — no replay is recorded.</summary>
+        [MetaMethod(Alias = "PeekOtherSum", Mode = ExecutionMode.Query)]
+        Task<long> PeekOtherSum(string otherEntityId);
+
         /// <summary>
         /// Draw a random value from one of the named random streams.
         /// Optimistic: the client advances its local stream and sends the call to server

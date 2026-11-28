@@ -25,6 +25,7 @@ Generator audit: modes read as the compiler sees them, ValueTask everywhere, new
 - **Breaking (wire):** the client signature hash is `MetaClientSignature.ComputeHash()` — SHA-256 of the canonical content — and the server recomputes it on registration, refusing a mismatch, repeated method ids or oversized signatures. Every client re-registers once.
 - **Breaking:** session-bound `ISessionManager` methods take the caller's `sessionId` (`SetObserverAsync`, `ClearObserverAsync`, `OnTransportDisconnectedAsync`, `Subscribe/UnsubscribeFromEntityAsync`, `AcknowledgeSequenceAsync`); a stale or empty id is ignored. `GracefulDisconnectAsync(Guid.Empty)` no longer matches any session.
 - **Breaking:** the debug API is closed unless `MetaTransportOptions.AllowDebugApi = true` is registered (it was open when no options were registered).
+- **Breaking (behaviour):** `Context.GetState<T>` returns null for an entity nobody created, as documented (it returned a default state). A cross-entity call back into an entity waiting further up the chain (A → B → A) throws `CrossEntityCycleException` at once instead of timing out; cross-entity calls carry `RpcCall.CallChain`.
 
 ### Added
 
@@ -41,6 +42,13 @@ Generator audit: modes read as the compiler sees them, ValueTask everywhere, new
 - A reconnect after graceful disconnect could hit a null pending-packet list.
 - The signature registry publishes a signature only after persisting it; its silo cache is bounded.
 - Removed a dead Orleans surrogate for `RpcCall` that carried 4 of its 11 fields (the generated codec took precedence).
+- `[MetaInit]` / migration run lazily by a cross-entity or `ServerApi` call persisted the state with the old schema version, so the next activation ran it again over migrated data.
+- A method or trigger that threw left the patch wrapper set for the next call.
+- `Context.GetState<T>` in a Query method failed ("Writer already completed").
+- A force-patched subscriber got the replay of a body that changed nothing instead of an empty patch (method and trigger).
+- Cross-entity calls made by triggers, by a nested self-call, or before the method failed were dropped from the result, leaving the caller's session holding that entity's broadcasts.
+- `AugmentedCapabilities` reached no client (subscribe response, repeat subscribe, Resume verdicts).
+- Signals bind the caller's configs and version; a nested self-call runs as server-internal; trigger `ForcePersist` is honoured; config pins come back on reactivation and a rejected subscribe releases its pin.
 
 - Configs on a state served by several services: the client read a sibling's config at another service's index; the client now keeps one config pool per entity, so a service it never opened replays under its own config.
 - Replay under the executed config version for every config, not only the primary (`Server` responses, patch fallbacks, broadcasts, trigger ops).

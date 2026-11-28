@@ -163,6 +163,9 @@ namespace SharedMeta.Test.Meta1
 
         public long PeekSum() => State.Sum;
 
+        public async Task<long> PeekOtherSum(string otherEntityId)
+            => (await Context.GetState<CounterState>(otherEntityId))?.Sum ?? -1;
+
         public async Task<long> AddOtherSumViaQuery(string otherEntityId)
         {
             var otherSum = await GetICounterService(otherEntityId).PeekSumAsync();

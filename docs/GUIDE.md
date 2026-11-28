@@ -1613,6 +1613,8 @@ public partial class ProfileService : IProfileService
 
 This fixes the "gift-to-self deadlock": pre-0.20.0, calling `GetIInventoryService(self).GrantItem(...)` deadlocked because Orleans grain RPC into a non-reentrant grain stalls awaiting itself.
 
+A call back into an entity further up the chain (A → B → A) cannot run either: A is waiting for B. Each cross-entity call carries its chain (`RpcCall.CallChain`), and such a call throws `CrossEntityCycleException` at once instead of blocking both entities until the grain call timeout. Restructure so the inner entity returns data instead of calling back, or use `Notification` for the callback.
+
 #### Explicit — `Get{Iface}SiblingAsync()`
 
 For each entity-service dep whose `[MetaService(StateType=...)]` matches this impl's `TState`, the generator emits an async sibling accessor returning the **original** interface:
@@ -1764,8 +1766,8 @@ if (neighborState != null)
 **How it works:**
 - **Server:** Calls target grain via `[AlwaysInterleave]` method (read-only, no sequence increment, no broadcasts). Records state bytes to replay payload.
 - **Client (replay):** Reads pre-recorded bytes from replay payload — deterministic, no network call.
-- **`[AlwaysInterleave]`:** Prevents deadlocks when two entities read each other's state simultaneously.
-- **Result is nullable:** Returns `null` if the target entity type is unknown. Note: if the entity exists but has never been used, Orleans activates it with default state (not null).
+- **`[AlwaysInterleave]`:** Prevents deadlocks when two entities read each other's state simultaneously, and lets A → B → `GetState(A)` answer while A waits (the reader sees A's state at that await). Reading your own entity needs no grain hop.
+- **Result is nullable:** Returns `null` when the target entity type is unknown or nobody created the entity (no stored record, no changes) — not a default-constructed state.
 
 **Use cases:**
 - Map generation split into shards where each shard reads neighbors
