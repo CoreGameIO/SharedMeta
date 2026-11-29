@@ -65,6 +65,8 @@ namespace ClanWars.Client.Common
                     PlayerId = _playerId,
                     ClientAppVersion = _options.ClientAppVersion,
                     ClientSignature = ClanWars.Shared.GameServiceDiscoveryBase.ClientSignature,
+                    // A bot has no frame loop: apply clan broadcasts as they arrive.
+                    ImmediateMode = true,
                 });
             // Register a static ClanConfig that matches the simulator's app version. v1 clients
             // never touch MaxFriendships / MaxOfficers in their method paths so the defaults

@@ -110,6 +110,15 @@ namespace SharedMeta.Client
         public bool LogConnectionStatusToMetaLog { get; set; } = true;
 
         /// <summary>
+        /// Where server pushes are applied. False (default, game engines): pure broadcasts wait
+        /// for <c>Dispatcher.ProcessPendingBroadcasts()</c>, called once per frame from the game
+        /// loop, so state changes and UI callbacks happen on that thread. True (console tools,
+        /// bots, servers hosting a client): everything is applied as it arrives, on the transport's
+        /// thread. Replies to this client's own calls are delivered on arrival in both modes.
+        /// </summary>
+        public bool ImmediateMode { get; set; }
+
+        /// <summary>
         /// 0.30.1+ Re-acquirable token source (typically your <c>MetaTokenManager</c>). When set, the
         /// client auto-recovers from a connect the server rejected as unauthenticated — e.g. a cached
         /// access token that's still locally valid but signed with a now-changed JWT key: it calls
@@ -248,6 +257,8 @@ namespace SharedMeta.Client
             _dispatcher.OnSessionSuperseded += reason => OnSessionSuperseded?.Invoke(reason);
             _dispatcher.OnConnectionStatusChanged += (status, detail) => OnConnectionStatusChanged?.Invoke(status, detail);
             _dispatcher.OnSubscriptionsReclaimed += verdicts => _resolver!.ApplySubscriptionVerdicts(verdicts);
+            _dispatcher.RestartHandler = RestartSessionAsync;
+            _dispatcher.ImmediateMode = options.ImmediateMode;
 
             // 0.26.7+ Default connection-status logger — routes Reconnecting/Disconnected/Failed
             // transitions to MetaLog so noisy boilerplate doesn't show up in every game's startup

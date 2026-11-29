@@ -2884,6 +2884,8 @@ The client tracks its own subscription set (entity id + state type + last known 
 
 **Truth source for Continued is `EntitySequenceNumber` alone.** If the server's `state.Subscribers` lost the player's entry (e.g. silo crash without graceful deactivate) but the sequence number still matches, the cheap path repairs the entry in place — it does **not** force-push a Refreshed snapshot. Without this guarantee, a client that applied offline RPCs during a server outage would have its locally-applied state overwritten by the pre-outage snapshot on reconnect.
 
+**Client apply order on Resume:** verdicts first (each `Refreshed` snapshot installed), then the missed packets, then the resent RPCs. A broadcast whose entity sequence is at or below the last snapshot installed for its grain (subscribe, `Refreshed`, re-subscribe) is already inside that snapshot and is dropped; later ones land on top of it.
+
 **Client-side cross-entity tracking.** `_lastKnownEntitySeq` advances on every `CrossEntityOperations[i].TargetEntityId` in the response, not just the outer entity. Without this, a cross-entity call from entity A into entity B leaves B's client-side seq stale; the next Reclaim of B would report a gap and the server would force-push a Refreshed snapshot.
 
 ### `IMetaSessionRecoveryHandler` — Game-Level Recovery Callback (0.24.0+)
@@ -2893,17 +2895,19 @@ When the server reports `SessionUnknown` (Resume against a session the grain no 
 ```csharp
 public interface IMetaSessionRecoveryHandler
 {
-    Task<SessionRecoveryAction> OnSessionLost(SessionLostContext ctx, CancellationToken ct);
+    Task<SessionRecoveryAction> OnSessionLostAsync(SessionLostInfo info); // OldSessionId, KnownEntityIds, Reason
 }
 
 public enum SessionRecoveryAction { Reconnect, Restart, Disconnect }
 ```
 
+Before the handler runs, every pending RPC of the lost session fails with `SessionLostException` (an `InvalidOperationException`).
+
 | Action | Behavior |
 |---|---|
-| `Reconnect` (default) | Dispatcher runs a fresh `StartNew` and re-subscribes to known entities. Pending RPCs from the lost session fail with `SessionLostException`. |
-| `Restart` | Full client restart — typical when the game wants to drop and reload local UI state. |
-| `Disconnect` | No automatic recovery — the game decides (e.g. show a logout prompt). |
+| `Reconnect` (default) | Dispatcher runs a fresh `StartNew` and re-subscribes to known entities, installing each snapshot. |
+| `Restart` | Full restart, as `MetaClient.RestartSessionAsync()` after a transport re-dial: all subscriptions and API clients are dropped, a new session starts, nothing is re-subscribed. The game re-acquires its services (a `MetaRef<T>` re-resolves on next use) on `OnConnectionStatusChanged(Connected, "Session restarted")`. |
+| `Disconnect` | No automatic recovery — the transport is closed and the game decides (e.g. show a logout prompt). |
 
 Wire it through `MetaClientOptions`:
 
@@ -4034,20 +4038,38 @@ void Update()
 // .NET game loop:
 while (running)
 {
-    client.Dispatcher.ProcessPendingBroadcasts();
-    Render();
+    if (client.Dispatcher.ProcessPendingBroadcasts() > 0)
+        Render(); // the return value is the number of server responses applied
 }
 ```
 
-For console apps or tests where threading is not a concern:
+For console apps, bots or tests without a game loop:
 ```csharp
-dispatcher.ImmediateMode = true; // Process as they arrive
+new MetaClientOptions { ImmediateMode = true } // or dispatcher.ImmediateMode = true
 ```
+
+What waits for the frame and what does not:
+
+| | Frame mode (default) | `ImmediateMode = true` |
+|---|---|---|
+| Broadcast from another client | next `ProcessPendingBroadcasts()` | on arrival |
+| Reply to this client's call | on arrival, with every broadcast sequenced before it | on arrival |
+| Anything sequenced after a Server / ServerPatch / ServerReplace reply | after the caller has replayed that reply | same |
+
+Awaiting a call therefore never depends on the game loop. The last row keeps server order
+when the caller's replay runs later than the reply arrives — e.g. its continuation is posted
+to Unity's main thread while another thread delivered the reply.
 
 **Why**: Broadcast handlers execute service methods that modify state.
 If processed from a transport thread, this races with the game thread
 calling API methods on the same state. Always process on the same thread
 that calls API methods.
+
+**Handlers must not block.** `On{Method}_Replayed`, `OnStateMutated` and `Tracked*.OnChanged`
+are synchronous events raised while the dispatcher delivers; a handler that waits on an RPC
+(`.Wait()`, `.Result`, `.GetAwaiter().GetResult()`) waits for a reply only that same delivery
+can hand over, and hangs. Start the follow-up call and continue with `await`
+(`_ = FollowUpAsync();`). A delivery stuck for more than 5 s is logged as an error.
 
 ---
 

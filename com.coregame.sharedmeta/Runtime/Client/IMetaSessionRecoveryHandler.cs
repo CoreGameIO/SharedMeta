@@ -47,10 +47,11 @@ namespace SharedMeta.Client
         Reconnect = 0,
 
         /// <summary>
-        /// Full disconnect + reconnect cycle. Dispatcher calls
-        /// <c>_connection.DisconnectAsync()</c> followed by <c>_connection.ConnectAsync()</c>,
-        /// effectively returning to the app's cold-start path. Game must drive subscribe
-        /// flow from scratch (typically via its startup wiring).
+        /// Full restart, the same as <c>MetaClient.RestartSessionAsync()</c> after a transport
+        /// re-dial: the transport is disconnected and connected again, every subscription and
+        /// API client is dropped, and a fresh session starts. Nothing is re-subscribed — the game
+        /// re-acquires its services (a <c>MetaRef&lt;T&gt;</c> re-resolves on its next use);
+        /// <c>OnConnectionStatusChanged(Connected, "Session restarted")</c> is the signal.
         /// </summary>
         Restart = 1,
 
@@ -94,10 +95,11 @@ namespace SharedMeta.Client
     }
 
     /// <summary>
-    /// 0.24.0+ Thrown by failed pending RPCs at the moment the dispatcher detects session loss.
-    /// Catch on the game side if you want explicit retry / drop logic per call site.
+    /// Thrown by failed pending RPCs at the moment the dispatcher detects session loss.
+    /// Catch on the game side if you want explicit retry / drop logic per call site. Derives
+    /// from <see cref="System.InvalidOperationException"/>, what these calls threw before.
     /// </summary>
-    public sealed class SessionLostException : System.Exception
+    public sealed class SessionLostException : System.InvalidOperationException
     {
         public SessionLostException(string message) : base(message) { }
     }

@@ -299,7 +299,7 @@ Client                              Server
 **Design decisions:**
 - Separate interface from `ISessionHealthListener` — different trigger source (client-side timeout vs server-side stall), different data shape (elapsed ms + pending count vs stall info)
 - Transition-only callbacks — listener is notified once per status change, not every frame
-- Runs first in `ProcessPendingBroadcasts()` — before broadcast suppression check, so health monitoring and auto-retry work even while optimistic RPCs await replay
+- Runs first in `ProcessPendingBroadcasts()` — before delivery, which may be held for a call's local replay, so health monitoring and auto-retry work even then
 - Wired via `MetaClientOptions.ConnectionHealth` + `MetaClientOptions.ConnectionHealthOptions`
 
 **Auto-retry:** When pending requests exceed `SoftTimeoutMs`, the client automatically resends all pending requests every `RetryIntervalMs` (default 2s). This is the primary packet loss recovery mechanism — fully client-side, independent of server stall notifications or transport type.

@@ -1,7 +1,8 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Linq;
-using System.Threading;
+using SharedMeta.Core.Logging;
 using SharedMeta.Core.Transport;
 
 namespace SharedMeta.Client
@@ -10,31 +11,35 @@ namespace SharedMeta.Client
     /// Reassembles <see cref="SessionResponse"/>s by <see cref="SessionResponse.SequenceNumber"/>
     /// and delivers them to a caller-provided sink in ascending sequence order.
     ///
-    /// Thread-safety: responses may be pushed from any thread; delivery is serialised so the
-    /// sink is invoked on one thread at a time. The implementation uses a dispatcher-ownership
-    /// flag rather than holding a lock across delivery so handler code is free to re-enter
-    /// the dispatcher (e.g. by pushing another response from a handler-triggered RPC reply).
-    ///
-    /// Re-entrancy contract: when a blocking handler (a broadcast handler that does
-    /// <c>Task.Run(...).Wait()</c> on a follow-up RPC) is parked on the owning thread, the
-    /// re-entrant push arriving on a background thread must be allowed to drain — otherwise
-    /// the handler's wait deadlocks. <see cref="EnterHandlerScope"/> marks the AsyncLocal
-    /// that propagates into those background chains, and <see cref="Drain"/> bypasses the
-    /// ownership check when it detects re-entrant execution.
+    /// Thread-safety: responses may be pushed from any thread; delivery is serialised — exactly
+    /// one thread delivers at a time, and a Drain call that finds another thread delivering
+    /// leaves the work to it. Handlers are invoked without the lock held, so they may push or
+    /// drain again; a nested drain on the delivering thread returns immediately and the outer
+    /// loop picks the new work up. A handler that blocks on a reply which needs this dispatcher
+    /// to deliver will therefore wait forever — handlers must not block.
     /// </summary>
     internal sealed class OrderedDispatcher
     {
+        private const long StuckDeliveryWarnMs = 5000;
+
         private readonly object _lock = new();
-        private readonly SortedDictionary<long, SessionResponse> _pending = new();
+        private readonly SortedDictionary<long, Entry> _pending = new();
         private long _nextExpected = 1;
         private bool _draining;
-
-        // AsyncLocal flows with ExecutionContext through Task.Run / await. Set while a
-        // broadcast handler is running so any re-entrant Drain call (on any thread) is
-        // recognised as nested inside that handler's call chain.
-        private static readonly AsyncLocal<bool> _insideHandler = new();
+        // Work requested while another thread delivered; the owner re-checks before it lets go.
+        private bool _requested;
+        private bool _requestedFull;
+        private long _deliveryStarted;
+        private long _stuckWarnedFor;
 
         private readonly Action<SessionResponse> _deliver;
+
+        private readonly struct Entry
+        {
+            public readonly SessionResponse Response;
+            public readonly bool IsReply;
+            public Entry(SessionResponse response, bool isReply) { Response = response; IsReply = isReply; }
+        }
 
         public OrderedDispatcher(Action<SessionResponse> deliver)
         {
@@ -84,91 +89,124 @@ namespace SharedMeta.Client
         /// Queue a response for ordered delivery. Responses with non-positive
         /// <see cref="SessionResponse.SequenceNumber"/> are rejected — they do not
         /// participate in ordering and must be handled by the caller directly.
+        /// <paramref name="isReply"/> marks a response that answers a request this client is
+        /// waiting for; a replies-only drain delivers up to the last such response.
         /// </summary>
-        public void Push(SessionResponse response)
+        public void Push(SessionResponse response, bool isReply)
         {
             if (response.SequenceNumber <= 0) return;
 
             lock (_lock)
             {
                 if (response.SequenceNumber < _nextExpected) return; // already processed
-                _pending.TryAdd(response.SequenceNumber, response);
+                _pending.TryAdd(response.SequenceNumber, new Entry(response, isReply));
             }
         }
 
         /// <summary>
-        /// Drain every contiguous response starting at the head, delivering each to the sink
-        /// in order. Safe to call from any thread; concurrent calls either cooperate (re-entrant
-        /// from a handler) or return immediately leaving work for the active drainer.
+        /// Deliver contiguous responses starting at the head, in order.
+        /// <paramref name="repliesOnly"/>: stop after the last contiguous response marked as a
+        /// reply — the pure broadcasts behind it wait for a full drain (the game loop).
+        /// <paramref name="isHeld"/> is checked before every delivery; true stops the drain until
+        /// the hold's owner drains again. Returns how many responses this call delivered (0 when
+        /// another thread was delivering and took the work over).
         /// </summary>
-        public void Drain()
+        public int Drain(bool repliesOnly, Func<bool> isHeld)
         {
-            var reentrant = _insideHandler.Value;
-
-            if (!reentrant)
+            lock (_lock)
             {
-                lock (_lock)
+                if (_draining)
                 {
-                    if (_draining) return; // another thread owns dispatch; it will pick up new items
-                    _draining = true;
+                    _requested = true;
+                    _requestedFull |= !repliesOnly;
+                    WarnIfStuckLocked();
+                    return 0;
                 }
+                _draining = true;
             }
 
+            bool full = !repliesOnly;
+            int delivered = 0;
             try
             {
                 while (true)
                 {
-                    List<SessionResponse>? batch = null;
+                    SessionResponse next;
                     lock (_lock)
                     {
-                        while (_pending.Count > 0)
+                        if (isHeld() || !TryTakeHeadLocked(full, out next))
                         {
-                            var first = _pending.First();
-                            if (first.Key != _nextExpected) break;
-                            _pending.Remove(first.Key);
-                            _nextExpected = first.Key + 1;
-                            (batch ??= new List<SessionResponse>()).Add(first.Value);
+                            // Someone asked while we delivered: their work may be ready now.
+                            if (_requested && !isHeld())
+                            {
+                                full |= _requestedFull;
+                                _requested = false;
+                                _requestedFull = false;
+                                continue;
+                            }
+                            _requested = false;
+                            _requestedFull = false;
+                            _draining = false;
+                            _deliveryStarted = 0;
+                            return delivered;
                         }
-                        if (batch == null) return;
+                        _deliveryStarted = Stopwatch.GetTimestamp();
                     }
-
-                    foreach (var r in batch) _deliver(r);
+                    _deliver(next);
+                    delivered++;
                 }
             }
-            finally
+            catch
             {
-                if (!reentrant)
+                lock (_lock)
                 {
-                    lock (_lock) { _draining = false; }
+                    _draining = false;
+                    _deliveryStarted = 0;
                 }
+                throw;
             }
         }
 
-        /// <summary>
-        /// Mark the current async context as being inside a broadcast handler. Use via
-        /// <c>using (dispatcher.EnterHandlerScope()) handler(op);</c>. The flag propagates
-        /// through <c>Task.Run</c> / <c>await</c> so an RPC the handler fires on a
-        /// background thread — whose reply must be drained to unblock the handler's
-        /// <c>Task.Wait</c> — takes the re-entrant path in <see cref="Drain"/>.
-        /// </summary>
-        public IDisposable EnterHandlerScope()
+        private bool TryTakeHeadLocked(bool full, out SessionResponse response)
         {
-            var prev = _insideHandler.Value;
-            _insideHandler.Value = true;
-            return new Scope(prev);
+            response = null!;
+            if (_pending.Count == 0) return false;
+            var first = _pending.First();
+            if (first.Key != _nextExpected) return false;
+
+            if (!full && !ReplyAheadLocked()) return false;
+
+            _pending.Remove(first.Key);
+            _nextExpected = first.Key + 1;
+            response = first.Value.Response;
+            return true;
         }
 
-        private sealed class Scope : IDisposable
+        // Whether a reply sits in the contiguous run starting at the head.
+        private bool ReplyAheadLocked()
         {
-            private readonly bool _prev;
-            private bool _disposed;
-            public Scope(bool prev) => _prev = prev;
-            public void Dispose()
+            long expected = _nextExpected;
+            foreach (var kv in _pending)
             {
-                if (_disposed) return;
-                _disposed = true;
-                _insideHandler.Value = _prev;
+                if (kv.Key != expected) return false;
+                if (kv.Value.IsReply) return true;
+                expected++;
             }
+            return false;
+        }
+
+        // A delivery that never returns is a handler blocking on something only this dispatcher
+        // can deliver; say so once per delivery instead of hanging silently.
+        private void WarnIfStuckLocked()
+        {
+            var started = _deliveryStarted;
+            if (started == 0 || started == _stuckWarnedFor) return;
+            var elapsedMs = (Stopwatch.GetTimestamp() - started) * 1000 / Stopwatch.Frequency;
+            if (elapsedMs < StuckDeliveryWarnMs) return;
+            _stuckWarnedFor = started;
+            MetaLog.Error(
+                $"[ClientDispatcher] A broadcast handler has been running for {elapsedMs} ms and responses are queued behind it. " +
+                "Handlers must not block (Wait / Result / GetAwaiter().GetResult()) on RPCs — continue with await instead.");
         }
     }
 }

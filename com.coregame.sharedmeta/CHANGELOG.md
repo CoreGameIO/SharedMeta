@@ -29,6 +29,9 @@ Generator audit: modes read as the compiler sees them, ValueTask everywhere, new
 - **Breaking:** `FileGrainStorage` layout and format: encoded, case-safe names and an ETag header — old files are not read (one warning; migration in the guide).
 - **Breaking:** `ILobbyGrain.RequestMatchAsync(profileEntityId, playerId, MatchRequest)`; `MatchRequestResult` removed (unused). Reference lobby: player count 2..64, `MaxWaitSeconds` → `OnMatchCancelled(Timeout)`, `SkillRating` matching, `OnMatchmakingUpdate`; no callback into a cancelling caller. `AddSharedMetaLobby()` registers `ILobbyRequester`.
 - **Breaking (behaviour):** `Context.GetState<T>` returns null for an entity nobody created, as documented (it returned a default state). A cross-entity call back into an entity waiting further up the chain (A → B → A) throws `CrossEntityCycleException` at once instead of timing out; cross-entity calls carry `RpcCall.CallChain`.
+- **Breaking (behaviour):** frame mode works again (lost in 0.12.1): with `ImmediateMode = false` (default) other clients' broadcasts are applied only in `ProcessPendingBroadcasts()`; replies to own calls still arrive on their own. Clients without a frame loop set `MetaClientOptions.ImmediateMode = true`. `ProcessPendingBroadcasts()` returns the number of responses applied.
+- **Breaking (behaviour):** a broadcast handler that blocks on an RPC (`.Wait()`, `.Result`) now hangs — handlers must continue with `await`. A delivery stuck over 5 s is logged.
+- `SessionRecoveryAction.Restart` performs the full restart (`MetaClient.RestartSessionAsync` after a transport re-dial); it only disconnected. `ClientDispatcher.RestartHandler`.
 
 ### Added
 
@@ -67,6 +70,12 @@ Generator audit: modes read as the compiler sees them, ValueTask everywhere, new
 - Broadcasts arriving while a subscribe / reclaim snapshot is in flight are held until it lands; the snapshot never moves the baseline back.
 - Persisted subscribers whose config can no longer resolve no longer block activation; queries carry the call chain; multi-hop CrossOptimistic calls report every entity they moved; a migration whose call failed is written by the next successful call; lobby deliveries run in order; a refresh that lost to an unpublish no longer resurrects the version; the multi-config download endpoint answers 404 for an unpublished version.
 - Signals bind the caller's configs and version; a nested self-call runs as server-internal; trigger `ForcePersist` is honoured; config pins come back on reactivation and a rejected subscribe releases its pin.
+- Client: a broadcast sequenced after a Server / ServerPatch / ServerReplace reply could be applied before the caller replayed that reply (continuation posted to a `SynchronizationContext`, reply delivered by another thread).
+- Client: two threads could deliver responses at once when one was started from a broadcast handler.
+- Client on Resume: missed packets were applied before the Refreshed snapshots and the snapshot moved the entity sequence back; broadcasts already contained in a snapshot are now dropped.
+- Pending calls of a lost session fail with `SessionLostException` (an `InvalidOperationException`), as documented.
+- A client that only listens acknowledges received packets (every 64 / 5 s); the server kept up to 1000 of them.
+- A delayed retry stops on dispose / restart; a resend that failed on a live connection is retried; `Dispose` detaches `OnRequireSessionReconnect`.
 
 - Configs on a state served by several services: the client read a sibling's config at another service's index; the client now keeps one config pool per entity, so a service it never opened replays under its own config.
 - Replay under the executed config version for every config, not only the primary (`Server` responses, patch fallbacks, broadcasts, trigger ops).

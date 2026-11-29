@@ -133,15 +133,15 @@ namespace SharedMeta.Core.Network
                 "This transport does not support fire-and-forget signals. Use a MetaMethod without [Signal] or switch to a transport that supports signals (InProcess, SignalR, HttpPolling).");
 
         /// <summary>
-        /// Suppress broadcast processing. Must be paired with ResumeBroadcasts().
-        /// Used to prevent broadcasts from modifying state between receiving an RPC response
-        /// and completing the local replay (which would cause desyncs).
+        /// Open a replay window for the call about to be sent from this flow. Must be paired with
+        /// ResumeBroadcasts() on the same flow. Once the call's reply is delivered, nothing the
+        /// server sequenced after it is applied until the window closes, so the local replay of
+        /// the reply happens in server order (which would otherwise cause desyncs).
         /// </summary>
         void SuppressBroadcasts();
 
         /// <summary>
-        /// Resume broadcast processing after SuppressBroadcasts().
-        /// When the last suppress is released, pending broadcasts are drained.
+        /// Close the replay window opened by SuppressBroadcasts() and continue delivery.
         /// </summary>
         void ResumeBroadcasts();
 

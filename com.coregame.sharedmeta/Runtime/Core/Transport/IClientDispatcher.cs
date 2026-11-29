@@ -250,27 +250,30 @@ namespace SharedMeta.Core.Transport
         Task AcknowledgeSequenceAsync(long sequenceNumber);
 
         /// <summary>
-        /// When true, broadcasts are processed immediately as they arrive (from transport thread).
-        /// When false (default), broadcasts are queued and must be drained by calling ProcessPendingBroadcasts().
-        /// Set to true for console apps/tests. Leave false for game engines (Unity, etc.).
+        /// When true, every response is applied as it arrives (on the transport's thread).
+        /// When false (default), pure broadcasts are queued and applied by ProcessPendingBroadcasts();
+        /// replies to this client's calls, with the broadcasts sequenced before them, are still
+        /// delivered on arrival. Set to true for console apps/tests. Leave false for game engines.
         /// </summary>
         bool ImmediateMode { get; set; }
 
         /// <summary>
-        /// Process all queued broadcasts. Call this from the game loop when ImmediateMode is false.
-        /// Returns the number of broadcasts processed.
+        /// Apply all queued responses. Call this once per frame from the game loop when
+        /// ImmediateMode is false. Returns how many server responses this call applied.
         /// </summary>
         int ProcessPendingBroadcasts();
 
         /// <summary>
-        /// Suppress broadcast processing. Reentrant (reference counted).
-        /// While suppressed, ProcessPendingBroadcasts() returns immediately.
+        /// Open a replay window on the calling flow. The first request sent from that flow binds
+        /// to it; once its reply is delivered, nothing sequenced after the reply is applied until
+        /// <see cref="ResumeBroadcasts"/> closes the window on the same flow. Used by generated
+        /// Server / ServerPatch / ServerReplace calls, which replay their reply locally.
         /// </summary>
         void SuppressBroadcasts();
 
         /// <summary>
-        /// Resume broadcast processing. When the last suppress is released,
-        /// pending broadcasts are drained immediately.
+        /// Close the replay window opened by <see cref="SuppressBroadcasts"/> on this flow and
+        /// continue delivery.
         /// </summary>
         void ResumeBroadcasts();
     }

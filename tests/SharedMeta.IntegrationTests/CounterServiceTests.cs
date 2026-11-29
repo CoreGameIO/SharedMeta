@@ -399,7 +399,7 @@ public class CounterServiceTests
     /// for SuppressBroadcasts() in the generated API client.
     /// </summary>
     [Fact(Timeout = 10_000)]
-    public async Task BroadcastHandler_RpcFromBackgroundThread_ShouldNotDeadlock()
+    public async Task BroadcastHandler_FollowUpRpc_CompletesWithoutBlockingTheHandler()
     {
         var server = new InProcessServer(_fixture.CreateHandlerFactory());
         await using var client1 = new TestClientSetup(server, "handler_player");
@@ -416,26 +416,26 @@ public class CounterServiceTests
         var api1 = await resolver1.GetServiceAsync<CounterServiceApiClient>(entityId);
         var api2 = await resolver2.GetServiceAsync<CounterServiceApiClient>(entityId);
 
-        var handlerCompleted = new TaskCompletionSource<bool>();
+        var followUpCompleted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        // Client1 handler: on broadcast, fire RPC from background thread and wait for result.
-        // This simulates a real-world pattern where a broadcast triggers a follow-up server call.
+        // A broadcast triggers a follow-up server call. Handlers are synchronous events and must
+        // not block: the call is started and continued with await, its reply is delivered once
+        // the handler has returned.
         api1.OnAddValue_Replayed += args =>
         {
-            // Handler runs during DeliverBroadcast.
-            // Task.Run puts the RPC on a different thread.
-            // .Wait() blocks this thread until the RPC completes.
-            // If _lock is held here, the background thread can't acquire it → deadlock.
-            var task = Task.Run(async () => await api1.AddValueAsync(500, 100));
-            task.Wait();
-            handlerCompleted.TrySetResult(true);
+            if (args.Item1 != 100) return;
+            _ = FollowUpAsync();
+            async Task FollowUpAsync()
+            {
+                await api1.AddValueAsync(500, 100);
+                followUpCompleted.TrySetResult(true);
+            }
         };
 
         // Client2 triggers a broadcast that reaches client1's handler
         await api2.AddValueAsync(100, 1);
 
-        // If _lock is held during handler invocation, this never completes (deadlock → timeout)
-        await handlerCompleted.Task;
+        await followUpCompleted.Task.WaitAsync(TimeSpan.FromSeconds(10));
 
         var state1 = resolver1.GetState<CounterState>(entityId);
         Assert.Equal(600, state1.Sum); // 100 from client2 + 500 from handler
