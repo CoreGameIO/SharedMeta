@@ -59,6 +59,14 @@ namespace SharedMeta.Test.Meta1
         [MetaMethod(Alias = "RollCrossEntity", Mode = ExecutionMode.CrossOptimistic)]
         Task<int> RollCrossEntity(string targetEntityId);
 
+        /// <summary>CrossOptimistic call whose target reaches its own sibling service.</summary>
+        [MetaMethod(Alias = "SiblingAddCrossEntity", Mode = ExecutionMode.CrossOptimistic)]
+        Task<int> SiblingAddCrossEntity(string targetEntityId, int value);
+
+        /// <summary>Target of SiblingAddCrossEntity: adds through Context.SiblingServiceResolver.</summary>
+        [MetaMethod(Alias = "AddViaSiblingResolver", Mode = ExecutionMode.Server, GenerateClientApi = false)]
+        int AddViaSiblingResolver(int value);
+
         /// <summary>Target of RollCrossEntity: adds a random draw plus the entity id's length.</summary>
         [MetaMethod(Alias = "RollHere", Mode = ExecutionMode.Server, GenerateClientApi = false)]
         int RollHere();

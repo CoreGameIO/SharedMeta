@@ -121,6 +121,16 @@ namespace SharedMeta.Test.Meta1
         public async Task<int> RollCrossEntity(string targetEntityId)
             => await GetICounterService(targetEntityId).RollHereAsync();
 
+        public async Task<int> SiblingAddCrossEntity(string targetEntityId, int value)
+            => await GetICounterService(targetEntityId).AddViaSiblingResolverAsync(value);
+
+        public int AddViaSiblingResolver(int value)
+        {
+            var aux = Context.SiblingServiceResolver?.Invoke(typeof(ICounterAuxService)) as ICounterAuxService
+                ?? throw new System.InvalidOperationException("ICounterAuxService sibling not resolved");
+            return aux.AuxAdd(value);
+        }
+
         public int RollHere()
         {
             var added = Context.Random!.Next(1000) + (Context.EntityId?.Length ?? 0);

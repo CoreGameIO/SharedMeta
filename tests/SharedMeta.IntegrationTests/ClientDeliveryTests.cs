@@ -1,7 +1,7 @@
-using System.Collections.Concurrent;
 using SharedMeta.Client;
 using SharedMeta.Core;
 using SharedMeta.Core.Transport;
+using SharedMeta.IntegrationTests.Infrastructure;
 using Xunit;
 
 namespace SharedMeta.IntegrationTests;
@@ -252,67 +252,4 @@ public class ClientDeliveryTests
         public Task<SessionRecoveryAction> OnSessionLostAsync(SessionLostInfo info) => Task.FromResult(_action);
     }
 
-    private sealed class ScriptedConnection : IConnection
-    {
-        private readonly ConcurrentDictionary<long, TaskCompletionSource<SessionResponse>> _rpcs = new();
-
-        public ClientSignatureAnnotated? Annotated { get; init; }
-        public ConnectionSessionConnectResult? NextConnect { get; set; }
-        public ConnectionSubscribeResult? NextSubscribe { get; set; }
-        public ConcurrentBag<long> Acks { get; } = new();
-        public TaskCompletionSource AckSent { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        public int RequireReconnectHandlers => _requireReconnect?.GetInvocationList().Length ?? 0;
-
-        public void Push(SessionResponse response) => OnBatch?.Invoke(response);
-
-        public void CompleteRpc(long requestId, SessionResponse response) => Rpc(requestId).TrySetResult(response);
-
-        private TaskCompletionSource<SessionResponse> Rpc(long requestId)
-            => _rpcs.GetOrAdd(requestId, _ => new TaskCompletionSource<SessionResponse>());
-
-        public Task<SessionResponse> RpcCallAsync(RpcCallRequest request) => Rpc(request.RequestId).Task;
-
-        public Task<ConnectionSessionConnectResult> SessionConnectAsync(
-            string playerId, Guid? sessionId = null, long lastAcknowledgedSequence = 0,
-            string? clientAppVersion = null, ulong clientSignatureHash = 0,
-            SessionConnectMode mode = SessionConnectMode.StartNew, long lastCompletedRequestId = 0,
-            List<SubscriptionClaim>? claimedSubscriptions = null)
-            => Task.FromResult(NextConnect ?? throw new InvalidOperationException("no scripted connect"));
-
-        public Task<ConnectionSubscribeResult> SubscribeAsync(string entityId, ushort stateTypeId)
-            => Task.FromResult(NextSubscribe ?? throw new InvalidOperationException("no scripted subscribe"));
-
-        public Task AcknowledgeSequenceAsync(long sequenceNumber)
-        {
-            Acks.Add(sequenceNumber);
-            AckSent.TrySetResult();
-            return Task.CompletedTask;
-        }
-
-        public string ConnectionId => "scripted";
-        public bool IsConnected => true;
-        public Task ConnectAsync() => Task.CompletedTask;
-        public int Disconnects { get; private set; }
-        public Task DisconnectAsync() { Disconnects++; return Task.CompletedTask; }
-        public Task GracefulDisconnectAsync() => Task.CompletedTask;
-        public void Dispose() { }
-        public Task<bool> UnsubscribeAsync(string entityId, ushort stateTypeId) => Task.FromResult(true);
-        public Task<QueryCallResponse> QueryCallAsync(QueryCallRequest request) => throw new NotSupportedException();
-        public Task<bool> SetDebugOptionsAsync(DebugOptionsRequest request) => Task.FromResult(false);
-        public Task<DesyncReportResponse> SendDesyncReportAsync(DesyncReportRequest request) => throw new NotSupportedException();
-        public Task<string?> GetConfigDownloadUrlAsync(string configTypeName, SharedMeta.Core.MetaConfigVersion version) => Task.FromResult<string?>(null);
-
-        private Action<string>? _requireReconnect;
-        public event Action<SessionResponse>? OnBatch;
-        public event Action<SessionNotice>? OnNotice { add { } remove { } }
-        public event Action<string>? OnSessionTerminated { add { } remove { } }
-        public event Action<string>? OnRequireSessionReconnect
-        {
-            add => _requireReconnect += value;
-            remove => _requireReconnect -= value;
-        }
-        public event Action<TransportDisconnectReason>? OnDisconnected { add { } remove { } }
-        public event Action? OnReconnecting { add { } remove { } }
-        public event Action? OnReconnected { add { } remove { } }
-    }
 }
