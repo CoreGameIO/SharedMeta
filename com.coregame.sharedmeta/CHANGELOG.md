@@ -34,6 +34,10 @@ Generator audit: modes read as the compiler sees them, ValueTask everywhere, new
 - `SessionRecoveryAction.Restart` performs the full restart (`MetaClient.RestartSessionAsync` after a transport re-dial); it only disconnected. `ClientDispatcher.RestartHandler`.
 - **Breaking:** `ICrossEntityResolver`: `GetEntityConfigs` / `RecordCrossEntityResult` / `TakeRecordedResults` replaced by `PrepareTargetContext` and `NotifyEntitiesMutated`; locally run cross-entity results are collected per call in `MetaContext.CrossEntityResults` (`CrossEntityLocalResult.StateTypeName` added). `CrossOptimisticMetaContext` takes the serializer. `MetaServiceConfig.EntityReplayDispatcher` takes the entity id; `MetaServiceConfig.StateRefresher` removed — snapshots reach API clients through `IRefreshableApiClient`.
 - `IClientDispatcher.IsInSnapshot`; call responses carry `ContainedInSnapshot`.
+- **Breaking:** removed `IMetaServiceResolver.OnMethodReplayed` (both overloads), `IMethodSubscription`, `MethodReplayedContext`, the unimplemented `IMetaClient` and its delegates (`LocalMethodInvoker`, `DirectLocalInvoker`, …), `MetaServiceConfig.LocalInvokerFactory` / `ConnectFactory`, and `ExecutionModeManifest`. Migration: declare `[MetaMethod(ReplayEvents = ReplayEvents.After)]` and subscribe to `api.On{Method}_Replayed`.
+- **Breaking:** `ChangeNode.ChildStartIndex` → `FirstChildIndex` / `LastChildIndex` / `NextSiblingIndex`.
+- ServerPatch: `Dictionary<K, V>` / `T[]` with a sub-wrappable element type use generated `{Element}PatchableDictionary<TKey>` / `{Element}PatchableArray` — indexer, `TryGetValue`, `Values` and enumeration return element wrappers. `Dictionary` / `HashSet` / array patches are serialized once per call (`PatchNode.PendingValue`, resolved by `Prune`).
+- `FileConfigCache.KeepVersions` (default 3); `UnityConfigDownloader.TimeoutSeconds` (default 30); `HttpMetaAuthProvider(HttpClient)`.
 
 ### Added
 
@@ -84,6 +88,11 @@ Generator audit: modes read as the compiler sees them, ValueTask everywhere, new
 - A Refreshed snapshot / failed-call resync bumped `MutationCount` once per API client plus once, fired `OnStateMutated` before the clients had the new randoms and error reset, and ran game handlers under the resolver lock. A disposed API client stayed subscribed to `OnMutated`.
 - A Server / ServerPatch / ServerReplace reply already contained in a Refreshed snapshot was applied on top of it again (ServerReplace rolled the snapshot back).
 - Resolver registries are locked; an unknown method's state bytes are no longer applied to every state type sharing the entity id when the client has no state-type map.
+- `[Tracked]`: a field changed after a change to another tracked object (CrossOptimistic, nested tracked objects) was missed or reported under the other object; a field written twice reported the first write. A throwing change subscriber left the tracker current and skipped the remaining subscribers; subscriptions were not thread-safe.
+- ServerPatch: a write into a `Dictionary` value or array element (`PatchState.ById[id].Hp -= 10`) changed only the server — the patch stayed empty. Each write to a dictionary / set / array re-serialized the whole collection.
+- Deep desync report: differences in list ops (insert / remove / set / clear / replace) were not reported, element paths of one-sided subtrees were wrong, and a patch present on one side only produced an empty diff.
+- `DebugConnectionWrapper`: `RequestHang` now hangs (it threw at once); stateless config resolution passes through (it threw `NotSupportedException`); a failed reconnect in `SimulateTemporaryDisconnectAsync` no longer mutes the connection for good.
+- `FileConfigCache` wrote non-atomically and evicted every other version of the config type; `MetaClient.LoginAsync` and `HttpMetaAuthProvider` created an `HttpClient` per call; `UnityConfigDownloader` had no timeout and resumed awaiters inside the request callback.
 
 - Configs on a state served by several services: the client read a sibling's config at another service's index; the client now keeps one config pool per entity, so a service it never opened replays under its own config.
 - Replay under the executed config version for every config, not only the primary (`Server` responses, patch fallbacks, broadcasts, trigger ops).

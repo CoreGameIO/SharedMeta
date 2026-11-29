@@ -46,12 +46,6 @@ public class CrossEntityQueryTests
         var bStateType = typeof(CounterState).FullName!;
         var bSeqBefore = watcherDispatcher.GetLastKnownEntitySequence(entityB, bStateType);
 
-        int peekReplays = 0;
-        using var peekSub = watcherResolver.OnMethodReplayed(
-            entityB,
-            global::SharedMeta.Test.Meta1.Generated.GameMethodIds.ICounterService_PeekSum_v0,
-            _ => Interlocked.Increment(ref peekReplays));
-
         var read = await callerA.AddOtherSumViaQueryAsync(entityB);
         Assert.Equal(5, read);
 
@@ -59,8 +53,7 @@ public class CrossEntityQueryTests
         await watcherB.PingAsync();
         await watcherA.PingAsync();
 
-        // The query left no trace on B: no replayed op, and only the Ping moved its sequence.
-        Assert.Equal(0, peekReplays);
+        // The query left no trace on B: only the Ping moved its sequence, so no op was broadcast.
         Assert.Equal(bSeqBefore + 1, watcherDispatcher.GetLastKnownEntitySequence(entityB, bStateType));
         Assert.Equal(5, watcherB.State.Sum);
 

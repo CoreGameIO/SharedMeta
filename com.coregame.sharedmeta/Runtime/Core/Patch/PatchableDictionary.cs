@@ -36,10 +36,11 @@ namespace SharedMeta.Core.Patch
         /// <summary>Implicit conversion from Dictionary for assignment compatibility in PatchWrapper setters.</summary>
         public static implicit operator PatchableDictionary<TKey, TValue>(Dictionary<TKey, TValue> dict) => new(dict, null, 0, null);
 
+        // Serialized once, when the patch is finalized — not on every write.
         private void MarkChanged()
         {
             if (_parentNode != null && _serializer != null)
-                _parentNode.MarkChildTerminal(_fieldId, _serializer.Pack(_dict).ToArray());
+                _parentNode.MarkChildTerminalDeferred(_fieldId, () => _serializer.Pack(_dict).ToArray());
         }
 
         // === Mutating operations (auto-mark dirty) ===

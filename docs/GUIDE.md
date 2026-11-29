@@ -1187,31 +1187,17 @@ PatchNode (root, FieldId=-1)
 
 Terminal nodes contain the serialized value. Non-terminal nodes have children representing partial changes. After execution, the tree is pruned to remove unchanged branches.
 
-#### Client Manifest
-
-Clients can load execution mode overrides from a JSON manifest:
-
-```csharp
-var modeProvider = client.ModeProvider as ExecutionModeProvider;
-modeProvider.LoadManifest(@"{
-    ""overrides"": {
-        ""ICardGameService.Attack"": ""ServerPatch"",
-        ""IProfileService.*"": ""ServerPatch""
-    }
-}");
-```
-
 #### Deployment Workflow
 
-1. Write methods with `PatchState` in advance for risky operations
-2. When a bug is found: fix server code, configure `IExecutionModeProvider` to return `ServerPatch` for affected methods
-3. Push manifest to clients so they know to expect patches instead of replays
-4. After client update is deployed: remove the override, return to normal execution
+1. Write methods with `PatchState` in advance for risky operations (or rely on the generated `_PatchTracked` copy, below).
+2. When a bug is found: fix server code; the server force-patches the affected methods for clients still running the old body (`MethodStatus` in the signature annotation — version bump past `MinCompatibleVersion`, or a `[MetaConfigStructureBoundary]`), so those clients receive patches instead of replaying.
+3. After the client update is deployed, the force-patch stops applying to it on its own.
 
-#### Limitations (v1)
+#### Collections
 
-- Collection mutations are auto-tracked, but the entire collection is serialized as a terminal node (full replacement). Fine-grained collection diff (individual insert/remove) is planned for v2+.
-- PatchNode uses only MemoryPack serialization (not Orleans `[GenerateSerializer]`).
+- `List<T>`: granular — insert / remove / set / clear travel as structural ops; with an element type that has its own wrapper, writes into an element travel as that element's subtree.
+- `Dictionary<K, V>`, `HashSet<T>`, `T[]`: the whole collection travels as one terminal, serialized once when the patch is finalized (not on every write). When `V` / `T` has its own wrapper (a class with `[Id]` / `[Key]` / `[MemoryPackOrder]` members), the indexer, `TryGetValue`, `Values` and enumeration hand out wrappers, so `PatchState.ById[id].Hp -= 10` puts the collection into the patch; a method that only reads elements leaves it out. `Inner` gives the raw collection — writes through it, or through a raw element reference kept from it, are not tracked.
+- `PatchNode` uses only MemoryPack serialization (not Orleans `[GenerateSerializer]`).
 
 ### ServerReplace Mode
 
@@ -2139,16 +2125,11 @@ both sides can see, inherit it on a `[MetaService]`, and the mirror plus the bin
 
 ### Client Method Subscriptions
 
-Subscribe to specific methods being replayed from broadcasts:
+Subscribe to specific methods being replayed from broadcasts through the generated API client's
+events; the method declares `[MetaMethod(ReplayEvents = ReplayEvents.After)]` (see Replay Events):
 
 ```csharp
-var sub = resolver.OnMethodReplayed<MatchFoundEvent>(
-    entityId, GameMethodIds.IProfileService_OnMatchFound_v0,
-    e => Console.WriteLine($"Match found: {e.MatchId}")
-);
-
-// Later:
-sub.Dispose();
+profileApi.OnMatchFound_Replayed += e => Console.WriteLine($"Match found: {e.MatchId}");
 ```
 
 ---
@@ -3006,11 +2987,9 @@ new MetaClient(connection, serializer, new MetaClientOptions
 });
 ```
 
-`ClientDispatcher.ProcessServerResponse` short-circuits stall-only batches directly to the listener — they don't touch the broadcast buffer or pending requests.
+Stall notifications arrive as a `SessionNotice` (`IConnection.OnNotice`), outside the ordered response stream — they never touch the broadcast buffer or pending requests.
 
-After `MaxStallDuration` (default 5 minutes) the server **terminates the session** via `ISessionObserver.OnSessionTerminated` with a `"RPC ordering stall exceeded …"` reason. Stash overflow (more than `StashCapacity` simultaneously parked requests) terminates immediately. In both cases the client must reconnect — the assumption is that the missing predecessor was lost permanently and continuing risks state desync.
-
-> **Note (0.10.0+):** Server-side stall notifications are now **lazy** — pushed on the next incoming request rather than via periodic grain timers. This eliminates timer overhead for HTTP polling games where brief out-of-order arrival is normal. Client-side auto-retry is the primary recovery mechanism.
+After `MaxStallDuration` (default 5 minutes) the server **terminates the session** via `ISessionObserver.OnSessionTerminated` with a `"RPC ordering stall exceeded …"` reason. Stash overflow (more than `StashCapacity` simultaneously parked requests) terminates immediately. In both cases the client must reconnect — the assumption is that the missing predecessor was lost permanently and continuing risks state desync. Client-side auto-retry (below) is the primary recovery mechanism; the notices only drive UI.
 
 ### Client-Side Connection Health Monitoring (0.10.0+)
 
@@ -3092,11 +3071,11 @@ if (client.Dispatcher is ClientDispatcher cd)
 
 Output format:
 ```
-[HH:mm:ss.fff] SEND reqId=5 IExpeditionService.Move entity=expedition-xxx
+[HH:mm:ss.fff] SEND reqId=5 methodId=12 entity=expedition-xxx
 [HH:mm:ss.fff] TRANSPORT_ERROR reqId=5 HttpRequestException: ... (kept pending)
 [HH:mm:ss.fff] AUTO_RETRY 3 pending, oldest=2005ms, ids=[5,6,7]
 [HH:mm:ss.fff] RESEND_ALL count=3 ids=[5,6,7]
-[HH:mm:ss.fff] CONFIRMED reqId=5 IExpeditionService.Move
+[HH:mm:ss.fff] CONFIRMED reqId=5 methodId=12
 ```
 
 ---
@@ -3963,10 +3942,8 @@ var gameState = client.GetState<GameState>("game-entity-1");
 // Call methods
 bool success = await gameApi.PlayCardAsync(selectedCard);
 
-// Subscribe to specific method broadcasts
-var sub = client.Resolver.OnMethodReplayed("game-entity-1",
-    "ICardGameService", "PlayCard",
-    ctx => Console.WriteLine("Another player played a card"));
+// React to another player's call (PlayCard declares ReplayEvents = ReplayEvents.After)
+gameApi.OnPlayCard_Replayed += card => Console.WriteLine("Another player played a card");
 ```
 
 ### Replay Events — Typed UI Hooks (0.41.0+)
@@ -4014,9 +3991,8 @@ The signature follows the parameters — `Action` for none, `Action<T>` for one,
   cause a desync. A throwing `_Replaying` handler is logged, not propagated, so a
   broken UI handler does not abort broadcast delivery.
 
-For an untyped alternative that needs no annotation, use
-`client.Resolver.OnMethodReplayed(...)` above — it hands back raw argument bytes
-instead of typed arguments.
+These events are the only replay subscription — the untyped `Resolver.OnMethodReplayed`
+was removed.
 
 > **Migration from `[Subscribe]` / implicit `_Replayed`:** `[Subscribe]` is deleted (it
 > never had a consumer) and `On{Method}_Replayed` used to be generated for every method.
@@ -4113,16 +4089,12 @@ The queue is in memory; the grain stays active while anyone waits, so only a sil
 ### Client-Side Match Notification
 
 ```csharp
-// Subscribe to match found event
-client.Resolver.OnMethodReplayed<MatchFoundEvent>(
-    profileEntityId,
-    GameMethodIds.IProfileService_OnMatchFound_v0,
-    e =>
-    {
-        Console.WriteLine($"Match found! ID: {e.MatchId}");
-        // Join the match entity
-    }
-);
+// Subscribe to match found event (OnMatchFound declares ReplayEvents = ReplayEvents.After)
+profileApi.OnMatchFound_Replayed += e =>
+{
+    Console.WriteLine($"Match found! ID: {e.MatchId}");
+    // Join the match entity
+};
 
 // Request match via profile service
 await profileApi.RequestMatchAsync(2);
@@ -4492,7 +4464,7 @@ The receiver applies all ops in submission order — `FullReplace` → `Insert` 
 
 1. **Using `System.Random`** instead of `Context.Random` — different seeds
 2. **Using `DateTime.Now`** instead of `Context.ServerTimeTicks` — clock difference
-3. **Dictionary iteration order** — different on client vs server
+3. **Dictionary / HashSet iteration order** — the order is the history of inserts and removals, not the content: a server dictionary that had removals and the client's copy rebuilt from a snapshot or patch enumerate the same entries differently. Logic that iterates them (first match, accumulation with side effects) diverges, and so do the serialized bytes, hence state and deep-desync CRCs. Iterate in a defined order (`OrderBy(k => k)`), or keep a list.
 4. **Floating point operations** — platform-dependent precision (see below)
 5. **LINQ with unordered collections** — `FirstOrDefault` on HashSet
 6. **Async methods in broadcast replay** — must complete synchronously. If a method returns `Task`, the framework logs an error if the Task is not immediately completed. Check for network calls or async subscribe in the replay path.

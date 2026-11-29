@@ -1199,20 +1199,16 @@ result waiting on next subscribe.
 
 ### Client Method Subscriptions
 
-Subscribe to specific methods being replayed from broadcasts:
+Subscribe to specific methods being replayed from broadcasts through the generated API client
+(the method declares `ReplayEvents = ReplayEvents.After`):
 
 ```csharp
-var sub = resolver.OnMethodReplayed<MatchFoundEvent>(
-    entityId, GameMethodIds.IProfileService_OnMatchFound_v0,
-    e => Console.WriteLine($"Match found: {e.MatchId}")
-);
-
-// Later:
-sub.Dispose();
+profileApi.OnMatchFound_Replayed += e => Console.WriteLine($"Match found: {e.MatchId}");
 ```
 
-**Typed replay events** — `[MetaMethod(ReplayEvents = ...)]` puts the same hook on the generated
-API client with the method's own argument types. Opt-in per method (default `None`): each declared
+**Typed replay events** — `[MetaMethod(ReplayEvents = ...)]` puts the hook on the generated
+API client with the method's own argument types; it is the only replay subscription
+(`OnMethodReplayed` was removed). Opt-in per method (default `None`): each declared
 event costs a delegate field, and on a large service almost none are subscribed.
 
 ```csharp
@@ -1308,7 +1304,7 @@ TrackedGameState.OnChanged += args =>
 };
 ```
 
-**How it works:** `ChangeTracker.Activate()` → generated property setters call `RecordFieldChange` → `FlushAndNotify()` walks tree, notifies subscribers, returns pooled list. Changes stored as `ChangeNode` structs in pooled flat list (tree via indices). `ChangeValue` avoids boxing for int/long/float/double/bool/string.
+**How it works:** `ChangeTracker.Activate()` → generated property setters call `RecordFieldChange` → `FlushAndNotify()` walks tree, notifies subscribers, returns pooled list. Changes stored as `ChangeNode` structs in pooled flat list (tree via `FirstChildIndex` / `NextSiblingIndex` links, so interleaved roots stay separate). A field written several times in one call has one leaf: `OldValue` before the call, `NewValue` after the last write. The tracker is detached before subscribers run (restoring an outer tracker), a throwing subscriber is logged and the others still run. `ChangeValue` avoids boxing for int/long/float/double/bool/string.
 
 **OnStateMutated event:** Generated API clients fire `OnStateMutated` after every state mutation (Optimistic / CrossOptimistic / Server / ServerPatch / ServerReplace local execution, incoming broadcasts including foreign-service ones, subscriber events, reconnect). Sourced from `EntityStateContainer.OnMutated` since 0.14.0 — fires on every API client subscribed to the entity in lock-step. Use as a push-based "state changed" signal: `api.OnStateMutated += () => UpdateUI(api.State);`. For polling, see `MutationCount`.
 
@@ -1408,10 +1404,8 @@ Reference `LobbyGrain`: arrival order per player count (closest `SkillRating` wh
 
 **Client-side notification:**
 ```csharp
-client.Resolver.OnMethodReplayed<MatchFoundEvent>(
-    profileEntityId, GameMethodIds.IProfileService_OnMatchFound_v0,
-    e => Console.WriteLine($"Match found! ID: {e.MatchId}")
-);
+// OnMatchFound declares ReplayEvents = ReplayEvents.After
+profileApi.OnMatchFound_Replayed += e => Console.WriteLine($"Match found! ID: {e.MatchId}");
 
 await profileApi.RequestMatchAsync(2);
 ```
@@ -2107,6 +2101,8 @@ public void MixedShift(int firstIdxToRemove, int targetHeroId, int expDelta)
 ### Scalar lists also benefit
 
 `PatchableList<T>` (for `List<int>`, `List<byte>`, `List<string>`, etc.) also uses op-based recording in 0.9.0. A single `state.Cells[5] = newValue` writes one `Set` op instead of dumping the entire array — important for things like `List<byte> Cells` map data in Expedition.
+
+`Dictionary<K, V>`, `HashSet<T>` and `T[]` travel whole, serialized once when the patch is finalized (`PatchNode.Prune`), however many writes the call made. With a sub-wrappable `V` / `T` the generator emits `{Element}PatchableDictionary<TKey>` / `{Element}PatchableArray`: indexer, `TryGetValue`, `Values` and enumeration hand out `{Element}PatchWrapper`, so `PatchState.ById[id].Hp -= 10` reaches the patch; reading elements alone does not. Writes through `Inner` or a kept raw element are untracked.
 
 ---
 

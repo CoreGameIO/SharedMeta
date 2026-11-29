@@ -182,6 +182,10 @@ namespace SharedMeta.Generator.Generators
                 field.CollectionWrapperType = "PatchableArray";
                 field.CollectionBaseType = arrayType.ElementType.ToDisplayString() + "[]";
                 field.ElementTypeFullName = arrayType.ElementType.ToDisplayString();
+                var arrayElem = StripNullable(arrayType.ElementType);
+                TryMakeElementSubWrappable(field, arrayElem, subTypes, visited);
+                // Sub-type lookups key on the canonical (unannotated) name.
+                if (field.IsElementSubWrappable) field.ElementTypeFullName = arrayElem.ToDisplayString();
                 return field;
             }
 
@@ -205,19 +209,7 @@ namespace SharedMeta.Generator.Generators
                     // Element sub-wrappable: if the element type itself has [Id]/[MemoryPackOrder]/[Key]
                     // properties, we generate a specialized PatchableList that wraps each element in its
                     // own PatchWrapper. Mutations through the wrapper write into a per-element subtree.
-                    if (elemTypeArg is INamedTypeSymbol elementType
-                        && !elementType.IsValueType
-                        && elementType.SpecialType != SpecialType.System_String
-                        && HasIdProperties(elementType))
-                    {
-                        field.IsElementSubWrappable = true;
-                        field.ElementSubTypeName = elementType.Name;
-                        // Recursively analyze the element type so we have its PatchTypeInfo
-                        // available when generating the specialized list class.
-                        var elemInfo = AnalyzeType(elementType, subTypes, visited);
-                        if (elemInfo != null && elemInfo.Fields.Count > 0)
-                            subTypes.Add(elemInfo);
-                    }
+                    TryMakeElementSubWrappable(field, elemTypeArg, subTypes, visited);
                     return field;
                 }
 
@@ -228,6 +220,11 @@ namespace SharedMeta.Generator.Generators
                     field.CollectionBaseType = $"System.Collections.Generic.Dictionary<{named.TypeArguments[0].ToDisplayString()}, {named.TypeArguments[1].ToDisplayString()}>";
                     field.KeyTypeFullName = named.TypeArguments[0].ToDisplayString();
                     field.ValueTypeFullName = named.TypeArguments[1].ToDisplayString();
+                    // A value type with its own PatchWrapper: the generated dictionary hands out
+                    // wrappers, so a write into a value reaches the patch (whole dictionary).
+                    var valueType = StripNullable(named.TypeArguments[1]);
+                    TryMakeElementSubWrappable(field, valueType, subTypes, visited);
+                    if (field.IsElementSubWrappable) field.ElementTypeFullName = valueType.ToDisplayString();
                     return field;
                 }
 
@@ -303,6 +300,32 @@ namespace SharedMeta.Generator.Generators
         {
             return prop.GetAttributes().Any(a =>
                 a.AttributeClass?.Name == "MemoryPackIgnoreAttribute");
+        }
+
+        private static ITypeSymbol StripNullable(ITypeSymbol type)
+            => type.NullableAnnotation == NullableAnnotation.Annotated && !type.IsValueType
+                ? type.WithNullableAnnotation(NullableAnnotation.NotAnnotated)
+                : type;
+
+        // An element (list / array element, dictionary value) of a reference type with its own
+        // [Id] / [Key] / [MemoryPackOrder] members gets a PatchWrapper; the collection then hands
+        // out wrappers instead of raw elements.
+        private static void TryMakeElementSubWrappable(
+            PatchFieldInfo field, ITypeSymbol elementTypeSymbol, List<PatchTypeInfo> subTypes, HashSet<string> visited)
+        {
+            if (elementTypeSymbol is not INamedTypeSymbol elementType
+                || elementType.IsValueType
+                || elementType.SpecialType == SpecialType.System_String
+                || !HasIdProperties(elementType))
+                return;
+
+            field.IsElementSubWrappable = true;
+            field.ElementSubTypeName = elementType.Name;
+            // Recursively analyze the element type so its PatchTypeInfo exists when the
+            // specialized collection class is generated.
+            var elemInfo = AnalyzeType(elementType, subTypes, visited);
+            if (elemInfo != null && elemInfo.Fields.Count > 0)
+                subTypes.Add(elemInfo);
         }
 
         private static bool HasIdProperties(INamedTypeSymbol type)
@@ -467,12 +490,12 @@ namespace SharedMeta.Generator.Generators
             // Element-sub-wrappable list element wrappers + their specialized list class.
             // The element type's PatchWrapper must exist before its list class can reference it,
             // so emit the wrapper first (also deduplicated against the sub-wrappable set above).
-            var generatedListElems = new HashSet<string>();
+            var generatedCollectionClasses = new HashSet<string>();
             foreach (var field in typeInfo.Fields.Where(f => f.IsElementSubWrappable))
             {
-                if (field.ElementTypeFullName == null || generatedListElems.Contains(field.ElementTypeFullName))
+                if (field.ElementTypeFullName == null) continue;
+                if (!generatedCollectionClasses.Add(field.CollectionWrapperType + ":" + field.ElementTypeFullName))
                     continue;
-                generatedListElems.Add(field.ElementTypeFullName);
 
                 var elemInfo = subTypes.FirstOrDefault(s => s.TypeFullName == field.ElementTypeFullName);
                 if (elemInfo == null) continue;
@@ -486,7 +509,12 @@ namespace SharedMeta.Generator.Generators
                 }
 
                 sb.AppendLine();
-                GenerateElementListClass(sb, field, elemInfo, ii);
+                switch (field.CollectionWrapperType)
+                {
+                    case "PatchableList": GenerateElementListClass(sb, field, elemInfo, ii); break;
+                    case "PatchableDictionary": GenerateElementDictionaryClass(sb, field, ii); break;
+                    case "PatchableArray": GenerateElementArrayClass(sb, field, ii); break;
+                }
             }
 
             sb.AppendLine($"{indent}}}");
@@ -653,6 +681,166 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine($"{ii}}}");
         }
 
+        /// <summary>
+        /// Shared members of the dictionary / array classes whose elements have a PatchWrapper.
+        /// Such a collection travels whole (a terminal, serialized when the patch is finalized):
+        /// the elements it hands out are wrappers bound to a detached node under the collection's
+        /// field node, so a write into any element puts the collection into the patch, and a
+        /// method that only reads leaves it out.
+        /// </summary>
+        private static void EmitWholeCollectionPlumbing(StringBuilder sb, string inner, string elemType, string elemWrapper, string packTarget)
+        {
+            sb.AppendLine($"{inner}private bool TrackingEnabled => _parentNode != null && _serializer != null;");
+            sb.AppendLine();
+            sb.AppendLine($"{inner}private byte[] Pack() => _serializer!.Pack({packTarget}).ToArray();");
+            sb.AppendLine();
+            sb.AppendLine($"{inner}private void MarkChanged()");
+            sb.AppendLine($"{inner}{{");
+            sb.AppendLine($"{inner}    if (TrackingEnabled) _parentNode!.MarkChildTerminalDeferred(_fieldId, Pack);");
+            sb.AppendLine($"{inner}}}");
+            sb.AppendLine();
+            sb.AppendLine($"{inner}private {elemWrapper} Wrap({elemType}? element)");
+            sb.AppendLine($"{inner}{{");
+            sb.AppendLine($"{inner}    if (element == null) return null!;");
+            sb.AppendLine($"{inner}    if (!TrackingEnabled) return new {elemWrapper}(element, null, null!);");
+            sb.AppendLine($"{inner}    var collectionNode = _parentNode!.GetOrCreateWholeCollectionChild(_fieldId, Pack);");
+            sb.AppendLine($"{inner}    return new {elemWrapper}(element, collectionNode.CreateDetachedChild(), _serializer!);");
+            sb.AppendLine($"{inner}}}");
+            sb.AppendLine();
+            sb.AppendLine($"{inner}/// <summary>Explicitly mark the collection as changed.</summary>");
+            sb.AppendLine($"{inner}public void SetDirty() => MarkChanged();");
+        }
+
+        private static void GenerateElementDictionaryClass(StringBuilder sb, PatchFieldInfo field, string ii)
+        {
+            var className = field.ElementSubTypeName + "PatchableDictionary";
+            var elemType = field.ElementTypeFullName!;
+            var elemWrapper = field.ElementSubTypeName + "PatchWrapper";
+            var dictType = $"System.Collections.Generic.Dictionary<TKey, {elemType}>";
+            var pair = $"System.Collections.Generic.KeyValuePair<TKey, {elemWrapper}>";
+            var inner = ii + "    ";
+
+            sb.AppendLine($"{ii}/// <summary>");
+            sb.AppendLine($"{ii}/// Dictionary of {field.ElementSubTypeName} values that hands out {elemWrapper}s, so writes");
+            sb.AppendLine($"{ii}/// into a value reach the patch. The dictionary travels whole.");
+            sb.AppendLine($"{ii}/// </summary>");
+            sb.AppendLine($"{ii}public class {className}<TKey> : System.Collections.Generic.IEnumerable<{pair}> where TKey : notnull");
+            sb.AppendLine($"{ii}{{");
+            sb.AppendLine($"{inner}private readonly {dictType} _dict;");
+            sb.AppendLine($"{inner}private readonly PatchNode? _parentNode;");
+            sb.AppendLine($"{inner}private readonly int _fieldId;");
+            sb.AppendLine($"{inner}private readonly IMetaSerializer? _serializer;");
+            sb.AppendLine();
+            sb.AppendLine($"{inner}public {className}({dictType} dict, PatchNode? parentNode, int fieldId, IMetaSerializer? serializer)");
+            sb.AppendLine($"{inner}{{");
+            sb.AppendLine($"{inner}    _dict = dict;");
+            sb.AppendLine($"{inner}    _parentNode = parentNode;");
+            sb.AppendLine($"{inner}    _fieldId = fieldId;");
+            sb.AppendLine($"{inner}    _serializer = serializer;");
+            sb.AppendLine($"{inner}}}");
+            sb.AppendLine();
+            sb.AppendLine($"{inner}/// <summary>Access the underlying Dictionary directly (writes through it are not tracked).</summary>");
+            sb.AppendLine($"{inner}public {dictType} Inner => _dict;");
+            sb.AppendLine();
+            sb.AppendLine($"{inner}/// <summary>Implicit conversion from raw Dictionary for setter compatibility on the parent wrapper.</summary>");
+            sb.AppendLine($"{inner}public static implicit operator {className}<TKey>({dictType} dict) => new {className}<TKey>(dict, null, 0, null);");
+            sb.AppendLine();
+            EmitWholeCollectionPlumbing(sb, inner, elemType, elemWrapper, "_dict");
+            sb.AppendLine();
+            sb.AppendLine($"{inner}public {elemWrapper} this[TKey key]");
+            sb.AppendLine($"{inner}{{");
+            sb.AppendLine($"{inner}    get => Wrap(_dict[key]);");
+            sb.AppendLine($"{inner}    set {{ _dict[key] = value?.Raw!; MarkChanged(); }}");
+            sb.AppendLine($"{inner}}}");
+            sb.AppendLine();
+            sb.AppendLine($"{inner}public void Add(TKey key, {elemWrapper} value) {{ _dict.Add(key, value?.Raw!); MarkChanged(); }}");
+            sb.AppendLine($"{inner}public bool TryAdd(TKey key, {elemWrapper} value)");
+            sb.AppendLine($"{inner}{{");
+            sb.AppendLine($"{inner}    if (_dict.ContainsKey(key)) return false;");
+            sb.AppendLine($"{inner}    _dict.Add(key, value?.Raw!);");
+            sb.AppendLine($"{inner}    MarkChanged();");
+            sb.AppendLine($"{inner}    return true;");
+            sb.AppendLine($"{inner}}}");
+            sb.AppendLine($"{inner}public bool Remove(TKey key) {{ var removed = _dict.Remove(key); if (removed) MarkChanged(); return removed; }}");
+            sb.AppendLine($"{inner}public void Clear() {{ _dict.Clear(); MarkChanged(); }}");
+            sb.AppendLine();
+            sb.AppendLine($"{inner}public int Count => _dict.Count;");
+            sb.AppendLine($"{inner}public bool ContainsKey(TKey key) => _dict.ContainsKey(key);");
+            sb.AppendLine($"{inner}public System.Collections.Generic.IEnumerable<TKey> Keys => _dict.Keys;");
+            sb.AppendLine();
+            sb.AppendLine($"{inner}/// <summary>Values as wrappers: a write into one reaches the patch.</summary>");
+            sb.AppendLine($"{inner}public System.Collections.Generic.IEnumerable<{elemWrapper}> Values");
+            sb.AppendLine($"{inner}{{");
+            sb.AppendLine($"{inner}    get {{ foreach (var value in _dict.Values) yield return Wrap(value); }}");
+            sb.AppendLine($"{inner}}}");
+            sb.AppendLine();
+            sb.AppendLine($"{inner}public bool TryGetValue(TKey key, out {elemWrapper} value)");
+            sb.AppendLine($"{inner}{{");
+            sb.AppendLine($"{inner}    if (_dict.TryGetValue(key, out var raw)) {{ value = Wrap(raw); return true; }}");
+            sb.AppendLine($"{inner}    value = null!;");
+            sb.AppendLine($"{inner}    return false;");
+            sb.AppendLine($"{inner}}}");
+            sb.AppendLine();
+            sb.AppendLine($"{inner}public System.Collections.Generic.IEnumerator<{pair}> GetEnumerator()");
+            sb.AppendLine($"{inner}{{");
+            sb.AppendLine($"{inner}    foreach (var entry in _dict) yield return new {pair}(entry.Key, Wrap(entry.Value));");
+            sb.AppendLine($"{inner}}}");
+            sb.AppendLine($"{inner}System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();");
+            sb.AppendLine($"{ii}}}");
+        }
+
+        private static void GenerateElementArrayClass(StringBuilder sb, PatchFieldInfo field, string ii)
+        {
+            var className = field.ElementSubTypeName + "PatchableArray";
+            var elemType = field.ElementTypeFullName!;
+            var elemWrapper = field.ElementSubTypeName + "PatchWrapper";
+            var arrayType = field.CollectionBaseType!;
+            var inner = ii + "    ";
+
+            sb.AppendLine($"{ii}/// <summary>");
+            sb.AppendLine($"{ii}/// Array of {field.ElementSubTypeName} that hands out {elemWrapper}s, so writes into an");
+            sb.AppendLine($"{ii}/// element reach the patch. The array travels whole.");
+            sb.AppendLine($"{ii}/// </summary>");
+            sb.AppendLine($"{ii}public class {className} : System.Collections.Generic.IEnumerable<{elemWrapper}>");
+            sb.AppendLine($"{ii}{{");
+            sb.AppendLine($"{inner}private readonly {arrayType} _array;");
+            sb.AppendLine($"{inner}private readonly PatchNode? _parentNode;");
+            sb.AppendLine($"{inner}private readonly int _fieldId;");
+            sb.AppendLine($"{inner}private readonly IMetaSerializer? _serializer;");
+            sb.AppendLine();
+            sb.AppendLine($"{inner}public {className}({arrayType} array, PatchNode? parentNode, int fieldId, IMetaSerializer? serializer)");
+            sb.AppendLine($"{inner}{{");
+            sb.AppendLine($"{inner}    _array = array;");
+            sb.AppendLine($"{inner}    _parentNode = parentNode;");
+            sb.AppendLine($"{inner}    _fieldId = fieldId;");
+            sb.AppendLine($"{inner}    _serializer = serializer;");
+            sb.AppendLine($"{inner}}}");
+            sb.AppendLine();
+            sb.AppendLine($"{inner}/// <summary>Access the underlying array directly (writes through it are not tracked).</summary>");
+            sb.AppendLine($"{inner}public {arrayType} Inner => _array;");
+            sb.AppendLine();
+            sb.AppendLine($"{inner}/// <summary>Implicit conversion from a raw array for setter compatibility on the parent wrapper.</summary>");
+            sb.AppendLine($"{inner}public static implicit operator {className}({arrayType} array) => new {className}(array, null, 0, null);");
+            sb.AppendLine();
+            EmitWholeCollectionPlumbing(sb, inner, elemType, elemWrapper, "_array");
+            sb.AppendLine();
+            sb.AppendLine($"{inner}public {elemWrapper} this[int index]");
+            sb.AppendLine($"{inner}{{");
+            sb.AppendLine($"{inner}    get => Wrap(_array[index]);");
+            sb.AppendLine($"{inner}    set {{ _array[index] = value?.Raw!; MarkChanged(); }}");
+            sb.AppendLine($"{inner}}}");
+            sb.AppendLine();
+            sb.AppendLine($"{inner}public int Length => _array.Length;");
+            sb.AppendLine($"{inner}public int Count => _array.Length;");
+            sb.AppendLine();
+            sb.AppendLine($"{inner}public System.Collections.Generic.IEnumerator<{elemWrapper}> GetEnumerator()");
+            sb.AppendLine($"{inner}{{");
+            sb.AppendLine($"{inner}    for (int i = 0; i < _array.Length; i++) yield return Wrap(_array[i]);");
+            sb.AppendLine($"{inner}}}");
+            sb.AppendLine($"{inner}System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();");
+            sb.AppendLine($"{ii}}}");
+        }
+
         private static void GenerateTerminalProp(StringBuilder sb, PatchFieldInfo field, string ii)
         {
             {
@@ -712,7 +900,11 @@ namespace SharedMeta.Generator.Generators
                 return;
             }
 
-            switch (field.CollectionWrapperType)
+            if (field.IsElementSubWrappable && field.CollectionWrapperType == "PatchableDictionary")
+                patchableType = $"{field.ElementSubTypeName}PatchableDictionary<{field.KeyTypeFullName}>";
+            else if (field.IsElementSubWrappable && field.CollectionWrapperType == "PatchableArray")
+                patchableType = $"{field.ElementSubTypeName}PatchableArray";
+            else switch (field.CollectionWrapperType)
             {
                 case "PatchableList":
                     patchableType = $"PatchableList<{field.ElementTypeFullName}>";

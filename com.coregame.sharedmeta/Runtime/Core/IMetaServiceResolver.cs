@@ -144,23 +144,6 @@ namespace SharedMeta.Core
         /// — no reflection).
         /// </summary>
         object? ResolveClientSibling(string entityId, Type interfaceType, object metaContext);
-
-        /// <summary>
-        /// Subscribe to a method being replayed from server broadcast. 0.24.0+ keyed by
-        /// client-local <c>MethodId</c> from <c>GameMethodIds</c> — the wire no longer carries
-        /// service/method names. Use to react to a method another actor drove, including one a
-        /// server-originated call applied (e.g. <c>GameMethodIds.IProfileService_OnMatchFound_v0</c>).
-        /// </summary>
-        /// <param name="entityId">Entity ID to subscribe on</param>
-        /// <param name="methodId">Client-local method id from GameMethodIds</param>
-        /// <param name="handler">Handler to invoke when the method is replayed</param>
-        /// <returns>Subscription handle - dispose to unsubscribe</returns>
-        IMethodSubscription OnMethodReplayed(string entityId, ushort methodId, Action<MethodReplayedContext> handler);
-
-        /// <summary>
-        /// Subscribe to a method being replayed with strongly-typed arguments.
-        /// </summary>
-        IMethodSubscription OnMethodReplayed<TArgs>(string entityId, ushort methodId, Action<TArgs> handler);
     }
 
     /// <summary>
@@ -227,20 +210,6 @@ namespace SharedMeta.Core
         /// Optional in INetwork-based architecture (ApiClient creates service internally).
         /// </summary>
         public Func<object>? LocalServiceFactory { get; init; }
-
-        /// <summary>
-        /// Factory to create the local invoker.
-        /// Optional in INetwork-based architecture (ApiClient handles local replay internally).
-        /// </summary>
-        public Func<Func<object>, LocalMethodInvoker>? LocalInvokerFactory { get; init; }
-
-        /// <summary>
-        /// Factory to connect client to entity with typed state.
-        /// Eliminates reflection for ConnectAsync call.
-        /// Legacy - not used in INetwork-based architecture.
-        /// </summary>
-        public Func<object, string, Task>? ConnectFactory { get; init; }
-
 
         /// <summary>
         /// Factory to wrap a deserialized state into a typed

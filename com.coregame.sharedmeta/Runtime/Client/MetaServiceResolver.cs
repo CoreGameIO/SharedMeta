@@ -895,41 +895,6 @@ namespace SharedMeta.Client
                 container.NotifyMutated();
         }
 
-        /// <summary>
-        /// Subscribe to a method being replayed from server broadcast.
-        /// </summary>
-        /// <remarks>
-        /// Dead API — no real call sites in the framework (real subscriptions go through the
-        /// generated ApiClient's own broadcast handling). Since entityId alone no longer
-        /// identifies a single connection, this picks an arbitrary connection under
-        /// <paramref name="entityId"/> when more than one state type shares it.
-        /// </remarks>
-        public IMethodSubscription OnMethodReplayed(string entityId, ushort methodId, Action<MethodReplayedContext> handler)
-        {
-            lock (_lock)
-            {
-                foreach (var connection in GetConnectionsForEntity(entityId))
-                    return new NetworkMethodSubscription(connection.Network, methodId, handler);
-            }
-
-            throw new InvalidOperationException($"Not connected to entity '{entityId}'. Call GetServiceAsync first.");
-        }
-
-        /// <summary>
-        /// Subscribe to a method being replayed with strongly-typed arguments.
-        /// </summary>
-        /// <remarks>Dead API — see <see cref="OnMethodReplayed"/> remarks.</remarks>
-        public IMethodSubscription OnMethodReplayed<TArgs>(string entityId, ushort methodId, Action<TArgs> handler)
-        {
-            lock (_lock)
-            {
-                foreach (var connection in GetConnectionsForEntity(entityId))
-                    return new NetworkMethodSubscription<TArgs>(connection.Network, methodId, handler, _serializer);
-            }
-
-            throw new InvalidOperationException($"Not connected to entity '{entityId}'. Call GetServiceAsync first.");
-        }
-
         private MetaServiceConfig GetConfig<TApiClient>()
         {
             MetaServiceConfig? config;
@@ -1599,92 +1564,6 @@ namespace SharedMeta.Client
                 {
                     try { networkDisposable.Dispose(); } catch { }
                 }
-            }
-        }
-
-        /// <summary>
-        /// Subscription wrapper for INetwork.OnBroadcast events. 0.24.0+ filters by
-        /// client-local <c>MethodId</c> — the wire no longer carries service/method names.
-        /// </summary>
-        private class NetworkMethodSubscription : IMethodSubscription
-        {
-            private readonly INetwork _network;
-            private readonly ushort _methodId;
-            private readonly Action<MethodReplayedContext> _handler;
-            private bool _disposed;
-
-            public NetworkMethodSubscription(
-                INetwork network,
-                ushort methodId,
-                Action<MethodReplayedContext> handler)
-            {
-                _network = network;
-                _methodId = methodId;
-                _handler = handler;
-                _network.OnBroadcast += HandleBroadcast;
-            }
-
-            private void HandleBroadcast(NetworkBroadcast broadcast)
-            {
-                if (_disposed) return;
-                if (broadcast.MethodId != _methodId) return;
-
-                var context = new MethodReplayedContext
-                {
-                    MethodId = broadcast.MethodId,
-                    CallerId = broadcast.CallerId,
-                    ArgsBytes = broadcast.ArgsBytes
-                };
-                _handler(context);
-            }
-
-            public void Dispose()
-            {
-                if (_disposed) return;
-                _disposed = true;
-                _network.OnBroadcast -= HandleBroadcast;
-            }
-        }
-
-        /// <summary>
-        /// Typed subscription wrapper. 0.24.0+ filters by client-local <c>MethodId</c>.
-        /// </summary>
-        private class NetworkMethodSubscription<TArgs> : IMethodSubscription
-        {
-            private readonly INetwork _network;
-            private readonly ushort _methodId;
-            private readonly Action<TArgs> _handler;
-            private readonly IMetaSerializer _serializer;
-            private bool _disposed;
-
-            public NetworkMethodSubscription(
-                INetwork network,
-                ushort methodId,
-                Action<TArgs> handler,
-                IMetaSerializer serializer)
-            {
-                _network = network;
-                _methodId = methodId;
-                _handler = handler;
-                _serializer = serializer;
-                _network.OnBroadcast += HandleBroadcast;
-            }
-
-            private void HandleBroadcast(NetworkBroadcast broadcast)
-            {
-                if (_disposed) return;
-                if (broadcast.MethodId != _methodId) return;
-
-                var args = _serializer.Unpack<TArgs>(broadcast.ArgsBytes);
-                if (args != null)
-                    _handler(args);
-            }
-
-            public void Dispose()
-            {
-                if (_disposed) return;
-                _disposed = true;
-                _network.OnBroadcast -= HandleBroadcast;
             }
         }
     }

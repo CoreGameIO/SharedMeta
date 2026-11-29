@@ -81,15 +81,11 @@ public class SignalMethodTests
         var resolver = client.CreateResolver();
         var api = await resolver.GetServiceAsync<CounterServiceApiClient>(playerId);
 
-        // Signal methods never broadcast, so they get no generated replay events at all
-        // (ReplayEvents is only honoured on methods that can reach the replay path). Count via
-        // the untyped resolver subscription instead — it needs no annotation and still proves the
-        // runtime invariant rather than just the absence of an event.
-        int replayedSignalBroadcasts = 0;
-        using var signalReplays = resolver.OnMethodReplayed(
-            playerId,
-            global::SharedMeta.Test.Meta1.Generated.GameMethodIds.ICounterService_NotifyHeartbeat_v0,
-            _ => System.Threading.Interlocked.Increment(ref replayedSignalBroadcasts));
+        // Signal methods never broadcast and get no replay events. The entity sequence proves it:
+        // every broadcast op advances it, so a signal followed by one RPC must move it by one.
+        var dispatcher = (SharedMeta.Client.ClientDispatcher)client.MetaClient.Dispatcher;
+        var stateType = typeof(SharedMeta.Test.Meta1.CounterState).FullName!;
+        var seqBefore = dispatcher.GetLastKnownEntitySequence(playerId, stateType);
 
         // Fire a signal, then a real RPC. Only the RPC should produce a broadcast/replay.
         api.NotifyHeartbeatSignal(DateTime.UtcNow.Ticks);
@@ -98,8 +94,7 @@ public class SignalMethodTests
         await api.AddValueAsync(5, 1);
         await Task.Delay(150);
 
-        // Signal must not have produced a replay — signal methods never broadcast.
-        Assert.Equal(0, replayedSignalBroadcasts);
+        Assert.Equal(seqBefore + 1, dispatcher.GetLastKnownEntitySequence(playerId, stateType));
 
         // But the server DID see the signal in the observer.
         Assert.Contains(CounterService.HeartbeatLog, e => e.CallerId == playerId);

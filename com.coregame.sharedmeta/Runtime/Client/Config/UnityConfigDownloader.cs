@@ -43,9 +43,18 @@ namespace SharedMeta.Client
             _mainThreadContext = SynchronizationContext.Current;
         }
 
+        /// <summary>
+        /// Request timeout in seconds; 0 = no limit (UnityWebRequest's own default). Without one a
+        /// download lost on the way never completes, and the subscribe waiting for the config —
+        /// shared by every resolve of that entity — hangs with it.
+        /// </summary>
+        public static int TimeoutSeconds { get; set; } = 30;
+
         public static Task<byte[]> DownloadAsync(string url)
         {
-            var tcs = new TaskCompletionSource<byte[]>();
+            // Continuations off the completion callback: the awaiting subscribe must not run inside
+            // UnityWebRequest's completed event.
+            var tcs = new TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously);
 
             void Run()
             {
@@ -53,6 +62,7 @@ namespace SharedMeta.Client
                 {
                     var request = UnityWebRequest.Get(url);
                     request.downloadHandler = new DownloadHandlerBuffer();
+                    request.timeout = TimeoutSeconds;
 
                     request.SendWebRequest().completed += _ =>
                     {

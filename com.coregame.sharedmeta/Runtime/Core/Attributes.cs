@@ -510,12 +510,8 @@ namespace SharedMeta.Core
     /// <remarks>
     /// Opt-in per method because the events cost a delegate field each: a fifty-method service
     /// that emitted both unconditionally would carry a hundred, nearly all of them never
-    /// subscribed. Declare only what the UI actually listens to.
-    /// <para>
-    /// For an untyped alternative that needs no annotation, see
-    /// <c>IMetaServiceResolver.OnMethodReplayed(entityId, methodId, handler)</c> — it hands back
-    /// raw argument bytes instead of typed arguments.
-    /// </para>
+    /// subscribed. Declare only what the UI actually listens to — it is the only way to observe a
+    /// method's replay.
     /// </remarks>
     [Flags]
     public enum ReplayEvents

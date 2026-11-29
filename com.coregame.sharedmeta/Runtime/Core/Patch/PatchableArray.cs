@@ -33,10 +33,11 @@ namespace SharedMeta.Core.Patch
         /// <summary>Access the underlying array directly.</summary>
         public T[] Inner => _array;
 
+        // Serialized once, when the patch is finalized — not on every write.
         private void MarkChanged()
         {
             if (_parentNode != null && _serializer != null)
-                _parentNode.MarkChildTerminal(_fieldId, _serializer.Pack(_array).ToArray());
+                _parentNode.MarkChildTerminalDeferred(_fieldId, () => _serializer.Pack(_array).ToArray());
         }
 
         // === Indexed access (set auto-marks dirty) ===

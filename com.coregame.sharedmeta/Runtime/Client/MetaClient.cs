@@ -605,6 +605,10 @@ namespace SharedMeta.Client
         }
 
 #if !NETSTANDARD2_1
+        // One client for the process: a new HttpClient per login leaves a socket in TIME_WAIT
+        // each time, which a bot swarm logging in runs out of.
+        private static readonly HttpClient LoginHttp = new();
+
         /// <summary>
         /// Authenticate with the server using a DeviceId.
         /// Returns a login result with JWT token and PlayerId.
@@ -614,8 +618,7 @@ namespace SharedMeta.Client
         /// <param name="deviceId">Unique device identifier.</param>
         public static async Task<MetaLoginResult> LoginAsync(string authUrl, string deviceId)
         {
-            using var http = new HttpClient();
-            var response = await http.PostAsJsonAsync(
+            var response = await LoginHttp.PostAsJsonAsync(
                 $"{authUrl.TrimEnd('/')}/login",
                 new { DeviceId = deviceId });
             response.EnsureSuccessStatusCode();

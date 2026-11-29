@@ -57,7 +57,9 @@ namespace SharedMeta.Core.Reactive
     }
 
     /// <summary>
-    /// Struct node stored in a pooled flat list. Forms a tree via child indices.
+    /// Struct node stored in a pooled flat list. Forms a tree through index links: a node's
+    /// children are <see cref="FirstChildIndex"/> → <see cref="NextSiblingIndex"/> → … — they need
+    /// not be adjacent in the list, since changes to several roots or branches interleave.
     /// Branch nodes (ChildCount > 0) represent traversal through nested objects/collections.
     /// Leaf nodes (ChildCount == 0) represent actual field value changes.
     /// </summary>
@@ -69,14 +71,20 @@ namespace SharedMeta.Core.Reactive
         /// <summary>-1 if not a collection element, otherwise the index in the collection.</summary>
         public int CollectionIndex;
 
-        /// <summary>Set only on leaf nodes — the value before the change.</summary>
+        /// <summary>Set only on leaf nodes — the value before the first change in this call.</summary>
         public ChangeValue OldValue;
 
-        /// <summary>Set only on leaf nodes — the value after the change.</summary>
+        /// <summary>Set only on leaf nodes — the value after the last change in this call.</summary>
         public ChangeValue NewValue;
 
-        /// <summary>Index into the same List where children begin. -1 if leaf.</summary>
-        public int ChildStartIndex;
+        /// <summary>Index of the first child in the same list. -1 if leaf.</summary>
+        public int FirstChildIndex;
+
+        /// <summary>Index of the last child (where the next one is linked). -1 if leaf.</summary>
+        public int LastChildIndex;
+
+        /// <summary>Index of the next child of the same parent. -1 for the last one.</summary>
+        public int NextSiblingIndex;
 
         /// <summary>Number of children. 0 means this is a leaf node.</summary>
         public int ChildCount;

@@ -560,11 +560,11 @@ public class MyResolver : IConfigVersionResolver
 
 ### Client-Side Config (0.15.0+)
 
-Each `[MetaConfig]` type is materialized by an `IClientMetaConfigProvider<TConfig>` registered on the resolver. The generator-emitted `Add{Service}Services()` extension installs a `StaticConfigProvider<TConfig>(new TConfig())` by default — out of the box, the client receives the bundled config compiled into shared code.
+Each `[ServiceConfig]` type is materialized by an `IClientMetaConfigProvider<TConfig>` registered on the resolver. Nothing is registered by default: subscribing to an entity whose service declares a config with no provider fails with an `InvalidOperationException` that names the type. Register one explicitly — `StaticConfigProvider<TConfig>` for the config compiled into shared code, or a downloading provider for server-driven configs.
 
 > **Common mistake:** assuming `StaticConfigProvider` auto-updates on subscribe. It does not — `GetConfigAsync(version)` ignores the version argument and always returns the instance passed at construction. The server reports the pinned version, but the static provider returns the bundled object regardless. Server-side config changes only reach the client through `DownloadingConfigProvider` (or `CompositeConfigProvider` with a downloading primary).
 
-To override (download from server with disk caching), register a custom provider **before** `RegisterAllServices()`:
+To download from the server with disk caching, register a downloading provider before subscribing:
 
 ```csharp
 resolver.RegisterConfigProvider<GameConfig>(new DownloadingConfigProvider<GameConfig>(
@@ -782,8 +782,8 @@ shop.OnBuy_Replayed  += id => TweenCoins(_coinsBefore, shop.State.Coins);
 - Unsubscribe on view teardown as with any C# event.
 
 Opt-in because every declared event costs a delegate field on the API client — declare only what
-the UI listens to. For a hook without touching the interface, use
-`client.Resolver.OnMethodReplayed(...)`, which hands back raw argument bytes.
+the UI listens to. These events are the only way to observe a replay (the untyped
+`Resolver.OnMethodReplayed` was removed).
 
 > **Upgrading from 0.40.x:** `On{Method}_Replayed` used to exist for every method, and
 > `[Subscribe]` (which never did anything) is deleted. An existing subscription stops compiling
@@ -937,9 +937,9 @@ client.ConnectionInvalidated += (entityId, stateType) => { /* re-subscribe */ };
 
 | Mode | Behavior | Use For |
 |------|----------|---------|
-| **Optimistic** | Client executes immediately, server validates. Rollback on mismatch. | UI-responsive actions (move, play card, buy item) |
+| **Optimistic** | Client executes immediately, server validates. A mismatch is reported as a desync (`DesyncException`, desync report); the local state is replaced only when the server's call failed (`OnStateResync`). | UI-responsive actions (move, play card, buy item) |
 | **Server** | Client waits for server response. | Loot drops, matchmaking, hidden state, ServerRandom |
-| **Local** | Client-only, no RPC sent. | UI state, local previews, client-side filtering |
+| **LocalQuery** | Client-only read over the subscribed state, no RPC sent, must not mutate. | UI previews, client-side filtering |
 | **CrossOptimistic** | Like Optimistic, but the method also touches other `ISharedState` entities owned by the same player. | Split-profile patterns where one player's data spans multiple states (Profile + Inventory + Quest, etc.). Do not use against entities mutated by other clients. |
 | **ServerPatch** | Server sends state diffs instead of full state. | Large state optimization, bandwidth savings |
 | **ServerReplace** | Server sends full serialized state. Client replaces state wholesale. | Full state regeneration (map gen, full reset) |
@@ -1153,11 +1153,19 @@ public partial class GameServiceImpl : IGameService
 ## Cross-Entity Calls
 
 ```csharp
+// The impl declares the dependency: [MetaServiceImpl(typeof(IProfileService), typeof(ProfileState), typeof(IInventoryService))]
 [MetaMethod(Mode = ExecutionMode.CrossOptimistic)]
-Task<bool> TradeWith(string targetEntityId, Item item);
+Task<bool> BuyItem(int itemId);
+
+public async Task<bool> BuyItem(int itemId)
+{
+    State.Coins -= Price(itemId);
+    await GetIInventoryService(Context.CallerId!).AddItemAsync(itemId); // target addressed explicitly
+    return true;
+}
 ```
 
-The framework automatically routes the call to the target entity's grain on the server. The first parameter with type `string` is extracted as the target entity ID.
+The target is whatever entity id is passed to the generated `GetI{Service}(targetEntityId)` accessor — no parameter is picked automatically. On the server the call goes to the target entity's grain; on the client (CrossOptimistic) it runs locally on the subscribed target. CrossOptimistic is meant for one player's data split across several states (profile + inventory), not for entities other clients mutate.
 
 ### Sibling Services on the Same Entity (0.20.0)
 
@@ -1234,15 +1242,23 @@ Use for pseudo-transactional patterns: mutate state → checkpoint → send ackn
 
 ## Triggers & Subscribers
 
-### Triggers (server-to-client push)
+### Triggers (run after another method when a condition holds)
 ```csharp
 [MetaService(StateType = typeof(ProfileState))]
 public interface IProfileService : IMetaService
 {
-    [MetaTrigger]
-    void OnRewardReceived(int amount);
+    [MetaMethod(Mode = ExecutionMode.Optimistic)]
+    void AddXp(int amount);
+
+    [Trigger(On = "AddXp", Condition = "CanLevelUp")]
+    void LevelUp();
 }
+
+// Impl: public bool CanLevelUp() => State.Xp >= State.NextLevelXp;
 ```
+The trigger runs on the server after `AddXp`; clients replay it with the call (or receive its patch).
+For a server-to-client callback use a framework contract or a `GenerateClientApi = false`
+server-mode method below.
 
 ### Framework contracts (e.g. matchmaking)
 Inherit the contract on the service interface, and mark each implementing method
@@ -1347,7 +1363,7 @@ Discovery is attribute-driven via `[GeneratedFromMetaMethod]`, which the SharedM
 1. Create new state class implementing `ISharedState`
 2. Create services for that state type
 3. Register provider on server via generated `ServerMetaConfiguration`
-4. Subscribe on client with `client.SubscribeAsync<MyState>(entityId)`
+4. Subscribe on client by resolving a service of that state: `await client.GetServiceAsync<MyServiceApiClient>(entityId)` (or hold a `MetaRef<T>`)
 
 ## Read-only validator (0.29.1+)
 

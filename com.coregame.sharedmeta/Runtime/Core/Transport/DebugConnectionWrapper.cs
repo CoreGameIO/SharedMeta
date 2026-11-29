@@ -18,9 +18,9 @@ namespace SharedMeta.Core.Transport
         ConnectionDrop,
 
         /// <summary>
-        /// Individual request hangs forever (never-completing Task).
+        /// Individual request hangs: its Task never completes (until the wrapper is disposed).
         /// Realistic for HTTP polling where each request is independent.
-        /// Triggers client-side timeout detection but does NOT break other requests.
+        /// Triggers client-side timeout detection and auto-retry but does NOT break other requests.
         /// </summary>
         RequestHang,
     }
@@ -128,11 +128,13 @@ namespace SharedMeta.Core.Transport
 
         // --- Simulated methods ---
 
-        public async Task<SessionResponse> RpcCallAsync(RpcCallRequest request)
-        {
-            if (!Settings.Enabled)
-                return await _inner.RpcCallAsync(request);
+        // Cancelled on Dispose, releasing requests held by RequestHang.
+        private readonly CancellationTokenSource _disposed = new();
 
+        // Loss and latency in front of one request. A lost request either hangs (RequestHang) or
+        // drops the connection (ConnectionDrop).
+        private async Task SimulateRequestAsync(string what)
+        {
             if (Settings.PacketLossPercent > 0)
             {
                 float roll;
@@ -141,21 +143,15 @@ namespace SharedMeta.Core.Transport
                 {
                     if (Settings.LossMode == PacketLossMode.RequestHang)
                     {
-                        // Simulate lost HTTP request — throw immediately as if the network dropped it.
-                        // SendAndCompleteAsync catches this and keeps the request pending for resend via STALL.
-                        MetaLog.Debug($"[DebugConnection] Simulating lost request {request.RequestId}");
-                        throw new System.Net.Http.HttpRequestException($"Simulated packet loss for request {request.RequestId}");
+                        MetaLog.Debug($"[DebugConnection] Simulating a hung {what}");
+                        await Task.Delay(Timeout.Infinite, _disposed.Token);
                     }
-                    else
-                    {
-                        MetaLog.Debug($"[DebugConnection] Simulating connection drop (request {request.RequestId})");
-                        SimulateDisconnect();
-                        throw new InvalidOperationException("Simulated connection drop");
-                    }
+                    MetaLog.Debug($"[DebugConnection] Simulating connection drop ({what})");
+                    SimulateDisconnect();
+                    throw new InvalidOperationException("Simulated connection drop");
                 }
             }
 
-            // Added latency
             var min = Settings.MinLatencyMs;
             var max = Settings.MaxLatencyMs;
             if (min > 0 || max > 0)
@@ -164,51 +160,31 @@ namespace SharedMeta.Core.Transport
                 lock (_rng) { delay = max > min ? _rng.Next(min, max + 1) : min; }
                 if (delay > 0)
                 {
-                    MetaLog.Debug($"[DebugConnection] Adding {delay}ms latency to request {request.RequestId}");
+                    MetaLog.Debug($"[DebugConnection] Adding {delay}ms latency to {what}");
                     await Task.Delay(delay);
                 }
             }
+        }
 
+        public async Task<SessionResponse> RpcCallAsync(RpcCallRequest request)
+        {
+            if (Settings.Enabled)
+                await SimulateRequestAsync($"request {request.RequestId}");
             return await _inner.RpcCallAsync(request);
         }
 
         public async Task<QueryCallResponse> QueryCallAsync(QueryCallRequest request)
         {
-            if (!Settings.Enabled)
-                return await _inner.QueryCallAsync(request);
-
-            // Same simulation for queries
-            if (Settings.PacketLossPercent > 0)
-            {
-                float roll;
-                lock (_rng) { roll = (float)(_rng.NextDouble() * 100.0); }
-                if (roll < Settings.PacketLossPercent)
-                {
-                    if (Settings.LossMode == PacketLossMode.RequestHang)
-                    {
-                        MetaLog.Debug("[DebugConnection] Simulating lost query");
-                        throw new System.Net.Http.HttpRequestException("Simulated packet loss for query");
-                    }
-                    else
-                    {
-                        MetaLog.Debug("[DebugConnection] Simulating connection drop (query)");
-                        SimulateDisconnect();
-                        throw new InvalidOperationException("Simulated connection drop");
-                    }
-                }
-            }
-
-            var min = Settings.MinLatencyMs;
-            var max = Settings.MaxLatencyMs;
-            if (min > 0 || max > 0)
-            {
-                int delay;
-                lock (_rng) { delay = max > min ? _rng.Next(min, max + 1) : min; }
-                if (delay > 0)
-                    await Task.Delay(delay);
-            }
-
+            if (Settings.Enabled)
+                await SimulateRequestAsync("query");
             return await _inner.QueryCallAsync(request);
+        }
+
+        public async Task<ResolveStatelessConfigVersionResponse> ResolveStatelessConfigVersionAsync(string configTypeName, string clientAppVersion)
+        {
+            if (Settings.Enabled)
+                await SimulateRequestAsync("stateless config resolve");
+            return await _inner.ResolveStatelessConfigVersionAsync(configTypeName, clientAppVersion);
         }
 
         public async Task SignalCallAsync(SignalCallRequest request)
@@ -279,20 +255,25 @@ namespace SharedMeta.Core.Transport
             // fire OnDisconnected (which would be a permanent drop to ClientDispatcher).
             // We control the event flow: OnReconnecting → wait → OnReconnected.
             _suppressInnerEvents = true;
+            try
+            {
+                OnReconnecting?.Invoke();
 
-            OnReconnecting?.Invoke();
+                // Real disconnect — server sees OnDisconnectedAsync, saves subscriptions
+                try { await _inner.DisconnectAsync(); }
+                catch (Exception ex) { MetaLog.Debug($"[DebugConnection] Disconnect during simulation: {ex.Message}"); }
 
-            // Real disconnect — server sees OnDisconnectedAsync, saves subscriptions
-            try { await _inner.DisconnectAsync(); }
-            catch (Exception ex) { MetaLog.Debug($"[DebugConnection] Disconnect during simulation: {ex.Message}"); }
+                await Task.Delay(durationMs);
 
-            await Task.Delay(durationMs);
-
-            // Real reconnect — new transport connection, new connectionId on server
-            MetaLog.Debug("[DebugConnection] Reconnecting inner transport...");
-            await _inner.ConnectAsync();
-
-            _suppressInnerEvents = false;
+                // Real reconnect — new transport connection, new connectionId on server
+                MetaLog.Debug("[DebugConnection] Reconnecting inner transport...");
+                await _inner.ConnectAsync();
+            }
+            finally
+            {
+                // A failed reconnect must not leave the inner connection muted for good.
+                _suppressInnerEvents = false;
+            }
 
             // ClientDispatcher will call ConnectSessionAsync → server resumes session,
             // returns missed packets and re-subscribes entities
@@ -300,6 +281,10 @@ namespace SharedMeta.Core.Transport
             OnReconnected?.Invoke();
         }
 
-        public void Dispose() => _inner.Dispose();
+        public void Dispose()
+        {
+            _disposed.Cancel();
+            _inner.Dispose();
+        }
     }
 }

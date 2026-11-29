@@ -8,9 +8,9 @@ namespace SharedMeta.Client
     /// <summary>
     /// File-based config cache for <see cref="DownloadingConfigProvider{TConfig}"/>.
     /// Stores serialized config bytes on disk with the full version in the filename
-    /// (<c>{TConfigFullName}.v{Major}.{Minor}.{Patch}.bin</c>); on <see cref="Put"/> the previous
-    /// version files for this config type are deleted so the cache directory doesn't grow
-    /// unbounded across releases.
+    /// (<c>{TConfigFullName}.v{Major}.{Minor}.{Patch}.bin</c>); on <see cref="Put"/> all but the
+    /// <see cref="KeepVersions"/> most recent version files for this config type are deleted so
+    /// the cache directory doesn't grow unbounded across releases.
     /// <para>
     /// <b>0.26.4+ format change:</b> filename now includes <c>{Patch}</c>. Pre-0.26.4 the
     /// key was <c>v{Major}.{Minor}.bin</c>, which collapsed every patch of the same
@@ -68,13 +68,26 @@ namespace SharedMeta.Client
 #endif
         }
 
+        /// <summary>
+        /// Versions kept per config type. More than one: entities of one session can sit on
+        /// different versions of the same config (a pinned entity next to a Global one, a replay
+        /// under the version it executed with), and evicting the other on every Put re-downloads it
+        /// at the next start.
+        /// </summary>
+        public int KeepVersions { get; set; } = 3;
+
         public void Put(MetaConfigVersion version, TConfig config)
         {
             try
             {
                 var path = GetFilePath(version);
                 var bytes = _serializer.Pack(config).ToArray();
-                File.WriteAllBytes(path, bytes);
+                // Written aside and moved into place: a crash mid-write leaves a stray .tmp, never a
+                // truncated cache entry that reads as a corrupt config.
+                var tmp = path + ".tmp";
+                File.WriteAllBytes(tmp, bytes);
+                if (File.Exists(path)) File.Delete(path);
+                File.Move(tmp, path);
                 MetaLog.Debug($"[FileConfigCache<{typeof(TConfig).Name}>] Stored v{version.Major}.{version.Minor}.{version.Patch} ({bytes.Length} bytes)");
                 CleanOldVersions(path);
             }
@@ -113,17 +126,25 @@ namespace SharedMeta.Client
         private string GetFilePath(MetaConfigVersion version) =>
             Path.Combine(_cacheDir, $"{_safeName}.v{version.Major}.{version.Minor}.{version.Patch}.bin");
 
+        private static readonly StringComparison PathComparison =
+            Path.DirectorySeparatorChar == '\\' ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+
+        // Keeps the current version plus the most recently written others, KeepVersions in all.
         private void CleanOldVersions(string currentPath)
         {
             try
             {
+                var current = Path.GetFullPath(currentPath);
+                var others = new System.Collections.Generic.List<string>();
                 foreach (var file in Directory.GetFiles(_cacheDir, $"{_safeName}.v*.bin"))
+                    if (!string.Equals(Path.GetFullPath(file), current, PathComparison))
+                        others.Add(file);
+
+                others.Sort((a, b) => File.GetLastWriteTimeUtc(b).CompareTo(File.GetLastWriteTimeUtc(a)));
+                for (int i = Math.Max(0, KeepVersions - 1); i < others.Count; i++)
                 {
-                    if (file != currentPath)
-                    {
-                        File.Delete(file);
-                        MetaLog.Debug($"[FileConfigCache<{typeof(TConfig).Name}>] Removed old {Path.GetFileName(file)}");
-                    }
+                    File.Delete(others[i]);
+                    MetaLog.Debug($"[FileConfigCache<{typeof(TConfig).Name}>] Removed old {Path.GetFileName(others[i])}");
                 }
             }
             catch (Exception ex)

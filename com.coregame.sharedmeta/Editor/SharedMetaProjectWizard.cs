@@ -3154,20 +3154,18 @@ public interface IProfileService : IMetaService, ILobbyListener { }
 [MetaServiceImpl(typeof(IProfileService), typeof(ProfileState))]
 public partial class ProfileService : IProfileService
 {
-    [MetaMethod(Alias = ""OnMatchFound"", Mode = ExecutionMode.Server, GenerateClientApi = false)]
+    [MetaMethod(Alias = ""OnMatchFound"", Mode = ExecutionMode.Server, GenerateClientApi = false, ReplayEvents = ReplayEvents.After)]
     public void OnMatchFound(MatchFoundEvent e) => State.CurrentGameId = e.MatchId;
 }
 ```
 The attribute goes on the implementation because the declarations live in the framework
 assembly. GenerateClientApi = false makes them server-originated only; Server rather than
-Notification so the caller can await delivery.
+Notification so the caller can await delivery. ReplayEvents = After generates the client event.
 
 ### Client-side subscriptions:
 ```csharp
-var sub = resolver.OnMethodReplayed<MatchFoundEvent>(
-    entityId, GameMethodIds.IProfileService_OnMatchFound_v0,
-    e => Console.WriteLine($""Match found: {e.MatchId}""));
-sub.Dispose(); // when done
+var profile = await client.GetProfileServiceAsync();
+profile.OnMatchFound_Replayed += e => Console.WriteLine($""Match found: {e.MatchId}"");
 ```
 
 ---

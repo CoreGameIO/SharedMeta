@@ -1285,9 +1285,8 @@ namespace SharedMeta.Server.Core.Transport
                         return new DesyncReportResponse { Status = "empty-patches" };
                     }
 
-                    var diffEntries = serverNode != null && clientNode != null
-                        ? SharedMeta.Core.Patch.PatchNodeDiffer.Compare(serverNode, clientNode)
-                        : new List<SharedMeta.Core.Patch.PatchDiffEntry>();
+                    // One side without a patch is itself the difference: everything the other changed.
+                    var diffEntries = SharedMeta.Core.Patch.PatchNodeDiffer.Compare(serverNode, clientNode);
 
                     // Cold path (desync report): copy to byte[] for PatchCrc.Compute which still
                     // takes byte[]?. Keeping the cache as ROM avoids the copy on the happy path.

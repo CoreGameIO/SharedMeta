@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using MemoryPack;
 
@@ -78,8 +79,15 @@ namespace SharedMeta.Core.Patch
         /// <summary>Runtime-only: whether this node or any descendant has changes.</summary>
         [MemoryPackIgnore] public bool HasChanges { get; set; }
 
+        /// <summary>
+        /// Runtime-only: produces <see cref="Value"/> when the tree is finalized by
+        /// <see cref="Prune"/>. Set by collection wrappers, whose every mutation would otherwise
+        /// re-serialize the whole collection.
+        /// </summary>
+        [MemoryPackIgnore] public Func<byte[]>? PendingValue { get; set; }
+
         /// <summary>True if this node contains a serialized value (terminal).</summary>
-        public bool IsTerminal => Value != null;
+        public bool IsTerminal => Value != null || PendingValue != null;
 
         [MemoryPackConstructor]
         public PatchNode() { }
@@ -102,6 +110,7 @@ namespace SharedMeta.Core.Patch
         public void MarkTerminal(byte[] value)
         {
             Value = value;
+            PendingValue = null;
             Children = null;
             StructuralOps = null;
             HasChanges = true;
@@ -244,6 +253,41 @@ namespace SharedMeta.Core.Patch
             => MarkChildTerminal(fieldId, value.ToArray());
 
         /// <summary>
+        /// Field child of a collection whose elements are handed out as patch wrappers
+        /// (<c>Dictionary&lt;K, T&gt;</c>, <c>T[]</c>). It carries the whole collection, serialized
+        /// at <see cref="Prune"/>, but only becomes part of the patch once something under it
+        /// changes — an element wrapper reports writes through <see cref="CreateDetachedChild"/>.
+        /// </summary>
+        public PatchNode GetOrCreateWholeCollectionChild(long fieldId, Func<byte[]> produce)
+        {
+            var child = GetOrCreateFieldChild(fieldId);
+            child.PendingValue = produce;
+            return child;
+        }
+
+        /// <summary>
+        /// A node that propagates its changes to this one without ever being part of the tree:
+        /// what is recorded under it is discarded, the change itself is what counts.
+        /// </summary>
+        public PatchNode CreateDetachedChild() => new PatchNode(-1) { Parent = this };
+
+        /// <summary>
+        /// Mark a child terminal whose value is serialized once, when <see cref="Prune"/>
+        /// finalizes the tree — the current contents at that point. For collections mutated many
+        /// times in one call.
+        /// </summary>
+        public void MarkChildTerminalDeferred(long fieldId, Func<byte[]> produce)
+        {
+            var child = GetOrCreateFieldChild(fieldId);
+            child.Value = null;
+            child.Children = null;
+            child.StructuralOps = null;
+            child.PendingValue = produce;
+            child.HasChanges = true;
+            child.PropagateChanges();
+        }
+
+        /// <summary>
         /// Get or create a list-typed collection child and record a wholesale replacement
         /// as a <see cref="PatchListOpKind.FullReplace"/> structural op. Drops any prior
         /// element children / structural ops on that child first, since the entire
@@ -285,11 +329,18 @@ namespace SharedMeta.Core.Patch
         }
 
         /// <summary>
-        /// Post-execution: recursively remove branches that have no changes.
-        /// After pruning, only nodes with actual changes remain.
+        /// Post-execution: recursively remove branches that have no changes and serialize deferred
+        /// terminals (<see cref="PendingValue"/>). After pruning, only nodes with actual changes
+        /// remain, each with its final value. Must run before the tree is packed.
         /// </summary>
         public void Prune()
         {
+            if (PendingValue != null)
+            {
+                Value = PendingValue();
+                PendingValue = null;
+            }
+
             if (Children == null) return;
 
             for (int i = Children.Count - 1; i >= 0; i--)
