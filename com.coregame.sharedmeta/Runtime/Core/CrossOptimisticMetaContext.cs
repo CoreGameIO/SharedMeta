@@ -15,16 +15,18 @@ namespace SharedMeta.Core
     public class CrossOptimisticMetaContext<TState> : MetaContext<TState> where TState : class, ISharedState, new()
     {
         private readonly TState _state;
+        private readonly IMetaSerializer _serializer;
         private readonly Dictionary<Type, object> _wrapperCache = new();
 
-        public CrossOptimisticMetaContext(TState state)
+        public CrossOptimisticMetaContext(TState state, IMetaSerializer serializer)
         {
             _state = state;
+            _serializer = serializer;
         }
 
         public override object StateObject => _state;
 
-        public override IMetaSerializer MetaSerializer => null!;
+        public override IMetaSerializer MetaSerializer => _serializer;
 
         public override Task<TEntityState?> GetState<TEntityState>(string entityId) where TEntityState : class
         {

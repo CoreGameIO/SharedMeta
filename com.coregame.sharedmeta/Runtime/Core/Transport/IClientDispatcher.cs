@@ -250,6 +250,13 @@ namespace SharedMeta.Core.Transport
         Task AcknowledgeSequenceAsync(long sequenceNumber);
 
         /// <summary>
+        /// Whether the entity's last installed snapshot (subscribe, Refreshed verdict, re-subscribe)
+        /// already contains the operation at <paramref name="entitySequenceNumber"/>. A reply that
+        /// is contained must not be applied again by its caller.
+        /// </summary>
+        bool IsInSnapshot(string entityId, string stateTypeName, long entitySequenceNumber);
+
+        /// <summary>
         /// When true, every response is applied as it arrives (on the transport's thread).
         /// When false (default), pure broadcasts are queued and applied by ProcessPendingBroadcasts();
         /// replies to this client's calls, with the broadcasts sequenced before them, are still

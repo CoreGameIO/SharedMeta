@@ -1294,13 +1294,19 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine($"            var state = ({targetStateType})_resolver.GetEntityState(_entityId, typeof({targetStateType}).FullName!);");
             sb.AppendLine();
 
-            // Save and set context (inherit ServerTimeTicks from parent for deterministic time)
+            // The target's context mirrors what its grain uses on the server: its own entity id,
+            // configs and randoms (advanced here as the grain advances them), the caller's identity
+            // and time, siblings of the target's state.
             sb.AppendLine("            var prevCtx = MetaContextAccessor.Current;");
-            sb.AppendLine($"            var ctx = new CrossOptimisticMetaContext<{targetStateType}>(state);");
+            sb.AppendLine($"            var ctx = new CrossOptimisticMetaContext<{targetStateType}>(state, _resolver.Serializer);");
             sb.AppendLine("            ctx.CrossEntityResolver = _resolver;");
+            sb.AppendLine("            ctx.EntityId = _entityId;");
+            sb.AppendLine("            ctx.CallerId = prevCtx?.CallerId;");
+            sb.AppendLine("            ctx.IsCrossOptimistic = true;");
             sb.AppendLine("            ctx.ServerTimeTicks = prevCtx?.ServerTimeTicks ?? 0;");
             sb.AppendLine("            ctx.Log = prevCtx?.Log ?? global::Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance;");
-            sb.AppendLine($"            ctx.Configs = _resolver.GetEntityConfigs(_entityId, typeof({targetStateType}).FullName!);");
+            sb.AppendLine("            ctx.CrossEntityResults = prevCtx?.CrossEntityResults;");
+            sb.AppendLine($"            _resolver.PrepareTargetContext(_entityId, typeof({targetStateType}).FullName!, ctx);");
             sb.AppendLine("            MetaContextAccessor.Current = ctx;");
             sb.AppendLine("            try");
             sb.AppendLine("            {");
@@ -1320,7 +1326,7 @@ namespace SharedMeta.Generator.Generators
                 {
                     sb.AppendLine($"                var result = service.{methodName}({callArgs});");
                 }
-                sb.AppendLine($"                _resolver.RecordCrossEntityResult(_entityId, {methodIdConst}, \"{interfaceName}\", \"{methodAlias}\", {resultTypeOf}, result);");
+                sb.AppendLine($"                global::SharedMeta.Core.CrossEntityLocalResult.Record(prevCtx, _entityId, typeof({targetStateType}).FullName!, {methodIdConst}, \"{interfaceName}\", \"{methodAlias}\", {resultTypeOf}, result);");
                 sb.AppendLine($"                return Task.FromResult(result);");
             }
             else
@@ -1333,7 +1339,7 @@ namespace SharedMeta.Generator.Generators
                 {
                     sb.AppendLine($"                service.{methodName}({callArgs});");
                 }
-                sb.AppendLine($"                _resolver.RecordCrossEntityResult(_entityId, {methodIdConst}, \"{interfaceName}\", \"{methodAlias}\", null, null);");
+                sb.AppendLine($"                global::SharedMeta.Core.CrossEntityLocalResult.Record(prevCtx, _entityId, typeof({targetStateType}).FullName!, {methodIdConst}, \"{interfaceName}\", \"{methodAlias}\", null, null);");
                 sb.AppendLine("                return Task.CompletedTask;");
             }
 

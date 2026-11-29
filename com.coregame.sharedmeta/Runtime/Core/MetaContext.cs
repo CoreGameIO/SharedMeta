@@ -117,6 +117,13 @@ namespace SharedMeta.Core
         public ICrossEntityResolver? CrossEntityResolver { get; set; }
 
         /// <summary>
+        /// Client, CrossOptimistic: the cross-entity calls this call (and the calls nested in it)
+        /// ran locally, in completion order, for comparison with the server's. Owned by the outer
+        /// call; nested target contexts share the same list. Null elsewhere.
+        /// </summary>
+        public List<CrossEntityLocalResult>? CrossEntityResults { get; set; }
+
+        /// <summary>
         /// Optimistic deterministic random. Runs identically on client and server.
         /// Access via Context.Random.Next(100) in service implementations.
         /// </summary>

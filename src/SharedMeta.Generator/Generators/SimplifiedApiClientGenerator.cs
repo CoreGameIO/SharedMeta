@@ -164,7 +164,7 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine($"    /// API client for {interfaceName}.");
             sb.AppendLine($"    /// Supports runtime mode switching between Server and Optimistic.");
             sb.AppendLine($"    /// </summary>");
-            sb.AppendLine($"    public class {baseName2}ApiClient : IDisposable");
+            sb.AppendLine($"    public class {baseName2}ApiClient : IDisposable, IRefreshableApiClient");
             sb.AppendLine("    {");
 
             // Const, not a static field: the aggregate registration reads it without touching this
@@ -460,26 +460,34 @@ namespace SharedMeta.Generator.Generators
             // Trigger replay
             GenerateTriggerReplayMethods(sb, methods, stateTypeName, interfaceName, namespaceName);
 
-            // RefreshState — called by MetaServiceResolver on reconnect
+            // RefreshState — replace this client's view by hand. The resolver installs snapshots
+            // through IRefreshableApiClient instead, so every client of the entity adopts the new
+            // randoms before the single container replace fires OnMutated.
             sb.AppendLine($"        /// <summary>");
-            sb.AppendLine($"        /// Replace internal state and random after reconnect.");
+            sb.AppendLine($"        /// Replace state and randoms (container replace, then OnStateRefreshed).");
             sb.AppendLine($"        /// </summary>");
             sb.AppendLine($"        public void RefreshState({stateTypeName} newState, MetaRandom? newRandom, IReadOnlyList<MetaRandom>? newNamedRandoms = null)");
             sb.AppendLine("        {");
-            sb.AppendLine("            // Replace through the container — bumps MutationCount and fires OnMutated,");
-            sb.AppendLine("            // which our subscription forwards to OnStateMutated for every API client on this entity.");
+            sb.AppendLine("            ((IRefreshableApiClient)this).AdoptSnapshotRandoms(newRandom, newNamedRandoms);");
             sb.AppendLine("            _stateContainer.Replace(newState);");
-            sb.AppendLine("            _optimisticRandom = newRandom;");
-            sb.AppendLine("            if (newNamedRandoms != null) _namedRandoms = newNamedRandoms;");
-            sb.AppendLine("            _errorException = null;");
             sb.AppendLine("            OnStateRefreshed?.Invoke(newState);");
             sb.AppendLine("        }");
+            sb.AppendLine();
+            sb.AppendLine("        void IRefreshableApiClient.AdoptSnapshotRandoms(MetaRandom? optimisticRandom, IReadOnlyList<MetaRandom>? namedRandoms)");
+            sb.AppendLine("        {");
+            sb.AppendLine("            _optimisticRandom = optimisticRandom;");
+            sb.AppendLine("            if (namedRandoms != null) _namedRandoms = namedRandoms;");
+            sb.AppendLine("            _errorException = null;");
+            sb.AppendLine("        }");
+            sb.AppendLine();
+            sb.AppendLine("        void IRefreshableApiClient.RaiseStateRefreshed() => OnStateRefreshed?.Invoke(_state);");
             sb.AppendLine();
 
             // Dispose
             sb.AppendLine("        public void Dispose()");
             sb.AppendLine("        {");
             sb.AppendLine("            _connectionGone = true;");
+            sb.AppendLine("            _stateContainer.OnMutated -= FireOnStateMutated;");
             sb.AppendLine("            _network.OnBroadcast -= HandleBroadcast;");
             if (anyPreReplayEvent)
                 sb.AppendLine("            _network.OnBroadcastPre -= HandleBroadcastPre;");
@@ -1032,6 +1040,11 @@ namespace SharedMeta.Generator.Generators
                 GenerateResultDeserializationIndented(sb, returnType, serializer);
             }
             sb.AppendLine();
+
+            // A snapshot installed while the reply was in flight already holds this call.
+            sb.AppendLine(isVoidReturn
+                ? "                if (response.ContainedInSnapshot) return;"
+                : "                if (response.ContainedInSnapshot) return serverResult;");
 
             // Set context and execute locally (we are the caller)
             // Use the server time from the response (may differ from captured time)
@@ -1655,6 +1668,9 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("            ctx.Random = _optimisticRandom;");
             sb.AppendLine("            ctx.Configs = CurrentConfigs;");
             sb.AppendLine("            ctx.NamedRandoms = _namedRandoms;");
+            sb.AppendLine("            ctx.IsCrossOptimistic = true;");
+            // Per call, so two calls running at once never share a list.
+            sb.AppendLine("            ctx.CrossEntityResults = new List<CrossEntityLocalResult>();");
             // set instance Context on impl(s) directly + wire the client-side sibling
             // resolver so user code can call Get{Iface}SiblingAsync() / GetI{Iface}(self) and
             // get back a transient impl bound to ctx — same as server's sibling-bypass flow.
@@ -1668,7 +1684,7 @@ namespace SharedMeta.Generator.Generators
             {
                 sb.AppendLine($"            {returnType} localResult;");
             }
-            sb.AppendLine("            List<CrossEntityLocalResult> localCrossResults;");
+            sb.AppendLine("            List<CrossEntityLocalResult> localCrossResults = ctx.CrossEntityResults;");
 
             // Capture scrollId before local execution for desync detection
             sb.AppendLine("            var scrollIdBefore = _optimisticRandom?.ScrollId ?? 0;");
@@ -1686,12 +1702,13 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("            MetaContextAccessor.Current = null;");
             sb.AppendLine("            _tracker.FlushAndNotify();");
             sb.AppendLine("            _stateContainer.NotifyMutated();");
+            // The targets changed too, and the server leaves this client out of their broadcasts.
+            sb.AppendLine("            _crossEntityResolver?.NotifyEntitiesMutated(localCrossResults);");
             // Capture local deltas synchronously — MUST happen before the fire-and-forget ContinueWith
             // or subsequent Optimistic calls on the same ApiClient will race and advance the random
             // state further by the time this continuation runs, producing a phantom desync.
             sb.AppendLine("            var localScrollDelta = (_optimisticRandom?.ScrollId ?? 0) - scrollIdBefore;");
             sb.AppendLine("            var localNamedScrollDeltas = ComputeLocalNamedScrollDeltas(namedScrollsBefore);");
-            sb.AppendLine("            localCrossResults = _crossEntityResolver?.TakeRecordedResults() ?? new();");
             // Deep desync: capture local CRC + patch bytes before fire-and-forget
             if (hasDeepDesync)
             {
@@ -1811,7 +1828,10 @@ namespace SharedMeta.Generator.Generators
             }
             sb.AppendLine();
 
-            // Apply patch or fallback to replay
+            // Apply patch or fallback to replay — unless a snapshot installed while the reply was in
+            // flight already holds this call.
+            sb.AppendLine("                if (!response.ContainedInSnapshot)");
+            sb.AppendLine("                {");
             sb.AppendLine("                var _tracker = SharedMeta.Core.Reactive.ChangeTracker.Activate();");
             sb.AppendLine("                try");
             sb.AppendLine("                {");
@@ -1845,6 +1865,7 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("                _stateContainer.NotifyMutated();");
             sb.AppendLine("                }");
             sb.AppendLine($"                catch (Exception ex) {{ _tracker.Discard(); SetError(ex, global::{namespaceName}.Generated.GameMethodIds.{SignatureHashGenerator.MakeMethodIdConstName(interfaceName, methodAlias, methodVersion)}, \"{methodAlias}\"); throw; }}");
+            sb.AppendLine("                }");
 
             // Return server result
             if (!isVoidReturn)
@@ -1899,7 +1920,10 @@ namespace SharedMeta.Generator.Generators
             }
             sb.AppendLine();
 
-            // Replace state or fallback to replay
+            // Replace state or fallback to replay — unless a snapshot installed while the reply was
+            // in flight already holds this call (its state bytes would roll that snapshot back).
+            sb.AppendLine("                if (!response.ContainedInSnapshot)");
+            sb.AppendLine("                {");
             sb.AppendLine("                var _tracker = SharedMeta.Core.Reactive.ChangeTracker.Activate();");
             sb.AppendLine("                try");
             sb.AppendLine("                {");
@@ -1927,6 +1951,7 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine($"                OnStateRefreshed?.Invoke(_state);");
             sb.AppendLine("                }");
             sb.AppendLine($"                catch (Exception ex) {{ _tracker.Discard(); SetError(ex, global::{namespaceName}.Generated.GameMethodIds.{SignatureHashGenerator.MakeMethodIdConstName(interfaceName, methodAlias, methodVersion)}, \"{methodAlias}\"); throw; }}");
+            sb.AppendLine("                }");
 
             // Return server result
             if (!isVoidReturn)

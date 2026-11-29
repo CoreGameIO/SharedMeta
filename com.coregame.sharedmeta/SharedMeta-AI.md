@@ -742,8 +742,8 @@ the `CallResponse<T>` family, `SubscribeResponse` / `SessionConnectResponse`'s `
 - **Replay under executed versions** — `EntityConfigSet.ForExecuted(entries)`: exact instance when
   materialized, else the session one once (warning) plus a background fetch.
 - **Refreshed subscriptions** re-materialize the pool in place.
-- **Cross-entity propagation** — `ICrossEntityResolver.GetEntityConfigs` feeds the generated
-  `LocalEntityCaller`'s `CrossOptimisticMetaContext`.
+- **Cross-entity propagation** — `ICrossEntityResolver.PrepareTargetContext` feeds the generated
+  `LocalEntityCaller`'s `CrossOptimisticMetaContext` (configs, randoms, siblings).
 - **Multi-config sibling resolution** — the generated accessor has a settable backing field;
   `Get{Iface}SiblingAsync()` resolves each sibling's own declared entries independently and pins
   them to that instance's field, without touching the caller's shared `Context`.
@@ -928,7 +928,7 @@ public partial class ExpeditionService : IExpeditionService
 
 **Query targets are read-only:** calling a `[MetaMethod(Mode = ExecutionMode.Query)]` method through `GetI{Service}(id)` routes to `HandleQueryFromEntityAsync` instead — the target does not advance its sequence, broadcast or persist. The result is recorded into the caller's replay as usual. No client access policy or `[RequirePermission]` check (server-internal call); whatever the query returns reaches every subscriber of the caller. Prefer this over `Context.GetState<T>` when a projection is enough — `GetState` records the whole target state into the caller's replay.
 
-**On client (CrossOptimistic):** Uses `CrossOptimisticMetaContext<TState>` for local execution on cached target state.
+**On client (CrossOptimistic):** Uses `CrossOptimisticMetaContext<TState>` for local execution on cached target state — with the target's `EntityId`, configs, optimistic / named randoms and siblings, the caller's `CallerId`. Target containers raise `OnMutated` after the local execution (the server leaves the caller out of the targets' broadcasts). Results are collected per call in `MetaContext.CrossEntityResults`.
 
 **Broadcast Suppression:** When Entity A calls Entity B, SessionManager prevents duplicate broadcasts for players subscribed to both.
 

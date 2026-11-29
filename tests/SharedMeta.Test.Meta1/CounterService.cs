@@ -118,6 +118,16 @@ namespace SharedMeta.Test.Meta1
             return clamped;
         }
 
+        public async Task<int> RollCrossEntity(string targetEntityId)
+            => await GetICounterService(targetEntityId).RollHereAsync();
+
+        public int RollHere()
+        {
+            var added = Context.Random!.Next(1000) + (Context.EntityId?.Length ?? 0);
+            State.Sum += added;
+            return added;
+        }
+
         public int AddClamped(int value)
         {
             var config = Config;

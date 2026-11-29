@@ -20,6 +20,12 @@ namespace SharedMeta.Core.Network
         public byte[] ReplayContext { get; set; } = Array.Empty<byte>();
 
         /// <summary>
+        /// The call is already part of a state snapshot installed since it was sent (a Resume
+        /// Refreshed it while the reply was in flight): the caller must not apply it again.
+        /// </summary>
+        public bool ContainedInSnapshot { get; set; }
+
+        /// <summary>
         /// Triggered operations executed after the main call (if any).
         /// </summary>
         public List<MetaOperation>? TriggerOperations { get; set; }
@@ -72,6 +78,12 @@ namespace SharedMeta.Core.Network
         /// Server-side replay context for deterministic local execution.
         /// </summary>
         public byte[] ReplayContext { get; set; } = Array.Empty<byte>();
+
+        /// <summary>
+        /// The call is already part of a state snapshot installed since it was sent (a Resume
+        /// Refreshed it while the reply was in flight): the caller must not apply it again.
+        /// </summary>
+        public bool ContainedInSnapshot { get; set; }
 
         /// <summary>
         /// Triggered operations executed after the main call (if any).
@@ -131,6 +143,12 @@ namespace SharedMeta.Core.Network
         /// Server-side replay context for deterministic local execution.
         /// </summary>
         public byte[] ReplayContext { get; set; } = Array.Empty<byte>();
+
+        /// <summary>
+        /// The call is already part of a state snapshot installed since it was sent (a Resume
+        /// Refreshed it while the reply was in flight): the caller must not apply it again.
+        /// </summary>
+        public bool ContainedInSnapshot { get; set; }
 
         /// <summary>
         /// Triggered operations executed after the main call (if any).

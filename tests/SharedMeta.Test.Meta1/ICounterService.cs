@@ -54,6 +54,16 @@ namespace SharedMeta.Test.Meta1
         int AddClamped(int value);
 
         /// <summary>
+        /// CrossOptimistic call whose target draws from its own random and reads its own entity id.
+        /// </summary>
+        [MetaMethod(Alias = "RollCrossEntity", Mode = ExecutionMode.CrossOptimistic)]
+        Task<int> RollCrossEntity(string targetEntityId);
+
+        /// <summary>Target of RollCrossEntity: adds a random draw plus the entity id's length.</summary>
+        [MetaMethod(Alias = "RollHere", Mode = ExecutionMode.Server, GenerateClientApi = false)]
+        int RollHere();
+
+        /// <summary>
         /// Admin-shaped method: server-only, single complex argument carrying a collection.
         /// Returns the number of dictionary entries it actually received, so a test can tell an
         /// argument that arrived intact from one that arrived default-constructed.

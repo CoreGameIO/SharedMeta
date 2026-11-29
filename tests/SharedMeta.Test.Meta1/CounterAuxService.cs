@@ -24,6 +24,14 @@ namespace SharedMeta.Test.Meta1
             return (int)Context.State.Sum;
         }
 
+        public int AuxViaSibling(int value)
+        {
+            var counter = Context.SiblingServiceResolver?.Invoke(typeof(ICounterService)) as ICounterService
+                ?? throw new System.InvalidOperationException("ICounterService sibling not resolved");
+            counter.AddValue(value + (Context.EntityId?.Length ?? 0), -4);
+            return (int)Context.State.Sum;
+        }
+
         public void AuxBumpReactive()
         {
             // Touch the [Tracked] field via its generated public setter so reactive subscribers fire.

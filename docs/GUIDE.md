@@ -569,7 +569,7 @@ ignored. This covers `MetaOperation.ExecutedConfigVersions`, the `CallResponse<T
 - **Refreshed subscriptions** — a resumed subscription that comes back at other versions
   re-materializes the pool in place.
 - **Cross-entity / `CrossOptimistic` propagation** — `GetICounterService(otherEntityId)`-style
-  calls give the target entity's context its configs (`ICrossEntityResolver.GetEntityConfigs`).
+  calls give the target entity's context its configs (`ICrossEntityResolver.PrepareTargetContext`).
 - **Multi-config sibling resolution** — `Get{Iface}SiblingAsync()` resolves each sibling's own
   `[ServiceConfig]` entries independently and pins them to that sibling instance's settable
   property, without touching the caller's shared `Context`.
@@ -1718,7 +1718,7 @@ Every entity-service dep declared in `[MetaServiceImpl(typeof(I), typeof(TState)
 
 ### Client-Side Cross-Entity (CrossOptimistic)
 
-Client uses `CrossOptimisticMetaContext<TState>` for local execution on cached target state. Results are recorded and compared against server results for desync detection.
+Client uses `CrossOptimisticMetaContext<TState>` for local execution on cached target state. The target's context matches what its grain uses on the server: its own `EntityId`, the caller's `CallerId` and time, the target's configs, optimistic and named randoms (advanced locally exactly as the grain advances them) and sibling resolution. Results are recorded per call (`MetaContext.CrossEntityResults`) and compared against server results for desync detection. Once the local execution finishes, each target's state container raises `OnMutated` — the server leaves the caller out of the targets' broadcasts.
 
 ### Broadcast Suppression
 

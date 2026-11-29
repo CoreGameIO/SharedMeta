@@ -295,6 +295,9 @@ namespace SharedMeta.Client.Network
             return sessionOp;
         }
 
+        private bool InSnapshot(SessionOp sessionOp)
+            => _dispatcher.IsInSnapshot(_entityId, _stateTypeName ?? "", sessionOp.EntitySequenceNumber);
+
         private static string CallFailedMessage(SessionOp sessionOp)
         {
             var callId = SharedMeta.Core.Diagnostics.MetaCallContext.Current?.CallId;
@@ -394,6 +397,7 @@ namespace SharedMeta.Client.Network
                 StateBytes = op.StateBytes.IsEmpty ? null : op.StateBytes.ToArray(),
                 DeepDesyncCrc = op.DeepDesyncCrc,
                 ExecutedConfigVersions = op.ExecutedConfigVersions,
+                ContainedInSnapshot = InSnapshot(sessionOp),
                 Debug = op.Debug,
             };
         }
@@ -434,6 +438,7 @@ namespace SharedMeta.Client.Network
                 StateBytes = op.StateBytes.IsEmpty ? null : op.StateBytes.ToArray(),
                 DeepDesyncCrc = op.DeepDesyncCrc,
                 ExecutedConfigVersions = op.ExecutedConfigVersions,
+                ContainedInSnapshot = InSnapshot(sessionOp),
                 Debug = op.Debug,
             };
         }
@@ -475,6 +480,7 @@ namespace SharedMeta.Client.Network
                 StateBytes = op.StateBytes.IsEmpty ? null : op.StateBytes.ToArray(),
                 DeepDesyncCrc = op.DeepDesyncCrc,
                 ExecutedConfigVersions = op.ExecutedConfigVersions,
+                ContainedInSnapshot = InSnapshot(sessionOp),
                 Debug = op.Debug,
             };
         }

@@ -64,7 +64,6 @@ namespace SharedMeta.Client
         // concurrent in-flight subscribes by sharing the Task); cleared by ClearConfigCaches.
         private readonly Dictionary<(Type, MetaConfigVersion), Task<object?>> _resolvedConfigByVersion = new();
         private readonly object _lock = new();
-        private List<CrossEntityLocalResult>? _recordedResults;
 
         /// <summary>
         /// Raised after a connection's API clients have been disposed and the connection dropped —
@@ -136,6 +135,13 @@ namespace SharedMeta.Client
         /// </summary>
         public void RegisterService<TApiClient>(MetaServiceConfig config)
         {
+            // Registration is normally done before connecting, but nothing enforces it, and the
+            // registries are read from the transport thread when broadcasts arrive.
+            lock (_lock) RegisterServiceLocked<TApiClient>(config);
+        }
+
+        private void RegisterServiceLocked<TApiClient>(MetaServiceConfig config)
+        {
             _serviceConfigs[typeof(TApiClient)] = config;
             var stateTypeName = StateKey(config.StateType);
             if (!_byStateTypeName.TryGetValue(stateTypeName, out var entry))
@@ -177,23 +183,27 @@ namespace SharedMeta.Client
         public void RegisterConfigProvider<TConfig>(IClientMetaConfigProvider<TConfig> provider) where TConfig : class
         {
             if (provider == null) throw new ArgumentNullException(nameof(provider));
-            _configProviders[typeof(TConfig)] = BuildInvoker(provider);
-            CaptureClearHook<TConfig>(provider);
+            lock (_lock)
+            {
+                _configProviders[typeof(TConfig)] = BuildInvoker(provider);
+                CaptureClearHookLocked<TConfig>(provider);
+            }
         }
 
         public void TryRegisterConfigProvider<TConfig>(IClientMetaConfigProvider<TConfig> provider) where TConfig : class
         {
             if (provider == null) throw new ArgumentNullException(nameof(provider));
-            if (!_configProviders.ContainsKey(typeof(TConfig)))
+            lock (_lock)
             {
+                if (_configProviders.ContainsKey(typeof(TConfig))) return;
                 _configProviders[typeof(TConfig)] = BuildInvoker(provider);
-                CaptureClearHook<TConfig>(provider);
+                CaptureClearHookLocked<TConfig>(provider);
             }
         }
 
         // Record the provider's cache-wipe entry point if it opted in. Keyed by TConfig so a
         // later Register for the same type replaces the hook rather than leaving a stale one.
-        private void CaptureClearHook<TConfig>(IClientMetaConfigProvider<TConfig> provider) where TConfig : class
+        private void CaptureClearHookLocked<TConfig>(IClientMetaConfigProvider<TConfig> provider) where TConfig : class
         {
             if (provider is IClearableConfigProvider clearable)
                 _configCacheClearHooks[typeof(TConfig)] = clearable.ClearCache;
@@ -239,7 +249,7 @@ namespace SharedMeta.Client
 
         private MetaServiceConfig? LookupConfigByServiceName(string serviceName)
         {
-            return _configsByServiceName.TryGetValue(serviceName, out var c) ? c : null;
+            lock (_lock) return _configsByServiceName.TryGetValue(serviceName, out var c) ? c : null;
         }
 
         private MetaServiceConfig? LookupConfigByMethodId(ushort methodId)
@@ -270,12 +280,7 @@ namespace SharedMeta.Client
         /// emit a sibling factory (legacy services predating 0.20.0).
         /// </summary>
         public object? ResolveClientSibling(string entityId, Type interfaceType, object metaContext)
-        {
-            if (!_configsByServiceName.TryGetValue(interfaceType.Name, out var config) ||
-                config.ClientSiblingFactory == null)
-                return null;
-            return config.ClientSiblingFactory(metaContext);
-        }
+            => ((ICrossEntityResolver)this).ResolveSibling(interfaceType, metaContext);
 
         /// <summary>
         /// Pick the best PatchApplier for the config's state type — calling service's first,
@@ -285,7 +290,7 @@ namespace SharedMeta.Client
         private Action<object, byte[], IMetaSerializer>? ResolvePatchApplier(MetaServiceConfig config)
         {
             if (config.PatchApplier != null) return config.PatchApplier;
-            return _byStateTypeName.TryGetValue(StateKey(config.StateType), out var entry) ? entry.PatchApplier : null;
+            lock (_lock) return _byStateTypeName.TryGetValue(StateKey(config.StateType), out var entry) ? entry.PatchApplier : null;
         }
 
         // --- Composite-key (entityId, StateType) connection store helpers -----------------
@@ -552,8 +557,15 @@ namespace SharedMeta.Client
             // shared container regardless of which service the broadcast came from. This is what
             // lets a client that subscribed to only one of several services on the entity still
             // receive every state update.
-            connection.SubscribeBroadcasts(_serializer, ResolvePatchApplier(config), LookupConfigByMethodId, this, InstallStateResync);
+            connection.SubscribeBroadcasts(_serializer, ResolvePatchApplier(config), LookupConfigByMethodId, this, InstallStateResync, SharesEntityId);
             return connection;
+        }
+
+        // Whether another state type is connected under the same entityId.
+        private bool SharesEntityId(EntityConnection connection)
+        {
+            lock (_lock)
+                return _connections.TryGetValue(connection.EntityId, out var byType) && byType.Count > 1;
         }
 
         public Task DisconnectAsync(string entityId)
@@ -664,15 +676,10 @@ namespace SharedMeta.Client
             // Unregistered TApiClient is a caller bug elsewhere, not a "not subscribed yet"
             // condition — but TryGetService's contract is "never throws", so degrade to false
             // rather than escalate via GetConfig<TApiClient>()'s throw.
-            if (!_serviceConfigs.TryGetValue(typeof(TApiClient), out var config))
-            {
-                api = null;
-                return false;
-            }
-
             lock (_lock)
             {
-                if (TryGetConnection(entityId, config.StateType, out var connection)
+                if (_serviceConfigs.TryGetValue(typeof(TApiClient), out var config)
+                    && TryGetConnection(entityId, config.StateType, out var connection)
                     && connection.ApiClients.TryGetValue(typeof(TApiClient), out var existing))
                 {
                     api = (TApiClient)existing;
@@ -767,7 +774,9 @@ namespace SharedMeta.Client
         /// </summary>
         public async Task<TConfig?> ResolveConfigAsync<TConfig>(MetaConfigVersion version) where TConfig : class
         {
-            if (!_configProviders.TryGetValue(typeof(TConfig), out var invoker))
+            Func<MetaConfigVersion, Task<object?>>? invoker;
+            lock (_lock) _configProviders.TryGetValue(typeof(TConfig), out invoker);
+            if (invoker == null)
             {
                 throw new InvalidOperationException(
                     $"[SharedMeta] No IClientMetaConfigProvider<{typeof(TConfig).Name}> registered. " +
@@ -852,15 +861,38 @@ namespace SharedMeta.Client
             return sb.ToString();
         }
 
-        IReadOnlyList<object>? ICrossEntityResolver.GetEntityConfigs(string entityId, string stateTypeName)
+        void ICrossEntityResolver.PrepareTargetContext(string entityId, string stateTypeName, MetaContext context)
         {
             lock (_lock)
             {
-                if (_byStateTypeName.TryGetValue(stateTypeName, out var entry)
-                    && TryGetConnection(entityId, entry.Config.StateType, out var connection))
-                    return connection.Configs?.Current;
+                if (!_byStateTypeName.TryGetValue(stateTypeName, out var entry)
+                    || !TryGetConnection(entityId, entry.Config.StateType, out var connection))
+                    return;
+                context.Configs = connection.Configs?.Current;
+                context.Random = connection.OptimisticRandom;
+                context.NamedRandoms = connection.NamedRandoms;
             }
-            return null;
+            context.SiblingServiceResolver = type => ((ICrossEntityResolver)this).ResolveSibling(type, context);
+        }
+
+        void ICrossEntityResolver.NotifyEntitiesMutated(IReadOnlyList<CrossEntityLocalResult> calls)
+        {
+            if (calls.Count == 0) return;
+            var containers = new List<IEntityStateContainer>(calls.Count);
+            lock (_lock)
+            {
+                foreach (var call in calls)
+                {
+                    if (!_byStateTypeName.TryGetValue(call.StateTypeName, out var entry)
+                        || !TryGetConnection(call.EntityId, entry.Config.StateType, out var connection))
+                        continue;
+                    if (!containers.Contains(connection.StateContainer))
+                        containers.Add(connection.StateContainer);
+                }
+            }
+            // Outside the lock: OnMutated reaches game code.
+            foreach (var container in containers)
+                container.NotifyMutated();
         }
 
         /// <summary>
@@ -900,7 +932,9 @@ namespace SharedMeta.Client
 
         private MetaServiceConfig GetConfig<TApiClient>()
         {
-            if (!_serviceConfigs.TryGetValue(typeof(TApiClient), out var config))
+            MetaServiceConfig? config;
+            lock (_lock) _serviceConfigs.TryGetValue(typeof(TApiClient), out config);
+            if (config == null)
             {
                 throw new InvalidOperationException(
                     $"Service '{typeof(TApiClient).Name}' not registered. " +
@@ -916,8 +950,10 @@ namespace SharedMeta.Client
             // wrap the state in the same EntityStateContainer<TState>), so picking any non-null
             // one works. No reflection fallback — strictly typed lambdas, AOT-safe.
             var factory = config.StateContainerFactory;
-            if (factory == null && _byStateTypeName.TryGetValue(StateKey(config.StateType), out var entry))
-                factory = entry.StateContainerFactory;
+            if (factory == null)
+                lock (_lock)
+                    if (_byStateTypeName.TryGetValue(StateKey(config.StateType), out var entry))
+                        factory = entry.StateContainerFactory;
             return factory!(initialState);
         }
 
@@ -934,21 +970,13 @@ namespace SharedMeta.Client
 
         async Task ICrossEntityResolver.EnsureSubscribedAsync(string entityId, string stateTypeName)
         {
-            // Find the config for this state type
-            if (!_byStateTypeName.TryGetValue(stateTypeName, out var stateEntry))
+            StateTypeEntry? stateEntry;
+            lock (_lock) _byStateTypeName.TryGetValue(stateTypeName, out stateEntry);
+            if (stateEntry == null)
                 throw new InvalidOperationException($"No service config registered for state type '{stateTypeName}'");
-            var config = stateEntry.Config;
-
-            var (connection, created) = await GetOrSubscribeConnectionAsync(entityId, config);
-            if (!created) return;
-
-            lock (_lock)
-            {
-                if (!string.IsNullOrEmpty(config.ServiceName))
-                    connection.LocalServiceNames.Add(config.ServiceName);
-                foreach (var methodId in config.MethodIds)
-                    connection.LocalMethodIds.Add(methodId);
-            }
+            // No API client is built here, so the service's methods stay unowned: their broadcasts
+            // replay through the entity handler until GetServiceAsync registers a client for them.
+            await GetOrSubscribeConnectionAsync(entityId, stateEntry.Config);
         }
 
         object ICrossEntityResolver.GetEntityState(string entityId, string stateTypeName)
@@ -964,45 +992,26 @@ namespace SharedMeta.Client
 
         void ICrossEntityResolver.UpdateCachedState(string entityId, string stateTypeName, object newState)
         {
+            EntityConnection? connection;
             lock (_lock)
             {
-                if (_byStateTypeName.TryGetValue(stateTypeName, out var entry)
-                    && TryGetConnection(entityId, entry.Config.StateType, out var connection))
-                    connection.StateContainer.ReplaceObject(newState);
+                if (!_byStateTypeName.TryGetValue(stateTypeName, out var entry)
+                    || !TryGetConnection(entityId, entry.Config.StateType, out connection))
+                    return;
             }
+            // Outside the lock: the replace fires OnMutated into game code.
+            connection.StateContainer.ReplaceObject(newState);
         }
 
         IMetaSerializer ICrossEntityResolver.Serializer => _serializer;
-
-        void ICrossEntityResolver.RecordCrossEntityResult(string entityId, ushort methodId, string serviceName, string methodName, Type? resultType, object? result)
-        {
-            _recordedResults ??= new();
-            _recordedResults.Add(new CrossEntityLocalResult
-            {
-                EntityId = entityId,
-                MethodId = methodId,
-                ServiceName = serviceName,
-                MethodName = methodName,
-                ResultType = resultType,
-                Result = result
-            });
-        }
-
-        List<CrossEntityLocalResult> ICrossEntityResolver.TakeRecordedResults()
-        {
-            var results = _recordedResults ?? new();
-            _recordedResults = null;
-            return results;
-        }
 
         object? ICrossEntityResolver.ResolveSibling(System.Type interfaceType, object metaContext)
         {
             // Look up by interface name — _configsByServiceName is the only registry keyed by
             // interface (the others are by ApiClient type or state type).
-            if (!_configsByServiceName.TryGetValue(interfaceType.Name, out var config) ||
-                config.ClientSiblingFactory == null)
-                return null;
-            return config.ClientSiblingFactory(metaContext);
+            MetaServiceConfig? config;
+            lock (_lock) _configsByServiceName.TryGetValue(interfaceType.Name, out config);
+            return config?.ClientSiblingFactory?.Invoke(metaContext);
         }
 
         #endregion
@@ -1022,6 +1031,7 @@ namespace SharedMeta.Client
         /// </summary>
         public void ApplySubscriptionVerdicts(List<Core.Transport.SubscriptionResult> verdicts)
         {
+            var refreshed = new List<(EntityConnection Connection, Core.Transport.SubscriptionResult Verdict)>();
             lock (_lock)
             {
                 foreach (var v in verdicts)
@@ -1047,14 +1057,20 @@ namespace SharedMeta.Client
                     if (v.StateBytes is not { Length: > 0 })
                         continue; // Refreshed without bytes — malformed, skip
 
-                    // Diagnostic: Refreshed verdict ships fresh server-side state that overwrites
-                    // ANY local optimistic mutations. Logs the moment of state replacement so a
-                    // visible "state rollback on reconnect" can be traced to the exact verdict.
-                    Core.Logging.MetaLog.Info(
-                        $"[MetaServiceResolver] State REPLACED for entity {v.EntityId} via Refreshed verdict — seq={v.EntitySequenceNumber}, stateBytes={v.StateBytes.Length}");
-                    InstallSnapshot(connection, v.StateBytes, v.OptimisticRandomBytes, v.NamedRandomsBytes);
+                    refreshed.Add((connection, v));
                     RefreshConfigs(connection, v.ConfigVersions);
                 }
+            }
+
+            // Outside the lock: installing raises OnStateMutated / OnStateRefreshed in game code.
+            foreach (var (connection, v) in refreshed)
+            {
+                // Diagnostic: Refreshed verdict ships fresh server-side state that overwrites
+                // ANY local optimistic mutations. Logs the moment of state replacement so a
+                // visible "state rollback on reconnect" can be traced to the exact verdict.
+                Core.Logging.MetaLog.Info(
+                    $"[MetaServiceResolver] State REPLACED for entity {v.EntityId} via Refreshed verdict — seq={v.EntitySequenceNumber}, stateBytes={v.StateBytes!.Length}");
+                InstallSnapshot(connection, v.StateBytes!, v.OptimisticRandomBytes, v.NamedRandomsBytes);
             }
         }
 
@@ -1104,31 +1120,43 @@ namespace SharedMeta.Client
             Core.Logging.MetaLog.Warning(
                 $"[MetaServiceResolver] Entity '{connection.EntityId}': methodId={resync.MethodId} failed on the server " +
                 $"({resync.Error}); installing the server's state.");
-            lock (_lock)
-            {
-                InstallSnapshot(connection, resync.StateBytes, resync.OptimisticRandomBytes, resync.NamedRandomsBytes);
-            }
+            InstallSnapshot(connection, resync.StateBytes, resync.OptimisticRandomBytes, resync.NamedRandomsBytes);
         }
 
-        // Caller holds _lock.
+        // Caller does not hold _lock: the container replace and OnStateRefreshed reach game code.
+        // Every client gets the new randoms (and loses its error) before the one replace fires
+        // OnMutated, so a handler calling back into any client already finds it current.
         private void InstallSnapshot(EntityConnection connection, byte[] stateBytes, byte[]? optimisticRandomBytes, byte[]? namedRandomsBytes)
         {
             var newState = _serializer.Unpack(connection.StateType, stateBytes);
             if (newState == null) return;
 
-            connection.StateContainer.ReplaceObject(newState);
-
-            if (optimisticRandomBytes is { Length: > 0 })
-                connection.OptimisticRandom = _serializer.Unpack<MetaRandom>(optimisticRandomBytes);
-
-            if (namedRandomsBytes is { Length: > 0 })
-                connection.NamedRandoms = _serializer.Unpack<MetaRandom[]>(namedRandomsBytes);
-
-            foreach (var (clientType, apiClient) in connection.ApiClients)
+            List<IRefreshableApiClient> clients;
+            MetaRandom? random;
+            MetaRandom[]? namedRandoms;
+            lock (_lock)
             {
-                if (_serviceConfigs.TryGetValue(clientType, out var config))
+                if (optimisticRandomBytes is { Length: > 0 })
+                    connection.OptimisticRandom = _serializer.Unpack<MetaRandom>(optimisticRandomBytes);
+                if (namedRandomsBytes is { Length: > 0 })
+                    connection.NamedRandoms = _serializer.Unpack<MetaRandom[]>(namedRandomsBytes);
+                random = connection.OptimisticRandom;
+                namedRandoms = connection.NamedRandoms;
+                clients = new List<IRefreshableApiClient>(connection.ApiClients.Count);
+                foreach (var apiClient in connection.ApiClients.Values)
+                    if (apiClient is IRefreshableApiClient refreshable)
+                        clients.Add(refreshable);
+            }
+
+            foreach (var client in clients)
+                client.AdoptSnapshotRandoms(random, namedRandoms);
+            connection.StateContainer.ReplaceObject(newState);
+            foreach (var client in clients)
+            {
+                try { client.RaiseStateRefreshed(); }
+                catch (Exception ex)
                 {
-                    config.StateRefresher?.Invoke(apiClient, newState, connection.OptimisticRandom, connection.NamedRandoms);
+                    Core.Logging.MetaLog.Error($"[MetaServiceResolver] OnStateRefreshed handler threw: {ex.Message}", ex);
                 }
             }
         }
@@ -1331,6 +1359,7 @@ namespace SharedMeta.Client
             private Action<object, byte[], IMetaSerializer>? _patchApplier;
             private Func<ushort, MetaServiceConfig?>? _configByMethodId;
             private ICrossEntityResolver? _crossEntityResolver;
+            private Func<EntityConnection, bool>? _sharesEntityId;
 
             /// <summary>
             /// Registers a single entity-level handler that applies state mutations to the
@@ -1352,12 +1381,14 @@ namespace SharedMeta.Client
                 Action<object, byte[], IMetaSerializer>? patchApplier,
                 Func<ushort, MetaServiceConfig?> configByMethodId,
                 ICrossEntityResolver? crossEntityResolver,
-                Action<EntityConnection, Core.Network.NetworkStateResync> installStateResync)
+                Action<EntityConnection, Core.Network.NetworkStateResync> installStateResync,
+                Func<EntityConnection, bool> sharesEntityId)
             {
                 _serializer = serializer;
                 _patchApplier = patchApplier;
                 _configByMethodId = configByMethodId;
                 _crossEntityResolver = crossEntityResolver;
+                _sharesEntityId = sharesEntityId;
                 _broadcastHandler = HandleEntityBroadcast;
                 Network.OnBroadcast += _broadcastHandler;
                 _stateResyncHandler = resync => installStateResync(this, resync);
@@ -1379,12 +1410,21 @@ namespace SharedMeta.Client
                 // Profile/Wallet keyed by playerId), ClientDispatcher delivers every broadcast
                 // for the entityId to every registered connection's handler. Skip if this
                 // broadcast's owning service targets a different state type — mirrors the check
-                // already applied further down for pure-replay broadcasts. Unresolvable MethodId
+                // already applied further down for pure-replay broadcasts. An unresolvable MethodId
                 // (owningConfig null — e.g. an older client that doesn't know a newer server
-                // method) falls through and applies, matching this method's pre-existing
-                // single-connection-per-entity behavior.
+                // method) still applies when the dispatcher routed by state type (it has the
+                // server's state-type map) or this is the only state type under the entityId;
+                // otherwise there is no telling whose state bytes these are.
                 var owningConfig = _configByMethodId?.Invoke(broadcast.MethodId);
                 if (owningConfig != null && owningConfig.StateType != StateType) return;
+                if (owningConfig == null
+                    && Network.Annotated?.ServerToClientStateTypes is not { Length: > 0 }
+                    && _sharesEntityId?.Invoke(this) == true)
+                {
+                    Core.Logging.MetaLog.Warning(
+                        $"[MetaServiceResolver] Broadcast methodId={broadcast.MethodId} on '{EntityId}' names no known service and several state types share the id; not applied to {StateType.Name}.");
+                    return;
+                }
 
                 // EntityConnection owns state replacement, patch application, and their random
                 // skips for every broadcast (owned or unowned) — advancing randoms BEFORE mutating
@@ -1445,6 +1485,7 @@ namespace SharedMeta.Client
                     // differ from this session's after a rollout or for a mixed-version caller.
                     foreignConfig.EntityReplayDispatcher(
                         StateContainer.State,
+                        EntityId,
                         broadcast.MethodId,
                         broadcast.ArgsBytes ?? Array.Empty<byte>(),
                         broadcast.ReplayContext ?? Array.Empty<byte>(),
@@ -1519,6 +1560,7 @@ namespace SharedMeta.Client
                     }
                     triggerConfig.EntityReplayDispatcher(
                         StateContainer.State,
+                        EntityId,
                         t.MethodId,
                         Array.Empty<byte>(),
                         t.ReplayPayload.IsEmpty ? Array.Empty<byte>() : t.ReplayPayload.ToArray(),

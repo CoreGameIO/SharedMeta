@@ -1969,6 +1969,16 @@ namespace SharedMeta.Client
         /// Highest per-entity sequence the client has applied, claimed on the next Resume. Returns 0
         /// when no broadcast has been observed yet (cold subscribe + no broadcast since).
         /// </summary>
+        public bool IsInSnapshot(string entityId, string stateTypeName, long entitySequenceNumber)
+        {
+            if (entitySequenceNumber <= 0) return false;
+            lock (_lock)
+            {
+                return _snapshotSeq.TryGetValue((entityId, stateTypeName), out var snapshotSeq)
+                       && entitySequenceNumber <= snapshotSeq;
+            }
+        }
+
         public long GetLastKnownEntitySequence(string? entityId, string stateTypeName)
         {
             if (string.IsNullOrEmpty(entityId)) return 0;

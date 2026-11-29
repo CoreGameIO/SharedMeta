@@ -177,9 +177,7 @@ namespace SharedMeta.Generator.Generators
             // reflection. Returns a fresh impl every call (impls are stateless w.r.t. fields,
             // they read State/Random through Context).
             sb.AppendLine($"                ClientSiblingFactory = ctx =>");
-            sb.AppendLine($"                    new {implFullName}() {{ Context = (MetaContext<{stateTypeFullName}>)ctx }},");
-            sb.AppendLine($"                StateRefresher = (apiClient, state, random, namedRandoms) =>");
-            sb.AppendLine($"                    (({baseName}ApiClient)apiClient).RefreshState(({stateTypeFullName})state, random, namedRandoms)");
+            sb.AppendLine($"                    new {implFullName}() {{ Context = (MetaContext<{stateTypeFullName}>)ctx }}");
         }
 
         /// <summary>
@@ -201,10 +199,14 @@ namespace SharedMeta.Generator.Generators
             string namespaceName,
             Utilities.DetectedSerializer serializer)
         {
-            sb.AppendLine($"                EntityReplayDispatcher = (state, methodId, argsBytes, replayContext, callerId, serverTimeTicks, ser, optRandom, namedRandoms, crossResolver, serviceConfigs) =>");
+            sb.AppendLine($"                EntityReplayDispatcher = (state, replayEntityId_, methodId, argsBytes, replayContext, callerId, serverTimeTicks, ser, optRandom, namedRandoms, crossResolver, serviceConfigs) =>");
             sb.AppendLine($"                {{");
             sb.AppendLine($"                    var ctx = new SharedMeta.Client.ClientMetaContext<{stateTypeFullName}>(({stateTypeFullName})state, ser);");
+            sb.AppendLine($"                    ctx.EntityId = replayEntityId_;");
             sb.AppendLine($"                    ctx.CallerId = callerId;");
+            // Siblings only: CrossEntityResolver stays null so GetI{Service}(id) replays from the
+            // payload instead of running the target locally — the same as an API client's replay.
+            sb.AppendLine($"                    ctx.SiblingServiceResolver = type => crossResolver?.ResolveSibling(type, ctx);");
             sb.AppendLine($"                    ctx.ServerTimeTicks = serverTimeTicks;");
             sb.AppendLine($"                    ctx.BeginReplay(replayContext ?? System.Array.Empty<byte>());");
             sb.AppendLine($"                    ctx.Random = optRandom;");

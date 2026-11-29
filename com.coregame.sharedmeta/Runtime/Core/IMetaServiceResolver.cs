@@ -8,6 +8,21 @@ using SharedMeta.Core.Random;
 namespace SharedMeta.Core
 {
     /// <summary>
+    /// A generated API client's side of installing a state snapshot (Refreshed verdict, failed
+    /// call resync). The resolver hands every client of the entity its new randoms first, replaces
+    /// the shared container once, then raises <c>OnStateRefreshed</c> — so a handler of either
+    /// event already finds every client on the new randoms with its error cleared.
+    /// </summary>
+    public interface IRefreshableApiClient
+    {
+        /// <summary>Adopt the snapshot's randoms and clear the error state. No events.</summary>
+        void AdoptSnapshotRandoms(MetaRandom? optimisticRandom, IReadOnlyList<MetaRandom>? namedRandoms);
+
+        /// <summary>Raise <c>OnStateRefreshed</c> with the container's current state.</summary>
+        void RaiseStateRefreshed();
+    }
+
+    /// <summary>
     /// Resolves and connects to meta services by entity ID.
     /// Provides a DI-friendly way to get typed API clients.
     /// </summary>
@@ -226,11 +241,6 @@ namespace SharedMeta.Core
         /// </summary>
         public Func<object, string, Task>? ConnectFactory { get; init; }
 
-        /// <summary>
-        /// Callback to refresh state in an existing API client after reconnect.
-        /// Parameters: (apiClient, newState, newOptimisticRandom, newNamedRandoms)
-        /// </summary>
-        public Action<object, object, MetaRandom?, IReadOnlyList<MetaRandom>?>? StateRefresher { get; init; }
 
         /// <summary>
         /// Factory to wrap a deserialized state into a typed
@@ -265,15 +275,17 @@ namespace SharedMeta.Core
         /// the mutation entirely.
         /// </para>
         /// <para>
-        /// Parameters: (state, methodId, argsBytes, replayContext, callerId, serverTimeTicks,
+        /// Parameters: (state, entityId, methodId, argsBytes, replayContext, callerId, serverTimeTicks,
         /// serializer, optimisticRandom, namedRandoms, crossEntityResolver, configs).
         /// <c>methodId</c> is the client-local index from <c>GameMethodIds</c>; the
         /// generator emits a <c>switch (methodId)</c> with one case per method's const.
         /// configs: the entity's config instances at the versions the call executed under
-        /// (<see cref="EntityConfigSet.ForExecuted"/>), looked up by type.
+        /// (<see cref="EntityConfigSet.ForExecuted"/>), looked up by type. crossEntityResolver
+        /// serves sibling resolution only — a replay reads cross-entity results from the replay
+        /// payload, never runs the targets locally.
         /// </para>
         /// </summary>
-        public Action<object, ushort, byte[], byte[], string?, long, IMetaSerializer, SharedMeta.Core.Random.MetaRandom?, IReadOnlyList<SharedMeta.Core.Random.MetaRandom>?, ICrossEntityResolver?, IReadOnlyList<object>?>? EntityReplayDispatcher { get; init; }
+        public Action<object, string, ushort, byte[], byte[], string?, long, IMetaSerializer, SharedMeta.Core.Random.MetaRandom?, IReadOnlyList<SharedMeta.Core.Random.MetaRandom>?, ICrossEntityResolver?, IReadOnlyList<object>?>? EntityReplayDispatcher { get; init; }
 
         /// <summary>
         /// 0.20.0: Factory that creates a transient impl of this service bound to the calling

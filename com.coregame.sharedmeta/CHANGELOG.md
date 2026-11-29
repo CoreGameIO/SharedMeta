@@ -32,12 +32,14 @@ Generator audit: modes read as the compiler sees them, ValueTask everywhere, new
 - **Breaking (behaviour):** frame mode works again (lost in 0.12.1): with `ImmediateMode = false` (default) other clients' broadcasts are applied only in `ProcessPendingBroadcasts()`; replies to own calls still arrive on their own. Clients without a frame loop set `MetaClientOptions.ImmediateMode = true`. `ProcessPendingBroadcasts()` returns the number of responses applied.
 - **Breaking (behaviour):** a broadcast handler that blocks on an RPC (`.Wait()`, `.Result`) now hangs — handlers must continue with `await`. A delivery stuck over 5 s is logged.
 - `SessionRecoveryAction.Restart` performs the full restart (`MetaClient.RestartSessionAsync` after a transport re-dial); it only disconnected. `ClientDispatcher.RestartHandler`.
+- **Breaking:** `ICrossEntityResolver`: `GetEntityConfigs` / `RecordCrossEntityResult` / `TakeRecordedResults` replaced by `PrepareTargetContext` and `NotifyEntitiesMutated`; locally run cross-entity results are collected per call in `MetaContext.CrossEntityResults` (`CrossEntityLocalResult.StateTypeName` added). `CrossOptimisticMetaContext` takes the serializer. `MetaServiceConfig.EntityReplayDispatcher` takes the entity id; `MetaServiceConfig.StateRefresher` removed — snapshots reach API clients through `IRefreshableApiClient`.
+- `IClientDispatcher.IsInSnapshot`; call responses carry `ContainedInSnapshot`.
 
 ### Added
 
 - Several service assemblies in one process: `[assembly: MetaMethodIdRange(start)]` gives an assembly its own method-id range; overlapping ranges or a shared interface namespace fail the build (`SHMETA_ID_RANGE`, `SHMETA_ID_OVERFLOW`, `SHMETA_SERVICE_NS`). Services of one state may come from different assemblies. The server registers `MetaServerSignature.Merge(...)` over all of them; `ClientSignatureDefault.Add` merges client signatures (`ClientSignatureDefault.Value` is now read-only — pin through `MetaClientOptions.ClientSignature`). One service assembly needs nothing — its ids are unchanged.
 - `MetaServerSignature.MethodIdCapacity` — size for tables indexed by method id.
-- `IDesyncDiagnostics.OnCrossEntityResultMismatch` — CrossOptimistic now compares nested cross-entity results with the server's: paired by (entity, method), null results compared by declared type, a local call with no server counterpart reported. `ICrossEntityResolver.RecordCrossEntityResult` takes the method id and declared result type.
+- `IDesyncDiagnostics.OnCrossEntityResultMismatch` — CrossOptimistic now compares nested cross-entity results with the server's: paired by (entity, method), null results compared by declared type, a local call with no server counterpart reported.
 - `CollectionPatchApplier.ApplyToField` — field-level list patching where either side may be null.
 
 ### Fixed
@@ -76,6 +78,12 @@ Generator audit: modes read as the compiler sees them, ValueTask everywhere, new
 - Pending calls of a lost session fail with `SessionLostException` (an `InvalidOperationException`), as documented.
 - A client that only listens acknowledges received packets (every 64 / 5 s); the server kept up to 1000 of them.
 - A delayed retry stops on dispose / restart; a resend that failed on a live connection is retried; `Dispose` detaches `OnRequireSessionReconnect`.
+- CrossOptimistic, local target: no `EntityId`, `CallerId`, randoms (NRE on `Context.Random` / `[NamedRandom]`), serializer or siblings; the target's `OnStateMutated` never fired; two concurrent calls shared one results list.
+- An entity subscribed lazily by a CrossOptimistic call dropped every broadcast of its service for good.
+- Foreign-service replay had no `Context.EntityId` and no sibling resolution.
+- A Refreshed snapshot / failed-call resync bumped `MutationCount` once per API client plus once, fired `OnStateMutated` before the clients had the new randoms and error reset, and ran game handlers under the resolver lock. A disposed API client stayed subscribed to `OnMutated`.
+- A Server / ServerPatch / ServerReplace reply already contained in a Refreshed snapshot was applied on top of it again (ServerReplace rolled the snapshot back).
+- Resolver registries are locked; an unknown method's state bytes are no longer applied to every state type sharing the entity id when the client has no state-type map.
 
 - Configs on a state served by several services: the client read a sibling's config at another service's index; the client now keeps one config pool per entity, so a service it never opened replays under its own config.
 - Replay under the executed config version for every config, not only the primary (`Server` responses, patch fallbacks, broadcasts, trigger ops).

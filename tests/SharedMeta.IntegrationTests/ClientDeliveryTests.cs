@@ -122,6 +122,22 @@ public class ClientDeliveryTests
     }
 
     [Fact(Timeout = 10_000)]
+    public async Task ReplyInsideTheInstalledSnapshot_IsFlaggedForTheCaller()
+    {
+        var (dispatcher, conn, stateType) = await ConnectedAsync(immediate: true); // snapshot at entity seq 5
+        var adapter = new SharedMeta.Client.Network.DispatcherNetworkAdapter(
+            dispatcher, new SharedMeta.Serialization.MemoryPack.MemoryPackMetaSerializer(), EntityId, () => 0, stateType);
+
+        var inside = adapter.CallVoidAsync(0, ReadOnlyMemory<byte>.Empty);
+        conn.CompleteRpc(1, Reply(seq: 1, requestId: 1, entitySeq: 5));
+        var after = adapter.CallVoidAsync(0, ReadOnlyMemory<byte>.Empty);
+        conn.CompleteRpc(2, Reply(seq: 2, requestId: 2, entitySeq: 6));
+
+        Assert.True((await inside).ContainedInSnapshot);
+        Assert.False((await after).ContainedInSnapshot);
+    }
+
+    [Fact(Timeout = 10_000)]
     public async Task ListenOnlyClient_AcknowledgesWithoutSendingCalls()
     {
         var (dispatcher, conn, stateType) = await ConnectedAsync(immediate: true);
