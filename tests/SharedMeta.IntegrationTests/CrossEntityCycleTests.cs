@@ -42,6 +42,54 @@ public class CrossEntityCycleTests
         Assert.Equal(42, await _fixture.GrainFactory.GetServerApi<IPingPongService>(a).AskToReadMeAsync(b));
     }
 
+    // A → server code (ServerApi) → B → A: the chain used to stop at the server code, so B's call
+    // back into the waiting A blocked both until the grain call timeout.
+    [Fact(Timeout = 15_000)]
+    public async Task CycleThroughServerCode_FailsFast()
+    {
+        var a = $"pp_a_{Guid.NewGuid():N}";
+        var b = $"pp_b_{Guid.NewGuid():N}";
+
+        var ex = await Assert.ThrowsAnyAsync<Exception>(() => _fixture.GrainFactory.GetServerApi<IPingPongService>(a).RelayViaServerAsync(b, a, 1));
+        Assert.Contains("cycle", ex.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact(Timeout = 15_000)]
+    public async Task ServerCodeCallingBackIntoItsOwnEntity_FailsFast()
+    {
+        var a = $"pp_a_{Guid.NewGuid():N}";
+        var b = $"pp_b_{Guid.NewGuid():N}";
+
+        var ex = await Assert.ThrowsAnyAsync<Exception>(() => _fixture.GrainFactory.GetServerApi<IPingPongService>(a).RelayViaServerAsync(a, b, 0));
+        Assert.Contains("cycle", ex.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact(Timeout = 15_000)]
+    public async Task ChainThroughServerCode_WithoutACycle_Answers()
+    {
+        var a = $"pp_a_{Guid.NewGuid():N}";
+        var b = $"pp_b_{Guid.NewGuid():N}";
+        var c = $"pp_c_{Guid.NewGuid():N}";
+
+        // A → server code → B → C, nobody calls back.
+        Assert.Equal(1, await _fixture.GrainFactory.GetServerApi<IPingPongService>(a).RelayViaServerAsync(b, c, 1));
+    }
+
+    [Fact]
+    public void FinishedCall_NoLongerCountsAsWaiting()
+    {
+        var self = SharedMeta.Server.Core.Grains.CrossEntityCallScope.Key("S", "a");
+        var frame = SharedMeta.Server.Core.Grains.CrossEntityCallScope.Enter(new[] { "S|z" }, self);
+
+        Assert.Throws<SharedMeta.Server.Core.Grains.CrossEntityCycleException>(
+            () => SharedMeta.Server.Core.Grains.CrossEntityCallScope.ChainFor("S", "z"));
+        Assert.Equal(new[] { "S|z", self }, SharedMeta.Server.Core.Grains.CrossEntityCallScope.ChainFor("S", "b"));
+
+        // Work the call started without awaiting still holds the frame after the call ended.
+        frame.Dispose();
+        Assert.Null(SharedMeta.Server.Core.Grains.CrossEntityCallScope.ChainFor("S", "z"));
+    }
+
     [Fact(Timeout = 15_000)]
     public async Task ReadingAnEntityNobodyCreated_ReturnsNull()
     {

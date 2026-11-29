@@ -1599,6 +1599,8 @@ This fixes the "gift-to-self deadlock": pre-0.20.0, calling `GetIInventoryServic
 
 A call back into an entity further up the chain (A → B → A) cannot run either: A is waiting for B. Each cross-entity call carries its chain (`RpcCall.CallChain`), and such a call throws `CrossEntityCycleException` at once instead of blocking both entities until the grain call timeout. Restructure so the inner entity returns data instead of calling back, or use `Notification` for the callback.
 
+The chain also survives server code: a `[ServerMetaService]` awaited by a meta method that calls an entity through a generated `ServerApi` passes the running call's chain on (`CrossEntityCallScope`), so A → server code → B → A, and server code calling back into its own entity, fail the same way. Outside an entity call — admin tools, framework grains, background jobs — `ServerApi` carries no chain. Work a call starts without awaiting no longer counts as waiting once that call has ended.
+
 #### Explicit — `Get{Iface}SiblingAsync()`
 
 For each entity-service dep whose `[MetaService(StateType=...)]` matches this impl's `TState`, the generator emits an async sibling accessor returning the **original** interface:

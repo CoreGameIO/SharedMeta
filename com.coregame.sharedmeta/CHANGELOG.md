@@ -92,6 +92,7 @@ Generator audit: modes read as the compiler sees them, ValueTask everywhere, new
 - ServerPatch: a write into a `Dictionary` value or array element (`PatchState.ById[id].Hp -= 10`) changed only the server — the patch stayed empty. Each write to a dictionary / set / array re-serialized the whole collection.
 - Deep desync report: differences in list ops (insert / remove / set / clear / replace) were not reported, element paths of one-sided subtrees were wrong, and a patch present on one side only produced an empty diff.
 - `DebugConnectionWrapper`: `RequestHang` now hangs (it threw at once); stateless config resolution passes through (it threw `NotSupportedException`); a failed reconnect in `SimulateTemporaryDisconnectAsync` no longer mutes the connection for good.
+- A cross-entity cycle through server code (A → `[ServerMetaService]` → `ServerApi` → B → A, or server code calling back into its own entity) blocked until the grain call timeout; a `ServerApi` call made inside an entity call now carries and checks the call chain (`CrossEntityCallScope`).
 - `FileConfigCache` wrote non-atomically and evicted every other version of the config type; `MetaClient.LoginAsync` and `HttpMetaAuthProvider` created an `HttpClient` per call; `UnityConfigDownloader` had no timeout and resumed awaiters inside the request callback.
 
 - Configs on a state served by several services: the client read a sibling's config at another service's index; the client now keeps one config pool per entity, so a service it never opened replays under its own config.

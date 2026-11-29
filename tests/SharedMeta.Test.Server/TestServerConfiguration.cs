@@ -101,6 +101,7 @@ public static class TestServerConfiguration
         services.AddSingleton<IMetaConfigProvider<SharedMeta.Test.SplitConfig.Models.SplitConsumerConfig>>(new TestSplitConsumerConfigProvider());
         // _PatchTracked copy dependency fixture: the [ServerMetaService] bridge.
         services.AddTransient<IPatchCopyBridge, TestPatchCopyBridge>();
+        services.AddTransient<ICycleBridge, TestCycleBridge>();
         services.AddSingleton<IConfigVersionResolver>(ConfigVersionResolver);
         return services.ConfigureMeta(configureServices);
     }
@@ -281,6 +282,16 @@ public class AsyncOnlyEchoConfigProvider<TConfig> : IMetaConfigProvider<TConfig>
 
     public Task<TConfig> GetConfigAsync(MetaConfigVersion version)
         => Task.FromResult(_cache.GetOrAdd(version, _create));
+}
+
+/// <summary>Server side of <see cref="ICycleBridge"/>: calls the target through its ServerApi.</summary>
+public class TestCycleBridge : ICycleBridge
+{
+    private readonly Orleans.IGrainFactory _grains;
+    public TestCycleBridge(Orleans.IGrainFactory grains) => _grains = grains;
+
+    public Task<int> Ping(string target, string back, int depth)
+        => _grains.GetServerApi<IPingPongService>(target).PingAsync(back, depth);
 }
 
 /// <summary>Server side of <see cref="IPatchCopyBridge"/>.</summary>

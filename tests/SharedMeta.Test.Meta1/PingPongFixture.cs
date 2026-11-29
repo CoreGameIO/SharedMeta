@@ -24,11 +24,31 @@ namespace SharedMeta.Test.Meta1
 
         [MetaMethod(Mode = ExecutionMode.Server)]
         Task<int> ReadHits(string entityId);
+
+        /// <summary>Has server code (the bridge) call <c>Ping(back, depth)</c> on <paramref name="target"/>.</summary>
+        [MetaMethod(Mode = ExecutionMode.Server)]
+        Task<int> RelayViaServer(string target, string back, int depth);
     }
 
-    [MetaServiceImpl(typeof(IPingPongService), typeof(PingPongState), typeof(IPingPongService))]
+    /// <summary>
+    /// Server code an entity awaits, which itself calls an entity through the generated ServerApi —
+    /// the path a call chain has to survive for a cycle through it to be caught.
+    /// </summary>
+    [ServerMetaService]
+    public interface ICycleBridge
+    {
+        Task<int> Ping(string target, string back, int depth);
+    }
+
+    [MetaServiceImpl(typeof(IPingPongService), typeof(PingPongState), typeof(IPingPongService), typeof(ICycleBridge))]
     public partial class PingPongService : IPingPongService
     {
+        public async Task<int> RelayViaServer(string target, string back, int depth)
+        {
+            State.Hits++;
+            return await CycleBridge.Ping(target, back, depth);
+        }
+
         public async Task<int> Ping(string other, int depth)
         {
             State.Hits++;

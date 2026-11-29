@@ -330,6 +330,7 @@ namespace SharedMeta.Server.Core.Grains
 
         public async Task<EntitySnapshot> SubscribeAsync(string playerId, ISessionManagerReference sessionManager, string? clientVersion = null, ulong clientSignatureHash = 0)
         {
+            using var __frame = CrossEntityCallScope.Enter(null, SelfChainKey);
             using var __t = StartHop(SharedMeta.Server.Core.Telemetry.SharedMetaActivities.SpanEntitySubscribe,
                 SharedMeta.Core.Diagnostics.MetaCallOps.Subscribe, null, playerId, null);
             using var __m = SharedMeta.Server.Core.Telemetry.SubscribeMeasurement.Start(typeof(TState).Name, __t.Activity);
@@ -606,6 +607,7 @@ namespace SharedMeta.Server.Core.Grains
             string? clientVersion = null,
             ulong clientSignatureHash = 0)
         {
+            using var __frame = CrossEntityCallScope.Enter(null, SelfChainKey);
             try
             {
                 var state = _persistentState.State;
@@ -877,6 +879,7 @@ namespace SharedMeta.Server.Core.Grains
 
         public async ValueTask<EntityCallResult> HandleCallAsync(RpcCall call)
         {
+            using var __frame = CrossEntityCallScope.Enter(null, SelfChainKey);
             if (_provider == null)
             {
                 return new EntityCallResult { Error = "Provider not initialized" };
@@ -1060,6 +1063,7 @@ namespace SharedMeta.Server.Core.Grains
         // would silently bypass the [MetaMethod(GenerateClientApi = false)] protection.
         public async ValueTask<CrossEntityCallReturn> HandleCallFromEntityAsync(RpcCall call)
         {
+            using var __frame = CrossEntityCallScope.Enter(call.CallChain, SelfChainKey);
             if (_provider == null)
             {
                 return new CrossEntityCallReturn { Error = "Provider not initialized" };
@@ -1204,6 +1208,7 @@ namespace SharedMeta.Server.Core.Grains
 
         public async ValueTask<QueryCallResponse> HandleQueryAsync(RpcCall call)
         {
+            using var __frame = CrossEntityCallScope.Enter(null, SelfChainKey);
             if (_provider == null)
                 return new QueryCallResponse { Error = "Provider not initialized" };
 
@@ -1236,6 +1241,7 @@ namespace SharedMeta.Server.Core.Grains
         // shared MetaContext and resets scratch pools, which would corrupt an in-flight call.
         public async ValueTask<QueryCallResponse> HandleQueryFromEntityAsync(RpcCall call)
         {
+            using var __frame = CrossEntityCallScope.Enter(call.CallChain, SelfChainKey);
             if (_provider == null)
                 return new QueryCallResponse { Error = "Provider not initialized" };
 
@@ -1269,6 +1275,7 @@ namespace SharedMeta.Server.Core.Grains
 
         public async Task HandleSignalAsync(RpcCall call)
         {
+            using var __frame = CrossEntityCallScope.Enter(null, SelfChainKey);
             if (_provider == null)
             {
                 _logger.ErrorHandlingCall(new InvalidOperationException("Provider not initialized"));
@@ -1692,7 +1699,7 @@ namespace SharedMeta.Server.Core.Grains
         // an entity call). Set at each entry; one call at a time, so a field suffices.
         private string[]? _incomingCallChain;
 
-        private string SelfChainKey => StateTypeName + "|" + _entityId;
+        private string SelfChainKey => CrossEntityCallScope.Key(StateTypeName, _entityId);
 
         /// <summary>
         /// The chain an outgoing call carries: this entity appended to the one waiting on it.

@@ -928,6 +928,8 @@ public partial class ExpeditionService : IExpeditionService
 
 **Query targets are read-only:** calling a `[MetaMethod(Mode = ExecutionMode.Query)]` method through `GetI{Service}(id)` routes to `HandleQueryFromEntityAsync` instead — the target does not advance its sequence, broadcast or persist. The result is recorded into the caller's replay as usual. No client access policy or `[RequirePermission]` check (server-internal call); whatever the query returns reaches every subscriber of the caller. Prefer this over `Context.GetState<T>` when a projection is enough — `GetState` records the whole target state into the caller's replay.
 
+**Cycles:** entity grains run one call at a time, so A → B → A cannot complete. Cross-entity calls carry `RpcCall.CallChain` and a call into an entity waiting up the chain throws `CrossEntityCycleException` at once. The chain also passes through server code: a generated `ServerApi` called from inside an entity call (e.g. from a `[ServerMetaService]`) carries the running call's chain (`CrossEntityCallScope`) and refuses a call back into a waiting entity, including its own.
+
 **On client (CrossOptimistic):** Uses `CrossOptimisticMetaContext<TState>` for local execution on cached target state — with the target's `EntityId`, configs, optimistic / named randoms and siblings, the caller's `CallerId`. Target containers raise `OnMutated` after the local execution (the server leaves the caller out of the targets' broadcasts). Results are collected per call in `MetaContext.CrossEntityResults`.
 
 **Broadcast Suppression:** When Entity A calls Entity B, SessionManager prevents duplicate broadcasts for players subscribed to both.

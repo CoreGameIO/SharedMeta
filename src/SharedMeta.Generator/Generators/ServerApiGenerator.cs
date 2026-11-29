@@ -121,6 +121,7 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine($"    public sealed class {baseName}ServerApi");
             sb.AppendLine("    {");
             sb.AppendLine("        private readonly IEntityGrainBase _grain;");
+            sb.AppendLine("        private readonly string _entityId;");
             sb.AppendLine("        private readonly string? _callerClientVersion;");
             if (serializer != DetectedSerializer.MemoryPack)
                 sb.AppendLine("        private readonly IMetaSerializer _serializer;");
@@ -136,20 +137,21 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine(", string? callerClientVersion = null)");
             sb.AppendLine("        {");
             sb.AppendLine($"            _grain = grainFactory.GetGrain<IEntityGrain<{stateFqn}>>(entityId);");
+            sb.AppendLine("            _entityId = entityId;");
             sb.AppendLine("            _callerClientVersion = callerClientVersion;");
             if (serializer != DetectedSerializer.MemoryPack)
                 sb.AppendLine("            _serializer = serializer;");
             sb.AppendLine("        }");
 
             foreach (var method in methods)
-                EmitMethod(sb, method, symbol, interfaceName, namespaceName, serializer, compilation);
+                EmitMethod(sb, method, symbol, stateFqn, interfaceName, namespaceName, serializer, compilation);
 
             sb.AppendLine("    }");
             sb.AppendLine();
         }
 
         private static void EmitMethod(
-            StringBuilder sb, IMethodSymbol method, INamedTypeSymbol symbol,
+            StringBuilder sb, IMethodSymbol method, INamedTypeSymbol symbol, string stateFqn,
             string interfaceName, string namespaceName, DetectedSerializer serializer, Compilation compilation)
         {
             var (alias, version) = ReadAliasAndVersion(method);
@@ -193,12 +195,18 @@ namespace SharedMeta.Generator.Generators
             EmitArgumentPacking(sb, paramNames, transforms, serializer);
             // Locals are __-prefixed: user parameter names share this scope, and a service method
             // taking a parameter called "result" or "buffer" must not collide with generated code.
+            // Called from inside an entity call (a [ServerMetaService] awaited by a meta method),
+            // the target must not be waiting on this flow, and its own calls are checked against
+            // the same chain. Outside one the chain is null and nothing is checked.
+            sb.AppendLine("            var __callChain = global::SharedMeta.Server.Core.Grains.CrossEntityCallScope.ChainFor(");
+            sb.AppendLine($"                typeof({stateFqn}).FullName ?? typeof({stateFqn}).Name, _entityId);");
             sb.AppendLine("            var __call = await _grain.HandleCallFromEntityAsync(new RpcCall");
             sb.AppendLine("            {");
             sb.AppendLine($"                MethodId = {methodIdConst},");
             sb.AppendLine("                Payload = __argsBytes,");
             sb.AppendLine("                ServerTimeTicks = DateTime.UtcNow.Ticks,");
             sb.AppendLine("                CallerClientVersion = _callerClientVersion,");
+            sb.AppendLine("                CallChain = __callChain,");
             sb.AppendLine("            });");
             sb.AppendLine();
             // Surface the failure rather than returning a default: a server-originated call has no
