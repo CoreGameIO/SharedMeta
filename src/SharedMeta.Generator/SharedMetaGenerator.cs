@@ -49,7 +49,7 @@ namespace SharedMeta.Generator
                 foreach (var diagnostic in DeepStateCheckModeValidator.Validate(symbol, ctx.SemanticModel.Compilation))
                     spc.ReportDiagnostic(diagnostic);
 
-                var configErrors = Utilities.TransformerAnalysis.ConfigDeclarationErrors(symbol, ctx.SemanticModel.Compilation);
+                var configErrors = Utilities.TransformerAnalysis.DeclarationErrors(symbol, ctx.SemanticModel.Compilation);
                 if (configErrors.Count > 0)
                     spc.AddSource(Hint(symbol, $"{interfaceName}TransformerConfigErrors.g.cs"), string.Join("\n", configErrors) + "\n");
 
@@ -461,11 +461,11 @@ namespace SharedMeta.Generator
             // Combine with compilation to check if this is NOT a server project, and with the
             // collected interfaces to name GameServiceDiscoveryBase's namespace by the same rule
             // the discovery output uses.
-            var sourceImplsWithCompilation = collectedSourceImpls.Combine(collectedServices).Combine(context.CompilationProvider);
+            var sourceImplsWithCompilation = collectedSourceImpls.Combine(collectedServices).Combine(collectedStatelessSource).Combine(context.CompilationProvider);
 
             context.RegisterSourceOutput(sourceImplsWithCompilation, (spc, tuple) =>
             {
-                var ((impls, discovered), compilation) = tuple;
+                var (((impls, discovered), statelessInfos), compilation) = tuple;
                 var validImpls = impls.Where(i => i != null).ToList()!;
                 if (validImpls.Count == 0) return;
 
@@ -482,8 +482,9 @@ namespace SharedMeta.Generator
                 var hasOrleansConfig = compilation.ReferencedAssemblyNames
                     .Any(a => a.Name == "SharedMeta.Orleans");
                 var discoveryNamespace = discovered.FirstOrDefault(s => s != null && s.StateTypeFullName != null)?.Namespace;
+                var statelessConfigs = statelessInfos.Where(i => i != null).Select(i => i!.ConfigFullName).Distinct().ToList();
                 var source = ServerMetaConfigurationGenerator.Generate(rootNamespace, validImpls!, hasOrleansConfig,
-                    discoveryNamespace == null ? null : new[] { discoveryNamespace });
+                    discoveryNamespace == null ? null : new[] { discoveryNamespace }, statelessConfigs);
                 if (!string.IsNullOrEmpty(source))
                 {
                     spc.AddSource("ServerMetaConfiguration.g.cs", source!);
@@ -500,6 +501,7 @@ namespace SharedMeta.Generator
                 if (!isServerProject) return;
 
                 var implInfos = new List<ServiceImplInfo>();
+                var statelessConfigs = new List<string>();
                 var metaServiceImplAttrName = "SharedMeta.Core.MetaServiceImplAttribute";
 
                 // Scan all referenced assemblies for [MetaServiceImpl] types
@@ -526,6 +528,14 @@ namespace SharedMeta.Generator
                             implInfos.Add(info);
                         }
                     }
+
+                    // Stateless services' configs are served and catalogued like state configs.
+                    foreach (var typeSymbol in GetTypesWithAttribute(assemblySymbol.GlobalNamespace, "SharedMeta.Core.StatelessMetaServiceImplAttribute"))
+                    {
+                        var (statelessInfo, statelessError) = StatelessServiceGenerator.Analyze(typeSymbol);
+                        if (statelessError == null && statelessInfo != null && !statelessConfigs.Contains(statelessInfo.ConfigFullName))
+                            statelessConfigs.Add(statelessInfo.ConfigFullName);
+                    }
                 }
 
                 if (implInfos.Count == 0) return;
@@ -542,7 +552,7 @@ namespace SharedMeta.Generator
                     .OrderBy(n => n, System.StringComparer.Ordinal)
                     .ToList();
                 var source = ServerMetaConfigurationGenerator.GenerateForServerProject(rootNamespace, implInfos, hasOrleansConfig, emitCallTap,
-                    discoveryNamespaces);
+                    discoveryNamespaces, statelessConfigs);
                 if (!string.IsNullOrEmpty(source))
                 {
                     spc.AddSource("ServerMetaConfiguration.g.cs", source!);

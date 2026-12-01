@@ -753,7 +753,6 @@ namespace SharedMeta.Generator.Generators
                 sb.AppendLine("            if (_errorException != null) throw new ServiceErrorStateException(ServiceName, _errorException);");
                 sb.AppendLine($"            ThrowIfConnectionGone(\"{methodName}\");");
                 EmitPermissionGate(sb, method, compilation, methodAlias);
-                GenerateTransformNormalization(sb, transforms);
                 EmitCallScope(sb, methodAlias);
                 if (capabilitiesEnabled)
                 {
@@ -806,7 +805,6 @@ namespace SharedMeta.Generator.Generators
                 sb.AppendLine("            if (_errorException != null) throw new ServiceErrorStateException(ServiceName, _errorException);");
                 sb.AppendLine($"            ThrowIfConnectionGone(\"{methodName}\");");
                 EmitPermissionGate(sb, method, compilation, methodAlias);
-                GenerateTransformNormalization(sb, transforms);
                 EmitCallScope(sb, methodAlias);
                 if (capabilitiesEnabled)
                 {
@@ -1053,6 +1051,9 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("                try");
             sb.AppendLine("                {");
             sb.AppendLine("                SetContext(response.ReplayContext, _network.PlayerId, response.ServerTimeTicks, response.ExecutedConfigVersions);");
+            // The value sent, unboxed as the server did: against the state the call runs on and the
+            // configs it executed under — not this session's, nor the state before earlier ops landed.
+            EmitUnboxFromWire(sb, transforms, TransformScope.Context("MetaContextAccessor.Current!"), "                ");
             EmitDeepDesyncBegin(sb, "                ", hasDeepDesync, stateTypeName, "MetaContextAccessor.Current!");
             if (!isVoidReturn)
             {
@@ -1160,17 +1161,30 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine($"            using var __call = global::SharedMeta.Core.Diagnostics.MetaCallScope.Begin(ServiceName, \"{methodAlias}\", global::SharedMeta.Core.Diagnostics.MetaCallOps.{op}, _network.EntityId);");
         }
 
-        private static void GenerateTransformNormalization(StringBuilder sb, List<ParameterTransform> transforms)
+        /// <summary>
+        /// Boxes each transformed argument once, against the state as it is before anything runs —
+        /// the state the server unboxes it against. Boxing after the local body ran would read a
+        /// state the body already changed (the hero it consumed is gone).
+        /// </summary>
+        private static void EmitWireLocals(StringBuilder sb, List<ParameterTransform> transforms)
         {
             foreach (var t in transforms.Where(t => t.Transformed))
-            {
-                var boxed = TransformerAnalysis.BoxExpr(t, t.Name, TransformScope.ApiClient);
-                sb.AppendLine($"            {t.Name} = {TransformerAnalysis.UnboxExpr(t, boxed, TransformScope.ApiClient)};");
-            }
+                sb.AppendLine($"            var {t.WireLocal} = {TransformerAnalysis.BoxExpr(t, Identifiers.Escape(t.Name), TransformScope.ApiClient)};");
+        }
+
+        /// <summary>
+        /// The local body sees what the server will: each transformed argument unboxed from the
+        /// value sent, not the object the caller passed (a transformer that is not a perfect identity
+        /// would otherwise desync on the first call).
+        /// </summary>
+        private static void EmitUnboxFromWire(StringBuilder sb, List<ParameterTransform> transforms, TransformScope scope, string indent = "            ")
+        {
+            foreach (var t in transforms.Where(t => t.Transformed))
+                sb.AppendLine($"{indent}{Identifiers.Escape(t.Name)} = {TransformerAnalysis.UnboxExpr(t, t.WireLocal, scope)};");
         }
 
         private static void GenerateArgumentSerialization(StringBuilder sb, MethodDeclarationSyntax method,
-            List<ParameterTransform> transforms, int paramCount, DetectedSerializer serializer)
+            List<ParameterTransform> transforms, int paramCount, DetectedSerializer serializer, bool wireLocalsDeclared = false)
         {
             if (paramCount == 0)
             {
@@ -1181,10 +1195,10 @@ namespace SharedMeta.Generator.Generators
             // A transformed argument goes on the wire as its boxed type and occupies exactly one
             // member, same as any other — the framing is untouched, which is what lets the
             // MemoryPack fast path stay usable for methods that use transformers.
-            foreach (var t in transforms.Where(t => t.Transformed))
-                sb.AppendLine($"            var {t.WireLocal} = {TransformerAnalysis.BoxExpr(t, t.Name, TransformScope.ApiClient)};");
+            if (!wireLocalsDeclared)
+                EmitWireLocals(sb, transforms);
 
-            string Arg(ParameterTransform t) => t.Transformed ? t.WireLocal : t.Name;
+            string Arg(ParameterTransform t) => t.Transformed ? t.WireLocal : Identifiers.Escape(t.Name);
 
             if (serializer == DetectedSerializer.MemoryPack)
             {
@@ -1297,6 +1311,8 @@ namespace SharedMeta.Generator.Generators
 
             sb.AppendLine($"        private async {asyncReturnType} {ContextInjectionGenerator.AsyncMethodName(methodName)}_Optimistic({parameters})");
             sb.AppendLine("        {");
+            EmitWireLocals(sb, transforms);
+            EmitUnboxFromWire(sb, transforms, TransformScope.ApiClient);
 
             // Capture server time before local execution
             sb.AppendLine("            var serverTimeTicks = _network.ServerTimeTicks;");
@@ -1386,8 +1402,8 @@ namespace SharedMeta.Generator.Generators
             }
             sb.AppendLine();
 
-            // Serialize arguments based on serializer
-            GenerateArgumentSerialization(sb, method, transforms, paramCount, serializer);
+            // Serialize arguments based on serializer — the values boxed before the body ran
+            GenerateArgumentSerialization(sb, method, transforms, paramCount, serializer, wireLocalsDeclared: true);
             sb.AppendLine();
             EmitLocalTriggers(sb, localTriggers, skipServerOnFalse && !isVoidReturn, returnType);
 
@@ -1481,6 +1497,8 @@ namespace SharedMeta.Generator.Generators
 
             sb.AppendLine($"        private {syncReturnType} {methodName}Sync_Optimistic({parameters})");
             sb.AppendLine("        {");
+            EmitWireLocals(sb, transforms);
+            EmitUnboxFromWire(sb, transforms, TransformScope.ApiClient);
 
             sb.AppendLine("            var serverTimeTicks = _network.ServerTimeTicks;");
 
@@ -1566,7 +1584,7 @@ namespace SharedMeta.Generator.Generators
             }
             sb.AppendLine();
 
-            GenerateArgumentSerialization(sb, method, transforms, paramCount, serializer);
+            GenerateArgumentSerialization(sb, method, transforms, paramCount, serializer, wireLocalsDeclared: true);
             sb.AppendLine();
             EmitLocalTriggers(sb, localTriggers, skipServerOnFalse && !isVoidReturn, returnType);
 
@@ -1655,6 +1673,8 @@ namespace SharedMeta.Generator.Generators
 
             sb.AppendLine($"        private async {asyncReturnType} {ContextInjectionGenerator.AsyncMethodName(methodName)}_CrossOptimistic({parameters})");
             sb.AppendLine("        {");
+            EmitWireLocals(sb, transforms);
+            EmitUnboxFromWire(sb, transforms, TransformScope.ApiClient);
 
             // Capture server time before local execution
             sb.AppendLine("            var serverTimeTicks = _network.ServerTimeTicks;");
@@ -1726,8 +1746,8 @@ namespace SharedMeta.Generator.Generators
             }
             sb.AppendLine();
 
-            // Serialize arguments
-            GenerateArgumentSerialization(sb, method, transforms, paramCount, serializer);
+            // Serialize arguments — the values boxed before the body ran
+            GenerateArgumentSerialization(sb, method, transforms, paramCount, serializer, wireLocalsDeclared: true);
             sb.AppendLine();
             EmitLocalTriggers(sb, localTriggers, false, returnType);
 
@@ -2164,7 +2184,9 @@ namespace SharedMeta.Generator.Generators
                     sb.AppendLine($"                    var _h = {eventName};");
                     sb.AppendLine("                    if (_h == null) break;");
                     var transforms = TransformerAnalysis.Analyze(method.ParameterList.Parameters, compilation);
-                    GenerateBroadcastArgumentDeserialization(sb, method, transforms, paramCount, serializer);
+                    // Before anything is applied: the state is the one the call started from.
+                    GenerateBroadcastArgumentDeserialization(sb, method, transforms, paramCount, serializer,
+                        TransformScope.Executed("broadcast.ExecutedConfigVersions"));
                     var argNames = method.ParameterList.Parameters.Select(pp => pp.Identifier.Text).ToList();
                     if (paramCount == 1)
                         sb.AppendLine($"                    _h({argNames[0]});");
@@ -2359,12 +2381,14 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine();
         }
 
+        /// <param name="unboxScope">Unbox transformed arguments right here, against this scope; null
+        /// declares them unassigned for the caller to unbox where it has the right context.</param>
         private static void GenerateBroadcastArgumentDeserialization(StringBuilder sb, MethodDeclarationSyntax method,
-            List<ParameterTransform> transforms, int paramCount, DetectedSerializer serializer)
+            List<ParameterTransform> transforms, int paramCount, DetectedSerializer serializer, TransformScope? unboxScope)
         {
             // A broadcast carries the originating client's argument payload verbatim, so this reads
             // the boxed shape the caller wrote and unboxes it exactly as the server dispatcher did.
-            string Target(ParameterTransform t) => t.Transformed ? t.WireLocal : t.Name;
+            string Target(ParameterTransform t) => t.Transformed ? t.WireLocal : Identifiers.Escape(t.Name);
 
             if (serializer == DetectedSerializer.MemoryPack)
             {
@@ -2399,7 +2423,9 @@ namespace SharedMeta.Generator.Generators
 
             foreach (var t in transforms.Where(t => t.Transformed))
             {
-                sb.AppendLine($"                    var {t.Name} = {TransformerAnalysis.UnboxExpr(t, t.WireLocal, TransformScope.ApiClient)};");
+                sb.AppendLine(unboxScope != null
+                    ? $"                    var {Identifiers.Escape(t.Name)} = {TransformerAnalysis.UnboxExpr(t, t.WireLocal, unboxScope)};"
+                    : $"                    {t.DeclaredType} {Identifiers.Escape(t.Name)} = default!;");
             }
         }
 
@@ -2447,13 +2473,37 @@ namespace SharedMeta.Generator.Generators
             var returnTypeStr = method.ReturnType.ToString();
             bool isAsyncMethod = IsAwaitable(returnTypeStr);
 
+            var transforms = paramCount > 0
+                ? TransformerAnalysis.Analyze(method.ParameterList.Parameters, compilation)
+                : new List<ParameterTransform>();
+            bool anyTransformed = TransformerAnalysis.AnyTransformed(transforms);
+            bool afterEvent = (EffectiveReplayEvents(method, compilation) & 2) != 0;
             if (paramCount > 0)
             {
                 // Per-version arg deserialization: the underlying serializer reads from the
                 // broadcast's ArgsBytes (which the server tailored for this version's parameter
                 // shape). The output local variables are scoped to this body's case block.
-                var transforms = TransformerAnalysis.Analyze(method.ParameterList.Parameters, compilation);
-                GenerateBroadcastArgumentDeserialization(sb, method, transforms, paramCount, serializer);
+                // Transformed arguments are unboxed per branch below, each with the context it has.
+                GenerateBroadcastArgumentDeserialization(sb, method, transforms, paramCount, serializer, unboxScope: null);
+            }
+            if (anyTransformed && afterEvent)
+                sb.AppendLine($"{indent}bool __argsReady = true;");
+
+            // The server already ran the body and the state is its result: arguments are needed only
+            // for the event. A client force-patched past a config boundary may not know an id the
+            // new config introduced — that must cost it the event, not the broadcast.
+            void UnboxForEventOnly()
+            {
+                if (!anyTransformed || !afterEvent) return;
+                sb.AppendLine($"{indent}    try");
+                sb.AppendLine($"{indent}    {{");
+                EmitUnboxFromWire(sb, transforms, TransformScope.Executed("broadcast.ExecutedConfigVersions"), indent + "        ");
+                sb.AppendLine($"{indent}    }}");
+                sb.AppendLine($"{indent}    catch (Exception __unboxEx)");
+                sb.AppendLine($"{indent}    {{");
+                sb.AppendLine($"{indent}        __argsReady = false;");
+                sb.AppendLine($"{indent}        SharedMeta.Core.Logging.MetaLog.Warning($\"[{{ServiceName}}.{methodAlias}] arguments could not be unboxed for the replay event: {{__unboxEx.Message}}\");");
+                sb.AppendLine($"{indent}    }}");
             }
 
             var argNames = paramCount > 0
@@ -2465,9 +2515,11 @@ namespace SharedMeta.Generator.Generators
             // EntityConnection.HandleEntityBroadcast before OnMutated fired.
             sb.AppendLine($"{indent}if (broadcast.StateBytes is {{ Length: > 0 }})");
             sb.AppendLine($"{indent}{{");
+            UnboxForEventOnly();
             sb.AppendLine($"{indent}}}");
             sb.AppendLine($"{indent}else if (broadcast.PatchBytes is {{ Length: > 0 }})");
             sb.AppendLine($"{indent}{{");
+            UnboxForEventOnly();
             sb.AppendLine($"{indent}    ReplayTriggerOperations(broadcast.TriggerOperations, broadcast.CallerId, broadcast.ServerTimeTicks);");
             sb.AppendLine($"{indent}}}");
             // Only this branch executes anything locally. The two above take the server's word —
@@ -2476,6 +2528,9 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine($"{indent}else");
             sb.AppendLine($"{indent}{{");
             sb.AppendLine($"{indent}    SetContext(broadcast.ReplayContext, broadcast.CallerId, broadcast.ServerTimeTicks, broadcast.ExecutedConfigVersions);");
+            // Unboxed against the state the server unboxed against (nothing applied yet) and the
+            // configs it executed under, which SetContext just bound.
+            EmitUnboxFromWire(sb, transforms, TransformScope.Context("MetaContextAccessor.Current!"), indent + "    ");
 
             // A broadcast carries a CRC only when the server happened to build a patch tree for the
             // originating call — which has nothing to do with whether WE are being analysed. Both
@@ -2531,14 +2586,15 @@ namespace SharedMeta.Generator.Generators
             // The "after" event fires on every broadcast of the method, including the
             // ServerPatch / ServerReplace branches above where no local body ran — from the UI's
             // side the method happened on the entity either way.
-            if ((EffectiveReplayEvents(method, compilation) & 2) != 0)
+            if (afterEvent)
             {
+                var guard = anyTransformed ? "if (__argsReady) " : "";
                 if (paramCount == 0)
                     sb.AppendLine($"{indent}{eventName}?.Invoke();");
                 else if (paramCount == 1)
-                    sb.AppendLine($"{indent}{eventName}?.Invoke({argNames[0]});");
+                    sb.AppendLine($"{indent}{guard}{eventName}?.Invoke({argNames[0]});");
                 else
-                    sb.AppendLine($"{indent}{eventName}?.Invoke(({callArgsStr}));");
+                    sb.AppendLine($"{indent}{guard}{eventName}?.Invoke(({callArgsStr}));");
             }
         }
 

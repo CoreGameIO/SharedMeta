@@ -174,7 +174,9 @@ namespace SharedMeta.Generator.Generators
                 if (scAttr.ConstructorArguments.Length == 0
                     || scAttr.ConstructorArguments[0].Value is not INamedTypeSymbol configType)
                     continue;
-                var configTypeName = configType.ToDisplayString();
+                // The runtime compares these with Type.FullName (pins, ByConfigType), where a nested
+                // config is "Outer+Inner" — the display string's "Outer.Inner" would never match.
+                var configTypeName = RuntimeFullName(configType);
                 if (info.ConfigTypeFullNames.Contains(configTypeName)) continue;
                 info.ConfigTypeFullNames.Add(configTypeName);
                 foreach (var boundary in configType.GetAttributes()
@@ -737,6 +739,16 @@ namespace SharedMeta.Generator.Generators
         }
 
         /// <summary>Escape a string for safe embedding as a C# string literal.</summary>
+        /// <summary>The name <c>Type.FullName</c> reports for a non-generic type: nested types joined by '+'.</summary>
+        internal static string RuntimeFullName(INamedTypeSymbol type)
+        {
+            var name = type.MetadataName;
+            for (var outer = type.ContainingType; outer != null; outer = outer.ContainingType)
+                name = outer.MetadataName + "+" + name;
+            var ns = type.ContainingNamespace;
+            return ns == null || ns.IsGlobalNamespace ? name : ns.ToDisplayString() + "." + name;
+        }
+
         private static string EscapeLiteral(string s)
         {
             if (s == null) return "\"\"";

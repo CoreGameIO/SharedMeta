@@ -266,14 +266,14 @@ namespace SharedMeta.Generator.Generators
                     if (t.Transformed)
                     {
                         sb.AppendLine($"                    var {t.WireLocal} = reader.Read<{t.WireType}>();");
-                        sb.AppendLine($"                    var {t.Name} = {TransformerAnalysis.UnboxExpr(t, t.WireLocal, TransformScope.Context("_ctx"))};");
+                        sb.AppendLine($"                    var {Identifiers.Escape(t.Name)} = {TransformerAnalysis.UnboxExpr(t, t.WireLocal, TransformScope.Context("_ctx"))};");
                     }
                     else
                     {
-                        sb.AppendLine($"                    var {t.Name} = reader.Read<{t.DeclaredType}>();");
+                        sb.AppendLine($"                    var {Identifiers.Escape(t.Name)} = reader.Read<{t.DeclaredType}>();");
                     }
                 }
-                var callArgs = string.Join(", ", transforms.Select(t => t.Name));
+                var callArgs = string.Join(", ", transforms.Select(t => Identifiers.Escape(t.Name)));
                 sb.AppendLine($"                    service.{methodName}({callArgs});");
             }
         }
@@ -298,26 +298,26 @@ namespace SharedMeta.Generator.Generators
         private static void GenerateMemoryPackArgumentUnpacking(StringBuilder sb, MethodDeclarationSyntax method,
             List<ParameterTransform> transforms, string contextExpr, out List<string> argNames)
         {
-            argNames = transforms.Select(t => t.Name).ToList();
+            argNames = transforms.Select(t => Identifiers.Escape(t.Name)).ToList();
 
             // Transformed parameters travel as their boxed type — one wire member, same framing as
             // any other argument, so the fast positional path stays usable.
             if (transforms.Count == 1)
             {
                 var t = transforms[0];
-                var target = t.Transformed ? t.WireLocal : t.Name;
+                var target = t.Transformed ? t.WireLocal : Identifiers.Escape(t.Name);
                 sb.AppendLine($"                    var {target} = MemoryPackSerializer.Deserialize<{t.WireType}>(payload.Span)!;");
             }
             else
             {
                 var typeArgs = string.Join(", ", transforms.Select(t => t.WireType));
-                var targets = string.Join(", ", transforms.Select(t => t.Transformed ? t.WireLocal : t.Name));
+                var targets = string.Join(", ", transforms.Select(t => t.Transformed ? t.WireLocal : Identifiers.Escape(t.Name)));
                 sb.AppendLine($"                    var ({targets}) = UnpackArgs<{typeArgs}>(payload);");
             }
 
             foreach (var t in transforms.Where(t => t.Transformed))
             {
-                sb.AppendLine($"                    var {t.Name} = {TransformerAnalysis.UnboxExpr(t, t.WireLocal, TransformScope.Context(contextExpr))};");
+                sb.AppendLine($"                    var {Identifiers.Escape(t.Name)} = {TransformerAnalysis.UnboxExpr(t, t.WireLocal, TransformScope.Context(contextExpr))};");
             }
         }
 
@@ -890,14 +890,14 @@ namespace SharedMeta.Generator.Generators
                         if (t.Transformed)
                         {
                             sb.AppendLine($"                    var {t.WireLocal} = reader.Read<{t.WireType}>();");
-                            sb.AppendLine($"                    var {t.Name} = {TransformerAnalysis.UnboxExpr(t, t.WireLocal, TransformScope.Context("context"))};");
+                            sb.AppendLine($"                    var {Identifiers.Escape(t.Name)} = {TransformerAnalysis.UnboxExpr(t, t.WireLocal, TransformScope.Context("context"))};");
                         }
                         else
                         {
-                            sb.AppendLine($"                    var {t.Name} = reader.Read<{t.DeclaredType}>();");
+                            sb.AppendLine($"                    var {Identifiers.Escape(t.Name)} = reader.Read<{t.DeclaredType}>();");
                         }
                     }
-                    var callArgs = string.Join(", ", transforms.Select(t => t.Name));
+                    var callArgs = string.Join(", ", transforms.Select(t => Identifiers.Escape(t.Name)));
                     GenerateMethodCallWithTriggers(sb, asyncTails, symbol, info, methodName, callArgs, returnType, triggersByMethod, symbol, namespaceName, serializer, info.ForcePersist, info.DeepStateCheck, stateTypeFullName);
                 }
             }

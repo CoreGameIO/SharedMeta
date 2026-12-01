@@ -114,7 +114,11 @@ namespace SharedMeta.Client
         // must replay before anything the server sequenced after its reply.
         private readonly AsyncLocal<ReplayWindow?> _window = new();
         private ReplayWindow? _heldBy;
-        private bool IsHeld() => Volatile.Read(ref _heldBy) != null;
+        private bool IsHeld() => Volatile.Read(ref _heldBy) != null || Volatile.Read(ref _verdictHold) > 0;
+
+        // Non-zero while subscription verdicts are applied: a Refreshed snapshot waits for its
+        // configs to download, and a push delivered meanwhile would land on the state it replaces.
+        private int _verdictHold;
 
         // Highest acknowledgement actually sent (piggybacked on an RPC or sent on its own).
         private long _lastSentAck;
@@ -821,7 +825,7 @@ namespace SharedMeta.Client
                         }
                     }
                 }
-                OnSubscriptionsReclaimed?.Invoke(result.Subscriptions);
+                await ApplyVerdictsAsync(result.Subscriptions);
             }
 
             if (result.MissedPackets is { Count: > 0 })
@@ -1478,9 +1482,30 @@ namespace SharedMeta.Client
         }
 
         /// <summary>
-        /// Re-establish session and re-subscribe to all entities after transport reconnect.
+        /// Raised after subscription verdicts (Resume, or a re-subscribe after a lost
+        /// subscription) were applied through <see cref="SubscriptionsReclaimedHandler"/>.
         /// </summary>
         public event Action<List<SubscriptionResult>>? OnSubscriptionsReclaimed;
+
+        /// <summary>
+        /// Applies subscription verdicts — installs Refreshed snapshots with their configs. Awaited
+        /// before missed packets are replayed and with delivery held, so everything sequenced after
+        /// a snapshot lands on it. <see cref="MetaClient"/> sets it to the resolver.
+        /// </summary>
+        public Func<List<SubscriptionResult>, Task>? SubscriptionsReclaimedHandler { get; set; }
+
+        private async Task ApplyVerdictsAsync(List<SubscriptionResult> verdicts)
+        {
+            var handler = SubscriptionsReclaimedHandler;
+            if (handler != null)
+            {
+                Interlocked.Increment(ref _verdictHold);
+                try { await handler(verdicts); }
+                finally { Interlocked.Decrement(ref _verdictHold); }
+            }
+            OnSubscriptionsReclaimed?.Invoke(verdicts);
+            Drain();
+        }
 
         /// <summary>
         /// Resume the current session — re-establish with the same sessionId and
@@ -1821,7 +1846,7 @@ namespace SharedMeta.Client
                     _snapshotSeq[(v.EntityId, v.StateTypeName)] = v.EntitySequenceNumber;
                 }
             }
-            OnSubscriptionsReclaimed?.Invoke(refreshed);
+            await ApplyVerdictsAsync(refreshed);
         }
 
         private async Task ReloadLostSubscriptionAsync(SubscriptionLostNotice lost)

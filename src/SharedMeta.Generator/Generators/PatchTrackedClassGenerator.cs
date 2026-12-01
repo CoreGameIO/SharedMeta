@@ -129,8 +129,7 @@ namespace SharedMeta.Generator.Generators
                 // without these, a service declaring [ServiceConfig] simply fails to compile the
                 // moment it asks for patch tracking.
                 //
-                // Read-only, unlike the original's settable pair: only the raw impl is pinned by
-                // Get{Iface}SiblingAsync, and the copy reads the shared Context.
+                // Read-only: the copy reads the call's configs from the shared Context.
                 foreach (var scAttr in serviceInterfaceSymbol.GetAttributes())
                 {
                     if (scAttr.AttributeClass?.ToDisplayString() != "SharedMeta.Core.ServiceConfigAttribute")

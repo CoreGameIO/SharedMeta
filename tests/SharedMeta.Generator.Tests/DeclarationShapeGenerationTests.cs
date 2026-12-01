@@ -175,8 +175,8 @@ public class DeclarationShapeGenerationTests
 
         Assert.True(result.Errors.Count == 0, result.ErrorText);
         var source = result.File("GeneratedStatelessConfigVersionSource.g.cs");
-        Assert.Contains("case \"GenTest.A.PricingConfig\":", source);
-        Assert.Contains("case \"GenTest.B.PricingConfig\":", source);
-        Assert.DoesNotContain("case \"PricingConfig\":", source);
+        Assert.Contains("_n == typeof(GenTest.A.PricingConfig).FullName:", source);
+        Assert.Contains("_n == typeof(GenTest.B.PricingConfig).FullName:", source);
+        Assert.DoesNotContain("\"PricingConfig\"", source);   // the ambiguous short name routes nowhere
     }
 }

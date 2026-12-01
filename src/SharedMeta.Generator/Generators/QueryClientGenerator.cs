@@ -160,7 +160,15 @@ namespace SharedMeta.Generator.Generators
             var paramList = string.Join(", ", method.Parameters.Select(p =>
                 $"{p.Type.ToDisplayString()} {Identifiers.Escape(p.Name)}"));
 
+            var transforms = TransformerAnalysis.Analyze(method.Parameters, compilation);
+
             sb.AppendLine($"        [global::SharedMeta.Core.GeneratedFromMetaMethod(typeof(global::{namespaceName}.{interfaceName}), \"{method.Name}\")]");
+            // This proxy holds neither the entity's state nor its configs, so a transformer that
+            // needs either cannot box here. A compile error where it is called, not a throw on
+            // every call; the subscribed ApiClient sends the same query and has both.
+            var contextual = transforms.FirstOrDefault(t => t.StateType != null || t.ConfigType != null);
+            if (contextual != null)
+                sb.AppendLine($"        [System.Obsolete(\"{method.Name}: parameter '{contextual.Name}' uses transformer {TransformScope.Display(contextual.TransformerType)}, which needs the entity's state or config — this query proxy has neither. Call it through the subscribed ApiClient.\", true)]");
             sb.AppendLine($"        public async {asyncReturnType} {method.Name}Async({paramList})");
             sb.AppendLine("        {");
             sb.AppendLine($"            using var __call = global::SharedMeta.Core.Diagnostics.MetaCallScope.Begin(ServiceName, \"{method.Alias}\", global::SharedMeta.Core.Diagnostics.MetaCallOps.Query, _entityId);");
@@ -169,7 +177,6 @@ namespace SharedMeta.Generator.Generators
             // framed the way that dispatcher reads them — which is serializer-dependent. Under
             // MemoryPack it deserializes positionally from raw bytes; the length-prefixed writer
             // would leave it reading a length header out of member data.
-            var transforms = TransformerAnalysis.Analyze(method.Parameters, compilation);
             foreach (var t in transforms.Where(t => t.Transformed))
                 sb.AppendLine($"            var {t.WireLocal} = {TransformerAnalysis.BoxExpr(t, Identifiers.Escape(t.Name), TransformScope.Ambient)};");
             string Arg(ParameterTransform t) => t.Transformed ? t.WireLocal : Identifiers.Escape(t.Name);

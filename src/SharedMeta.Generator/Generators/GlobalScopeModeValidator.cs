@@ -70,7 +70,7 @@ namespace SharedMeta.Generator.Generators
             }
         }
 
-        private static bool IsGlobal(INamedTypeSymbol stateType)
+        internal static bool IsGlobal(INamedTypeSymbol stateType)
         {
             var scope = stateType.GetAttributes()
                 .FirstOrDefault(a => a.AttributeClass?.ToDisplayString() == EntityScopeAttribute);

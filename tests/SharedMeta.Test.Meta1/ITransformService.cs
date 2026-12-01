@@ -39,6 +39,13 @@ namespace SharedMeta.Test.Meta1
         [MetaMethod(Alias = "TouchToken", Mode = ExecutionMode.Server)]
         string TouchToken(Token token, int tag);
 
+        /// <summary>
+        /// Optimistic, and removes the token its argument boxes to by position: the box has to be
+        /// taken before the local body runs, or it reads a state the token is already gone from.
+        /// </summary>
+        [MetaMethod(Alias = "TakeToken", Mode = ExecutionMode.Optimistic)]
+        void TakeToken([Transform(typeof(TokenIndexTransformer))] Token token);
+
         /// <summary>Query with arguments — separate wire path from the RPC dispatcher's callers.</summary>
         [MetaMethod(Alias = "PeekCoord", Mode = ExecutionMode.Query)]
         string PeekCoord([Transform(typeof(CoordTransformer))] Coord position, int tag);

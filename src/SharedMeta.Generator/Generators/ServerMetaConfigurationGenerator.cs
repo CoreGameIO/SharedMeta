@@ -504,11 +504,14 @@ namespace SharedMeta.Generator.Generators
         /// <param name="discoveryNamespaces">Namespaces of the GameServiceDiscoveryBase of every service
         /// assembly (an interface namespace, not an impl's); their server signatures are merged.
         /// Defaults to <paramref name="rootNamespace"/>.</param>
+        /// <param name="statelessConfigTypes">Config types of <c>[StatelessMetaService]</c>s: they get
+        /// the same provider registration, byte source, download URL and catalog entry as state configs.</param>
         public static string? GenerateForServerProject(string rootNamespace, IEnumerable<ServiceImplInfo> serviceImpls, bool hasOrleansConfig = true,
-            bool emitCallTap = false, IReadOnlyList<string>? discoveryNamespaces = null)
+            bool emitCallTap = false, IReadOnlyList<string>? discoveryNamespaces = null, IReadOnlyList<string>? statelessConfigTypes = null)
         {
             var allServices = serviceImpls.Where(s => s != null).ToList();
             if (allServices.Count == 0) return null;
+            var stateless = statelessConfigTypes ?? System.Array.Empty<string>();
 
             // Split off misconfigured entries. They are emitted as #error directives at the top of the
             // generated file and excluded from the rest of the pipeline to suppress follow-on errors
@@ -581,19 +584,19 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine();
 
             // 3b. Generate ConfigDownloadUrlResolver
-            GenerateConfigDownloadUrlResolver(sb, byStateType);
+            GenerateConfigDownloadUrlResolver(sb, byStateType, stateless);
             sb.AppendLine();
 
             // 3c. Generate IConfigByteSource (0.26.2+): non-generic byte source paired with
             //     app.MapMetaConfigDownload() (no generic) — auto-routes by stateTypeName.
-            GenerateConfigByteSource(sb, byStateType);
+            GenerateConfigByteSource(sb, byStateType, stateless);
             sb.AppendLine();
 
             // 3d. Generate the [MetaServiceContract] → service binding, when any service has one
             GenerateContractApis(sb, services);
 
             // 4. Generate ConfigureMeta extension method
-            GenerateConfigureMetaExtension(sb, byStateType, allServerDeps, DiscoveryOrRoot(discoveryNamespaces, rootNamespace), hasOrleansConfig, emitCallTap);
+            GenerateConfigureMetaExtension(sb, byStateType, allServerDeps, DiscoveryOrRoot(discoveryNamespaces, rootNamespace), hasOrleansConfig, emitCallTap, stateless);
             sb.AppendLine();
 
             sb.AppendLine("}");
@@ -605,10 +608,11 @@ namespace SharedMeta.Generator.Generators
         /// Uses #if SHAREDMETA_SERVER wrapper (legacy mode for Shared project generation).
         /// </summary>
         public static string? Generate(string rootNamespace, IEnumerable<ServiceImplInfo> serviceImpls, bool hasOrleansConfig = true,
-            IReadOnlyList<string>? discoveryNamespaces = null)
+            IReadOnlyList<string>? discoveryNamespaces = null, IReadOnlyList<string>? statelessConfigTypes = null)
         {
             var allServices = serviceImpls.Where(s => s != null).ToList();
             if (allServices.Count == 0) return null;
+            var stateless = statelessConfigTypes ?? System.Array.Empty<string>();
 
             // Misconfigured entries are surfaced as #error directives at file top and excluded
             // from the rest of the generation (see GenerateForServerProject for the matching split).
@@ -680,19 +684,19 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine();
 
             // 3b. Generate ConfigDownloadUrlResolver
-            GenerateConfigDownloadUrlResolver(sb, byStateType);
+            GenerateConfigDownloadUrlResolver(sb, byStateType, stateless);
             sb.AppendLine();
 
             // 3c. Generate IConfigByteSource (0.26.2+): non-generic byte source paired with
             //     app.MapMetaConfigDownload() (no generic) — auto-routes by stateTypeName.
-            GenerateConfigByteSource(sb, byStateType);
+            GenerateConfigByteSource(sb, byStateType, stateless);
             sb.AppendLine();
 
             // 3d. Generate the [MetaServiceContract] → service binding, when any service has one
             GenerateContractApis(sb, services);
 
             // 4. Generate ConfigureMeta extension method
-            GenerateConfigureMetaExtension(sb, byStateType, allServerDeps, DiscoveryOrRoot(discoveryNamespaces, rootNamespace), hasOrleansConfig);
+            GenerateConfigureMetaExtension(sb, byStateType, allServerDeps, DiscoveryOrRoot(discoveryNamespaces, rootNamespace), hasOrleansConfig, false, stateless);
             sb.AppendLine();
 
             sb.AppendLine("}");
@@ -2153,7 +2157,8 @@ namespace SharedMeta.Generator.Generators
             List<string> serverDeps,
             IReadOnlyList<string> discoveryNamespaces,
             bool hasOrleansConfig,
-            bool emitCallTap = false)
+            bool emitCallTap,
+            IReadOnlyList<string> statelessConfigTypes)
         {
             sb.AppendLine("    /// <summary>");
             sb.AppendLine("    /// Extension methods for configuring meta services.");
@@ -2293,6 +2298,7 @@ namespace SharedMeta.Generator.Generators
                 // OnInitialize(), leaving that config's version at default(0,0,0).
                 var configTypesForRegistration = byStateType.Values
                     .SelectMany(StateConfigTypes)
+                    .Concat(statelessConfigTypes)
                     .Distinct()
                     .ToList();
                 if (configTypesForRegistration.Count > 0)
@@ -2473,21 +2479,29 @@ namespace SharedMeta.Generator.Generators
         /// Feeds <see cref="GenerateConfigByteSource"/> / <see cref="GenerateConfigDownloadUrlResolver"/>
         /// and the config catalog.
         /// </summary>
-        private static List<(string StateTypeFullName, string StateTypeName, string ConfigTypeFullName)> CollectStateConfigPairs(
-            Dictionary<string, List<ServiceImplInfo>> byStateType)
+        /// <remarks>
+        /// A config only a <c>[StatelessMetaService]</c> uses has no state: its row carries a null
+        /// state, and the catalog lists it without an owner.
+        /// </remarks>
+        private static List<(string? StateTypeFullName, string? StateTypeName, string ConfigTypeFullName)> CollectStateConfigPairs(
+            Dictionary<string, List<ServiceImplInfo>> byStateType, IReadOnlyList<string> statelessConfigTypes)
         {
-            var result = new List<(string, string, string)>();
+            var result = new List<(string?, string?, string)>();
             foreach (var kvp in byStateType)
             {
                 var stateTypeName = kvp.Value.First().StateTypeName;
                 foreach (var configType in StateConfigTypes(kvp.Value))
                     result.Add((kvp.Key, stateTypeName, configType));
             }
+            foreach (var configType in statelessConfigTypes)
+                if (!result.Any(r => r.Item3 == configType))
+                    result.Add((null, null, configType));
             return result;
         }
 
-        private static HashSet<string/*ConfigTypeFullName*/> CollectConfigs(Dictionary<string, List<ServiceImplInfo>> byStateType)
-            => new HashSet<string>(byStateType.Values.SelectMany(StateConfigTypes));
+        private static HashSet<string/*ConfigTypeFullName*/> CollectConfigs(
+            Dictionary<string, List<ServiceImplInfo>> byStateType, IReadOnlyList<string> statelessConfigTypes)
+            => new HashSet<string>(byStateType.Values.SelectMany(StateConfigTypes).Concat(statelessConfigTypes));
 
         // Field identifier is per CONFIG TYPE (not per state) — several states commonly share
         // one config type (e.g. a SessionConfig used by many services), and DI resolves the
@@ -2504,9 +2518,10 @@ namespace SharedMeta.Generator.Generators
         /// </summary>
         private static void GenerateConfigByteSource(
             StringBuilder sb,
-            Dictionary<string, List<ServiceImplInfo>> byStateType)
+            Dictionary<string, List<ServiceImplInfo>> byStateType,
+            IReadOnlyList<string> statelessConfigTypes)
         {
-            var stateConfigPairs = CollectStateConfigPairs(byStateType);
+            var stateConfigPairs = CollectStateConfigPairs(byStateType, statelessConfigTypes);
             var distinctConfigTypes = stateConfigPairs.Select(p => p.ConfigTypeFullName).Distinct().ToList();
 
             sb.AppendLine("    /// <summary>");
@@ -2539,10 +2554,12 @@ namespace SharedMeta.Generator.Generators
                 sb.AppendLine("            switch (configTypeName)");
                 sb.AppendLine("            {");
 
-                foreach (var сonfigTypeFullName in distinctConfigTypes)
+                // Matched against Type.FullName, which is what clients send: a nested config is
+                // "Outer+Inner" there, "Outer.Inner" in the symbol's display string.
+                foreach (var configTypeFullName in distinctConfigTypes)
                 {
-                    var fieldName = ConfigFieldIdent(сonfigTypeFullName);
-                    sb.AppendLine($"                case \"{сonfigTypeFullName}\":");
+                    var fieldName = ConfigFieldIdent(configTypeFullName);
+                    sb.AppendLine($"                case var _n when _n == typeof({configTypeFullName}).FullName:");
                     sb.AppendLine($"                {{");
                     sb.AppendLine($"                    if ({fieldName} == null) return null;");
                     sb.AppendLine($"                    var cfg = {fieldName}.GetConfig(version);");
@@ -2559,10 +2576,10 @@ namespace SharedMeta.Generator.Generators
                 sb.AppendLine("            switch (configTypeName)");
                 sb.AppendLine("            {");
 
-                foreach (var сonfigTypeFullName in distinctConfigTypes)
+                foreach (var configTypeFullName in distinctConfigTypes)
                 {
-                    var fieldName = ConfigFieldIdent(сonfigTypeFullName);
-                    sb.AppendLine($"                case \"{сonfigTypeFullName}\":");
+                    var fieldName = ConfigFieldIdent(configTypeFullName);
+                    sb.AppendLine($"                case var _n when _n == typeof({configTypeFullName}).FullName:");
                     sb.AppendLine($"                {{");
                     sb.AppendLine($"                    if ({fieldName} == null) return null;");
                     sb.AppendLine($"                    var cfg = await {fieldName}.GetConfigAsync(version);");
@@ -2606,7 +2623,7 @@ namespace SharedMeta.Generator.Generators
         /// the runtime <c>IConfigByteSource.Configs</c> list — framework code consumes the
         /// catalog through the visitor interface without ever touching <c>System.Type</c>.
         /// </summary>
-        private static void GenerateConfigCatalog(StringBuilder sb, List<(string ConfigTypeFullName, string StateTypeFullName)> entries)
+        private static void GenerateConfigCatalog(StringBuilder sb, List<(string ConfigTypeFullName, string? StateTypeFullName)> entries)
         {
             sb.AppendLine();
             sb.AppendLine("    /// <summary>");
@@ -2624,7 +2641,9 @@ namespace SharedMeta.Generator.Generators
                 sb.AppendLine("            {");
                 sb.AppendLine($"                FullName = typeof({e.ConfigTypeFullName}).FullName!,");
                 sb.AppendLine($"                DisplayName = typeof({e.ConfigTypeFullName}).Name,");
-                sb.AppendLine($"                OwnerStateType = typeof({e.StateTypeFullName}),");
+                sb.AppendLine(e.StateTypeFullName == null
+                    ? "                OwnerStateType = null,"
+                    : $"                OwnerStateType = typeof({e.StateTypeFullName}),");
                 sb.AppendLine("            },");
             }
             sb.AppendLine("        };");
@@ -2668,9 +2687,10 @@ namespace SharedMeta.Generator.Generators
         /// </summary>
         private static void GenerateConfigDownloadUrlResolver(
             StringBuilder sb,
-            Dictionary<string, List<ServiceImplInfo>> byStateType)
+            Dictionary<string, List<ServiceImplInfo>> byStateType,
+            IReadOnlyList<string> statelessConfigTypes)
         {
-            var distinctConfigTypes = CollectConfigs(byStateType);
+            var distinctConfigTypes = CollectConfigs(byStateType, statelessConfigTypes);
 
             sb.AppendLine("    /// <summary>");
             sb.AppendLine("    /// Generated config download URL resolver.");
@@ -2708,7 +2728,7 @@ namespace SharedMeta.Generator.Generators
 
                 foreach (var configTypeFullName in distinctConfigTypes) {
                     var fieldName = ConfigFieldIdent(configTypeFullName);
-                    sb.AppendLine($"                \"{configTypeFullName}\" => {fieldName}?.GetDownloadUrl(version),");
+                    sb.AppendLine($"                var _n when _n == typeof({configTypeFullName}).FullName => {fieldName}?.GetDownloadUrl(version),");
                 }
 
                 sb.AppendLine("                _ => null");

@@ -174,6 +174,61 @@ public class ConfigUnificationGenerationTests
         Assert.Contains(result.Errors, e => e.GetMessage().Contains(message));
     }
 
+    private const string NestedAndStatelessSource = """
+        namespace GenTest
+        {
+            public static class Feature
+            {
+                [MetaConfig, MetaConfigStructureBoundary("2.0")]
+                public class Cfg { public int V { get; set; } }
+            }
+
+            [MetaConfig] public class PricingCfg { public int Cost { get; set; } }
+            [StatelessMetaService(typeof(PricingCfg))] public interface IPricing { int Get(); }
+            [StatelessMetaServiceImpl(typeof(IPricing))] public partial class Pricing : IPricing { public int Get() => Config.Cost; }
+
+            [MessagePack.MessagePackObject]
+            public partial class NState : ISharedState { [MessagePack.Key(0)] public int V { get; set; } }
+
+            [MetaService(StateType = typeof(NState))]
+            [ServiceConfig(typeof(Feature.Cfg), "Cfg")]
+            public interface INested : IMetaService
+            {
+                [MetaMethod(Mode = ExecutionMode.Server)] int Get();
+            }
+
+            [MetaServiceImpl(typeof(INested), typeof(NState))]
+            public partial class Nested : INested { public int Get() => Cfg.V; }
+        }
+        """;
+
+    [Fact]
+    public void NestedConfig_IsNamedAsTypeFullName_WhereTheRuntimeComparesNames()
+    {
+        // Clients send typeof(T).FullName ("Outer+Inner"); the display string is "Outer.Inner".
+        var shared = RunShared(GenericHeader + NestedAndStatelessSource);
+        Assert.True(shared.Errors.Count == 0, shared.ErrorText);
+        var generated = string.Join("\n", shared.Run.GeneratedTrees.Select(t => t.ToString()));
+        Assert.Contains("ConfigTypeFullName = \"GenTest.Feature+Cfg\"", generated);
+        Assert.DoesNotContain("\"GenTest.Feature.Cfg\"", generated);
+
+        var server = RunServer(GenericHeader + NestedAndStatelessSource);
+        Assert.True(server.Errors.Count == 0, server.ErrorText);
+        var config = server.File("ServerMetaConfiguration.g.cs");
+        Assert.Contains("_n == typeof(GenTest.Feature.Cfg).FullName", config);
+    }
+
+    [Fact]
+    public void StatelessOnlyConfig_IsServedAndCatalogued()
+    {
+        var server = RunServer(GenericHeader + NestedAndStatelessSource);
+        Assert.True(server.Errors.Count == 0, server.ErrorText);
+        var config = server.File("ServerMetaConfiguration.g.cs");
+        Assert.Contains("_n == typeof(GenTest.PricingCfg).FullName", config);   // byte source / download URL
+        Assert.Contains("HandleAsync<GenTest.PricingCfg>", config);              // catalog
+        Assert.Contains("OwnerStateType = null", config);
+    }
+
     [Fact]
     public void GateOnlyConfig_IsResolvedThroughItsOwnProvider()
     {

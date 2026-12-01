@@ -126,6 +126,55 @@ public class ResolverReplayTests
         Assert.Equal(77, counter.State.Sum);
     }
 
+    /// <summary>
+    /// A Refreshed verdict at another config version: the configs are downloaded before the
+    /// snapshot goes in, so the first game code to see the snapshot already sees the new configs.
+    /// </summary>
+    [Fact(Timeout = 30_000)]
+    public async Task RefreshedSnapshot_AtNewConfigVersion_IsInstalledWithItsConfigs()
+    {
+        var server = new InProcessServer(_fixture.CreateHandlerFactory());
+        await using var client = new TestClientSetup(server, clientAppVersion: "1.0.0");
+        await client.ConnectAsync();
+
+        var entityId = $"refresh_cfg_{Guid.NewGuid():N}";
+        var resolver = client.CreateResolver();
+        var api = await resolver.GetServiceAsync<SharedScopeServiceApiClient>(entityId);
+        Assert.Equal(1, api.LocalConfigMajorSync());
+
+        // A slow download: a refresh left running in the background would lose the race.
+        resolver.RegisterConfigProvider(new SlowConfigProvider<SharedScopeConfig>(v => new SharedScopeConfig { Major = v.Major }));
+        int majorSeenOnRefresh = 0;
+        api.OnStateRefreshed += _ => majorSeenOnRefresh = api.LocalConfigMajorSync();
+
+        await resolver.ApplySubscriptionVerdictsAsync(new List<SubscriptionResult>
+        {
+            new()
+            {
+                EntityId = entityId,
+                StateTypeName = typeof(SharedScopeState).FullName!,
+                Status = SubscriptionStatus.Refreshed,
+                EntitySequenceNumber = 5,
+                StateBytes = client.Serializer.Pack(new SharedScopeState()).ToArray(),
+                ConfigVersions = new List<ConfigVersionEntry> { ConfigVersionEntry.For(typeof(SharedScopeConfig), new MetaConfigVersion(2, 0, 0)) },
+            },
+        });
+
+        Assert.Equal(2, majorSeenOnRefresh);
+    }
+
+    private sealed class SlowConfigProvider<T> : IClientMetaConfigProvider<T> where T : class
+    {
+        private readonly Func<MetaConfigVersion, T> _factory;
+        public SlowConfigProvider(Func<MetaConfigVersion, T> factory) => _factory = factory;
+
+        public async Task<T> GetConfigAsync(MetaConfigVersion version)
+        {
+            await Task.Delay(100);
+            return _factory(version);
+        }
+    }
+
     [Fact(Timeout = 30_000)]
     public async Task DisposedApiClient_NoLongerRaisesOnStateMutated()
     {

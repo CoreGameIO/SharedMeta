@@ -266,7 +266,7 @@ namespace SharedMeta.Generator.Generators
                 // sender, so it is read as the boxed type and unboxed against this replay's context
                 // — exactly what the service's own dispatcher and ApiClient do.
                 var transforms = Utilities.TransformerAnalysis.Analyze(method.ParameterList.Parameters, compilation);
-                string Local(Utilities.ParameterTransform t) => t.Transformed ? t.WireLocal : t.Name;
+                string Local(Utilities.ParameterTransform t) => t.Transformed ? t.WireLocal : Utilities.Identifiers.Escape(t.Name);
 
                 string callArgs;
                 if (paramCount == 0)
@@ -291,17 +291,17 @@ namespace SharedMeta.Generator.Generators
                             sb.AppendLine($"                                var {Local(t)} = mpReader_.ReadValue<{t.WireType}>()!;");
                         sb.AppendLine($"                                mpReader_.Dispose();");
                     }
-                    callArgs = string.Join(", ", transforms.Select(t => t.Name));
+                    callArgs = string.Join(", ", transforms.Select(t => Utilities.Identifiers.Escape(t.Name)));
                 }
                 else
                 {
                     sb.AppendLine($"                                using var rdr = ser.CreateReader(argsBytes);");
                     foreach (var t in transforms)
                         sb.AppendLine($"                                var {Local(t)} = rdr.Read<{t.WireType}>()!;");
-                    callArgs = string.Join(", ", transforms.Select(t => t.Name));
+                    callArgs = string.Join(", ", transforms.Select(t => Utilities.Identifiers.Escape(t.Name)));
                 }
                 foreach (var t in transforms.Where(t => t.Transformed))
-                    sb.AppendLine($"                                var {t.Name} = {Utilities.TransformerAnalysis.UnboxExpr(t, t.WireLocal, Utilities.TransformScope.Context("ctx"))};");
+                    sb.AppendLine($"                                var {Utilities.Identifiers.Escape(t.Name)} = {Utilities.TransformerAnalysis.UnboxExpr(t, t.WireLocal, Utilities.TransformScope.Context("ctx"))};");
 
                 if (returnType == "void")
                 {

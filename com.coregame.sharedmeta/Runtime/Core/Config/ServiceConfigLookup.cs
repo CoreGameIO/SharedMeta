@@ -126,14 +126,34 @@ namespace SharedMeta.Core
         private void StartFetch((Type Type, MetaConfigVersion Version) key)
         {
             if (_fetch == null || !_inFlight.Add(key)) return;
-            _fetch(key.Type, key.Version).ContinueWith(t =>
+            Task<object?> fetch;
+            try
+            {
+                fetch = _fetch(key.Type, key.Version);
+            }
+            catch (Exception ex)
+            {
+                _inFlight.Remove(key);
+                FetchFailedLocked(key, ex);
+                return;
+            }
+            fetch.ContinueWith(t =>
             {
                 lock (_gate)
                 {
                     _inFlight.Remove(key);
                     if (t.Status == TaskStatus.RanToCompletion && t.Result != null) _byVersion[key] = t.Result;
+                    else FetchFailedLocked(key, t.Exception?.GetBaseException());
                 }
             }, TaskScheduler.Default);
+        }
+
+        // A failed fetch is retried on the next replay that needs the version — and warned about
+        // again then, instead of the first warning having silenced it for good.
+        private void FetchFailedLocked((Type Type, MetaConfigVersion Version) key, Exception? error)
+        {
+            _reported.Remove(key);
+            MetaLog.Error($"[Config] {key.Type.Name} {key.Version} could not be fetched for replay: {error?.Message ?? "no instance returned"}", error);
         }
     }
 

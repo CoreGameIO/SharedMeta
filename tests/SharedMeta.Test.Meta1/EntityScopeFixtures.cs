@@ -54,6 +54,10 @@ namespace SharedMeta.Test.Meta1
         /// <summary>Query the last (Major, Minor, Patch) recorded.</summary>
         [MetaMethod(Mode = ExecutionMode.Query)]
         ConfigSnapshot GetLastConfig();
+
+        /// <summary>Client-side: the Major of the config this client currently holds for the entity.</summary>
+        [MetaMethod(Mode = ExecutionMode.LocalQuery)]
+        int LocalConfigMajor();
     }
 
     /// <summary>
@@ -85,6 +89,8 @@ namespace SharedMeta.Test.Meta1
             var last = S.ConfigsSeen[S.ConfigsSeen.Count - 1];
             return new ConfigSnapshot { Major = last.Major, Minor = last.Minor, Patch = last.Patch };
         }
+
+        public int LocalConfigMajor() => Config.Major;
     }
 
     // ── Shared scope with schema steps ──────────────────────────────────────────

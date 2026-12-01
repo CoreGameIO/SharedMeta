@@ -187,6 +187,12 @@ namespace SharedMeta.Client
             {
                 _configProviders[typeof(TConfig)] = BuildInvoker(provider);
                 CaptureClearHookLocked<TConfig>(provider);
+                // A replaced provider's instances must not keep answering for it.
+                List<(Type, MetaConfigVersion)>? stale = null;
+                foreach (var key in _resolvedConfigByVersion.Keys)
+                    if (key.Item1 == typeof(TConfig)) (stale ??= new()).Add(key);
+                if (stale != null)
+                    foreach (var key in stale) _resolvedConfigByVersion.Remove(key);
             }
         }
 
@@ -994,9 +1000,35 @@ namespace SharedMeta.Client
         /// have, but defensive). Logged and skipped; game-level recovery handles it.</item>
         /// </list>
         /// </summary>
+        /// <remarks>
+        /// Installs the snapshots without waiting for configs a Refreshed verdict moved to; the
+        /// session's Resume path uses <see cref="ApplySubscriptionVerdictsAsync"/>, which does wait.
+        /// </remarks>
         public void ApplySubscriptionVerdicts(List<Core.Transport.SubscriptionResult> verdicts)
         {
+            var (refreshed, _) = CollectVerdicts(verdicts);
+            InstallRefreshed(refreshed);
+        }
+
+        /// <summary>
+        /// <see cref="ApplySubscriptionVerdicts"/>, but a Refreshed verdict's configs are materialized
+        /// before its snapshot is installed — so the snapshot, the missed packets replayed on top of it
+        /// and the game code its events reach all see the configs the server ran under.
+        /// </summary>
+        public async Task ApplySubscriptionVerdictsAsync(List<Core.Transport.SubscriptionResult> verdicts)
+        {
+            var (refreshed, configRefreshes) = CollectVerdicts(verdicts);
+            // No ConfigureAwait(false): the install raises game events, which belong on the
+            // caller's context.
+            if (configRefreshes.Count > 0) await Task.WhenAll(configRefreshes);
+            InstallRefreshed(refreshed);
+        }
+
+        private (List<(EntityConnection Connection, Core.Transport.SubscriptionResult Verdict)> Refreshed, List<Task> ConfigRefreshes)
+            CollectVerdicts(List<Core.Transport.SubscriptionResult> verdicts)
+        {
             var refreshed = new List<(EntityConnection Connection, Core.Transport.SubscriptionResult Verdict)>();
+            var configRefreshes = new List<Task>();
             lock (_lock)
             {
                 foreach (var v in verdicts)
@@ -1023,11 +1055,16 @@ namespace SharedMeta.Client
                         continue; // Refreshed without bytes — malformed, skip
 
                     refreshed.Add((connection, v));
-                    RefreshConfigs(connection, v.ConfigVersions);
+                    var refresh = RefreshConfigs(connection, v.ConfigVersions);
+                    if (refresh != null) configRefreshes.Add(refresh);
                 }
             }
+            return (refreshed, configRefreshes);
+        }
 
-            // Outside the lock: installing raises OnStateMutated / OnStateRefreshed in game code.
+        // Caller does not hold _lock: installing raises OnStateMutated / OnStateRefreshed in game code.
+        private void InstallRefreshed(List<(EntityConnection Connection, Core.Transport.SubscriptionResult Verdict)> refreshed)
+        {
             foreach (var (connection, v) in refreshed)
             {
                 // Diagnostic: Refreshed verdict ships fresh server-side state that overwrites
@@ -1041,15 +1078,15 @@ namespace SharedMeta.Client
 
         // Caller holds _lock. A refreshed subscription can come back at other config versions (a
         // rollout while the client was away); the new instances replace the pool once they are
-        // materialized — the snapshot itself cannot wait for a download.
-        private void RefreshConfigs(EntityConnection connection, IReadOnlyList<ConfigVersionEntry>? versions)
+        // materialized. Null when the configs already match. The task never faults.
+        private Task? RefreshConfigs(EntityConnection connection, IReadOnlyList<ConfigVersionEntry>? versions)
         {
             var configs = connection.Configs;
-            if (configs == null || versions == null || configs.Matches(versions)) return;
+            if (configs == null || versions == null || configs.Matches(versions)) return null;
 
             var types = new List<Type>(configs.Entries.Count);
             foreach (var e in configs.Entries) types.Add(e.Type);
-            _ = RefreshConfigsAsync(connection.EntityId, configs, types, versions);
+            return RefreshConfigsAsync(connection.EntityId, configs, types, versions);
         }
 
         private async Task RefreshConfigsAsync(string entityId, EntityConfigSet configs, List<Type> types, IReadOnlyList<ConfigVersionEntry> versions)

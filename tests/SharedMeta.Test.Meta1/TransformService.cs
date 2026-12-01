@@ -18,6 +18,13 @@ namespace SharedMeta.Test.Meta1
             State.Tokens.Add(new Token { Id = id, Label = label });
         }
 
+        public void TakeToken(Token token)
+        {
+            State.LastLabel = token.Label;
+            State.Tokens.RemoveAll(t => t.Id == token.Id);
+            State.Calls++;
+        }
+
         public string TouchToken(Token token, int tag)
         {
             State.LastLabel = token.Label;

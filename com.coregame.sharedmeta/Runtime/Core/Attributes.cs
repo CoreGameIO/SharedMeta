@@ -913,6 +913,7 @@ namespace SharedMeta.Core
         /// The transformer needs DI. Such a transformer is never applied: generated call sites
         /// use one shared parameterless instance, and the client has no container to resolve from.
         /// </summary>
+        [Obsolete("A transformer with UseResolver = true is never applied: generated call sites use one shared parameterless instance. Remove the flag and drop the DI dependency.")]
         public bool UseResolver { get; set; } = false;
 
         /// <summary>

@@ -124,6 +124,36 @@ public class ArgumentTransformerTests
     }
 
     /// <summary>
+    /// Optimistic body that removes the token its argument boxes to (by position): the box must be
+    /// taken before the body runs. Boxed afterwards it found no token, and the server unboxed a
+    /// "missing" one and removed nothing.
+    /// </summary>
+    [Fact(Timeout = 60_000)]
+    public async Task Optimistic_BoxesBeforeTheBodyChangesTheState()
+    {
+        var (client, api, entityId) = await ConnectAsync();
+        await using var _ = client;
+
+        await api.AddTokenAsync(7, "crown");
+        await api.AddTokenAsync(8, "sword");
+        await api.TakeTokenAsync(new Token { Id = 8 });
+
+        var local = client.CreateResolver().GetState<TransformState>(entityId);
+        Assert.Equal("sword", local.LastLabel);
+
+        // The server's view, through a fresh subscription.
+        var server = new InProcessServer(_fixture.CreateHandlerFactory());
+        await using var observer = new TestClientSetup(server);
+        await observer.ConnectAsync();
+        var observerResolver = observer.CreateResolver();
+        await observerResolver.GetServiceAsync<TransformServiceApiClient>(entityId);
+        var remote = observerResolver.GetState<TransformState>(entityId);
+        Assert.Equal("sword", remote.LastLabel);
+        Assert.Equal(new[] { 7 }, remote.Tokens.Select(t => t.Id));
+        Assert.Empty(client.DetectedIssues);
+    }
+
+    /// <summary>
     /// A second subscriber replays the originating client's argument payload verbatim, so its
     /// broadcast handler has to unbox exactly the way the server dispatcher did.
     /// </summary>

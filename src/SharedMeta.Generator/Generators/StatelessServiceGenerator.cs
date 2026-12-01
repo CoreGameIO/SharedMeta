@@ -186,6 +186,9 @@ namespace SharedMeta.Generator.Generators
                 foreach (var entry in byConfig)
                 {
                     sb.AppendLine($"        private readonly SharedMeta.Server.Core.IMetaConfigProvider<{entry.ConfigFullName}>? {FieldName(entry)};");
+                    // Parsed once: the rules are attributes, fixed for the process.
+                    sb.AppendLine($"        private static readonly SharedMeta.Core.MetaConfigVersionResolver? {FieldName(entry)}Policy");
+                    sb.AppendLine($"            = SharedMeta.Core.MetaConfigVersionResolver.ForType(typeof({entry.ConfigFullName}));");
                 }
                 sb.AppendLine();
 
@@ -205,13 +208,14 @@ namespace SharedMeta.Generator.Generators
                 foreach (var entry in byConfig)
                 {
                     var fieldName = FieldName(entry);
-                    if (uniqueShortNames.Contains(entry.ConfigName) && entry.ConfigName != entry.ConfigFullName)
-                        sb.AppendLine($"                case \"{entry.ConfigName}\":");
-                    sb.AppendLine($"                case \"{entry.ConfigFullName}\":");
+                    // Type.FullName is what a client sends — "Outer+Inner" for a nested config.
+                    var shortName = uniqueShortNames.Contains(entry.ConfigName) && entry.ConfigName != entry.ConfigFullName
+                        ? $" || _n == \"{entry.ConfigName}\""
+                        : "";
+                    sb.AppendLine($"                case string _n when _n == typeof({entry.ConfigFullName}).FullName{shortName}:");
                     sb.AppendLine("                {");
                     sb.AppendLine($"                    if ({fieldName} == null) return null;");
-                    sb.AppendLine($"                    var policyResolver = SharedMeta.Core.MetaConfigVersionResolver.ForType(typeof({entry.ConfigFullName}));");
-                    sb.AppendLine($"                    return {fieldName}.ResolveForClient(clientAppVersion, policyResolver);");
+                    sb.AppendLine($"                    return {fieldName}.ResolveForClient(clientAppVersion, {fieldName}Policy);");
                     sb.AppendLine("                }");
                 }
                 sb.AppendLine("                default: return null;");
