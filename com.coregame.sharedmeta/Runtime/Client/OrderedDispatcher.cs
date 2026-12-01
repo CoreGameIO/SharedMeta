@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
+using System.Threading.Tasks;
 using SharedMeta.Core.Logging;
 using SharedMeta.Core.Transport;
 
@@ -38,7 +39,8 @@ namespace SharedMeta.Client
         {
             public readonly SessionResponse Response;
             public readonly bool IsReply;
-            public Entry(SessionResponse response, bool isReply) { Response = response; IsReply = isReply; }
+            public readonly Task? Ready;
+            public Entry(SessionResponse response, bool isReply, Task? ready) { Response = response; IsReply = isReply; Ready = ready; }
         }
 
         public OrderedDispatcher(Action<SessionResponse> deliver)
@@ -92,14 +94,16 @@ namespace SharedMeta.Client
         /// <paramref name="isReply"/> marks a response that answers a request this client is
         /// waiting for; a replies-only drain delivers up to the last such response.
         /// </summary>
-        public void Push(SessionResponse response, bool isReply)
+        /// <param name="ready">When given, delivery holds at this response until it completes; the
+        /// pusher drains again then.</param>
+        public void Push(SessionResponse response, bool isReply, Task? ready = null)
         {
             if (response.SequenceNumber <= 0) return;
 
             lock (_lock)
             {
                 if (response.SequenceNumber < _nextExpected) return; // already processed
-                _pending.TryAdd(response.SequenceNumber, new Entry(response, isReply));
+                _pending.TryAdd(response.SequenceNumber, new Entry(response, isReply, ready));
             }
         }
 
@@ -173,6 +177,7 @@ namespace SharedMeta.Client
             if (_pending.Count == 0) return false;
             var first = _pending.First();
             if (first.Key != _nextExpected) return false;
+            if (first.Value.Ready is { IsCompleted: false }) return false;
 
             if (!full && !ReplyAheadLocked()) return false;
 

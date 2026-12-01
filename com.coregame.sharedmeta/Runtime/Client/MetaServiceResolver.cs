@@ -1024,6 +1024,62 @@ namespace SharedMeta.Client
             InstallRefreshed(refreshed);
         }
 
+        /// <summary>
+        /// Starts downloading the configs <paramref name="op"/> executed under (its own and its
+        /// triggers') that the entity's connection has not materialized. Null when none are
+        /// missing; otherwise a task that never faults. The session dispatcher holds delivery from
+        /// this op on until it completes, so the op's replay runs under the server's configs.
+        /// </summary>
+        /// <param name="stateTypeName">The op's state type, or null when unknown — then every
+        /// connection under the entity id is considered.</param>
+        public Task? PrefetchExecutedConfigs(Core.Transport.SessionOp op, string? stateTypeName)
+        {
+            if (op.OpBytes.Length == 0 || string.IsNullOrEmpty(op.EntityId)) return null;
+
+            List<EntityConfigSet>? sets = null;
+            lock (_lock)
+            {
+                if (!_connections.TryGetValue(op.EntityId, out var byType)) return null;
+                Type? stateType = stateTypeName != null && _byStateTypeName.TryGetValue(stateTypeName, out var entry)
+                    ? entry.Config?.StateType
+                    : null;
+                foreach (var pair in byType)
+                {
+                    if (pair.Value.Configs == null) continue;
+                    if (stateType != null && pair.Key != stateType) continue;
+                    (sets ??= new List<EntityConfigSet>()).Add(pair.Value.Configs);
+                }
+            }
+            // Entities without configs pay nothing, not even the unpack.
+            if (sets == null) return null;
+
+            Core.Packets.MetaOperation meta;
+            try
+            {
+                meta = _serializer.Unpack<Core.Packets.MetaOperation>(op.OpBytes);
+            }
+            catch (Exception ex)
+            {
+                Core.Logging.MetaLog.Error($"[MetaServiceResolver] Op for entity '{op.EntityId}' could not be read for config prefetch: {ex.Message}", ex);
+                return null;
+            }
+
+            List<Task>? pending = null;
+            foreach (var configs in sets)
+            {
+                Add(configs.Prefetch(meta.ExecutedConfigVersions));
+                if (meta.Triggers == null) continue;
+                foreach (var trigger in meta.Triggers) Add(configs.Prefetch(trigger.ExecutedConfigVersions));
+            }
+            if (pending == null) return null;
+            return pending.Count == 1 ? pending[0] : Task.WhenAll(pending);
+
+            void Add(Task? task)
+            {
+                if (task is { IsCompleted: false }) (pending ??= new List<Task>()).Add(task);
+            }
+        }
+
         private (List<(EntityConnection Connection, Core.Transport.SubscriptionResult Verdict)> Refreshed, List<Task> ConfigRefreshes)
             CollectVerdicts(List<Core.Transport.SubscriptionResult> verdicts)
         {

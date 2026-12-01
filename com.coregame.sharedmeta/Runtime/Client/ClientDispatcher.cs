@@ -1194,9 +1194,48 @@ namespace SharedMeta.Client
                 return;
             }
 
-            _ordering.Push(response, AnswersPendingRequest(response));
+            var ready = PrefetchExecutedConfigs(response);
+            _ordering.Push(response, AnswersPendingRequest(response), ready);
+            if (ready != null)
+                ready.ContinueWith(_ => Drain(), CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
             Drain();
             AdvanceAcknowledgement();
+        }
+
+        /// <summary>
+        /// Starts downloading the configs an incoming op ran under that this client has not
+        /// materialized, given the op and its state-type name (null when unknown). Returns null when
+        /// none are missing; otherwise a task, never faulting, that delivery of the op's response
+        /// waits for — so its replay sees the server's configs. <see cref="MetaClient"/> sets it to
+        /// the resolver. A provider that fetches through this session would wait on itself.
+        /// </summary>
+        public Func<SessionOp, string?, Task?>? ExecutedConfigsPrefetch { get; set; }
+
+        private Task? PrefetchExecutedConfigs(SessionResponse response)
+        {
+            var prefetch = ExecutedConfigsPrefetch;
+            if (prefetch == null || response.Operations == null) return null;
+
+            List<Task>? pending = null;
+            foreach (var op in response.Operations)
+            {
+                if (op.HasError || op.OpBytes.Length == 0 || string.IsNullOrEmpty(op.EntityId)) continue;
+                string? stateType;
+                lock (_lock) stateType = ResolveOpStateTypeLocked(op.EntityId, op.StateTypeId);
+                Task? ready;
+                try
+                {
+                    ready = prefetch(op, stateType);
+                }
+                catch (Exception ex)
+                {
+                    MetaLog.Error($"[ClientDispatcher] Config prefetch for entity '{op.EntityId}' threw: {ex.Message}", ex);
+                    continue;
+                }
+                if (ready is { IsCompleted: false }) (pending ??= new List<Task>()).Add(ready);
+            }
+            if (pending == null) return null;
+            return pending.Count == 1 ? pending[0] : Task.WhenAll(pending);
         }
 
         private bool AnswersPendingRequest(SessionResponse response)

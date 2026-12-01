@@ -15,9 +15,10 @@ namespace SharedMeta.Core
     /// <see cref="Current"/> per use instead of caching the list.
     /// <para>
     /// Replay uses <see cref="ForExecuted"/>: the server ships the versions a call actually ran
-    /// under, and the body has to see those configs, not this client's. A version not yet
-    /// materialized here replays under the session instance (replay is synchronous and cannot wait)
-    /// while a background fetch makes the next replay at that version exact.
+    /// under, and the body has to see those configs, not this client's. Replay is synchronous, so
+    /// the session dispatcher calls <see cref="Prefetch"/> when a response arrives and holds its
+    /// delivery until the missing versions are here. A version that could not be fetched replays
+    /// under the session instance.
     /// </para>
     /// </remarks>
     public sealed class EntityConfigSet
@@ -25,7 +26,7 @@ namespace SharedMeta.Core
         private readonly object _gate = new object();
         private readonly Func<Type, MetaConfigVersion, Task<object?>>? _fetch;
         private readonly Dictionary<(Type, MetaConfigVersion), object> _byVersion = new Dictionary<(Type, MetaConfigVersion), object>();
-        private readonly HashSet<(Type, MetaConfigVersion)> _inFlight = new HashSet<(Type, MetaConfigVersion)>();
+        private readonly Dictionary<(Type, MetaConfigVersion), Task> _inFlight = new Dictionary<(Type, MetaConfigVersion), Task>();
         private readonly HashSet<(Type, MetaConfigVersion)> _reported = new HashSet<(Type, MetaConfigVersion)>();
         private ResolvedConfig[] _entries;
         private object[] _instances;
@@ -108,11 +109,36 @@ namespace SharedMeta.Core
                     StartFetch(key);
                     if (_reported.Add(key))
                         MetaLog.Warning(
-                            $"[Config] {entry.Type.Name} {version.Value} (executed on the server) is not materialized yet; " +
-                            $"replaying under {entry.Version} once while it is fetched.");
+                            $"[Config] {entry.Type.Name} {version.Value} (executed on the server) is not materialized; " +
+                            $"replaying under {entry.Version}.");
                 }
                 return result ?? _instances;
             }
+        }
+
+        /// <summary>
+        /// Starts materializing the versions in <paramref name="executed"/> that
+        /// <see cref="ForExecuted"/> would not find. Null when nothing is missing; otherwise a task
+        /// that completes, never faulting, once each missing version was fetched or failed.
+        /// </summary>
+        public Task? Prefetch(IReadOnlyList<ConfigVersionEntry>? executed)
+        {
+            if (executed == null || executed.Count == 0 || _fetch == null) return null;
+            List<Task>? pending = null;
+            lock (_gate)
+            {
+                foreach (var entry in _entries)
+                {
+                    var version = ConfigTypeKey.Find(executed, entry.Type);
+                    if (version == null || version.Value == entry.Version) continue;
+                    var key = (entry.Type, version.Value);
+                    if (_byVersion.ContainsKey(key)) continue;
+                    var fetch = StartFetch(key);
+                    if (fetch != null) (pending ??= new List<Task>()).Add(fetch);
+                }
+            }
+            if (pending == null) return null;
+            return pending.Count == 1 ? pending[0] : Task.WhenAll(pending);
         }
 
         private static object[] InstancesOf(ResolvedConfig[] entries)
@@ -122,10 +148,12 @@ namespace SharedMeta.Core
             return instances;
         }
 
-        // Caller holds _gate.
-        private void StartFetch((Type Type, MetaConfigVersion Version) key)
+        // Caller holds _gate. Returns the fetch's settlement (never faults), or null when it could
+        // not even start.
+        private Task? StartFetch((Type Type, MetaConfigVersion Version) key)
         {
-            if (_fetch == null || !_inFlight.Add(key)) return;
+            if (_fetch == null) return null;
+            if (_inFlight.TryGetValue(key, out var running)) return running;
             Task<object?> fetch;
             try
             {
@@ -133,11 +161,12 @@ namespace SharedMeta.Core
             }
             catch (Exception ex)
             {
-                _inFlight.Remove(key);
                 FetchFailedLocked(key, ex);
-                return;
+                return null;
             }
-            fetch.ContinueWith(t =>
+            // The continuation needs _gate, which the caller holds, so it records the instance
+            // only after _inFlight has the entry.
+            var settled = fetch.ContinueWith(t =>
             {
                 lock (_gate)
                 {
@@ -146,6 +175,8 @@ namespace SharedMeta.Core
                     else FetchFailedLocked(key, t.Exception?.GetBaseException());
                 }
             }, TaskScheduler.Default);
+            _inFlight[key] = settled;
+            return settled;
         }
 
         // A failed fetch is retried on the next replay that needs the version — and warned about

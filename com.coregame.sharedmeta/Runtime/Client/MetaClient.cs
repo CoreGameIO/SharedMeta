@@ -257,6 +257,7 @@ namespace SharedMeta.Client
             _dispatcher.OnSessionSuperseded += reason => OnSessionSuperseded?.Invoke(reason);
             _dispatcher.OnConnectionStatusChanged += (status, detail) => OnConnectionStatusChanged?.Invoke(status, detail);
             _dispatcher.SubscriptionsReclaimedHandler = verdicts => _resolver!.ApplySubscriptionVerdictsAsync(verdicts);
+            _dispatcher.ExecutedConfigsPrefetch = (op, stateTypeName) => _resolver?.PrefetchExecutedConfigs(op, stateTypeName);
             _dispatcher.RestartHandler = RestartSessionAsync;
             _dispatcher.ImmediateMode = options.ImmediateMode;
 

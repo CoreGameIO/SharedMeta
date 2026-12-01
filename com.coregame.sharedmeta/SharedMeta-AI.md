@@ -740,8 +740,11 @@ the `CallResponse<T>` family, `SubscribeResponse` / `SessionConnectResponse`'s `
 - **`[MetaConfigStructureBoundary]`** — `ServerMethodEntry.ConfigTypeFullNames` + per-type pinned
   (`ResolveEffectiveServiceConfigVersions`) vs client-natural (`ResolveClientServiceConfigVersions`)
   versions; only services binding the triggered config are force-patched.
-- **Replay under executed versions** — `EntityConfigSet.ForExecuted(entries)`: exact instance when
-  materialized, else the session one once (warning) plus a background fetch.
+- **Replay under executed versions** — `EntityConfigSet.ForExecuted(entries)`: the instance at the
+  executed version. On arrival, `ClientDispatcher.ExecutedConfigsPrefetch`
+  (→ `MetaServiceResolver.PrefetchExecutedConfigs` → `EntityConfigSet.Prefetch`) starts missing
+  downloads, and `OrderedDispatcher` holds delivery at that response until they finish. Only a failed
+  download falls back to the session instance (logged).
 - **Refreshed subscriptions** re-materialize the pool in place.
 - **Cross-entity propagation** — `ICrossEntityResolver.PrepareTargetContext` feeds the generated
   `LocalEntityCaller`'s `CrossOptimisticMetaContext` (configs, randoms, siblings).

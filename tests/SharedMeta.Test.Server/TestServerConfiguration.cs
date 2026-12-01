@@ -89,6 +89,7 @@ public static class TestServerConfiguration
         services.AddSingleton<IMetaConfigProvider<SharedMigrationConfig>>(new TestSharedMigrationConfigProvider());
         services.AddSingleton<IMetaConfigProvider<BoundaryConfig>>(new TestBoundaryConfigProvider());
         services.AddSingleton<IMetaConfigProvider<AsyncFloorConfig>>(AsyncFloorProvider);
+        services.AddSingleton<IMetaConfigProvider<ExecutedReplayConfig>>(new TestExecutedReplayConfigProvider());
         // Live-rollout fixture: a provider whose content an admin can republish at runtime.
         // Singleton, and the test mutates the same instance the grains read.
         services.AddSingleton<IMetaConfigProvider<RolloutConfig>>(RolloutConfigProvider);
@@ -375,6 +376,11 @@ public class TestServiceConfigMigrationConfigProvider : IMetaConfigProvider<Serv
 public class TestBoundaryConfigProvider : IMetaConfigProvider<BoundaryConfig>
 {
     public BoundaryConfig GetConfig(MetaConfigVersion version) => new BoundaryConfig { Step = version.Major * 10 };
+}
+
+public class TestExecutedReplayConfigProvider : IMetaConfigProvider<ExecutedReplayConfig>
+{
+    public ExecutedReplayConfig GetConfig(MetaConfigVersion version) => new ExecutedReplayConfig { Step = (version.Minor + 1) * 10 };
 }
 
 public class TestSharedMigrationConfigProvider : IMetaConfigProvider<SharedMigrationConfig>

@@ -464,9 +464,9 @@ An async-backed provider (registry, DB, blob storage) only needs `GetConfigAsync
 
 ### Config-Dependent Mutations on Shared Entities
 
-Broadcast-replay-based modes (`Optimistic`, `CrossOptimistic`, `Server`) **replay the method on other subscribers**, under the configs the call executed under on the server (`ExecutedConfigVersions`, fetched through the client's config provider). Two limits remain:
+Broadcast-replay-based modes (`Optimistic`, `CrossOptimistic`, `Server`) **replay the method on other subscribers**, under the configs the call executed under on the server (`ExecutedConfigVersions`, fetched through the client's config provider). Two things to know:
 
-- A replay is synchronous: a version the subscriber has not materialized yet replays under its session's configs once while it is fetched in the background — the next replay at that version is exact. A Refreshed resume waits for its configs instead.
+- When a response names a version the subscriber has not materialized, its delivery and everything sequenced after it wait until the config downloads. Only a version whose download fails replays under the session's configs, with an error logged. A config provider must therefore not fetch through the same session.
 - The subscriber's **code** must be able to run the body against that config. A client whose code predates a structural change is force-patched through `[MetaConfigStructureBoundary]` (see [Per-Client Config Branches](#per-client-config-branches--state-migration)).
 
 **Rules of thumb** for a method that mutates state using `Config.X`:
@@ -571,8 +571,8 @@ ignored. This covers `MetaOperation.ExecutedConfigVersions`, the `CallResponse<T
   of the config that declares it; force-patches only the services binding that config.
 - **Replay under the executed versions** — the server ships the versions a call ran under; the
   client replays (`Server` responses, `ServerPatch`/`ServerReplace` fallbacks, broadcasts and
-  trigger ops) under configs at those versions. A version not materialized yet replays once under
-  the session config with a warning while a background fetch makes the next replay exact.
+  trigger ops) under configs at those versions. Delivery of a response that names a version not
+  materialized yet waits for its download; a failed download replays under the session config.
 - **Refreshed subscriptions** — a resumed subscription that comes back at other versions
   re-materializes the pool before its snapshot is installed and before the missed packets replay
   (delivery is held meanwhile).
