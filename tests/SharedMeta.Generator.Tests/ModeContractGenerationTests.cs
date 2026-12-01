@@ -93,6 +93,7 @@ public class ModeContractGenerationTests
         var dispatcher = result.File("IModesDispatcher.g.cs");
         Assert.Contains("DeepStateHashing.CheckBefore", dispatcher);
         Assert.Contains("DeepStateHashing.CheckAfter", dispatcher);
+        Assert.Contains("MStateCanonicalHash.Compute", dispatcher);
     }
 
     [Theory]

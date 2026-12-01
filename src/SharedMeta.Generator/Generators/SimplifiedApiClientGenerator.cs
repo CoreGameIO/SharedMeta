@@ -1070,7 +1070,7 @@ namespace SharedMeta.Generator.Generators
                 sb.AppendLine("                    _ddRoot.Prune();");
                 sb.AppendLine("                    if (_ddRoot.HasChanges)");
                 sb.AppendLine("                    {");
-                sb.AppendLine("                        _ddLocalPatchBytes = _serializer.Pack(_ddRoot).ToArray();");
+                sb.AppendLine("                        _ddLocalPatchBytes = SharedMeta.Core.Patch.PatchCodec.Encode(_ddRoot);");
                 sb.AppendLine("                        _ddLocalCrc = SharedMeta.Core.Patch.PatchCrc.Compute(_ddLocalPatchBytes);");
                 sb.AppendLine("                    }");
                 sb.AppendLine("                    MetaContextAccessor.Current!.PatchWrapper = null;");
@@ -1337,7 +1337,7 @@ namespace SharedMeta.Generator.Generators
                 if ((deepStateCheck & 1) != 0)
                 {
                     sb.AppendLine("            _dsClientPreBytes = _serializer.Pack(_state).ToArray();");
-                    sb.AppendLine("            _dsClientPreCrc = SharedMeta.Core.Diagnostics.DeepStateHashing.Fnv1a32(_dsClientPreBytes);");
+                    sb.AppendLine("            _dsClientPreCrc = " + stateTypeName + "CanonicalHash.Compute(_state, _serializer);");
                 }
             }
 
@@ -1360,7 +1360,7 @@ namespace SharedMeta.Generator.Generators
                 if ((deepStateCheck & 2) != 0)
                 {
                     sb.AppendLine("            _dsClientPostBytes = _serializer.Pack(_state).ToArray();");
-                    sb.AppendLine("            _dsClientPostCrc = SharedMeta.Core.Diagnostics.DeepStateHashing.Fnv1a32(_dsClientPostBytes);");
+                    sb.AppendLine("            _dsClientPostCrc = " + stateTypeName + "CanonicalHash.Compute(_state, _serializer);");
                 }
                 sb.AppendLine("            var _dsDebug = new SharedMeta.Core.PayloadDebug { PreStateCrc = _dsClientPreCrc, PostStateCrc = _dsClientPostCrc };");
             }
@@ -1379,7 +1379,7 @@ namespace SharedMeta.Generator.Generators
                 sb.AppendLine("                _ddPw.Node.Prune();");
                 sb.AppendLine("                if (_ddPw.Node.HasChanges)");
                 sb.AppendLine("                {");
-                sb.AppendLine("                    _ddLocalPatchBytes = _serializer.Pack(_ddPw.Node).ToArray();");
+                sb.AppendLine("                    _ddLocalPatchBytes = SharedMeta.Core.Patch.PatchCodec.Encode(_ddPw.Node);");
                 sb.AppendLine("                    _ddLocalCrc = SharedMeta.Core.Patch.PatchCrc.Compute(_ddLocalPatchBytes);");
                 sb.AppendLine("                }");
                 sb.AppendLine("            }");
@@ -1518,7 +1518,7 @@ namespace SharedMeta.Generator.Generators
                 if ((deepStateCheck & 1) != 0)
                 {
                     sb.AppendLine("            _dsClientPreBytes = _serializer.Pack(_state).ToArray();");
-                    sb.AppendLine("            _dsClientPreCrc = SharedMeta.Core.Diagnostics.DeepStateHashing.Fnv1a32(_dsClientPreBytes);");
+                    sb.AppendLine("            _dsClientPreCrc = " + stateTypeName + "CanonicalHash.Compute(_state, _serializer);");
                 }
             }
 
@@ -1540,7 +1540,7 @@ namespace SharedMeta.Generator.Generators
                 if ((deepStateCheck & 2) != 0)
                 {
                     sb.AppendLine("            _dsClientPostBytes = _serializer.Pack(_state).ToArray();");
-                    sb.AppendLine("            _dsClientPostCrc = SharedMeta.Core.Diagnostics.DeepStateHashing.Fnv1a32(_dsClientPostBytes);");
+                    sb.AppendLine("            _dsClientPostCrc = " + stateTypeName + "CanonicalHash.Compute(_state, _serializer);");
                 }
                 sb.AppendLine("            var _dsDebug = new SharedMeta.Core.PayloadDebug { PreStateCrc = _dsClientPreCrc, PostStateCrc = _dsClientPostCrc };");
             }
@@ -1559,7 +1559,7 @@ namespace SharedMeta.Generator.Generators
                 sb.AppendLine("                _ddPw.Node.Prune();");
                 sb.AppendLine("                if (_ddPw.Node.HasChanges)");
                 sb.AppendLine("                {");
-                sb.AppendLine("                    _ddLocalPatchBytes = _serializer.Pack(_ddPw.Node).ToArray();");
+                sb.AppendLine("                    _ddLocalPatchBytes = SharedMeta.Core.Patch.PatchCodec.Encode(_ddPw.Node);");
                 sb.AppendLine("                    _ddLocalCrc = SharedMeta.Core.Patch.PatchCrc.Compute(_ddLocalPatchBytes);");
                 sb.AppendLine("                }");
                 sb.AppendLine("            }");
@@ -1719,7 +1719,7 @@ namespace SharedMeta.Generator.Generators
                 sb.AppendLine("                _ddPw.Node.Prune();");
                 sb.AppendLine("                if (_ddPw.Node.HasChanges)");
                 sb.AppendLine("                {");
-                sb.AppendLine("                    _ddLocalPatchBytes = _serializer.Pack(_ddPw.Node).ToArray();");
+                sb.AppendLine("                    _ddLocalPatchBytes = SharedMeta.Core.Patch.PatchCodec.Encode(_ddPw.Node);");
                 sb.AppendLine("                    _ddLocalCrc = SharedMeta.Core.Patch.PatchCrc.Compute(_ddLocalPatchBytes);");
                 sb.AppendLine("                }");
                 sb.AppendLine("            }");
@@ -1837,7 +1837,7 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("                {");
             sb.AppendLine("                if (response.PatchBytes is { Length: > 0 } patchData)");
             sb.AppendLine("                {");
-            sb.AppendLine($"                    var patch = _serializer.Unpack<PatchNode>(patchData);");
+            sb.AppendLine($"                    var patch = SharedMeta.Core.Patch.PatchCodec.Decode(patchData);");
             sb.AppendLine("                    _optimisticRandom?.Skip(response.RandomScrollDelta);");
             sb.AppendLine("                    ApplyNamedScrollSkips(response.NamedRandomScrollDeltas);");
             sb.AppendLine($"                    {applierName}.Apply(_state, patch, _serializer);");
@@ -2286,7 +2286,7 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("                }");
             sb.AppendLine("                else if (triggerOp.PatchBytes is { Length: > 0 } patchData)");
             sb.AppendLine("                {");
-            sb.AppendLine($"                    var patch = _serializer.Unpack<PatchNode>(patchData);");
+            sb.AppendLine($"                    var patch = SharedMeta.Core.Patch.PatchCodec.Decode(patchData);");
             sb.AppendLine("                    _optimisticRandom?.Skip(triggerOp.RandomScrollDelta);");
             sb.AppendLine("                    ApplyNamedScrollSkips(triggerOp.NamedRandomScrollDeltas);");
             sb.AppendLine($"                    {applierName}.Apply(_state, patch, _serializer);");
@@ -2502,7 +2502,7 @@ namespace SharedMeta.Generator.Generators
                 sb.AppendLine($"{indent}        _ddRoot!.Prune();");
                 sb.AppendLine($"{indent}        if (_ddRoot.HasChanges)");
                 sb.AppendLine($"{indent}        {{");
-                sb.AppendLine($"{indent}            _ddLocalPatchBytes = _serializer.Pack(_ddRoot).ToArray();");
+                sb.AppendLine($"{indent}            _ddLocalPatchBytes = SharedMeta.Core.Patch.PatchCodec.Encode(_ddRoot);");
                 sb.AppendLine($"{indent}            _ddLocalCrc = SharedMeta.Core.Patch.PatchCrc.Compute(_ddLocalPatchBytes);");
                 sb.AppendLine($"{indent}        }}");
                 sb.AppendLine($"{indent}        MetaContextAccessor.Current!.PatchWrapper = null;");

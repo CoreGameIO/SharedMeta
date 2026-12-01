@@ -111,4 +111,7 @@ public partial class FuzzState : ISharedState
     // ── Nullable dictionary + hash set ───────────────────────────────
     [MemoryPackOrder(16)] public Dictionary<string, int>? OptionalCounters { get; set; }
     [MemoryPackOrder(17)] public HashSet<int>? OptionalFlags { get; set; }
+
+    // ── Dictionary of wrapped values (per-entry patches) ─────────────
+    [MemoryPackOrder(18)] public Dictionary<string, Hero> HeroesById { get; set; } = new();
 }

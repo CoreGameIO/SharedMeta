@@ -197,11 +197,41 @@ namespace SharedMeta.Generator.Generators
             // Every method body is copied, server-only and [MetaInit] included: the copy must satisfy
             // the service interface and serve cross-entity calls. Attributes are stripped so markers
             // such as [MetaInit] / [Trigger] are not discovered twice.
+            //
+            // State objects stay wrapped through the copy (PatchRetyper): a helper method of the
+            // service that takes a SessionPlayerRecord takes its wrapper here, so its writes are
+            // tracked instead of failing to compile or escaping the patch. Interface methods keep
+            // their signatures (the copy implements the interface); their bodies are retyped too.
+            //
+            // #line maps every copied body back to the user's file: a compile error or a SMPATCH002
+            // in the copy points at the code the user wrote.
+            var patchInfo = StatePatchGenerator.Analyze(stateTypeSymbol, compilation);
+            var typeMap = patchInfo != null ? new PatchTypeMap(patchInfo) : null;
+            var readOnly = new PatchReadOnlyAnalysis(compilation);
             foreach (var method in methods)
             {
                 sb.AppendLine();
-                var methodWithoutAttrs = method.WithAttributeLists(SyntaxFactory.List<AttributeListSyntax>());
+                MethodDeclarationSyntax emitted = method;
+                if (typeMap != null)
+                {
+                    var model = compilation.GetSemanticModel(method.SyntaxTree);
+                    var methodSymbol = model.GetDeclaredSymbol(method);
+                    bool implementsInterface = methodSymbol != null && (methodSymbol.ExplicitInterfaceImplementations.Length > 0
+                        || methodSymbol.ContainingType.AllInterfaces.SelectMany(i => i.GetMembers())
+                            .Any(m => SymbolEqualityComparer.Default.Equals(methodSymbol.ContainingType.FindImplementationForInterfaceMember(m), methodSymbol)));
+                    var rewriter = new PatchRetyper(model, typeMap, retypeSignature: !implementsInterface && !methodSymbol!.IsOverride, readOnly,
+                        retypedClass: symbol);
+                    emitted = (MethodDeclarationSyntax)rewriter.Visit(method);
+                }
+                var methodWithoutAttrs = emitted.WithAttributeLists(SyntaxFactory.List<AttributeListSyntax>()).WithoutLeadingTrivia();
+                var firstToken = method.Modifiers.Count > 0 ? method.Modifiers[0] : method.ReturnType.GetFirstToken();
+                var line = firstToken.GetLocation().GetLineSpan();
+                var path = method.SyntaxTree.FilePath;
+                if (!string.IsNullOrEmpty(path))
+                    sb.AppendLine($"#line {line.StartLinePosition.Line + 1} \"{path.Replace("\\", "\\\\")}\"");
                 sb.AppendLine("        " + methodWithoutAttrs.ToFullString().Trim());
+                if (!string.IsNullOrEmpty(path))
+                    sb.AppendLine("#line default");
             }
 
             sb.AppendLine("    }");

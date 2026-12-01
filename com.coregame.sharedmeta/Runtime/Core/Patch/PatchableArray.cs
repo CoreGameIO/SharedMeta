@@ -9,7 +9,7 @@ namespace SharedMeta.Core.Patch
     /// Indexed set operations auto-mark the field as dirty when tracking is active.
     /// Arrays cannot be resized — Add/Insert/Remove throw NotSupportedException.
     /// </summary>
-    public class PatchableArray<T> : IList<T>, IReadOnlyList<T>
+    public class PatchableArray<T> : IList<T>, IReadOnlyList<T>, IPatchRawView
     {
         private readonly T[] _array;
         private readonly PatchNode? _parentNode;
@@ -22,6 +22,7 @@ namespace SharedMeta.Core.Patch
             _parentNode = parentNode;
             _fieldId = fieldId;
             _serializer = serializer;
+            _node = PatchNode.BindField(parentNode, fieldId, serializer);
         }
 
         /// <summary>Explicitly mark this array as dirty.</summary>
@@ -32,13 +33,26 @@ namespace SharedMeta.Core.Patch
 
         /// <summary>Access the underlying array directly.</summary>
         public T[] Inner => _array;
+        object? IPatchRawView.RawObject => _array;
+
+        [global::SharedMeta.Core.PatchFallback("raw array handed to code patch tracking cannot follow; the collection travels whole")]
+        [return: System.Diagnostics.CodeAnalysis.NotNullIfNotNull("a")]
+        public static implicit operator T[]?(PatchableArray<T>? a)
+        {
+            if (a == null) return null;
+            a.MarkChanged();
+            return a._array;
+        }
 
         // Serialized once, when the patch is finalized — not on every write.
         private void MarkChanged()
         {
             if (_parentNode != null && _serializer != null)
-                _parentNode.MarkChildTerminalDeferred(_fieldId, () => _serializer.Pack(_array).ToArray());
+                PatchNode.FieldNode(ref _node, _parentNode, _fieldId).MarkTerminalDeferred(() => _serializer.Pack(_array).ToArray());
         }
+
+        // Kept: after the field is assigned another array, this one's writes stay off the new node.
+        private PatchNode? _node;
 
         // === Indexed access (set auto-marks dirty) ===
 

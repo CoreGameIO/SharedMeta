@@ -50,8 +50,9 @@ namespace SharedMeta.Core.Diagnostics
 
         /// <summary>
         /// 0.26.6+ Called when a method annotated with
-        /// <c>[MetaMethod(DeepStateCheck = SnapshotTiming.X)]</c> detected a CRC mismatch
-        /// between client- and server-side serialized state. The state type is a generic
+        /// <c>[MetaMethod(DeepStateCheck = SnapshotTiming.X)]</c> found different client- and
+        /// server-side state content (canonical hash: dictionary / hash set iteration order is
+        /// not compared, so the two byte arrays may differ in order alone). The state type is a generic
         /// parameter — callers know the type at compile-time (the generator emits an
         /// explicit type argument), so user diagnostic code can deserialize without a
         /// runtime <c>switch (stateType)</c>:

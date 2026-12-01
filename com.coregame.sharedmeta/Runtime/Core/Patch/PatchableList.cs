@@ -18,21 +18,27 @@ namespace SharedMeta.Core.Patch
     /// All mutating operations are O(1) on the patch tree (one structural op append).
     /// Sort / Reverse / RemoveAll fall back to <see cref="PatchListOpKind.FullReplace"/>.
     /// </summary>
-    public class PatchableList<T> : IList<T>, IReadOnlyList<T>
+    public class PatchableList<T> : IList<T>, IReadOnlyList<T>, IPatchRawView
     {
         private readonly List<T> _list;
-        private readonly PatchNode? _collectionNode;
+        private readonly PatchNode? _parentNode;
+        private readonly int _fieldId;
         private readonly IMetaSerializer? _serializer;
 
         public PatchableList(List<T> list, PatchNode? parentNode, int fieldId, IMetaSerializer? serializer)
         {
             _list = list;
+            _parentNode = parentNode;
+            _fieldId = fieldId;
             _serializer = serializer;
-            // The collection's own node lives under the parent, addressed by fieldId.
-            // We capture it at construction so subsequent ops can append structural ops
-            // directly without re-resolving via the parent.
-            _collectionNode = parentNode?.GetOrCreateFieldChild(fieldId);
+            _node = PatchNode.BindField(parentNode, fieldId, serializer);
         }
+
+        // The collection's own node under the parent, kept between ops: after the field is assigned
+        // another list, this one's ops stay off the new node. Looked up again when the parent was
+        // re-recorded whole (SetDirty) — the ops then layer on top of that value.
+        private PatchNode? _node;
+        private PatchNode _collectionNode => PatchNode.FieldNode(ref _node, _parentNode!, _fieldId);
 
         /// <summary>
         /// Explicitly mark this collection as dirty by emitting a FullReplace op.
@@ -45,13 +51,28 @@ namespace SharedMeta.Core.Patch
 
         /// <summary>Access the underlying List directly.</summary>
         public List<T> Inner => _list;
+        object? IPatchRawView.RawObject => _list;
 
         /// <summary>Implicit conversion from List for assignment compatibility in PatchWrapper setters.</summary>
         public static implicit operator PatchableList<T>(List<T> list) => new(list, null, 0, null);
 
+        [global::SharedMeta.Core.PatchFallback("raw List handed to code patch tracking cannot follow; the collection travels whole")]
+        [return: System.Diagnostics.CodeAnalysis.NotNullIfNotNull("l")]
+        public static implicit operator List<T>?(PatchableList<T>? l)
+        {
+            if (l == null) return null;
+            if (l.TrackingEnabled)
+            {
+                var list = l._list;
+                var serializer = l._serializer!;
+                l._collectionNode!.MarkSelfTerminalDeferred(() => serializer.Pack(list).ToArray());
+            }
+            return l._list;
+        }
+
         // === Op emission ===
 
-        private bool TrackingEnabled => _collectionNode != null && _serializer != null;
+        private bool TrackingEnabled => _parentNode != null && _serializer != null;
 
         private void EmitInsert(int index, T item)
         {

@@ -32,6 +32,20 @@ namespace SharedMeta.Core.Patch
     }
 
     /// <summary>
+    /// Decoding of dictionary entries (<see cref="PatchChildKind.EntryByKey"/>) for a schema whose
+    /// type has dictionary fields. Separate from <see cref="IPatchSchema"/> so that schemas written
+    /// by hand keep compiling; without it the renderer shows keys as hex.
+    /// </summary>
+    public interface IPatchEntrySchema
+    {
+        /// <summary>Decode an entry key of dictionary field <paramref name="fieldId"/>; null if it is not a dictionary.</summary>
+        object? DecodeEntryKey(long fieldId, byte[] bytes, IMetaSerializer serializer);
+
+        /// <summary>Decode an entry value of dictionary field <paramref name="fieldId"/>; null if it is not a dictionary.</summary>
+        object? DecodeEntryValue(long fieldId, byte[] bytes, IMetaSerializer serializer);
+    }
+
+    /// <summary>
     /// Lookup of <see cref="IPatchSchema"/> instances by state type or service name.
     /// Generated and registered in DI by <c>ServerMetaConfigurationGenerator</c>.
     /// </summary>

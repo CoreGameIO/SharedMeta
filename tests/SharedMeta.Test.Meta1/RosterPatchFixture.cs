@@ -13,7 +13,7 @@ namespace SharedMeta.Test.Meta1
 
     /// <summary>
     /// ServerPatch over collections whose elements have their own patch wrapper: writes into a
-    /// dictionary value or an array element must reach the patch (the collection travels whole).
+    /// dictionary value travel under the entry's key, writes into an array element ship the array.
     /// </summary>
     [MemoryPackable]
     public partial class RosterState : ISharedState
@@ -21,6 +21,7 @@ namespace SharedMeta.Test.Meta1
         [MemoryPackOrder(0)] public Dictionary<string, RosterHero> ById { get; set; } = new();
         [MemoryPackOrder(1)] public RosterHero[] Slots { get; set; } = System.Array.Empty<RosterHero>();
         [MemoryPackOrder(2)] public int Reads { get; set; }
+        [MemoryPackOrder(3)] public Dictionary<string, int> Counters { get; set; } = new();
     }
 
     [MetaService(StateType = typeof(RosterState))]
@@ -40,6 +41,24 @@ namespace SharedMeta.Test.Meta1
 
         [MetaMethod(Alias = "DamageSlot", Mode = ExecutionMode.ServerPatch)]
         void DamageSlot(int index, int amount);
+
+        [MetaMethod(Alias = "Dismiss", Mode = ExecutionMode.ServerPatch)]
+        void Dismiss(string id);
+
+        [MetaMethod(Alias = "Hire", Mode = ExecutionMode.ServerPatch)]
+        void Hire(string id, int hp);
+
+        [MetaMethod(Alias = "Count", Mode = ExecutionMode.ServerPatch)]
+        void Count(string key);
+
+        [MetaMethod(Alias = "Uncount", Mode = ExecutionMode.ServerPatch)]
+        void Uncount(string key);
+
+        [MetaMethod(Alias = "Shuffle", Mode = ExecutionMode.ServerPatch)]
+        void Shuffle();
+
+        [MetaMethod(Alias = "Touch", Mode = ExecutionMode.Optimistic, DeepStateCheck = SnapshotTiming.Both)]
+        void Touch();
     }
 
     [MetaServiceImpl(typeof(IRosterService), typeof(RosterState))]
@@ -65,5 +84,35 @@ namespace SharedMeta.Test.Meta1
         }
 
         public void DamageSlot(int index, int amount) => PatchState.Slots[index].Hp -= amount;
+
+        public void Dismiss(string id) => PatchState.ById.Remove(id);
+
+        // Replaces the entry, then edits the new value: both reach the patch as the final value.
+        public void Hire(string id, int hp)
+        {
+            PatchState.ById[id] = new RosterHero { Hp = 1, Name = id };
+            PatchState.ById[id].Hp = hp;
+        }
+
+        public void Count(string key)
+        {
+            PatchState.Counters.TryGetValue(key, out var n);
+            PatchState.Counters[key] = n + 1;
+        }
+
+        public void Uncount(string key) => PatchState.Counters.Remove(key);
+
+        // From {a, b}: the server ends with d, a (a and d take the freed slots in reverse); a client
+        // applying the per-entry patch keeps a in place and gets a, d. Same content, other order.
+        public void Shuffle()
+        {
+            var a = PatchState.ById["a"].Raw;
+            PatchState.ById.Remove("a");
+            PatchState.ById.Remove("b");
+            PatchState.ById.Add("a", a);
+            PatchState.ById.Add("d", new RosterHero { Hp = 4, Name = "d" });
+        }
+
+        public void Touch() => State.Reads++;
     }
 }

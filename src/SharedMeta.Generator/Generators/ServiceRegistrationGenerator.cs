@@ -167,7 +167,7 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine($"                StateContainerFactory = state => new EntityStateContainer<{stateTypeFullName}>(({stateTypeFullName})state),");
             sb.AppendLine($"                PatchApplier = (state, patchBytes, ser) =>");
             sb.AppendLine($"                {{");
-            sb.AppendLine($"                    var patch = ser.Unpack<PatchNode>(patchBytes);");
+            sb.AppendLine($"                    var patch = SharedMeta.Core.Patch.PatchCodec.Decode(patchBytes);");
             sb.AppendLine($"                    {stateTypeFullName}PatchApplier.Apply(({stateTypeFullName})state, patch, ser);");
             sb.AppendLine($"                }},");
             EmitEntityReplayDispatcher(sb, surface, compilation, implFullName, interfaceName, stateTypeFullName, namespaceName, serializer);

@@ -10,3 +10,7 @@ SHMETA_DSC_MODE | SharedMeta | Error | DeepStateCheckModeValidator
 SHMETA_ID_RANGE | SharedMeta | Error | MethodIdRangeValidator
 SHMETA_ID_OVERFLOW | SharedMeta | Error | MethodIdRangeValidator
 SHMETA_SERVICE_NS | SharedMeta | Error | MethodIdRangeValidator
+SMPATCH001 | SharedMeta.Patch | Warning | StatePatchGenerator
+SMPATCH002 | SharedMeta.Patch | Warning | PatchFallbackAnalyzer
+SMPATCH003 | SharedMeta.Patch | Warning | StatePatchGenerator
+SMHASH001 | SharedMeta.Desync | Warning | CanonicalHashGenerator

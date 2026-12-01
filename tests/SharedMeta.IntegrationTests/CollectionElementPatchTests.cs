@@ -65,8 +65,10 @@ public class CollectionElementPatchTests
         wrapper.ById["a"].Hp = 90;
         root.Prune();
         var collection = Assert.Single(root.Children!);
-        Assert.NotNull(collection.Value);
-        Assert.Equal(90, serializer.Unpack<Dictionary<string, RosterHero>>(collection.Value!)!["a"].Hp);
+        Assert.Null(collection.Value);
+        var entry = Assert.Single(collection.Children!);
+        Assert.Equal(PatchChildKind.EntryByKey, entry.Kind);
+        Assert.Equal(90, serializer.Unpack<int>(Assert.Single(entry.Children!).Value!));
     }
 
     [Fact]
@@ -92,6 +94,24 @@ public class CollectionElementPatchTests
 
         var serverOnly = Assert.Single(PatchNodeDiffer.Compare(WithInsert(1), null));
         Assert.Equal(PatchDiffType.OnlyServer, serverOnly.Type);
+    }
+
+    [Fact]
+    public void Differ_ComparesChangesLayeredOnAWholeValue()
+    {
+        // `State.Sub = x; State.Sub.Hp = …`: the sub node carries a value and a field change on top.
+        static PatchNode Patch(byte hp)
+        {
+            var root = new PatchNode(-1);
+            var sub = root.GetOrCreateFieldChild(3);
+            sub.MarkTerminal(new byte[] { 1 });
+            sub.MarkChildTerminal(0, new[] { hp });
+            return root;
+        }
+
+        Assert.Empty(PatchNodeDiffer.Compare(Patch(5), Patch(5)));
+        var diff = Assert.Single(PatchNodeDiffer.Compare(Patch(5), Patch(6)));
+        Assert.Equal("3.0", diff.FieldPath);
     }
 
     private static async Task WaitUntilAsync(Func<bool> condition)

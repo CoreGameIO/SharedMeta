@@ -542,7 +542,7 @@ namespace SharedMeta.Generator.Generators
                 {
                     EmitDeepStateCheckBlockOpen(sb, indent, deepStateCheck, stateTypeFullName!);
                     sb.AppendLine($"{indent}service.{methodName}({callArgs});");
-                    EmitDeepStateCheckBlockPost(sb, indent, deepStateCheck);
+                    EmitDeepStateCheckBlockPost(sb, indent, deepStateCheck, stateTypeFullName!);
                 }
                 else
                 {
@@ -561,7 +561,7 @@ namespace SharedMeta.Generator.Generators
                 sb.AppendLine($"{indent}    if (__t.IsCompletedSuccessfully)");
                 sb.AppendLine($"{indent}    {{");
                 if (emitDsc)
-                    EmitDeepStateCheckBlockPost(sb, indent + "        ", deepStateCheck);
+                    EmitDeepStateCheckBlockPost(sb, indent + "        ", deepStateCheck, stateTypeFullName!);
                 var triggersVar = GenerateTriggerCollection(sb, methodName, triggersByMethod, indent + "        ", interfaceName, namespaceName);
                 EmitSyncDispatchReturn(sb, indent + "        ", resultVar: null, returnType: null, triggersVar, forcePersistPart, dsDebugPart);
                 sb.AppendLine($"{indent}    }}");
@@ -588,7 +588,7 @@ namespace SharedMeta.Generator.Generators
                 sb.AppendLine($"{indent}    {{");
                 sb.AppendLine($"{indent}        var result = __t.Result;");
                 if (emitDsc)
-                    EmitDeepStateCheckBlockPost(sb, indent + "        ", deepStateCheck);
+                    EmitDeepStateCheckBlockPost(sb, indent + "        ", deepStateCheck, stateTypeFullName!);
                 var triggersVar = GenerateTriggerCollection(sb, methodName, triggersByMethod, indent + "        ", interfaceName, namespaceName);
                 EmitSyncDispatchReturn(sb, indent + "        ", resultVar: "result", returnType: taskGenericType, triggersVar, forcePersistPart, dsDebugPart);
                 sb.AppendLine($"{indent}    }}");
@@ -606,7 +606,7 @@ namespace SharedMeta.Generator.Generators
                 {
                     EmitDeepStateCheckBlockOpen(sb, indent, deepStateCheck, stateTypeFullName!);
                     sb.AppendLine($"{indent}var result = service.{methodName}({callArgs});");
-                    EmitDeepStateCheckBlockPost(sb, indent, deepStateCheck);
+                    EmitDeepStateCheckBlockPost(sb, indent, deepStateCheck, stateTypeFullName!);
                 }
                 else
                 {
@@ -628,9 +628,12 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine($"{indent}global::SharedMeta.Core.PayloadDebug? _dsDebug = null;");
             // Helper-call form so a breakpoint inside DeepStateHashing.CheckBefore/After
             // works for users debugging in Unity / IL2CPP where stepping into .g.cs is awkward.
+            // The hash ignores dictionary / hash set iteration order, which legitimately differs
+            // between server and client copies of the same content.
             if ((deepStateCheck & 1) != 0)
             {
-                sb.AppendLine($"{indent}_dsDebug = global::SharedMeta.Core.Diagnostics.DeepStateHashing.CheckBefore(serializer, _dsCtxTyped.State, _dsClientDebug);");
+                sb.AppendLine($"{indent}if (_dsClientDebug != null)");
+                sb.AppendLine($"{indent}    _dsDebug = global::SharedMeta.Core.Diagnostics.DeepStateHashing.CheckBefore(serializer, _dsCtxTyped.State, {stateTypeFullName}CanonicalHash.Compute(_dsCtxTyped.State, serializer), _dsClientDebug);");
             }
         }
 
@@ -639,11 +642,11 @@ namespace SharedMeta.Generator.Generators
         /// when (After-flag) is set AND no Before mismatch was already captured. Subsequent
         /// <c>EmitSyncDispatchReturn</c> picks up the resulting <c>_dsDebug</c>.
         /// </summary>
-        private static void EmitDeepStateCheckBlockPost(StringBuilder sb, string indent, int deepStateCheck)
+        private static void EmitDeepStateCheckBlockPost(StringBuilder sb, string indent, int deepStateCheck, string stateTypeFullName)
         {
             if ((deepStateCheck & 2) == 0) return;
-            sb.AppendLine($"{indent}if (_dsDebug == null)");
-            sb.AppendLine($"{indent}    _dsDebug = global::SharedMeta.Core.Diagnostics.DeepStateHashing.CheckAfter(serializer, _dsCtxTyped.State, _dsClientDebug);");
+            sb.AppendLine($"{indent}if (_dsDebug == null && _dsClientDebug != null)");
+            sb.AppendLine($"{indent}    _dsDebug = global::SharedMeta.Core.Diagnostics.DeepStateHashing.CheckAfter(serializer, _dsCtxTyped.State, {stateTypeFullName}CanonicalHash.Compute(_dsCtxTyped.State, serializer), _dsClientDebug);");
         }
 
         /// <summary>

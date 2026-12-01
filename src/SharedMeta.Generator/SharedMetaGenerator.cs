@@ -589,7 +589,13 @@ namespace SharedMeta.Generator
                     if (!symbol.AllInterfaces.Any(i =>
                         i.ToDisplayString() == "SharedMeta.Core.ISharedState"))
                         return null;
-                    return StatePatchGenerator.Analyze(symbol);
+                    var info = StatePatchGenerator.Analyze(symbol, ctx.SemanticModel.Compilation);
+                    if (info != null)
+                    {
+                        info.PatchTracked = PatchTrackingPolicy.StateNeedsPatchCopy(symbol);
+                        info.CanonicalHashSource = CanonicalHashGenerator.Generate(symbol, ctx.SemanticModel.Compilation, info.Diagnostics);
+                    }
+                    return info;
                 }
             ).Where(static info => info != null);
 
@@ -603,8 +609,21 @@ namespace SharedMeta.Generator
                     .GroupBy(s => s!.RootType.TypeFullName)
                     .Select(g => g.First())
                     .ToList();
+                var completedAdapters = new HashSet<string>();
+                var reported = new HashSet<string>();
                 foreach (var state in validStates)
                 {
+                    foreach (var d in state!.Diagnostics)
+                    {
+                        if (!state.PatchTracked && d.Id.StartsWith("SMPATCH", System.StringComparison.Ordinal)) continue;
+                        if (reported.Add(d.Id + d.Location + d.GetMessage()))
+                            spc.ReportDiagnostic(d);
+                    }
+                    foreach (var adapter in state.Adapters)
+                        if (completedAdapters.Add(adapter.FullName))
+                            spc.AddSource(new string(adapter.FullName.Select(ch => char.IsLetterOrDigit(ch) || ch == '.' ? ch : '_').ToArray()) + ".PatchAdapter.g.cs",
+                                StatePatchGenerator.GenerateAdapterCompletion(adapter));
+
                     var source = StatePatchGenerator.Generate(state!);
                     if (source != null)
                     {
@@ -617,7 +636,21 @@ namespace SharedMeta.Generator
                     {
                         spc.AddSource($"{state!.RootType.TypeFullName}PatchSchema.g.cs", schemaSource);
                     }
+
+                    if (state.CanonicalHashSource != null)
+                        spc.AddSource($"{state.RootType.TypeFullName}CanonicalHash.g.cs", state.CanonicalHashSource);
                 }
+            });
+
+            // Wrapper overloads of static helpers in partial classes (patch-tracked states only).
+            context.RegisterSourceOutput(collectedStates.Combine(context.CompilationProvider), (spc, pair) =>
+            {
+                var states = pair.Left.Where(s => s != null)
+                    .GroupBy(s => s!.RootType.TypeFullName)
+                    .Select(g => g.First()!)
+                    .ToList();
+                foreach (var (hint, source) in PatchHelperCopyGenerator.Generate(pair.Right, states))
+                    spc.AddSource(hint, source);
             });
 
             // Push-Based Change Tracking (classes with [Tracked] private fields → generated property setters)

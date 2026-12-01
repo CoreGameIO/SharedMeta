@@ -9,7 +9,22 @@ namespace SharedMeta.Generator.Generators
     {
         Terminal,
         Collection,
-        SubWrappable
+        SubWrappable,
+        // A member type with a project-supplied [PatchAdapter]: the wrapper hands out the adapter,
+        // the member travels as one terminal.
+        Adapted
+    }
+
+    /// <summary>A partial [PatchAdapter] class the generator completes (constructor, conversions).</summary>
+    public class PatchAdapterCompletion
+    {
+        public string Namespace { get; set; } = "";
+        /// <summary>Declaration header, e.g. <c>EnumArrayPatchAdapter&lt;TKey, TValue&gt;</c>.</summary>
+        public string Declaration { get; set; } = "";
+        public string SimpleName { get; set; } = "";
+        /// <summary>The adapted type as seen inside the adapter (open form).</summary>
+        public string AdaptedType { get; set; } = "";
+        public string FullName { get; set; } = "";
     }
 
     public class PatchFieldInfo
@@ -34,6 +49,8 @@ namespace SharedMeta.Generator.Generators
         // (so the element gets its own PatchWrapper). Phase 1 supports List<T> only.
         public bool IsElementSubWrappable { get; set; }
         public string? ElementSubTypeName { get; set; }
+        // Adapted
+        public string? AdapterTypeFullName { get; set; }
     }
 
     public class PatchTypeInfo
@@ -42,12 +59,29 @@ namespace SharedMeta.Generator.Generators
         public string TypeFullName { get; set; } = "";
         public string Namespace { get; set; } = "";
         public List<PatchFieldInfo> Fields { get; set; } = new();
+        /// <summary>
+        /// Generated members that forward the rest of the type's public API to the raw object, so code
+        /// written against the type compiles against its wrapper. Rendered at analysis time (they need
+        /// symbols); one entry per member, without indentation.
+        /// </summary>
+        public List<string> Forwarders { get; set; } = new();
     }
 
     public class PatchGenerationInfo
     {
         public PatchTypeInfo RootType { get; set; } = null!;
         public List<PatchTypeInfo> SubTypes { get; set; } = new();
+        public List<Diagnostic> Diagnostics { get; set; } = new();
+        public List<PatchAdapterCompletion> Adapters { get; set; } = new();
+        /// <summary>Wrapped type full name → wrapper class name (nested in the root wrapper).</summary>
+        public Dictionary<string, string> WrapperNames { get; set; } = new();
+        /// <summary>Source of <c>{State}CanonicalHash</c> (deep state checks), or null.</summary>
+        public string? CanonicalHashSource { get; set; }
+        /// <summary>
+        /// Some service on the state can run under patch tracking (ServerPatch, force-patch, DeepDesync).
+        /// Patch diagnostics (SMPATCH*) are reported only then: elsewhere no patch is ever built.
+        /// </summary>
+        public bool PatchTracked { get; set; }
     }
 
     /// <summary>
@@ -61,19 +95,71 @@ namespace SharedMeta.Generator.Generators
         // Analysis
         // ============================
 
-        public static PatchGenerationInfo? Analyze(INamedTypeSymbol stateSymbol)
+        // Fully qualified, with nullable reference annotations: forwarders must keep `string?` parameters.
+        internal static readonly SymbolDisplayFormat FqNullable = SymbolDisplayFormat.FullyQualifiedFormat
+            .AddMiscellaneousOptions(SymbolDisplayMiscellaneousOptions.IncludeNullableReferenceTypeModifier);
+
+        public static readonly DiagnosticDescriptor OpaqueMember = new(
+            "SMPATCH001",
+            "State member is opaque to patch tracking",
+            "'{0}.{1}' has type '{2}', which patch tracking cannot see into ({3}); changes made inside it are not in the patch. Add [PatchAdapter] for the type, or replace it whole.",
+            "SharedMeta.Patch",
+            DiagnosticSeverity.Warning,
+            isEnabledByDefault: true);
+
+        public static readonly DiagnosticDescriptor UntrackedInPlace = new(
+            "SMPATCH003",
+            "In-place changes of a state member are not tracked",
+            "'{0}.{1}': {2}. Changes made in place are not in the patch: assign a new value instead (x = …, x[k] = …), or use a type with [MemoryPackOrder] / [Key] / [Id] members, which gets a patch wrapper.",
+            "SharedMeta.Patch",
+            DiagnosticSeverity.Warning,
+            isEnabledByDefault: true);
+
+        // Analysis state of one Analyze call. Analyze runs synchronously on one thread, so the
+        // recursive helpers reach it without threading it through every signature.
+        [System.ThreadStatic] private static AnalysisContext? _ctx;
+
+        private sealed class AnalysisContext
+        {
+            public Compilation Compilation = null!;
+            public PatchReadOnlyAnalysis ReadOnly = null!;
+            public PatchGenerationInfo Info = null!;
+            public readonly List<(PatchTypeInfo Info, INamedTypeSymbol Symbol)> Types = new();
+            public readonly HashSet<string> Adapters = new();
+        }
+
+        public static PatchGenerationInfo? Analyze(INamedTypeSymbol stateSymbol, Compilation compilation)
         {
             var visited = new HashSet<string>();
             var subTypes = new List<PatchTypeInfo>();
-
-            var rootInfo = AnalyzeType(stateSymbol, subTypes, visited);
-            if (rootInfo == null || rootInfo.Fields.Count == 0) return null;
-
-            return new PatchGenerationInfo
+            var result = new PatchGenerationInfo();
+            var previous = _ctx;
+            _ctx = new AnalysisContext
             {
-                RootType = rootInfo,
-                SubTypes = subTypes
+                Compilation = compilation,
+                ReadOnly = new PatchReadOnlyAnalysis(compilation),
+                Info = result,
             };
+            try
+            {
+                var rootInfo = AnalyzeType(stateSymbol, subTypes, visited);
+                if (rootInfo == null || rootInfo.Fields.Count == 0) return null;
+
+                result.RootType = rootInfo;
+                result.SubTypes = subTypes;
+                foreach (var (info, _) in _ctx.Types)
+                    result.WrapperNames[info.TypeFullName] = info.TypeName + "PatchWrapper";
+                // Second pass: forwarders need the full set of wrapped types (a parameter of a wrapped
+                // type accepts its wrapper).
+                foreach (var (info, symbol) in _ctx.Types)
+                    if (info == rootInfo || subTypes.Contains(info))
+                        info.Forwarders.AddRange(BuildForwarders(symbol, info, result.WrapperNames));
+                return result;
+            }
+            finally
+            {
+                _ctx = previous;
+            }
         }
 
         private static PatchTypeInfo? AnalyzeType(
@@ -85,12 +171,12 @@ namespace SharedMeta.Generator.Generators
 
             var info = new PatchTypeInfo
             {
-                TypeName = typeSymbol.Name,
+                TypeName = GeneratedName(typeSymbol),
                 TypeFullName = fullName,
                 Namespace = typeSymbol.ContainingNamespace.ToDisplayString()
             };
 
-            foreach (var member in typeSymbol.GetMembers().OfType<IPropertySymbol>())
+            foreach (var member in MembersWithBases(typeSymbol).OfType<IPropertySymbol>())
             {
                 if (member.DeclaredAccessibility != Accessibility.Public) continue;
                 if (member.IsStatic) continue;
@@ -107,7 +193,7 @@ namespace SharedMeta.Generator.Generators
             }
 
             // Also check private fields with [Tracked] attribute — these have generated public properties
-            foreach (var member in typeSymbol.GetMembers().OfType<IFieldSymbol>())
+            foreach (var member in MembersWithBases(typeSymbol).OfType<IFieldSymbol>())
             {
                 if (member.IsStatic) continue;
                 if (member.DeclaredAccessibility != Accessibility.Private) continue;
@@ -136,7 +222,268 @@ namespace SharedMeta.Generator.Generators
                 });
             }
 
+            _ctx?.Types.Add((info, typeSymbol));
             return info;
+        }
+
+        /// <summary>
+        /// Members of the type and of its base classes, most derived first. Serialized members
+        /// inherited from a base class are state like any other: skipping them lost every write to
+        /// them. A property or field hidden by a derived member of the same name, and a method
+        /// hidden by one with the same signature, are skipped.
+        /// </summary>
+        internal static IEnumerable<ISymbol> MembersWithBases(INamedTypeSymbol type)
+        {
+            var seen = new HashSet<string>();
+            for (var t = type; t != null && t.SpecialType != SpecialType.System_Object && t.SpecialType != SpecialType.System_ValueType; t = t.BaseType)
+            {
+                foreach (var member in t.GetMembers())
+                {
+                    var key = member is IMethodSymbol m
+                        ? m.Name + "(" + string.Join(",", m.Parameters.Select(p => p.Type.ToDisplayString())) + ")"
+                        : member.Name;
+                    if (seen.Add(key)) yield return member;
+                }
+            }
+        }
+
+        // ---- Adapters ----
+
+        private static INamedTypeSymbol? FindAdapter(INamedTypeSymbol memberType)
+        {
+            const string attr = "SharedMeta.Core.PatchAdapterAttribute";
+            INamedTypeSymbol? adapter = null;
+            foreach (var a in memberType.OriginalDefinition.GetAttributes())
+                if (a.AttributeClass?.ToDisplayString() == attr && a.ConstructorArguments.Length == 1)
+                    adapter = a.ConstructorArguments[0].Value as INamedTypeSymbol;
+            if (adapter == null && _ctx != null)
+            {
+                foreach (var a in _ctx.Compilation.Assembly.GetAttributes())
+                {
+                    if (a.AttributeClass?.ToDisplayString() != attr || a.ConstructorArguments.Length != 2) continue;
+                    if (a.ConstructorArguments[0].Value is INamedTypeSymbol target
+                        && SymbolEqualityComparer.Default.Equals(target.OriginalDefinition, memberType.OriginalDefinition))
+                        adapter = a.ConstructorArguments[1].Value as INamedTypeSymbol;
+                }
+            }
+            if (adapter == null) return null;
+
+            var open = adapter.OriginalDefinition;
+            if (_ctx != null) RecordAdapterCompletion(open);
+            if (open.TypeParameters.Length == 0) return open;
+            if (open.TypeParameters.Length != memberType.TypeArguments.Length) return null;
+            return open.Construct(memberType.TypeArguments.ToArray());
+        }
+
+        private static void RecordAdapterCompletion(INamedTypeSymbol open)
+        {
+            var full = open.ToDisplayString();
+            if (!_ctx!.Adapters.Add(full)) return;
+            // Only a partial adapter declared in this compilation can be completed.
+            var isPartialHere = open.DeclaringSyntaxReferences.Any(r =>
+                r.GetSyntax() is Microsoft.CodeAnalysis.CSharp.Syntax.ClassDeclarationSyntax c
+                && c.Modifiers.Any(m => m.Text == "partial"));
+            if (!isPartialHere) return;
+            var baseAdapter = open.BaseType;
+            while (baseAdapter != null && baseAdapter.OriginalDefinition.ToDisplayString() != "SharedMeta.Core.Patch.PatchAdapter<T>")
+                baseAdapter = baseAdapter.BaseType;
+            if (baseAdapter == null) return;
+
+            var typeParams = open.TypeParameters.Length == 0 ? "" : "<" + string.Join(", ", open.TypeParameters.Select(t => t.Name)) + ">";
+            _ctx.Info.Adapters.Add(new PatchAdapterCompletion
+            {
+                Namespace = open.ContainingNamespace.ToDisplayString(),
+                SimpleName = open.Name,
+                Declaration = open.Name + typeParams,
+                AdaptedType = baseAdapter.TypeArguments[0].ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat),
+                FullName = full,
+            });
+        }
+
+        private static void ReportOpaque(IPropertySymbol prop, ITypeSymbol type, string why)
+        {
+            if (_ctx == null) return;
+            var location = prop.Locations.FirstOrDefault() ?? Location.None;
+            _ctx.Info.Diagnostics.Add(Diagnostic.Create(OpaqueMember, location,
+                prop.ContainingType.Name, prop.Name, type.ToDisplayString(), why));
+        }
+
+        private static string? OpaqueReason(INamedTypeSymbol type)
+        {
+            foreach (var member in MembersWithBases(type))
+            {
+                if (member.IsStatic || member is not IPropertySymbol p) continue;
+                if (p.IsIndexer && p.ReturnsByRef && p.DeclaredAccessibility == Accessibility.Public)
+                    return "it hands out storage through a ref indexer";
+                if (FindIdAttribute(p) == null || HasMemoryPackIgnore(p)) continue;
+                if (p.SetMethod == null || p.SetMethod.DeclaredAccessibility != Accessibility.Public)
+                    return $"serialized member '{p.Name}' has no public setter";
+            }
+            return null;
+        }
+
+        // ---- Forwarders ----
+
+        // Members every wrapper declares itself; a state member with one of these names is not forwarded.
+        private static readonly HashSet<string> WrapperOwnMembers = new()
+        {
+            "Raw", "IsTracking", "Node", "SetDirty", "MarkWholeForRawUse",
+        };
+
+        /// <summary>
+        /// The rest of the type's public instance API, forwarded to the raw object so that code written
+        /// against the type compiles against its wrapper:
+        /// <list type="bullet">
+        ///   <item>members that cannot change serialized state — not serialized ([MemoryPackIgnore] /
+        ///     no order), or methods found read-only — forward as they are;</item>
+        ///   <item>any other method marks the whole object first ([PatchFallback], reported at the call
+        ///     site) — or is covered by a method the project declares on the partial wrapper.</item>
+        /// </list>
+        /// A parameter of a wrapped type that the method only reads also accepts the wrapper.
+        /// </summary>
+        private static IEnumerable<string> BuildForwarders(
+            INamedTypeSymbol type, PatchTypeInfo info, Dictionary<string, string> wrapperNames)
+        {
+            var fieldNames = new HashSet<string>(info.Fields.Select(f => f.Name));
+            var taken = new HashSet<string>(fieldNames.Concat(info.Fields.Select(f => "Set" + f.Name)));
+            var wrapperName = info.TypeName + "PatchWrapper";
+            var userDeclared = UserDeclaredWrapperMembers(wrapperName);
+
+            foreach (var member in MembersWithBases(type))
+            {
+                if (member.IsStatic || member.IsImplicitlyDeclared) continue;
+                if (member.DeclaredAccessibility != Accessibility.Public) continue;
+                if (WrapperOwnMembers.Contains(member.Name) || taken.Contains(member.Name)) continue;
+
+                if (member is IPropertySymbol prop && !prop.IsIndexer)
+                {
+                    if (userDeclared.Contains(prop.Name)) continue;
+                    var text = ForwardProperty(prop);
+                    if (text != null) { taken.Add(prop.Name); yield return text; }
+                }
+                else if (member is IMethodSymbol m && m.MethodKind == MethodKind.Ordinary && !m.IsGenericMethod && !m.IsOverride)
+                {
+                    var signatureKey = m.Name + "(" + string.Join(",", m.Parameters.Select(p => p.Type.ToDisplayString())) + ")";
+                    if (userDeclared.Contains(m.Name) || userDeclared.Contains(signatureKey)) continue;
+                    yield return ForwardMethod(m, wrapperNames);
+                }
+            }
+        }
+
+        // Members of the project's own partial part of a wrapper: those are not generated.
+        private static HashSet<string> UserDeclaredWrapperMembers(string wrapperName)
+        {
+            var result = new HashSet<string>();
+            if (_ctx == null) return result;
+            foreach (var tree in _ctx.Compilation.SyntaxTrees)
+            {
+                foreach (var cls in tree.GetRoot().DescendantNodes().OfType<Microsoft.CodeAnalysis.CSharp.Syntax.ClassDeclarationSyntax>())
+                {
+                    if (cls.Identifier.Text != wrapperName) continue;
+                    foreach (var mem in cls.Members)
+                    {
+                        switch (mem)
+                        {
+                            case Microsoft.CodeAnalysis.CSharp.Syntax.MethodDeclarationSyntax md:
+                                result.Add(md.Identifier.Text);
+                                break;
+                            case Microsoft.CodeAnalysis.CSharp.Syntax.PropertyDeclarationSyntax pd:
+                                result.Add(pd.Identifier.Text);
+                                break;
+                        }
+                    }
+                }
+            }
+            return result;
+        }
+
+        private static string? ForwardProperty(IPropertySymbol prop)
+        {
+            if (prop.ReturnsByRef || prop.GetMethod == null) return null;
+            var type = prop.Type.ToDisplayString(FqNullable);
+            bool serialized = FindIdAttribute(prop) != null && !HasMemoryPackIgnore(prop);
+            bool isAuto = prop.DeclaringSyntaxReferences.Any(r =>
+                r.GetSyntax() is Microsoft.CodeAnalysis.CSharp.Syntax.PropertyDeclarationSyntax pd
+                && pd.AccessorList != null && pd.AccessorList.Accessors.All(a => a.Body == null && a.ExpressionBody == null));
+
+            // A computed getter that hands out serialized state lets the caller write past the wrapper.
+            bool getterSafe = isAuto && !serialized
+                || PatchReadOnlyAnalysis.IsImmutable(prop.Type)
+                || _ctx != null && _ctx.ReadOnly.IsReadOnly(prop.GetMethod, -1);
+            var sb = new StringBuilder();
+            if (!getterSafe)
+                sb.Append("[global::SharedMeta.Core.PatchFallback(\"getter hands out state the wrapper cannot track\")] ");
+            sb.Append($"public {type} {prop.Name}");
+            bool hasSetter = prop.SetMethod != null && prop.SetMethod.DeclaredAccessibility == Accessibility.Public;
+            if (!hasSetter)
+            {
+                sb.Append(getterSafe ? $" => _state.{prop.Name};" : $" {{ get {{ MarkWholeForRawUse(); return _state.{prop.Name}; }} }}");
+                return sb.ToString();
+            }
+            var get = getterSafe ? $"get => _state.{prop.Name};" : $"get {{ MarkWholeForRawUse(); return _state.{prop.Name}; }}";
+            // Not serialized: a write changes nothing a patch carries. Serialized members with a
+            // public setter are fields of the wrapper, never forwarded.
+            sb.Append($" {{ {get} set => _state.{prop.Name} = value; }}");
+            return sb.ToString();
+        }
+
+        private static string ForwardMethod(IMethodSymbol m, Dictionary<string, string> wrapperNames)
+        {
+            bool readOnly = _ctx != null && _ctx.ReadOnly.IsReadOnly(m, -1);
+            var parameters = new List<string>();
+            var arguments = new List<string>();
+            foreach (var p in m.Parameters)
+            {
+                var mod = p.RefKind switch
+                {
+                    RefKind.Ref => "ref ",
+                    RefKind.Out => "out ",
+                    RefKind.In => "in ",
+                    _ => p.IsParams ? "params " : "",
+                };
+                var pType = p.Type.ToDisplayString(FqNullable);
+                var arg = p.Name;
+                // A parameter of a wrapped type the method only reads takes the wrapper as well
+                // (its raw → wrapper conversion keeps raw callers compiling), and is passed on unmarked.
+                if (p.RefKind == RefKind.None && !p.IsParams
+                    && wrapperNames.TryGetValue(StripNullable(p.Type).ToDisplayString(), out var pw)
+                    && _ctx != null && _ctx.ReadOnly.IsReadOnly(m, p.Ordinal))
+                {
+                    var nullable = p.Type.NullableAnnotation == NullableAnnotation.Annotated ? "?" : "";
+                    pType = pw + nullable;
+                    arg = nullable.Length > 0 ? $"{p.Name}?.Raw" : $"{p.Name}.Raw";
+                }
+                var def = p.HasExplicitDefaultValue ? " = " + FormatDefault(p) : "";
+                parameters.Add($"{mod}{pType} @{p.Name}{def}");
+                arguments.Add((p.RefKind switch { RefKind.Ref => "ref ", RefKind.Out => "out ", RefKind.In => "in ", _ => "" }) + "@" + arg);
+            }
+            var ret = m.ReturnsVoid ? "void" : m.ReturnType.ToDisplayString(FqNullable);
+            var call = $"_state.{m.Name}({string.Join(", ", arguments)})";
+            var body = m.ReturnsVoid ? call + ";" : "return " + call + ";";
+            var attr = readOnly ? "" : $"[global::SharedMeta.Core.PatchFallback(\"{m.ContainingType.Name}.{m.Name} may write state the wrapper cannot follow; the object travels whole\")] ";
+            var mark = readOnly ? "" : "MarkWholeForRawUse(); ";
+            return $"{attr}public {ret} {m.Name}({string.Join(", ", parameters)}) {{ {mark}{body} }}";
+        }
+
+        private static string FormatDefault(IParameterSymbol p)
+        {
+            var v = p.ExplicitDefaultValue;
+            if (v == null) return "default";
+            if (p.Type.TypeKind == TypeKind.Enum)
+                return $"({p.Type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat)}){System.Convert.ToInt64(v)}";
+            return v switch
+            {
+                string s => "\"" + s.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"",
+                bool b => b ? "true" : "false",
+                char c => "'" + c + "'",
+                float f => f.ToString(System.Globalization.CultureInfo.InvariantCulture) + "f",
+                double d => d.ToString(System.Globalization.CultureInfo.InvariantCulture) + "d",
+                decimal dm => dm.ToString(System.Globalization.CultureInfo.InvariantCulture) + "m",
+                long l => l + "L",
+                ulong ul => ul + "UL",
+                uint ui => ui + "U",
+                _ => System.Convert.ToString(v, System.Globalization.CultureInfo.InvariantCulture) ?? "default",
+            };
         }
 
         private static PatchFieldInfo AnalyzeField(
@@ -183,7 +530,8 @@ namespace SharedMeta.Generator.Generators
                 field.CollectionBaseType = arrayType.ElementType.ToDisplayString() + "[]";
                 field.ElementTypeFullName = arrayType.ElementType.ToDisplayString();
                 var arrayElem = StripNullable(arrayType.ElementType);
-                TryMakeElementSubWrappable(field, arrayElem, subTypes, visited);
+                TryMakeElementSubWrappable(prop, field, arrayElem, subTypes, visited);
+                CheckRawElements(prop, field, arrayElem);
                 // Sub-type lookups key on the canonical (unannotated) name.
                 if (field.IsElementSubWrappable) field.ElementTypeFullName = arrayElem.ToDisplayString();
                 return field;
@@ -209,7 +557,8 @@ namespace SharedMeta.Generator.Generators
                     // Element sub-wrappable: if the element type itself has [Id]/[MemoryPackOrder]/[Key]
                     // properties, we generate a specialized PatchableList that wraps each element in its
                     // own PatchWrapper. Mutations through the wrapper write into a per-element subtree.
-                    TryMakeElementSubWrappable(field, elemTypeArg, subTypes, visited);
+                    TryMakeElementSubWrappable(prop, field, elemTypeArg, subTypes, visited);
+                    CheckRawElements(prop, field, elemTypeArg);
                     return field;
                 }
 
@@ -221,10 +570,11 @@ namespace SharedMeta.Generator.Generators
                     field.KeyTypeFullName = named.TypeArguments[0].ToDisplayString();
                     field.ValueTypeFullName = named.TypeArguments[1].ToDisplayString();
                     // A value type with its own PatchWrapper: the generated dictionary hands out
-                    // wrappers, so a write into a value reaches the patch (whole dictionary).
+                    // wrappers, so a write into a value reaches the patch under the entry's key.
                     var valueType = StripNullable(named.TypeArguments[1]);
-                    TryMakeElementSubWrappable(field, valueType, subTypes, visited);
+                    TryMakeElementSubWrappable(prop, field, valueType, subTypes, visited);
                     if (field.IsElementSubWrappable) field.ElementTypeFullName = valueType.ToDisplayString();
+                    CheckRawElements(prop, field, valueType);
                     return field;
                 }
 
@@ -234,12 +584,41 @@ namespace SharedMeta.Generator.Generators
                     field.CollectionWrapperType = "PatchableHashSet";
                     field.CollectionBaseType = $"System.Collections.Generic.HashSet<{named.TypeArguments[0].ToDisplayString()}>";
                     field.ElementTypeFullName = named.TypeArguments[0].ToDisplayString();
+                    CheckRawElements(prop, field, named.TypeArguments[0]);
                     return field;
+                }
+
+                if (IsMutableCollection(named))
+                {
+                    ReportUntracked(prop, $"its type '{named.ToDisplayString()}' is a collection patch tracking has no wrapper for, so it is handed out raw");
+                    field.Kind = PatchFieldKind.Terminal;
+                    return field;
+                }
+
+                if (!named.IsValueType && named.SpecialType != SpecialType.System_String)
+                {
+                    var adapter = FindAdapter(named);
+                    if (adapter != null)
+                    {
+                        field.Kind = PatchFieldKind.Adapted;
+                        field.AdapterTypeFullName = adapter.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
+                        return field;
+                    }
+                    var why = OpaqueReason(named);
+                    if (why != null)
+                    {
+                        ReportOpaque(prop, named, why);
+                        field.Kind = PatchFieldKind.Terminal;
+                        return field;
+                    }
                 }
 
                 // Value types → terminal
                 if (named.IsValueType)
                 {
+                    var shared = SharedReferenceMember(named);
+                    if (shared != null)
+                        ReportUntracked(prop, $"struct '{named.ToDisplayString()}' holds '{shared}', a mutable reference that every copy shares");
                     field.Kind = PatchFieldKind.Terminal;
                     return field;
                 }
@@ -255,7 +634,7 @@ namespace SharedMeta.Generator.Generators
                 if (HasIdProperties(named))
                 {
                     field.Kind = PatchFieldKind.SubWrappable;
-                    field.SubTypeName = named.Name;
+                    field.SubTypeName = GeneratedName(named);
                     field.SubTypeFullName = named.ToDisplayString();
                     // Recursively analyze sub-type
                     var subInfo = AnalyzeType(named, subTypes, visited);
@@ -263,6 +642,9 @@ namespace SharedMeta.Generator.Generators
                         subTypes.Add(subInfo);
                     return field;
                 }
+
+                if (named.TypeKind == TypeKind.Interface || named.IsAbstract)
+                    ReportUntracked(prop, $"its type '{named.ToDisplayString()}' is {(named.TypeKind == TypeKind.Interface ? "an interface" : "abstract")} with no serialized members of its own, so the object is handed out without a patch wrapper");
             }
 
             field.Kind = PatchFieldKind.Terminal;
@@ -270,11 +652,71 @@ namespace SharedMeta.Generator.Generators
         }
 
         /// <summary>
+        /// A collection whose elements are handed out raw although code can change them in place:
+        /// elements that are collections themselves, abstract / interface elements, structs sharing a
+        /// mutable reference. Writing <c>x[k].Add(…)</c> changes the server's state only.
+        /// </summary>
+        private static void CheckRawElements(IPropertySymbol prop, PatchFieldInfo field, ITypeSymbol element)
+        {
+            if (field.IsElementSubWrappable) return;
+            element = StripNullable(element);
+            if (element is INamedTypeSymbol nullable && nullable.OriginalDefinition.SpecialType == SpecialType.System_Nullable_T)
+                element = nullable.TypeArguments[0];
+            if (element.SpecialType == SpecialType.System_String) return;
+
+            string? why = null;
+            if (IsMutableCollection(element))
+                why = $"its elements are collections ('{element.ToDisplayString()}')";
+            else if (element.TypeKind == TypeKind.Interface || element.TypeKind == TypeKind.Class && element.IsAbstract)
+                why = $"its elements are '{element.ToDisplayString()}' ({(element.TypeKind == TypeKind.Interface ? "an interface" : "abstract")}), handed out without a patch wrapper";
+            else if (element.IsValueType && element is INamedTypeSymbol s && SharedReferenceMember(s) is { } shared)
+                why = $"its elements are struct '{element.ToDisplayString()}', which holds '{shared}', a mutable reference that every copy shares";
+            if (why != null) ReportUntracked(prop, why);
+        }
+
+        private static bool IsMutableCollection(ITypeSymbol type)
+        {
+            if (type is IArrayTypeSymbol) return true;
+            if (type is not INamedTypeSymbol named || !named.IsGenericType) return false;
+            return named.OriginalDefinition.ToDisplayString() is "System.Collections.Generic.List<T>"
+                or "System.Collections.Generic.Dictionary<TKey, TValue>"
+                or "System.Collections.Generic.HashSet<T>"
+                or "System.Collections.Generic.SortedDictionary<TKey, TValue>"
+                or "System.Collections.Generic.Queue<T>"
+                or "System.Collections.Generic.Stack<T>";
+        }
+
+        // A serialized member of a struct whose value is a mutable reference — a collection or an
+        // object with its own serialized members: a copy of the struct still writes into it.
+        private static string? SharedReferenceMember(INamedTypeSymbol type)
+        {
+            if (type.SpecialType != SpecialType.None || type.TypeKind == TypeKind.Enum) return null;
+            if (type.ContainingNamespace?.ToDisplayString().StartsWith("System") == true) return null;
+            foreach (var member in MembersWithBases(type))
+            {
+                if (member.IsStatic || FindIdAttribute(member) == null || HasMemoryPackIgnore(member)) continue;
+                var memberType = member switch { IPropertySymbol p => p.Type, IFieldSymbol f => f.Type, _ => null };
+                if (memberType == null || memberType.IsValueType || memberType.SpecialType == SpecialType.System_String) continue;
+                if (IsMutableCollection(memberType)
+                    || memberType is INamedTypeSymbol n && n.TypeKind == TypeKind.Class && MembersWithBases(n).Any(m => !m.IsStatic && FindIdAttribute(m) != null))
+                    return member.Name;
+            }
+            return null;
+        }
+
+        private static void ReportUntracked(IPropertySymbol prop, string why)
+        {
+            if (_ctx == null) return;
+            var location = prop.Locations.FirstOrDefault() ?? Location.None;
+            _ctx.Info.Diagnostics.Add(Diagnostic.Create(UntrackedInPlace, location, prop.ContainingType.Name, prop.Name, why));
+        }
+
+        /// <summary>
         /// Find a serialization ordinal attribute on a property.
         /// Checks (in order): Orleans [Id(n)], MessagePack [Key(n)], MemoryPack [MemoryPackOrder(n)].
         /// All use the same int constructor pattern for the ordinal.
         /// </summary>
-        private static AttributeData? FindIdAttribute(ISymbol symbol)
+        internal static AttributeData? FindIdAttribute(ISymbol symbol)
         {
             foreach (var attr in symbol.GetAttributes())
             {
@@ -296,10 +738,32 @@ namespace SharedMeta.Generator.Generators
             return null;
         }
 
-        private static bool HasMemoryPackIgnore(IPropertySymbol prop)
+        internal static bool HasMemoryPackIgnore(ISymbol prop)
         {
             return prop.GetAttributes().Any(a =>
                 a.AttributeClass?.Name == "MemoryPackIgnoreAttribute");
+        }
+
+        /// <summary>
+        /// Identifier stem for the generated wrapper / applier / schema of a type. A generic type
+        /// contributes its type arguments (<c>EnumArray&lt;ResourceId, long&gt;</c> →
+        /// <c>EnumArrayOfResourceIdAndInt64</c>): two closings of one generic type in the same
+        /// state are distinct types and need distinct generated classes.
+        /// </summary>
+        internal static string GeneratedName(ITypeSymbol type)
+        {
+            switch (type)
+            {
+                case IArrayTypeSymbol array:
+                    return "ArrayOf" + GeneratedName(array.ElementType);
+                case INamedTypeSymbol named when named.IsGenericType:
+                    var args = new List<string>(named.TypeArguments.Length);
+                    foreach (var arg in named.TypeArguments)
+                        args.Add(GeneratedName(arg));
+                    return named.Name + "Of" + string.Join("And", args);
+                default:
+                    return type.Name.Length > 0 ? type.Name : "T";
+            }
         }
 
         private static ITypeSymbol StripNullable(ITypeSymbol type)
@@ -311,16 +775,21 @@ namespace SharedMeta.Generator.Generators
         // [Id] / [Key] / [MemoryPackOrder] members gets a PatchWrapper; the collection then hands
         // out wrappers instead of raw elements.
         private static void TryMakeElementSubWrappable(
-            PatchFieldInfo field, ITypeSymbol elementTypeSymbol, List<PatchTypeInfo> subTypes, HashSet<string> visited)
+            IPropertySymbol prop, PatchFieldInfo field, ITypeSymbol elementTypeSymbol, List<PatchTypeInfo> subTypes, HashSet<string> visited)
         {
             if (elementTypeSymbol is not INamedTypeSymbol elementType
                 || elementType.IsValueType
-                || elementType.SpecialType == SpecialType.System_String
-                || !HasIdProperties(elementType))
+                || elementType.SpecialType == SpecialType.System_String)
                 return;
+            if (!HasIdProperties(elementType))
+            {
+                var why = OpaqueReason(elementType);
+                if (why != null) ReportOpaque(prop, elementType, "its elements: " + why);
+                return;
+            }
 
             field.IsElementSubWrappable = true;
-            field.ElementSubTypeName = elementType.Name;
+            field.ElementSubTypeName = GeneratedName(elementType);
             // Recursively analyze the element type so its PatchTypeInfo exists when the
             // specialized collection class is generated.
             var elemInfo = AnalyzeType(elementType, subTypes, visited);
@@ -330,12 +799,34 @@ namespace SharedMeta.Generator.Generators
 
         private static bool HasIdProperties(INamedTypeSymbol type)
         {
-            return type.GetMembers().OfType<IPropertySymbol>().Any(p =>
+            if (IsOpaque(type)) return false;
+            return MembersWithBases(type).OfType<IPropertySymbol>().Any(p =>
                 p.DeclaredAccessibility == Accessibility.Public &&
                 !p.IsStatic &&
                 p.GetMethod != null && p.SetMethod != null &&
                 FindIdAttribute(p) != null &&
                 !HasMemoryPackIgnore(p));
+        }
+
+        /// <summary>
+        /// A type whose serialized members cannot all be written from outside — a serialized
+        /// property with a non-public setter, or a ref-returning indexer that hands out storage.
+        /// A generated wrapper could neither assign those members nor see writes made through
+        /// the ref, so such a type is never wrapped: it is a terminal, or goes through a
+        /// project-supplied [PatchAdapter].
+        /// </summary>
+        internal static bool IsOpaque(INamedTypeSymbol type)
+        {
+            foreach (var member in MembersWithBases(type))
+            {
+                if (member.IsStatic || member is not IPropertySymbol p) continue;
+                if (p.IsIndexer && p.ReturnsByRef && p.DeclaredAccessibility == Accessibility.Public)
+                    return true;
+                if (FindIdAttribute(p) == null || HasMemoryPackIgnore(p)) continue;
+                if (p.SetMethod == null || p.SetMethod.DeclaredAccessibility != Accessibility.Public)
+                    return true;
+            }
+            return false;
         }
 
         // ============================
@@ -382,17 +873,64 @@ namespace SharedMeta.Generator.Generators
 
         // ---- Wrapper Generation ----
 
+        /// <summary>
+        /// The root wrapper, with every other wrapper of this state and every element collection
+        /// class nested directly inside it, once each. A type reached along two paths (the same
+        /// sub-object under two parents) gets ONE wrapper: code that takes that type — a helper, a
+        /// method parameter — can then take its wrapper whatever path it came from.
+        /// </summary>
         private static void GenerateWrapper(
             StringBuilder sb, PatchTypeInfo typeInfo, List<PatchTypeInfo> subTypes, string indent)
+        {
+            var ii = indent + "    ";
+            GenerateWrapperClass(sb, typeInfo, indent, close: false);
+
+            var allTypes = new List<PatchTypeInfo> { typeInfo };
+            allTypes.AddRange(subTypes);
+
+            var generatedWrappers = new HashSet<string> { typeInfo.TypeFullName };
+            foreach (var sub in subTypes)
+            {
+                if (!generatedWrappers.Add(sub.TypeFullName)) continue;
+                sb.AppendLine();
+                GenerateWrapperClass(sb, sub, ii, close: true);
+            }
+
+            var generatedCollectionClasses = new HashSet<string>();
+            foreach (var owner in allTypes)
+            {
+                foreach (var field in owner.Fields.Where(f => f.IsElementSubWrappable))
+                {
+                    if (field.ElementTypeFullName == null) continue;
+                    if (!generatedCollectionClasses.Add(field.CollectionWrapperType + ":" + field.ElementTypeFullName))
+                        continue;
+                    var elemInfo = subTypes.FirstOrDefault(s => s.TypeFullName == field.ElementTypeFullName);
+                    if (elemInfo == null) continue;
+
+                    sb.AppendLine();
+                    switch (field.CollectionWrapperType)
+                    {
+                        case "PatchableList": GenerateElementListClass(sb, field, elemInfo, ii); break;
+                        case "PatchableDictionary": GenerateElementDictionaryClass(sb, field, ii); break;
+                        case "PatchableArray": GenerateElementArrayClass(sb, field, ii); break;
+                    }
+                }
+            }
+
+            sb.AppendLine($"{indent}}}");
+        }
+
+        private static void GenerateWrapperClass(StringBuilder sb, PatchTypeInfo typeInfo, string indent, bool close)
         {
             var wrapperName = typeInfo.TypeName + "PatchWrapper";
             var stateType = typeInfo.TypeFullName;
             var ii = indent + "    "; // inner indent
 
             sb.AppendLine($"{indent}/// <summary>");
-            sb.AppendLine($"{indent}/// Patch-tracking wrapper for {typeInfo.TypeName}.");
+            sb.AppendLine($"{indent}/// Patch-tracking wrapper for {typeInfo.TypeName}. Partial: a project may declare members");
+            sb.AppendLine($"{indent}/// here (a tracked version of a method); the generator then does not emit its own.");
             sb.AppendLine($"{indent}/// </summary>");
-            sb.AppendLine($"{indent}public class {wrapperName} : SharedMeta.Core.Patch.IPatchWrapper");
+            sb.AppendLine($"{indent}public partial class {wrapperName} : SharedMeta.Core.Patch.IPatchWrapper, SharedMeta.Core.Patch.IPatchRawView");
             sb.AppendLine($"{indent}{{");
 
             // Fields
@@ -410,36 +948,31 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine($"{ii}}}");
             sb.AppendLine();
 
-            // Implicit conversion from raw {StateType} → wrapper. Produces an "untracked
-            // proxy" wrapper (no parent node, no serializer) — reads/writes apply to the
-            // raw state but never reach a patch tree. This exists for compile-time-only
-            // shape-matching: helper methods that return {Wrapper} can be invoked outside
-            // the PatchTracked context (where collections still hand out raw elements)
-            // without forcing the caller to write boilerplate. Inside the PatchTracked
-            // context the specialized PatchableList already returns a real wrapper, so
-            // this conversion is never actually exercised.
-            //
-            // Note: there is intentionally NO reverse operator. {Wrapper} → {StateType}
-            // would silently strip patch tracking, which is exactly the bug class we're
-            // using the type system to prevent.
-            //
-            // Two overloads (nullable + non-nullable) so common helper patterns like
-            //   var hero = state.Heroes.FirstOrDefault(...);  // Hero?
-            //   return hero;                                  // wrapper return type
-            // don't hit a CS8604 warning for the nullable input.
-            //
-            // The attribute uses a string literal ("state") instead of nameof(state)
-            // because `nameof(parameter)` inside an attribute on the same method only
-            // works in C# 11+. Generated code must compile against older language
-            // versions too (older test/example projects).
+            // raw → wrapper: an untracked proxy (no node). Lets code that builds a fresh object hand it
+            // where a wrapper is expected; such an object reaches the patch through the member it is
+            // stored into. NotNullIfNotNull takes a string literal: nameof(parameter) in an attribute
+            // on the same method needs C# 11.
             sb.AppendLine($"{ii}[return: System.Diagnostics.CodeAnalysis.NotNullIfNotNull(\"state\")]");
             sb.AppendLine($"{ii}public static implicit operator {wrapperName}?({stateType}? state)");
             sb.AppendLine($"{ii}    => state == null ? null : new {wrapperName}(state, null, null!);");
             sb.AppendLine();
 
+            // wrapper → raw: code the generator cannot follow gets the raw object, and every serialized
+            // field of it travels whole (final values, serialized at Prune). Reported at the call site.
+            sb.AppendLine($"{ii}[global::SharedMeta.Core.PatchFallback(\"raw {typeInfo.TypeName} handed to code patch tracking cannot follow; the object travels whole\")]");
+            sb.AppendLine($"{ii}[return: System.Diagnostics.CodeAnalysis.NotNullIfNotNull(\"wrapper\")]");
+            sb.AppendLine($"{ii}public static implicit operator {stateType}?({wrapperName}? wrapper)");
+            sb.AppendLine($"{ii}{{");
+            sb.AppendLine($"{ii}    if (wrapper == null) return null;");
+            sb.AppendLine($"{ii}    wrapper.MarkWholeForRawUse();");
+            sb.AppendLine($"{ii}    return wrapper._state;");
+            sb.AppendLine($"{ii}}}");
+            sb.AppendLine();
+
             // Raw, IsTracking, SetDirty
-            sb.AppendLine($"{ii}/// <summary>Access the underlying {typeInfo.TypeName} directly.</summary>");
+            sb.AppendLine($"{ii}/// <summary>Access the underlying {typeInfo.TypeName} directly (writes through it are not tracked).</summary>");
             sb.AppendLine($"{ii}public {stateType} Raw => _state;");
+            sb.AppendLine($"{ii}object? SharedMeta.Core.Patch.IPatchRawView.RawObject => _state;");
             sb.AppendLine();
             sb.AppendLine($"{ii}/// <summary>True when patch tracking is active.</summary>");
             sb.AppendLine($"{ii}public bool IsTracking => _node != null;");
@@ -451,6 +984,36 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine($"{ii}public void SetDirty()");
             sb.AppendLine($"{ii}{{");
             sb.AppendLine($"{ii}    _node?.MarkTerminal(_serializer.Pack(_state));");
+            sb.AppendLine($"{ii}}}");
+            sb.AppendLine();
+
+            // Whole-object marking, field by field: a terminal on this node itself would not apply to
+            // a list element or the root, while field terminals apply everywhere.
+            var ids = string.Join(", ", typeInfo.Fields.Select(f => f.FieldId + "L"));
+            sb.AppendLine($"{ii}private static readonly long[] __fieldIds = new long[] {{ {ids} }};");
+            sb.AppendLine();
+            sb.AppendLine($"{ii}private byte[] __PackField(long id)");
+            sb.AppendLine($"{ii}{{");
+            sb.AppendLine($"{ii}    switch (id)");
+            sb.AppendLine($"{ii}    {{");
+            foreach (var f in typeInfo.Fields)
+            {
+                var canonical = f.Kind == PatchFieldKind.Collection && f.CollectionWrapperType is "PatchableDictionary" or "PatchableHashSet";
+                sb.AppendLine(canonical
+                    ? $"{ii}        case {f.FieldId}: return global::SharedMeta.Core.Patch.PatchCanonical.Pack(_state.{f.Name}, _serializer);"
+                    : $"{ii}        case {f.FieldId}: return _serializer.Pack(_state.{f.Name}).ToArray();");
+            }
+            sb.AppendLine($"{ii}        default: throw new System.ArgumentOutOfRangeException(nameof(id));");
+            sb.AppendLine($"{ii}    }}");
+            sb.AppendLine($"{ii}}}");
+            sb.AppendLine();
+            sb.AppendLine($"{ii}/// <summary>The raw object is about to be used where writes cannot be seen: it travels whole.</summary>");
+            sb.AppendLine($"{ii}public void MarkWholeForRawUse()");
+            sb.AppendLine($"{ii}{{");
+            sb.AppendLine($"{ii}    if (_node == null || _serializer == null) return;");
+            sb.AppendLine($"{ii}    _node.MarkFieldsWholeDeferred(__fieldIds, __PackField);");
+            foreach (var f in typeInfo.Fields.Where(f => f.Kind != PatchFieldKind.Terminal))
+                sb.AppendLine($"{ii}    _{char.ToLower(f.Name[0])}{f.Name.Substring(1)} = null;");
             sb.AppendLine($"{ii}}}");
 
             // Properties
@@ -468,56 +1031,63 @@ namespace SharedMeta.Generator.Generators
                     case PatchFieldKind.SubWrappable:
                         GenerateSubWrappableProp(sb, field, ii);
                         break;
+                    case PatchFieldKind.Adapted:
+                        GenerateAdaptedProp(sb, field, ii);
+                        break;
                 }
             }
 
-            // Nested sub-wrapper classes (deduplicated by sub-type full name)
-            var generated = new HashSet<string>();
-            foreach (var field in typeInfo.Fields.Where(f => f.Kind == PatchFieldKind.SubWrappable))
+            if (typeInfo.Forwarders.Count > 0)
             {
-                if (field.SubTypeFullName == null || generated.Contains(field.SubTypeFullName))
-                    continue;
-                generated.Add(field.SubTypeFullName);
-
-                var subInfo = subTypes.FirstOrDefault(s => s.TypeFullName == field.SubTypeFullName);
-                if (subInfo != null)
-                {
-                    sb.AppendLine();
-                    GenerateWrapper(sb, subInfo, subTypes, ii);
-                }
-            }
-
-            // Element-sub-wrappable list element wrappers + their specialized list class.
-            // The element type's PatchWrapper must exist before its list class can reference it,
-            // so emit the wrapper first (also deduplicated against the sub-wrappable set above).
-            var generatedCollectionClasses = new HashSet<string>();
-            foreach (var field in typeInfo.Fields.Where(f => f.IsElementSubWrappable))
-            {
-                if (field.ElementTypeFullName == null) continue;
-                if (!generatedCollectionClasses.Add(field.CollectionWrapperType + ":" + field.ElementTypeFullName))
-                    continue;
-
-                var elemInfo = subTypes.FirstOrDefault(s => s.TypeFullName == field.ElementTypeFullName);
-                if (elemInfo == null) continue;
-
-                // Emit the element type's PatchWrapper if it wasn't already emitted as a sub-wrapper
-                if (!generated.Contains(field.ElementTypeFullName))
-                {
-                    generated.Add(field.ElementTypeFullName);
-                    sb.AppendLine();
-                    GenerateWrapper(sb, elemInfo, subTypes, ii);
-                }
-
                 sb.AppendLine();
-                switch (field.CollectionWrapperType)
-                {
-                    case "PatchableList": GenerateElementListClass(sb, field, elemInfo, ii); break;
-                    case "PatchableDictionary": GenerateElementDictionaryClass(sb, field, ii); break;
-                    case "PatchableArray": GenerateElementArrayClass(sb, field, ii); break;
-                }
+                sb.AppendLine($"{ii}// ---- {typeInfo.TypeName} API forwarded to the raw object ----");
+                foreach (var fwd in typeInfo.Forwarders)
+                    sb.AppendLine($"{ii}{fwd}");
             }
 
-            sb.AppendLine($"{indent}}}");
+            if (close) sb.AppendLine($"{indent}}}");
+        }
+
+        private static void GenerateAdaptedProp(StringBuilder sb, PatchFieldInfo field, string ii)
+        {
+            var adapter = field.AdapterTypeFullName!;
+            var fieldVar = "_" + char.ToLower(field.Name[0]) + field.Name.Substring(1);
+            var nullable = field.IsNullable ? "?" : "";
+            sb.AppendLine($"{ii}/// <summary>[Id({field.FieldId})] {field.Name} — through its [PatchAdapter].</summary>");
+            sb.AppendLine($"{ii}private {adapter}? {fieldVar};");
+            sb.AppendLine($"{ii}public {adapter}{nullable} {field.Name}");
+            sb.AppendLine($"{ii}{{");
+            // Re-created when raw code replaced the member: the adapter must view the current object.
+            sb.AppendLine($"{ii}    get => _state.{field.Name} == null ? null{(field.IsNullable ? "" : "!")} : ({fieldVar} != null && ReferenceEquals({fieldVar}.Inner, _state.{field.Name}) ? {fieldVar} : ({fieldVar} = new {adapter}(_state.{field.Name}, _node, {field.FieldId}, _serializer)));");
+            sb.AppendLine($"{ii}    set {{ _state.{field.Name} = value?.Inner!; _node?.AssignChild({field.FieldId}).MarkTerminal(_serializer.Pack(_state.{field.Name})); {fieldVar} = null; }}");
+            sb.AppendLine($"{ii}}}");
+        }
+
+        /// <summary>Generated completion of a partial [PatchAdapter] class.</summary>
+        public static string GenerateAdapterCompletion(PatchAdapterCompletion a)
+        {
+            var sb = new StringBuilder();
+            sb.AppendLine("// <auto-generated/>");
+            sb.AppendLine("#nullable enable");
+            sb.AppendLine($"namespace {a.Namespace}");
+            sb.AppendLine("{");
+            sb.AppendLine($"    partial class {a.Declaration}");
+            sb.AppendLine("    {");
+            sb.AppendLine($"        public {a.SimpleName}({a.AdaptedType} raw, global::SharedMeta.Core.Patch.PatchNode? parentNode, int fieldId, global::SharedMeta.Core.IMetaSerializer? serializer)");
+            sb.AppendLine("            : base(raw, parentNode, fieldId, serializer) { }");
+            sb.AppendLine();
+            sb.AppendLine("        /// <summary>An untracked view, for assigning a fresh object through a wrapper.</summary>");
+            sb.AppendLine("        [return: System.Diagnostics.CodeAnalysis.NotNullIfNotNull(\"raw\")]");
+            sb.AppendLine($"        public static implicit operator {a.Declaration}?({a.AdaptedType}? raw)");
+            sb.AppendLine($"            => raw == null ? null : new {a.Declaration}(raw, null, 0, null);");
+            sb.AppendLine();
+            sb.AppendLine($"        [global::SharedMeta.Core.PatchFallback(\"raw {a.SimpleName} target handed to code the adapter does not cover; the member travels whole\")]");
+            sb.AppendLine("        [return: System.Diagnostics.CodeAnalysis.NotNullIfNotNull(\"adapter\")]");
+            sb.AppendLine($"        public static implicit operator {a.AdaptedType}?({a.Declaration}? adapter)");
+            sb.AppendLine("            => adapter?.MarkWholeAndGetRaw();");
+            sb.AppendLine("    }");
+            sb.AppendLine("}");
+            return sb.ToString();
         }
 
         /// <summary>
@@ -548,7 +1118,7 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine($"{ii}/// </summary>");
             sb.AppendLine($"{ii}public class {className}");
             sb.AppendLine($"{ii}    : System.Collections.Generic.IList<{elemWrapper}>,");
-            sb.AppendLine($"{ii}      System.Collections.Generic.IReadOnlyList<{elemWrapper}>");
+            sb.AppendLine($"{ii}      System.Collections.Generic.IReadOnlyList<{elemWrapper}>, SharedMeta.Core.Patch.IPatchRawView");
             sb.AppendLine($"{ii}{{");
             sb.AppendLine($"{inner}private readonly {listType} _list;");
             sb.AppendLine($"{inner}private readonly PatchNode? _collectionNode;");
@@ -563,9 +1133,18 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine();
             sb.AppendLine($"{inner}/// <summary>Access the underlying List directly.</summary>");
             sb.AppendLine($"{inner}public {listType} Inner => _list;");
+            sb.AppendLine($"{inner}object? SharedMeta.Core.Patch.IPatchRawView.RawObject => _list;");
             sb.AppendLine();
             sb.AppendLine($"{inner}/// <summary>Implicit conversion from raw List for setter compatibility on the parent wrapper.</summary>");
             sb.AppendLine($"{inner}public static implicit operator {className}({listType} list) => new {className}(list, null, null);");
+            sb.AppendLine($"{inner}[global::SharedMeta.Core.PatchFallback(\"raw collection handed to code patch tracking cannot follow; the collection travels whole\")]");
+            sb.AppendLine($"{inner}[return: System.Diagnostics.CodeAnalysis.NotNullIfNotNull(\"l\")]");
+            sb.AppendLine($"{inner}public static implicit operator {listType}?({className}? l)");
+            sb.AppendLine($"{inner}{{");
+            sb.AppendLine($"{inner}    if (l == null) return null;");
+            sb.AppendLine($"{inner}    if (l.TrackingEnabled) {{ var list = l._list; var s = l._serializer!; l._collectionNode!.MarkSelfTerminalDeferred(() => s.Pack(list).ToArray()); }}");
+            sb.AppendLine($"{inner}    return l._list;");
+            sb.AppendLine($"{inner}}}");
             sb.AppendLine();
             sb.AppendLine($"{inner}public int Count => _list.Count;");
             sb.AppendLine($"{inner}public bool IsReadOnly => false;");
@@ -666,6 +1245,22 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine($"{inner}    }}");
             sb.AppendLine($"{inner}}}");
             sb.AppendLine();
+            // List<T> query / bulk API with wrapper predicates. Bulk reshaping travels as one
+            // deferred FullReplace — no per-element op log to keep consistent.
+            sb.AppendLine($"{inner}public bool Exists(System.Predicate<{elemWrapper}> match) {{ for (int i = 0; i < _list.Count; i++) if (match(this[i])) return true; return false; }}");
+            sb.AppendLine($"{inner}public {elemWrapper}? Find(System.Predicate<{elemWrapper}> match) {{ for (int i = 0; i < _list.Count; i++) {{ var w = this[i]; if (match(w)) return w; }} return null; }}");
+            sb.AppendLine($"{inner}public int FindIndex(System.Predicate<{elemWrapper}> match) {{ for (int i = 0; i < _list.Count; i++) if (match(this[i])) return i; return -1; }}");
+            sb.AppendLine($"{inner}public int RemoveAll(System.Predicate<{elemWrapper}> match)");
+            sb.AppendLine($"{inner}{{");
+            sb.AppendLine($"{inner}    int removed = _list.RemoveAll(e => match(new {elemWrapper}(e, null, null!)));");
+            sb.AppendLine($"{inner}    if (removed > 0 && TrackingEnabled) {{ var list = _list; var s = _serializer!; _collectionNode!.MarkSelfTerminalDeferred(() => s.Pack(list).ToArray()); }}");
+            sb.AppendLine($"{inner}    return removed;");
+            sb.AppendLine($"{inner}}}");
+            sb.AppendLine($"{inner}public void Sort(System.Comparison<{elemWrapper}> comparison)");
+            sb.AppendLine($"{inner}{{");
+            sb.AppendLine($"{inner}    _list.Sort((a, b) => comparison(new {elemWrapper}(a, null, null!), new {elemWrapper}(b, null, null!)));");
+            sb.AppendLine($"{inner}    if (TrackingEnabled) {{ var list = _list; var s = _serializer!; _collectionNode!.MarkSelfTerminalDeferred(() => s.Pack(list).ToArray()); }}");
+            sb.AppendLine($"{inner}}}");
             sb.AppendLine($"{inner}public bool Contains({elemWrapper} item) => _list.Contains(item.Raw);");
             sb.AppendLine($"{inner}public int IndexOf({elemWrapper} item) => _list.IndexOf(item.Raw);");
             sb.AppendLine($"{inner}public void CopyTo({elemWrapper}[] array, int arrayIndex)");
@@ -682,8 +1277,8 @@ namespace SharedMeta.Generator.Generators
         }
 
         /// <summary>
-        /// Shared members of the dictionary / array classes whose elements have a PatchWrapper.
-        /// Such a collection travels whole (a terminal, serialized when the patch is finalized):
+        /// Members of the array class whose elements have a PatchWrapper.
+        /// Such an array travels whole (a terminal, serialized when the patch is finalized):
         /// the elements it hands out are wrappers bound to a detached node under the collection's
         /// field node, so a write into any element puts the collection into the patch, and a
         /// method that only reads leaves it out.
@@ -694,16 +1289,20 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine();
             sb.AppendLine($"{inner}private byte[] Pack() => _serializer!.Pack({packTarget}).ToArray();");
             sb.AppendLine();
+            sb.AppendLine($"{inner}// Kept: after the field is assigned another collection, this one's writes stay off the new node.");
+            sb.AppendLine($"{inner}private PatchNode? _node;");
+            sb.AppendLine($"{inner}private PatchNode CollectionNode => PatchNode.FieldNode(ref _node, _parentNode!, _fieldId);");
+            sb.AppendLine();
             sb.AppendLine($"{inner}private void MarkChanged()");
             sb.AppendLine($"{inner}{{");
-            sb.AppendLine($"{inner}    if (TrackingEnabled) _parentNode!.MarkChildTerminalDeferred(_fieldId, Pack);");
+            sb.AppendLine($"{inner}    if (TrackingEnabled) CollectionNode.MarkTerminalDeferred(Pack);");
             sb.AppendLine($"{inner}}}");
             sb.AppendLine();
             sb.AppendLine($"{inner}private {elemWrapper} Wrap({elemType}? element)");
             sb.AppendLine($"{inner}{{");
             sb.AppendLine($"{inner}    if (element == null) return null!;");
             sb.AppendLine($"{inner}    if (!TrackingEnabled) return new {elemWrapper}(element, null, null!);");
-            sb.AppendLine($"{inner}    var collectionNode = _parentNode!.GetOrCreateWholeCollectionChild(_fieldId, Pack);");
+            sb.AppendLine($"{inner}    var collectionNode = CollectionNode.WithWholeDeferred(Pack);");
             sb.AppendLine($"{inner}    return new {elemWrapper}(element, collectionNode.CreateDetachedChild(), _serializer!);");
             sb.AppendLine($"{inner}}}");
             sb.AppendLine();
@@ -721,10 +1320,11 @@ namespace SharedMeta.Generator.Generators
             var inner = ii + "    ";
 
             sb.AppendLine($"{ii}/// <summary>");
-            sb.AppendLine($"{ii}/// Dictionary of {field.ElementSubTypeName} values that hands out {elemWrapper}s, so writes");
-            sb.AppendLine($"{ii}/// into a value reach the patch. The dictionary travels whole.");
+            sb.AppendLine($"{ii}/// Dictionary of {field.ElementSubTypeName} values that hands out {elemWrapper}s. Changes travel");
+            sb.AppendLine($"{ii}/// per entry: a write into a value records the changed fields under the entry's key, setting or");
+            sb.AppendLine($"{ii}/// removing a key records that entry, Clear records a clear. Raw access sends the whole dictionary.");
             sb.AppendLine($"{ii}/// </summary>");
-            sb.AppendLine($"{ii}public class {className}<TKey> : System.Collections.Generic.IEnumerable<{pair}> where TKey : notnull");
+            sb.AppendLine($"{ii}public class {className}<TKey> : System.Collections.Generic.IEnumerable<{pair}>, SharedMeta.Core.Patch.IPatchRawView where TKey : notnull");
             sb.AppendLine($"{ii}{{");
             sb.AppendLine($"{inner}private readonly {dictType} _dict;");
             sb.AppendLine($"{inner}private readonly PatchNode? _parentNode;");
@@ -737,32 +1337,67 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine($"{inner}    _parentNode = parentNode;");
             sb.AppendLine($"{inner}    _fieldId = fieldId;");
             sb.AppendLine($"{inner}    _serializer = serializer;");
+            sb.AppendLine($"{inner}    _node = PatchNode.BindField(parentNode, fieldId, serializer);");
             sb.AppendLine($"{inner}}}");
             sb.AppendLine();
             sb.AppendLine($"{inner}/// <summary>Access the underlying Dictionary directly (writes through it are not tracked).</summary>");
             sb.AppendLine($"{inner}public {dictType} Inner => _dict;");
+            sb.AppendLine($"{inner}object? SharedMeta.Core.Patch.IPatchRawView.RawObject => _dict;");
             sb.AppendLine();
             sb.AppendLine($"{inner}/// <summary>Implicit conversion from raw Dictionary for setter compatibility on the parent wrapper.</summary>");
             sb.AppendLine($"{inner}public static implicit operator {className}<TKey>({dictType} dict) => new {className}<TKey>(dict, null, 0, null);");
+            sb.AppendLine($"{inner}[global::SharedMeta.Core.PatchFallback(\"raw collection handed to code patch tracking cannot follow; the collection travels whole\")]");
+            sb.AppendLine($"{inner}[return: System.Diagnostics.CodeAnalysis.NotNullIfNotNull(\"d\")]");
+            sb.AppendLine($"{inner}public static implicit operator {dictType}?({className}<TKey>? d) {{ if (d == null) return null; d.MarkChanged(); return d._dict; }}");
             sb.AppendLine();
-            EmitWholeCollectionPlumbing(sb, inner, elemType, elemWrapper, "_dict");
+            sb.AppendLine($"{inner}private bool TrackingEnabled => _parentNode != null && _serializer != null;");
+            sb.AppendLine();
+            sb.AppendLine($"{inner}// Kept: after the field is assigned another dictionary, this one's writes stay off the new node.");
+            sb.AppendLine($"{inner}private PatchNode? _node;");
+            sb.AppendLine($"{inner}private PatchNode DictNode => PatchNode.FieldNode(ref _node, _parentNode!, _fieldId);");
+            sb.AppendLine();
+            sb.AppendLine($"{inner}private void MarkChanged()");
+            sb.AppendLine($"{inner}{{");
+            sb.AppendLine($"{inner}    if (TrackingEnabled) DictNode.MarkTerminalDeferred(() => global::SharedMeta.Core.Patch.PatchCanonical.Pack(_dict, _serializer!));");
+            sb.AppendLine($"{inner}}}");
+            sb.AppendLine();
+            sb.AppendLine($"{inner}private void MarkEntrySet(TKey key)");
+            sb.AppendLine($"{inner}{{");
+            sb.AppendLine($"{inner}    if (TrackingEnabled) DictNode.MarkEntrySet(_dict, key, _serializer!);");
+            sb.AppendLine($"{inner}}}");
+            sb.AppendLine();
+            sb.AppendLine($"{inner}private void MarkEntryRemoved(TKey key)");
+            sb.AppendLine($"{inner}{{");
+            sb.AppendLine($"{inner}    if (TrackingEnabled) DictNode.MarkEntryRemoved(_dict, key, _serializer!);");
+            sb.AppendLine($"{inner}}}");
+            sb.AppendLine();
+            sb.AppendLine($"{inner}// The value's wrapper records into the entry's node: only the fields written travel.");
+            sb.AppendLine($"{inner}private {elemWrapper} Wrap(TKey key, {elemType}? element)");
+            sb.AppendLine($"{inner}{{");
+            sb.AppendLine($"{inner}    if (element == null) return null!;");
+            sb.AppendLine($"{inner}    if (!TrackingEnabled) return new {elemWrapper}(element, null, null!);");
+            sb.AppendLine($"{inner}    return new {elemWrapper}(element, DictNode.GetOrCreateEntryChild(_dict, key, _serializer!), _serializer!);");
+            sb.AppendLine($"{inner}}}");
+            sb.AppendLine();
+            sb.AppendLine($"{inner}/// <summary>Explicitly mark the whole dictionary as changed.</summary>");
+            sb.AppendLine($"{inner}public void SetDirty() => MarkChanged();");
             sb.AppendLine();
             sb.AppendLine($"{inner}public {elemWrapper} this[TKey key]");
             sb.AppendLine($"{inner}{{");
-            sb.AppendLine($"{inner}    get => Wrap(_dict[key]);");
-            sb.AppendLine($"{inner}    set {{ _dict[key] = value?.Raw!; MarkChanged(); }}");
+            sb.AppendLine($"{inner}    get => Wrap(key, _dict[key]);");
+            sb.AppendLine($"{inner}    set {{ _dict[key] = value?.Raw!; MarkEntrySet(key); }}");
             sb.AppendLine($"{inner}}}");
             sb.AppendLine();
-            sb.AppendLine($"{inner}public void Add(TKey key, {elemWrapper} value) {{ _dict.Add(key, value?.Raw!); MarkChanged(); }}");
+            sb.AppendLine($"{inner}public void Add(TKey key, {elemWrapper} value) {{ _dict.Add(key, value?.Raw!); MarkEntrySet(key); }}");
             sb.AppendLine($"{inner}public bool TryAdd(TKey key, {elemWrapper} value)");
             sb.AppendLine($"{inner}{{");
             sb.AppendLine($"{inner}    if (_dict.ContainsKey(key)) return false;");
             sb.AppendLine($"{inner}    _dict.Add(key, value?.Raw!);");
-            sb.AppendLine($"{inner}    MarkChanged();");
+            sb.AppendLine($"{inner}    MarkEntrySet(key);");
             sb.AppendLine($"{inner}    return true;");
             sb.AppendLine($"{inner}}}");
-            sb.AppendLine($"{inner}public bool Remove(TKey key) {{ var removed = _dict.Remove(key); if (removed) MarkChanged(); return removed; }}");
-            sb.AppendLine($"{inner}public void Clear() {{ _dict.Clear(); MarkChanged(); }}");
+            sb.AppendLine($"{inner}public bool Remove(TKey key) {{ var removed = _dict.Remove(key); if (removed) MarkEntryRemoved(key); return removed; }}");
+            sb.AppendLine($"{inner}public void Clear() {{ _dict.Clear(); if (TrackingEnabled) DictNode.MarkCollectionCleared(); }}");
             sb.AppendLine();
             sb.AppendLine($"{inner}public int Count => _dict.Count;");
             sb.AppendLine($"{inner}public bool ContainsKey(TKey key) => _dict.ContainsKey(key);");
@@ -771,19 +1406,19 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine($"{inner}/// <summary>Values as wrappers: a write into one reaches the patch.</summary>");
             sb.AppendLine($"{inner}public System.Collections.Generic.IEnumerable<{elemWrapper}> Values");
             sb.AppendLine($"{inner}{{");
-            sb.AppendLine($"{inner}    get {{ foreach (var value in _dict.Values) yield return Wrap(value); }}");
+            sb.AppendLine($"{inner}    get {{ foreach (var entry in _dict) yield return Wrap(entry.Key, entry.Value); }}");
             sb.AppendLine($"{inner}}}");
             sb.AppendLine();
             sb.AppendLine($"{inner}public bool TryGetValue(TKey key, out {elemWrapper} value)");
             sb.AppendLine($"{inner}{{");
-            sb.AppendLine($"{inner}    if (_dict.TryGetValue(key, out var raw)) {{ value = Wrap(raw); return true; }}");
+            sb.AppendLine($"{inner}    if (_dict.TryGetValue(key, out var raw)) {{ value = Wrap(key, raw); return true; }}");
             sb.AppendLine($"{inner}    value = null!;");
             sb.AppendLine($"{inner}    return false;");
             sb.AppendLine($"{inner}}}");
             sb.AppendLine();
             sb.AppendLine($"{inner}public System.Collections.Generic.IEnumerator<{pair}> GetEnumerator()");
             sb.AppendLine($"{inner}{{");
-            sb.AppendLine($"{inner}    foreach (var entry in _dict) yield return new {pair}(entry.Key, Wrap(entry.Value));");
+            sb.AppendLine($"{inner}    foreach (var entry in _dict) yield return new {pair}(entry.Key, Wrap(entry.Key, entry.Value));");
             sb.AppendLine($"{inner}}}");
             sb.AppendLine($"{inner}System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();");
             sb.AppendLine($"{ii}}}");
@@ -801,7 +1436,7 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine($"{ii}/// Array of {field.ElementSubTypeName} that hands out {elemWrapper}s, so writes into an");
             sb.AppendLine($"{ii}/// element reach the patch. The array travels whole.");
             sb.AppendLine($"{ii}/// </summary>");
-            sb.AppendLine($"{ii}public class {className} : System.Collections.Generic.IEnumerable<{elemWrapper}>");
+            sb.AppendLine($"{ii}public class {className} : System.Collections.Generic.IEnumerable<{elemWrapper}>, SharedMeta.Core.Patch.IPatchRawView");
             sb.AppendLine($"{ii}{{");
             sb.AppendLine($"{inner}private readonly {arrayType} _array;");
             sb.AppendLine($"{inner}private readonly PatchNode? _parentNode;");
@@ -814,13 +1449,18 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine($"{inner}    _parentNode = parentNode;");
             sb.AppendLine($"{inner}    _fieldId = fieldId;");
             sb.AppendLine($"{inner}    _serializer = serializer;");
+            sb.AppendLine($"{inner}    _node = PatchNode.BindField(parentNode, fieldId, serializer);");
             sb.AppendLine($"{inner}}}");
             sb.AppendLine();
             sb.AppendLine($"{inner}/// <summary>Access the underlying array directly (writes through it are not tracked).</summary>");
             sb.AppendLine($"{inner}public {arrayType} Inner => _array;");
+            sb.AppendLine($"{inner}object? SharedMeta.Core.Patch.IPatchRawView.RawObject => _array;");
             sb.AppendLine();
             sb.AppendLine($"{inner}/// <summary>Implicit conversion from a raw array for setter compatibility on the parent wrapper.</summary>");
             sb.AppendLine($"{inner}public static implicit operator {className}({arrayType} array) => new {className}(array, null, 0, null);");
+            sb.AppendLine($"{inner}[global::SharedMeta.Core.PatchFallback(\"raw collection handed to code patch tracking cannot follow; the collection travels whole\")]");
+            sb.AppendLine($"{inner}[return: System.Diagnostics.CodeAnalysis.NotNullIfNotNull(\"a\")]");
+            sb.AppendLine($"{inner}public static implicit operator {arrayType}?({className}? a) {{ if (a == null) return null; a.MarkChanged(); return a._array; }}");
             sb.AppendLine();
             EmitWholeCollectionPlumbing(sb, inner, elemType, elemWrapper, "_array");
             sb.AppendLine();
@@ -887,14 +1527,14 @@ namespace SharedMeta.Generator.Generators
                 // Keeps the invariant: list nodes never have Value; subsequent in-place
                 // mutations (Add, indexer Set, etc.) chain in submission order with the
                 // replacement instead of being silently dropped by the receiver.
-                sb.AppendLine($"{ii}    set {{ _state.{field.Name} = {InnerOf(field)}; _node?.MarkChildFullReplace({field.FieldId}, _serializer.Pack(_state.{field.Name})); {fieldVar} = null; }}");
+                sb.AppendLine($"{ii}    set {{ _state.{field.Name} = {InnerOf(field)}; _node?.AssignChild({field.FieldId}).MarkFullReplace(_serializer.Pack(_state.{field.Name})); {fieldVar} = null; }}");
                 sb.AppendLine($"{ii}}}");
                 sb.AppendLine();
                 sb.AppendLine($"{ii}/// <summary>Replace the entire {field.Name} collection.</summary>");
                 sb.AppendLine($"{ii}public void Set{field.Name}({field.CollectionBaseType}{(field.IsNullable ? "?" : "")} value)");
                 sb.AppendLine($"{ii}{{");
                 sb.AppendLine($"{ii}    _state.{field.Name} = value{(field.IsNullable ? "" : "!")};");
-                sb.AppendLine($"{ii}    _node?.MarkChildFullReplace({field.FieldId}, _serializer.Pack(value));");
+                sb.AppendLine($"{ii}    _node?.AssignChild({field.FieldId}).MarkFullReplace(_serializer.Pack(value));");
                 sb.AppendLine($"{ii}    {fieldVar} = null;");
                 sb.AppendLine($"{ii}}}");
                 return;
@@ -923,26 +1563,31 @@ namespace SharedMeta.Generator.Generators
             }
 
             // PatchableList uses op-based replacement (FullReplace structural op) so
-            // subsequent mutations chain in order. Dict / HashSet / Array don't have an
-            // op stream — they keep using terminal Value writes (each mutation overwrites
-            // the snapshot wholesale, so the invariant holds trivially for them).
+            // subsequent mutations chain in order; the others record the new value as the node's
+            // Value, with later per-entry changes layered on top. AssignChild: a fresh node, so a
+            // wrapper of the previous collection cannot record onto the new one.
             var replaceCall = field.CollectionWrapperType == "PatchableList"
-                ? "MarkChildFullReplace"
-                : "MarkChildTerminal";
+                ? "MarkFullReplace"
+                : "MarkTerminal";
+            // Dictionaries and sets travel in key order: deep desync compares the packed patch, and the
+            // two sides' copies may enumerate differently.
+            string PackOf(string value) => field.CollectionWrapperType is "PatchableDictionary" or "PatchableHashSet"
+                ? $"global::SharedMeta.Core.Patch.PatchCanonical.Pack({value}, _serializer)"
+                : $"_serializer.Pack({value})";
 
             sb.AppendLine($"{ii}/// <summary>[Id({field.FieldId})] {field.Name} — auto-tracks mutations.</summary>");
             sb.AppendLine($"{ii}private {patchableType}? {fieldVar};");
             sb.AppendLine($"{ii}public {patchableType}{nullableSuffix} {field.Name}");
             sb.AppendLine($"{ii}{{");
             sb.AppendLine($"{ii}    get => {NullPreservingGet(field, fieldVar, $"new {patchableType}(_state.{field.Name}, _node, {field.FieldId}, _serializer)")};");
-            sb.AppendLine($"{ii}    set {{ _state.{field.Name} = {InnerOf(field)}; _node?.{replaceCall}({field.FieldId}, _serializer.Pack(_state.{field.Name})); {fieldVar} = null; }}");
+            sb.AppendLine($"{ii}    set {{ _state.{field.Name} = {InnerOf(field)}; _node?.AssignChild({field.FieldId}).{replaceCall}({PackOf($"_state.{field.Name}")}); {fieldVar} = null; }}");
             sb.AppendLine($"{ii}}}");
             sb.AppendLine();
             sb.AppendLine($"{ii}/// <summary>Replace the entire {field.Name} collection.</summary>");
             sb.AppendLine($"{ii}public void Set{field.Name}({field.CollectionBaseType}{(field.IsNullable ? "?" : "")} value)");
             sb.AppendLine($"{ii}{{");
             sb.AppendLine($"{ii}    _state.{field.Name} = value{(field.IsNullable ? "" : "!")};");
-            sb.AppendLine($"{ii}    _node?.{replaceCall}({field.FieldId}, _serializer.Pack(value));");
+            sb.AppendLine($"{ii}    _node?.AssignChild({field.FieldId}).{replaceCall}({PackOf("value")});");
             sb.AppendLine($"{ii}    {fieldVar} = null;");
             sb.AppendLine($"{ii}}}");
         }
@@ -976,7 +1621,7 @@ namespace SharedMeta.Generator.Generators
                 sb.AppendLine($"{ii}    set");
                 sb.AppendLine($"{ii}    {{");
                 sb.AppendLine($"{ii}        _state.{field.Name} = value?.Raw;");
-                sb.AppendLine($"{ii}        _node?.MarkChildTerminal({field.FieldId}, _serializer.Pack(_state.{field.Name}));");
+                sb.AppendLine($"{ii}        _node?.AssignChild({field.FieldId}).MarkTerminal(_serializer.Pack(_state.{field.Name}));");
                 sb.AppendLine($"{ii}        {fieldVar} = null;");
                 sb.AppendLine($"{ii}    }}");
                 sb.AppendLine($"{ii}}}");
@@ -990,7 +1635,7 @@ namespace SharedMeta.Generator.Generators
                 sb.AppendLine($"{ii}    set");
                 sb.AppendLine($"{ii}    {{");
                 sb.AppendLine($"{ii}        _state.{field.Name} = value.Raw;");
-                sb.AppendLine($"{ii}        _node?.MarkChildTerminal({field.FieldId}, _serializer.Pack(value.Raw));");
+                sb.AppendLine($"{ii}        _node?.AssignChild({field.FieldId}).MarkTerminal(_serializer.Pack(value.Raw));");
                 sb.AppendLine($"{ii}        {fieldVar} = null;");
                 sb.AppendLine($"{ii}    }}");
                 sb.AppendLine($"{ii}}}");
@@ -1001,7 +1646,7 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine($"{ii}public void Set{field.Name}({field.TypeFullName} value)");
             sb.AppendLine($"{ii}{{");
             sb.AppendLine($"{ii}    _state.{field.Name} = value;");
-            sb.AppendLine($"{ii}    _node?.MarkChildTerminal({field.FieldId}, _serializer.Pack(value));");
+            sb.AppendLine($"{ii}    _node?.AssignChild({field.FieldId}).MarkTerminal(_serializer.Pack(value));");
             sb.AppendLine($"{ii}    {fieldVar} = null;");
             sb.AppendLine($"{ii}}}");
         }
@@ -1128,6 +1773,16 @@ namespace SharedMeta.Generator.Generators
                 sb.AppendLine($"{ii}                    serializer,");
                 sb.AppendLine($"{ii}                    unpackElement: bytes => serializer.Unpack<{field.ElementTypeFullName}>(bytes)!,");
                 sb.AppendLine($"{ii}                    unpackList: bytes => serializer.Unpack<{field.CollectionBaseType}?>(bytes)){suppress};");
+            }
+            else if (field.Kind == PatchFieldKind.Collection && field.CollectionWrapperType == "PatchableDictionary")
+            {
+                // Whole dictionary, then entries by key (removal / new value / in-place changes).
+                var suppress = field.IsNullable ? "" : "!";
+                var entrySubtree = field.IsElementSubWrappable
+                    ? $", applyEntrySubtree: (value, subtree) => Apply{field.ElementSubTypeName}(value!, subtree, serializer)"
+                    : "";
+                sb.AppendLine($"{ii}                state.{field.Name} = SharedMeta.Core.Patch.CollectionPatchApplier.ApplyDictionaryToField<{field.KeyTypeFullName}, {field.ValueTypeFullName}>(");
+                sb.AppendLine($"{ii}                    state.{field.Name}, child, serializer{entrySubtree}){suppress};");
             }
             else if (field.Kind == PatchFieldKind.SubWrappable)
             {

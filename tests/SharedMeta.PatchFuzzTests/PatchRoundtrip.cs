@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using SharedMeta.Core;
 using SharedMeta.Core.Patch;
 using SharedMeta.Serialization.MemoryPack;
@@ -48,9 +49,9 @@ public static class PatchRoundtrip
         mutate(wrapper);
         root.Prune();
 
-        // Serialize → deserialize the patch so any wire-format issues surface.
-        var patchBytes = Serializer.Pack(root);
-        var deserialized = Serializer.Unpack<PatchNode>(patchBytes)!;
+        // Through the wire format, so any encoding issue surfaces.
+        var patchBytes = PatchCodec.Encode(root);
+        var deserialized = PatchCodec.Decode(patchBytes);
 
         // Apply on the receiver side.
         FuzzStatePatchApplier.Apply(copy, deserialized, Serializer);
@@ -81,16 +82,49 @@ public static class PatchRoundtrip
     public static FuzzState DeepCopy(FuzzState state)
         => Serializer.Unpack<FuzzState>((ReadOnlyMemory<byte>)Serializer.Pack(state))!;
 
+    /// <summary>
+    /// Same content. Dictionary and hash set iteration order is not part of it — a per-entry patch
+    /// reproduces the entries, not the sender's slot layout — so both sides are compared with their
+    /// unordered collections sorted. The generated canonical hash must agree with that verdict.
+    /// </summary>
     public static void AssertStatesEqual(FuzzState a, FuzzState b)
     {
-        var ab = Serializer.Pack(a).ToArray();
-        var bb = Serializer.Pack(b).ToArray();
+        var ab = Serializer.Pack(Sorted(a)).ToArray();
+        var bb = Serializer.Pack(Sorted(b)).ToArray();
         if (!ByteSpanEquals(ab, bb))
         {
             throw new Xunit.Sdk.XunitException(
                 $"States differ after roundtrip.\nExpected ({ab.Length} bytes): {Hex(ab)}\nActual   ({bb.Length} bytes): {Hex(bb)}");
         }
+        Assert.Equal(FuzzStateCanonicalHash.Compute(a, Serializer), FuzzStateCanonicalHash.Compute(b, Serializer));
     }
+
+    /// <summary>A copy whose dictionaries and hash sets are rebuilt in key order.</summary>
+    public static FuzzState Sorted(FuzzState state)
+    {
+        var c = DeepCopy(state);
+        c.Counters = SortedDict(c.Counters);
+        if (c.OptionalCounters != null) c.OptionalCounters = SortedDict(c.OptionalCounters);
+        c.HeroesById = SortedDict(c.HeroesById);
+        c.Flags = new HashSet<int>(c.Flags.OrderBy(x => x));
+        if (c.OptionalFlags != null) c.OptionalFlags = new HashSet<int>(c.OptionalFlags.OrderBy(x => x));
+        return c;
+    }
+
+    /// <summary>A copy whose dictionaries and hash sets enumerate in reverse: same content, other order.</summary>
+    public static FuzzState Reversed(FuzzState state)
+    {
+        var c = DeepCopy(state);
+        c.Counters = c.Counters.Reverse().ToDictionary(kv => kv.Key, kv => kv.Value);
+        if (c.OptionalCounters != null) c.OptionalCounters = c.OptionalCounters.Reverse().ToDictionary(kv => kv.Key, kv => kv.Value);
+        c.HeroesById = c.HeroesById.Reverse().ToDictionary(kv => kv.Key, kv => kv.Value);
+        c.Flags = new HashSet<int>(c.Flags.Reverse());
+        if (c.OptionalFlags != null) c.OptionalFlags = new HashSet<int>(c.OptionalFlags.Reverse());
+        return c;
+    }
+
+    private static Dictionary<string, TValue> SortedDict<TValue>(Dictionary<string, TValue> d)
+        => d.OrderBy(kv => kv.Key, StringComparer.Ordinal).ToDictionary(kv => kv.Key, kv => kv.Value);
 
     private static bool ByteSpanEquals(byte[] a, byte[] b)
     {

@@ -460,11 +460,12 @@ namespace SharedMeta.Core
     /// 0.26.6+ Per-method opt-in for deep state comparison between client and server.
     /// Used via <c>[MetaMethod(DeepStateCheck = SnapshotTiming.X)]</c>.
     /// <para>
-    /// Mechanism: when set on a method, the client serializes the entity state at the
-    /// chosen moment(s), computes an FNV-1a CRC, and stamps it on
-    /// <c>RpcCallRequest.PreStateCrc</c>. The server (real Orleans <c>MetaProviderBase</c>
-    /// or local <c>LocalConnection</c>) re-serializes its own state at the same moments,
-    /// compares CRCs, and on mismatch ships its own full serialized state back via
+    /// Mechanism: when set on a method, the client computes the generated
+    /// <c>{State}CanonicalHash</c> of the entity state at the chosen moment(s) and stamps it on
+    /// <c>RpcCallRequest.PreStateCrc</c>. The hash covers content, not dictionary / hash set
+    /// iteration order, which legitimately differs between client and server copies. The server
+    /// (real Orleans <c>MetaProviderBase</c> or local <c>LocalConnection</c>) hashes its own state
+    /// at the same moments, compares, and on mismatch ships its own full serialized state back via
     /// <c>MetaOperation.DesyncStateBytes</c>. The client's generated <c>*ApiClient</c>
     /// fires <c>IDesyncDiagnostics.OnDeepStateDesync</c> with both binaries so a user
     /// callback can deserialize and diff (e.g. via JSON conversion).
@@ -663,10 +664,11 @@ namespace SharedMeta.Core
         /// <summary>
         /// 0.26.6+ Per-method opt-in for deep state comparison between client and server. When
         /// set to anything other than <see cref="SnapshotTiming.None"/>, the generator emits
-        /// snapshot + FNV-1a CRC logic on the client *ApiClient for THIS method only — other
-        /// methods are unaffected. The client stamps the resulting CRC on
+        /// state-hash logic (<c>{State}CanonicalHash</c>, independent of dictionary / hash set
+        /// iteration order) on the client *ApiClient for THIS method only — other
+        /// methods are unaffected. The client stamps the resulting hash on
         /// <c>RpcCallRequest.PreStateCrc</c>; the server (real or local) re-computes its own
-        /// CRC at the matching moment and ships full serialized state back via
+        /// hash at the matching moment and ships full serialized state back via
         /// <c>MetaOperation.DesyncStateBytes</c> on mismatch. Client fires
         /// <c>IDesyncDiagnostics.OnDeepStateDesync</c> with both binaries.
         /// <para>

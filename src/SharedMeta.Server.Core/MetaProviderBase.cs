@@ -124,7 +124,7 @@ public abstract class MetaProviderBase<TState> : IMetaProvider<TState>, SharedMe
     private byte[]? _emptyPatchBytes;
 
     /// <summary>A patch root with no changes: applying it does nothing, unlike "no patch", which means replay.</summary>
-    private byte[] EmptyPatchBytes => _emptyPatchBytes ??= Context.Serializer.PackForExternalUsage(new PatchNode(-1));
+    private byte[] EmptyPatchBytes => _emptyPatchBytes ??= PatchCodec.Encode(new PatchNode(-1));
 
     /// <summary>
     /// Service resolver for dependency injection (e.g., IRandomService).
@@ -1166,7 +1166,7 @@ public abstract class MetaProviderBase<TState> : IMetaProvider<TState>, SharedMe
                 if (patchRoot.HasChanges)
                 {
                     _intermediateWriter.Reset();
-                    Context.Serializer.Pack(patchRoot, _intermediateWriter);
+                    SharedMeta.Core.Patch.PatchCodec.Write(_intermediateWriter, patchRoot);
                     patchBytes = _intermediateWriter.WrittenMemory;
                     deepDesyncCrc = SharedMeta.Core.Patch.PatchCrc.Compute(patchBytes);
                 }
@@ -1316,7 +1316,7 @@ public abstract class MetaProviderBase<TState> : IMetaProvider<TState>, SharedMe
                         if (triggerPatchRoot.HasChanges)
                         {
                             _intermediateWriter.Reset(); var w = _intermediateWriter;
-                            Context.Serializer.Pack(triggerPatchRoot, w);
+                            SharedMeta.Core.Patch.PatchCodec.Write(w, triggerPatchRoot);
                             triggerPatchBytes = w.WrittenMemory;
                         }
                         else if (triggerPatchForFanOut && executionMode != ExecutionMode.ServerPatch)

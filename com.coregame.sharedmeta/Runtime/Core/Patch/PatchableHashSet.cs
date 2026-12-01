@@ -8,7 +8,7 @@ namespace SharedMeta.Core.Patch
     /// Wraps a HashSet&lt;T&gt; with automatic change tracking for ServerPatch mode.
     /// All mutating operations auto-mark the field as dirty when tracking is active.
     /// </summary>
-    public class PatchableHashSet<T> : ISet<T>, IReadOnlyCollection<T>
+    public class PatchableHashSet<T> : ISet<T>, IReadOnlyCollection<T>, IPatchRawView
     {
         private readonly HashSet<T> _set;
         private readonly PatchNode? _parentNode;
@@ -21,6 +21,7 @@ namespace SharedMeta.Core.Patch
             _parentNode = parentNode;
             _fieldId = fieldId;
             _serializer = serializer;
+            _node = PatchNode.BindField(parentNode, fieldId, serializer);
         }
 
         /// <summary>Explicitly mark this collection as dirty.</summary>
@@ -31,16 +32,29 @@ namespace SharedMeta.Core.Patch
 
         /// <summary>Access the underlying HashSet directly.</summary>
         public HashSet<T> Inner => _set;
+        object? IPatchRawView.RawObject => _set;
 
         /// <summary>Implicit conversion from HashSet for assignment compatibility in PatchWrapper setters.</summary>
         public static implicit operator PatchableHashSet<T>(HashSet<T> set) => new(set, null, 0, null);
+
+        [global::SharedMeta.Core.PatchFallback("raw HashSet handed to code patch tracking cannot follow; the collection travels whole")]
+        [return: System.Diagnostics.CodeAnalysis.NotNullIfNotNull("s")]
+        public static implicit operator HashSet<T>?(PatchableHashSet<T>? s)
+        {
+            if (s == null) return null;
+            s.MarkChanged();
+            return s._set;
+        }
 
         // Serialized once, when the patch is finalized — not on every write.
         private void MarkChanged()
         {
             if (_parentNode != null && _serializer != null)
-                _parentNode.MarkChildTerminalDeferred(_fieldId, () => _serializer.Pack(_set).ToArray());
+                PatchNode.FieldNode(ref _node, _parentNode, _fieldId).MarkTerminalDeferred(() => PatchCanonical.Pack(_set, _serializer));
         }
+
+        // Kept: after the field is assigned another set, this one's writes stay off the new node.
+        private PatchNode? _node;
 
         // === Mutating operations (auto-mark dirty) ===
 

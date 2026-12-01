@@ -316,15 +316,18 @@ public class ClientRuntimeGapTests
 
         for (int i = 0; i < 100; i++)
         {
-            dict[$"k{i}"] = i;
+            dict[$"k{i % 10}"] = i;   // 10 keys, each written 10 times
             set.Add(i);
             array[i] = i;
         }
         Assert.Equal(0, counting.Packs);
 
         root.Prune();
-        Assert.Equal(3, counting.Packs);
-        Assert.Equal(100, Serializer.Unpack<Dictionary<string, int>>(root.Children!.Single(c => c.FieldId == 1).Value!)!.Count);
+        // Dictionary: one key and one value per entry, whatever the number of writes; set, array: once.
+        Assert.Equal(10 * 2 + 2, counting.Packs);
+        var entries = root.Children!.Single(c => c.FieldId == 1).Children!;
+        Assert.Equal(10, entries.Count);
+        Assert.Equal(99, Serializer.Unpack<int>(entries.Single(e => Serializer.Unpack<string>(e.Key!) == "k9").Value!));
         Assert.Equal(99, Serializer.Unpack<int[]>(root.Children!.Single(c => c.FieldId == 3).Value!)![99]);
     }
 

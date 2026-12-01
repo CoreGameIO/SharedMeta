@@ -6,9 +6,12 @@ namespace SharedMeta.Core.Patch
 {
     /// <summary>
     /// Wraps a Dictionary&lt;TKey, TValue&gt; with automatic change tracking for ServerPatch mode.
-    /// All mutating operations auto-mark the field as dirty when tracking is active.
+    /// Setting or removing a key records that entry only (its value serialized once, at the end of
+    /// the call); Clear records a clear followed by the entries set afterwards. Raw access and
+    /// <see cref="SetDirty"/> send the whole dictionary. Iteration order is not replicated: the
+    /// receiver ends up with the same entries, not necessarily in the same order.
     /// </summary>
-    public class PatchableDictionary<TKey, TValue> : IDictionary<TKey, TValue>, IReadOnlyDictionary<TKey, TValue>
+    public class PatchableDictionary<TKey, TValue> : IDictionary<TKey, TValue>, IReadOnlyDictionary<TKey, TValue>, IPatchRawView
         where TKey : notnull
     {
         private readonly Dictionary<TKey, TValue> _dict;
@@ -22,6 +25,7 @@ namespace SharedMeta.Core.Patch
             _parentNode = parentNode;
             _fieldId = fieldId;
             _serializer = serializer;
+            _node = PatchNode.BindField(parentNode, fieldId, serializer);
         }
 
         /// <summary>Explicitly mark this collection as dirty.</summary>
@@ -32,55 +36,69 @@ namespace SharedMeta.Core.Patch
 
         /// <summary>Access the underlying Dictionary directly.</summary>
         public Dictionary<TKey, TValue> Inner => _dict;
+        object? IPatchRawView.RawObject => _dict;
 
         /// <summary>Implicit conversion from Dictionary for assignment compatibility in PatchWrapper setters.</summary>
         public static implicit operator PatchableDictionary<TKey, TValue>(Dictionary<TKey, TValue> dict) => new(dict, null, 0, null);
 
-        // Serialized once, when the patch is finalized — not on every write.
-        private void MarkChanged()
+        [global::SharedMeta.Core.PatchFallback("raw Dictionary handed to code patch tracking cannot follow; the collection travels whole")]
+        [return: System.Diagnostics.CodeAnalysis.NotNullIfNotNull("d")]
+        public static implicit operator Dictionary<TKey, TValue>?(PatchableDictionary<TKey, TValue>? d)
         {
-            if (_parentNode != null && _serializer != null)
-                _parentNode.MarkChildTerminalDeferred(_fieldId, () => _serializer.Pack(_dict).ToArray());
+            if (d == null) return null;
+            d.MarkChanged();
+            return d._dict;
         }
+
+        // Kept: after the field is assigned another dictionary, this one's writes stay off the new node.
+        private PatchNode? _node;
+        private PatchNode? Node() => _parentNode != null && _serializer != null ? PatchNode.FieldNode(ref _node, _parentNode, _fieldId) : null;
+
+        // Serialized once, when the patch is finalized — not on every write.
+        private void MarkChanged() => Node()?.MarkTerminalDeferred(() => PatchCanonical.Pack(_dict, _serializer!));
+
+        private void MarkEntrySet(TKey key) => Node()?.MarkEntrySet(_dict, key, _serializer!);
+
+        private void MarkEntryRemoved(TKey key) => Node()?.MarkEntryRemoved(_dict, key, _serializer!);
 
         // === Mutating operations (auto-mark dirty) ===
 
         public TValue this[TKey key]
         {
             get => _dict[key];
-            set { _dict[key] = value; MarkChanged(); }
+            set { _dict[key] = value; MarkEntrySet(key); }
         }
 
         public void Add(TKey key, TValue value)
         {
             _dict.Add(key, value);
-            MarkChanged();
+            MarkEntrySet(key);
         }
 
         public void Add(KeyValuePair<TKey, TValue> item)
         {
             ((ICollection<KeyValuePair<TKey, TValue>>)_dict).Add(item);
-            MarkChanged();
+            MarkEntrySet(item.Key);
         }
 
         public bool Remove(TKey key)
         {
             var removed = _dict.Remove(key);
-            if (removed) MarkChanged();
+            if (removed) MarkEntryRemoved(key);
             return removed;
         }
 
         public bool Remove(KeyValuePair<TKey, TValue> item)
         {
             var removed = ((ICollection<KeyValuePair<TKey, TValue>>)_dict).Remove(item);
-            if (removed) MarkChanged();
+            if (removed) MarkEntryRemoved(item.Key);
             return removed;
         }
 
         public void Clear()
         {
             _dict.Clear();
-            MarkChanged();
+            Node()?.MarkCollectionCleared();
         }
 
         public bool TryAdd(TKey key, TValue value)
@@ -88,11 +106,11 @@ namespace SharedMeta.Core.Patch
 #if NETSTANDARD2_1
             if (_dict.ContainsKey(key)) return false;
             _dict.Add(key, value);
-            MarkChanged();
+            MarkEntrySet(key);
             return true;
 #else
             var added = _dict.TryAdd(key, value);
-            if (added) MarkChanged();
+            if (added) MarkEntrySet(key);
             return added;
 #endif
         }

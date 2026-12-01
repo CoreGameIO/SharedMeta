@@ -1274,9 +1274,9 @@ namespace SharedMeta.Server.Core.Transport
                     SharedMeta.Core.Patch.PatchNode? serverNode = null;
                     SharedMeta.Core.Patch.PatchNode? clientNode = null;
                     if (!cachedServerPatch.IsEmpty)
-                        serverNode = _serializer.Unpack<SharedMeta.Core.Patch.PatchNode>(cachedServerPatch);
+                        serverNode = SharedMeta.Core.Patch.PatchCodec.Decode(cachedServerPatch);
                     if (request.ClientPatchBytes is { Length: > 0 })
-                        clientNode = _serializer.Unpack<SharedMeta.Core.Patch.PatchNode>(request.ClientPatchBytes);
+                        clientNode = SharedMeta.Core.Patch.PatchCodec.Decode(request.ClientPatchBytes);
 
                     if (serverNode == null && clientNode == null)
                     {

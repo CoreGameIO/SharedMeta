@@ -114,6 +114,57 @@ namespace SharedMeta.Core.Patch
             return list;
         }
 
+        /// <summary>
+        /// Apply a dictionary-field patch: the whole dictionary (<see cref="PatchNode.Value"/>) first,
+        /// then a clear (<see cref="PatchListOpKind.Clear"/> in <see cref="PatchNode.StructuralOps"/>),
+        /// then entry children — removal, a new value, in-place changes of the value. The result has
+        /// the sender's entries; its iteration order may differ.
+        /// </summary>
+        /// <returns>The field's new value — assign it back.</returns>
+        public static Dictionary<TKey, TValue>? ApplyDictionaryToField<TKey, TValue>(
+            Dictionary<TKey, TValue>? dict,
+            PatchNode dictNode,
+            IMetaSerializer serializer,
+            Action<TValue, PatchNode>? applyEntrySubtree = null)
+            where TKey : notnull
+        {
+            if (dictNode.Value != null)
+                dict = serializer.Unpack<Dictionary<TKey, TValue>?>(dictNode.Value);
+
+            if (dictNode.StructuralOps != null)
+            {
+                foreach (var op in dictNode.StructuralOps)
+                {
+                    if (op.Kind != PatchListOpKind.Clear) continue;
+                    // The sender cleared a dictionary it had; a receiver that lost track starts from empty.
+                    if (dict == null) dict = new Dictionary<TKey, TValue>();
+                    else dict.Clear();
+                }
+            }
+
+            // Entries change a dictionary the sender had; without one here there is nothing to change.
+            if (dict == null || dictNode.Children == null) return dict;
+
+            foreach (var entry in dictNode.Children)
+            {
+                if (entry.Key == null) continue;
+                if (entry.Kind == PatchChildKind.EntryRemoved)
+                {
+                    dict.Remove(serializer.Unpack<TKey>(entry.Key));
+                    continue;
+                }
+                if (entry.Kind != PatchChildKind.EntryByKey) continue;
+
+                var key = serializer.Unpack<TKey>(entry.Key);
+                if (entry.Value != null)
+                    dict[key] = serializer.Unpack<TValue>(entry.Value);
+                if (entry.Children != null && applyEntrySubtree != null
+                    && dict.TryGetValue(key, out var value) && value != null)
+                    applyEntrySubtree(value, entry);
+            }
+            return dict;
+        }
+
         private static void ApplyOp<T>(IList<T> list, PatchListOp op, Func<byte[], T> unpackElement)
         {
             switch (op.Kind)
