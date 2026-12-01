@@ -80,7 +80,9 @@ namespace SharedMeta.Generator.Generators
 
         private sealed class Finding
         {
-            public DiagnosticDescriptor Rule = null!;
+            // The id, not the descriptor: a report must name one of the static SupportedDiagnostics
+            // descriptors directly (RS1005).
+            public string RuleId = "";
             public Location Location = Location.None;
             public string[] Args = System.Array.Empty<string>();
             // The collection is this parameter: reported only if some call hands it state (an RPC
@@ -147,7 +149,13 @@ namespace SharedMeta.Generator.Generators
                         foreach (var f in facts.Findings)
                         {
                             if (f.FromParameter != null && !stateParameters.Contains(f.FromParameter)) continue;
-                            end.ReportDiagnostic(Diagnostic.Create(f.Rule, f.Location, f.Args.Concat(new[] { pair.Value }).ToArray()));
+                            var args = f.Args.Concat(new[] { pair.Value }).ToArray();
+                            end.ReportDiagnostic(f.RuleId switch
+                            {
+                                "SMORDER001" => Diagnostic.Create(PositionalOnUnordered, f.Location, args),
+                                "SMORDER002" => Diagnostic.Create(UnorderedLoop, f.Location, args),
+                                _ => Diagnostic.Create(OrderDependentBody, f.Location, args),
+                            });
                         }
                     }
                 });
@@ -253,7 +261,7 @@ namespace SharedMeta.Generator.Generators
         {
             var origin = OriginOf(collection, scope, out var parameter);
             if (origin == Origin.None) return null;
-            return new Finding { Rule = rule, Location = location, Args = args, FromParameter = parameter };
+            return new Finding { RuleId = rule.Id, Location = location, Args = args, FromParameter = parameter };
         }
 
         // Unordered collections handed to methods of this compilation: whether the callee's parameter
@@ -306,7 +314,7 @@ namespace SharedMeta.Generator.Generators
                 if (marked == null || OriginOf(marked, scope, out var parameter) == Origin.None) return;
                 var name = marked.Syntax.ToString();
                 foreach (var (why, where) in OrderDependence(loop, scope.RandomType))
-                    facts.Findings.Add(new Finding { Rule = OrderDependentBody, Location = where, Args = new[] { name, why }, FromParameter = parameter });
+                    facts.Findings.Add(new Finding { RuleId = OrderDependentBody.Id, Location = where, Args = new[] { name, why }, FromParameter = parameter });
                 return;
             }
             if (collection.Type == null || !IsUnordered(collection.Type)) return;

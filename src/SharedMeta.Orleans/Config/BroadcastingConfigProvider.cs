@@ -385,7 +385,11 @@ namespace SharedMeta.Orleans.Config
         private string AvailableVersionsForDiagnostics()
         {
             var known = Volatile.Read(ref _knownVersions);
-            if (known.Count == 0) return "(none)";
+            if (known.Count == 0)
+                return Volatile.Read(ref _initialized) == 0
+                    ? "(none — this provider was never initialized: register the config bootstrap " +
+                      "(services.ConfigureConfigs(...)) or call IServiceProvider.WarmUpConfigProvidersAsync at startup)"
+                    : "(none)";
             return string.Join(", ", known.Select(v => $"{v.Major}.{v.Minor}.{v.Patch}"));
         }
 

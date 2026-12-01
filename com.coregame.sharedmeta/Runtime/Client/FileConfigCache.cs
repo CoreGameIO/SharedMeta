@@ -30,7 +30,8 @@ namespace SharedMeta.Client
         {
             _cacheDir = cacheDir ?? throw new ArgumentNullException(nameof(cacheDir));
             _serializer = serializer ?? throw new ArgumentNullException(nameof(serializer));
-            _safeName = (typeof(TConfig).FullName ?? typeof(TConfig).Name).Replace('.', '_');
+            // '+' separates a nested type's name; keep file names to letters, digits and '_'.
+            _safeName = (typeof(TConfig).FullName ?? typeof(TConfig).Name).Replace('.', '_').Replace('+', '_');
             Directory.CreateDirectory(cacheDir);
         }
 

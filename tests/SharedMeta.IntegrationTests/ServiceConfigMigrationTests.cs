@@ -134,6 +134,31 @@ public class ServiceConfigMigrationTests
     }
 
     /// <summary>
+    /// [NoMigrate] on an async-backed provider (sync reads only what was fetched): the floor branch
+    /// 1.0 is one no client resolved — the entity was created by 1.2 — so the call can read it only
+    /// because the framework fetched it asynchronously first. The provider does not list its
+    /// versions, so the floor is the latest patch of schema 1's threshold branch.
+    /// </summary>
+    [Fact(Timeout = 60_000)]
+    public async Task NoMigrate_AsyncProvider_FetchesTheFloorBranchBeforeTheCall()
+    {
+        var server = CreateServer();
+        var playerId = UniqueId("scm-asyncfloor-");
+
+        await using (var primer = new TestClientSetup(server, playerId, clientAppVersion: "1.2.0"))
+        {
+            await primer.ConnectAsync();
+            Assert.Equal(1, await new AsyncFloorServiceQueryApi(primer.Connection, primer.Serializer).EntityApi(playerId).GetValueAsync());
+        }
+
+        await using var newer = new TestClientSetup(server, playerId, clientAppVersion: "2.0.0");
+        await newer.ConnectAsync();
+        var view = await new AsyncFloorServiceQueryApi(newer.Connection, newer.Serializer).EntityApi(playerId).GetFloorAsync();
+
+        Assert.Equal((1, 0, 1), (view.Major, view.Minor, view.Value));
+    }
+
+    /// <summary>
     /// Schema 2 is declared Breaking=true. Once an entity has migrated to schema 2 (via a
     /// 2.x subscriber), a legacy 1.x client's subscribe must be rejected with
     /// IncompatibleFeatureException — same behavior GlobalScopeState's Breaking gate already

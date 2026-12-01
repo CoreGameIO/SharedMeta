@@ -48,10 +48,11 @@ namespace SharedMeta.Server
         }
 
         /// <summary>
-        /// Map <c>GET {routePrefix}/{stateType}/{version}</c> that streams the serialized config
+        /// Map <c>GET {routePrefix}/{configType}/{version}</c> that streams the serialized config
         /// bytes for the requested version, auto-routing across all <c>[MetaConfig]</c> types
         /// declared in the assembly. Uses the generator-emitted <see cref="IConfigByteSource"/>
-        /// to pick the right <see cref="IMetaConfigProvider{TConfig}"/> by <c>stateType</c>;
+        /// to pick the right <see cref="IMetaConfigProvider{TConfig}"/> by <c>configType</c>
+        /// (the config's <c>Type.FullName</c>);
         /// works out of the box for projects that mix several distinct config types.
         /// </summary>
         /// <remarks>
@@ -114,7 +115,7 @@ namespace SharedMeta.Server
         }
 
         /// <summary>
-        /// Map <c>GET {routePrefix}/{stateType}/{version}</c> for a single specific
+        /// Map <c>GET {routePrefix}/{configType}/{version}</c> for a single specific
         /// <typeparamref name="TConfig"/>. The endpoint resolves
         /// <see cref="IMetaConfigProvider{TConfig}"/> from DI and serializes via
         /// <see cref="IMetaSerializer"/> — both must be registered on
@@ -132,10 +133,10 @@ namespace SharedMeta.Server
             where TConfig : class
         {
             if (endpoints is null) throw new ArgumentNullException(nameof(endpoints));
-            var route = NormalizeRoute(routePrefix) + "/{stateType}/{version}";
+            var route = NormalizeRoute(routePrefix) + "/{configType}/{version}";
 
             return endpoints.MapGet(route, async (
-                string stateType,
+                string configType,
                 string version,
                 IMetaConfigProvider<TConfig> provider,
                 IMetaSerializer serializer,
@@ -171,8 +172,10 @@ namespace SharedMeta.Server
             }).WithMetaTransportTelemetry(endpoints.ServiceProvider, SharedMeta.Server.Core.Telemetry.TransportTelemetry.Http);
         }
 
-        // A published version's bytes never change (a republish under the same version is an admin
-        // correction that also bumps clients' refresh), so caches and CDNs may keep them.
+        // A published version's bytes do not change: the admin and bootstrap paths refuse different
+        // content under a published version, so caches and CDNs may keep them. The exception is the
+        // LoadAlways dev strategy (and direct IConfigRegistry.PublishAsync), which overwrite — no CDN
+        // belongs in front of a dev server.
         private static void MarkImmutable(HttpContext http)
             => http.Response.Headers["Cache-Control"] = "public, max-age=31536000, immutable";
 

@@ -153,7 +153,9 @@ namespace SharedMeta.Core
         private void FetchFailedLocked((Type Type, MetaConfigVersion Version) key, Exception? error)
         {
             _reported.Remove(key);
-            MetaLog.Error($"[Config] {key.Type.Name} {key.Version} could not be fetched for replay: {error?.Message ?? "no instance returned"}", error);
+            var message = $"[Config] {key.Type.Name} {key.Version} could not be fetched for replay: {error?.Message ?? "no instance returned"}";
+            if (error != null) MetaLog.Error(message, error);
+            else MetaLog.Error(message);
         }
     }
 
@@ -191,19 +193,28 @@ namespace SharedMeta.Core
     public static class ServiceConfigLookup
     {
         /// <summary>
-        /// First entry assignable to <typeparamref name="TConfig"/>, or null.
+        /// The entry of exactly <typeparamref name="TConfig"/>, else the first one assignable to it,
+        /// or null.
         /// </summary>
+        /// <remarks>
+        /// Exact first: with a base and a derived config on one state (<c>ShopConfig</c>,
+        /// <c>VipShopConfig : ShopConfig</c>) the base accessor must not get the derived instance
+        /// just because its service registered first.
+        /// </remarks>
         public static TConfig? Find<TConfig>(IReadOnlyList<object>? configs) where TConfig : class
         {
             if (configs == null) return null;
 
             // One entry per [ServiceConfig] declared on the entity — small enough that a scan
             // beats building and carrying a per-context type map.
+            TConfig? assignable = null;
             for (int i = 0; i < configs.Count; i++)
             {
-                if (configs[i] is TConfig match) return match;
+                if (configs[i] is not TConfig match) continue;
+                if (match.GetType() == typeof(TConfig)) return match;
+                assignable ??= match;
             }
-            return null;
+            return assignable;
         }
     }
 }

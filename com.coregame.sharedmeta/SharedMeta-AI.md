@@ -560,7 +560,8 @@ Fresh entity → one call, `target` = highest schema its client allows. Persiste
 **Available during `[MetaInit]`:**
 - `Context.Random` / `Context.ServerRandom` — deterministic randomness
 - `Config` / `[ServiceConfig]` accessors — resolved for the client that triggered init, same as its method calls (see [Per-Client Config Branches & State Migration](#per-client-config-branches--state-migration))
-- `Context.Version` / `Context.ConfigVersion` — current schema and config version (0.19.0+)
+- `Context.Version` / `Context.ConfigVersions` — current schema and the config versions
+- `State` — entity state to mutate
 
 ### Normalizing Loaded State (`IStateLoadedHook`)
 
@@ -579,7 +580,6 @@ public bool OnLoadedFromStorage()
 - Clients never deserialize state themselves (no client-side storage) — they get the normalized snapshot. A client-side counterpart is deliberately absent.
 - `true` → grain marked dirty, persisted on deactivation (only if a record exists). No immediate write.
 - Rules: idempotent, state-only (no Context/random/time/services), condition on absence not emptiness. Not for derived caches/indexes (stale after methods, ServerPatch, replay); not for versioned transforms (`[MetaInit]`).
-- `State` — entity state to mutate
 
 ### Static Game Configuration
 
@@ -608,15 +608,16 @@ public interface IGameService : IMetaService { ... }
 `[ServiceConfig]` is the only way to bind a config — `[MetaService(ConfigType = ...)]`, `DefaultConfig`, `[MetaConfig(Default = true)]` and `Context.Config` were removed in 0.50.0. See [Multiple Configs](#multiple-configs-serviceconfig).
 
 Server provides config via `IMetaConfigProvider<TConfig>`:
-- `GetConfig(MetaConfigVersion version)` — return config for a specific version (called repeatedly during migration steps; cache it). An async-backed provider may serve only already-materialized versions here and throw on a miss
+- `GetConfig(MetaConfigVersion version)` — return config for a specific version (called repeatedly; cache it). An async-backed provider may serve only already-materialized versions here and throw on a miss
 - `GetConfigAsync(MetaConfigVersion version)` — async materialization; the framework calls it before every dispatch (RPC and query), so per-call config never depends on a sync fetch
 - `PublishGeneration` — bump on publish/unpublish; active entities drop their cached config and re-materialize on the next call
-- `ResolveLatestMatching(int major, int minor)` — materialize an `x` capture in a `[MetaConfigVersion]` rule's `Patch` slot
+- `ResolveLatestMatching(int major, int minor[, int minPatch])` — latest published patch of a branch, for a `[MetaConfigVersion]` rule whose config patch is `*` or `N+`
+- `TryResolveLatestBelow(MetaConfigVersion bound, out version)` — optional; newest published version below a bound, for `[NoMigrate]` floor configs
 - `GetDownloadUrl(MetaConfigVersion version)` — optional URL for client download
 
 > **0.28.0**: `services.ConfigureConfigs(o => { o.UseBootstrapper<ConfigBootstrapper>(); o.Strategy = ConfigSeedStrategy.LoadIfNew; });`. `IConfigBootstrapper` methods are typed generic (`GetVersionAsync<TConfig>` / `GetBytesAsync<TConfig>`), dispatched per `[MetaConfig]` by the generator-emitted `GeneratedConfigCatalog : IConfigCatalog`. Wizard emits a project-side `ConfigBootstrapper.cs` with one typed `if (typeof(TConfig) == typeof(GameConfig))` branch per template config. Built-in `DirectoryConfigBootstrapper` (read-only `{root}/{Type.Name}/{M.m.p}.bin` scan) stays for image-baked delivery. Project pre-bootstrap work (YAML compile etc.) registers as its own `IHostedService` before `ConfigureConfigs`. `IConfigByteSource.Configs` + `ConfigTypeEntry` + `DefaultInstanceConfigBootstrapper` + `UseDefaultInstances` were removed — catalog replaces them. `IConfigRegistry` + `IConfigAdminGrain` ship typed `<TConfig>` extensions for compile-time-safe call sites; wire protocol stays string-based. Admin tools call `IConfigAdminGrain` directly from a connected Orleans client — operations: `ListConfigsAsync` / `GetConfigAsync` / `DownloadAsync` / `UploadAsync` / `UnpublishAsync` + client-version control (`Get` / `Set{Current,Min,Max}ClientVersionAsync`). `ClientVersionOptions` (`appsettings.json "ClientVersion"` section: `Current`/`Min`/`Max`/`Server`) seeds `ICurrentClientVersionGrain` + `MetaTransportOptions`; the auto-registered `DefaultClientVersionService` (`IConfigVersionResolver` + `IHostedService`) tracks runtime grain overrides via 30-s poll for cross-silo propagation.
 
-> **Changed in 0.19.0**: config is no longer pinned per entity. `EntityGrainState.ConfigVersion` was removed (`Id(6)` is a tombstone). Config is resolved **per RPC call** from the connecting client's `RpcCall.CallerClientVersion`, so a single grain serves multiple branches. See [Per-Client Config Branches & State Migration](#per-client-config-branches--state-migration). `IConfigVersionResolver` is still supported for A/B tests on top of the resolved version.
+> Config versions are resolved **per call**, never persisted with the entity (`EntityGrainState.ConfigVersion` was removed; `Id(6)` is a tombstone): a Private/Shared entity with a live session runs every call under the runtime **pin** its first subscriber set; a Global entity under `IConfigVersionResolver.CurrentClientVersion`; anything else under the caller's version (a server-originated call: the owner's, else `CurrentClientVersion`). Broadcasts and replies carry `ExecutedConfigVersions`, and replays run under them. `IConfigVersionResolver.ResolveVersion` adds per-entity A/B on top. See [Per-Client Config Branches & State Migration](#per-client-config-branches--state-migration) and the `EntityScope` table.
 
 Client access: `client.GetEntityConfig<GameConfig>(entityId)` — returns resolved config after subscribing.
 
@@ -764,12 +765,13 @@ public partial class GameConfig { … }
 ```
 
 **Pattern grammar** (`Major.Minor.Patch`):
-- `2.0.5` — literal, exact match
-- `x` — capture, propagates from `Client` to `Config` (so `1.x.*` → `1.x.*` routes 1.5.0 → 1.5.* and 1.6.2 → 1.6.* with one rule)
-- `2.2+` — range, matches 2.2 or higher within the same major
-- `*` — wildcard (terminal, no propagation)
+- `N` — exact (Client and Config)
+- `N+` — Client: N or higher. Config, patch only: the latest published patch, at least N
+- `x` — Client: any. Config: the client's value in that position (`1.x.*` → `1.x.*` routes 1.5.0 → 1.5 and 1.6.2 → 1.6 with one rule)
+- `*` — Client: any. Config, patch only: the latest published patch
+- omitted component — Client: any (`"1.2"` = `"1.2.*"`); Config: 0 (`"1.2"` = `"1.2.0"`)
 
-Resolution picks most-specific (literal > capture > range > wildcard). Multiple attributes allowed. The framework calls `IMetaConfigProvider.ResolveLatestMatching(major, minor)` to materialize `x` captures in the `Patch` slot.
+The most specific Client pattern wins, compared position by position from Major (literal > range, higher minimum first > any); declaration order does not matter. A duplicate Client pattern or a malformed component is a build error (`SMCFG001` / `SMCFG002`) and throws at runtime. "Latest published patch" goes through `IMetaConfigProvider.ResolveLatestMatching(major, minor, minPatch)`.
 
 #### `[MetaStateVersion]` — schema migration breakpoints (on the state class)
 
@@ -789,28 +791,29 @@ A fresh entity gets one `[MetaInit]` call targeting the highest schema its clien
 ```csharp
 [MetaMethod(Mode = ExecutionMode.Server)]
 [NoMigrate]
-void DepositGift(GiftItem item);              // skip lazy migration; pin Config to schema-floor
+void DepositGift(GiftItem item);              // skip lazy migration; gated configs at the schema floor
 
 [MetaMethod(Mode = ExecutionMode.Server)]
 [MinStateVersion(2)]
 void UseSeasonalAbility(int abilityId);       // cap migration target at schema 2
 ```
 
-- **`[NoMigrate]`** — method skips lazy migration entirely. Use for cross-entity "administrative" calls (gift sending) where forcing the recipient to upgrade is wrong. Method body must be schema-tolerant.
+- **`[NoMigrate]`** — method skips lazy migration entirely; each config a `[MetaStateVersion]` gate names runs at the highest branch not requiring migration past the entity's schema (the caller's own if it is below the next threshold, else the newest published below it via `TryResolveLatestBelow`, else the latest patch of the current threshold branch); other configs at the caller's usual version. Use for cross-entity "administrative" calls (gift sending) where forcing the recipient to upgrade is wrong. Method body must be schema-tolerant.
 - **`[MinStateVersion(N)]`** — caps migration at N. If state < N, migrate up to N and stop; if state ≥ N, no migration runs.
 
 #### When migration runs
 
 | Entry point | Cap source |
 |---|---|
-| `EntityGrain.SubscribeAsync` | `ComputeSchemaCapForClient(clientVersion)` |
-| `MetaProviderBase.HandleCallAsync` | `min(method's [MinStateVersion], ComputeSchemaCapForClient(call.CallerClientVersion))` |
+| `EntityGrain.SubscribeAsync` | `ComputeSchemaCapForClient(clientVersion)` — skipped while a non-Global pin is active (a newer joiner never migrates a live session) |
+| `MetaProviderBase.HandleCallAsync` | `min(method's [MinStateVersion], ComputeSchemaCapForClient(caller's version))` — server-originated: the owner's version, else `CurrentClientVersion` |
 | `MetaProviderBase.HandleQueryAsync` | same |
 | `OnActivateAsync` | **not driven by activation** — only loads persisted state |
+| `IEntityGrain.ForceMigrateToFloorAsync(floor, evenWithSubscribers)` | admin: migrates under the floor version's configs; skipped with live subscribers unless forced (then they receive the migrated state) |
 
 A 1.x client subscribing to a fresh entity gets schema 1 (base init only). A 2.x client subscribing later triggers lazy migration to schema 2. Cross-entity calls propagate the originating client's version through `MetaContext.CallerClientVersion` → next entity's `RpcCall.CallerClientVersion`, so the migration cap follows the chain.
 
-The per-entity `IsClientConfigCompatible` gate rejects subscribes from clients whose resolved config branch can't satisfy the entity's persisted schema (clear error message, "your app version is too old for this entity's current state").
+For steps declared `[MetaStateVersion(..., Breaking = true)]`, the per-entity `IsClientConfigCompatible` gate rejects subscribes from clients whose resolved config branch can't satisfy the entity's persisted schema (`IncompatibleFeatureException`, `FeatureKind = "State"`). Non-breaking steps let old clients in. `[MetaStateVersion]` with no `[MetaInit]` on any service of the state is a build error.
 
 #### `MaxClientVersion` + downgrade tracking
 
@@ -846,13 +849,13 @@ public partial class Clan : ISharedState { … }
 
 | Scope | Subscribers | Config-version pin | Per-call config | Optimistic / CrossOptimistic |
 |---|---|---|---|---|
-| `Private` | Owner only (others may cross-entity-call without subscribing) | Established on owner's first connect; survives grain's active lifetime; dropped on Orleans idle-deactivation | From pin | Safe |
-| `Shared` | First subscriber pins; subsequent joiners validated against it (patch downgrade OK; `Major.Minor` mismatch rejects via `EntityAccessDeniedException`) | First subscriber's resolved versions | From pin | Safe |
+| `Private` | Owner only (others may cross-entity-call without subscribing) | Established on owner's first connect; dropped when the last subscriber leaves or on deactivation | From pin | Safe |
+| `Shared` | First subscriber pins; joiners run under the pin (a joiner below a `[MetaConfigStructureBoundary]` the pin is past is force-patched) | First subscriber's resolved versions | From pin | Safe |
 | `Global` | Open subscribe gated on `IsClientConfigCompatible` | **Never pinned** — resolved fresh from `IConfigVersionResolver.CurrentClientVersion` on every call (throws if not configured) | Always under `CurrentClientVersion`-resolved version | **Not safe** for config-reading bodies — use `Server` / `ServerPatch` / `ServerReplace` / `Query` / `Signal` / `LocalQuery`. Build error `SHMETA_OPT_GLOBAL` on `Optimistic`/`CrossOptimistic` (incl. default mode) when the service declares a config; opt out per method with `[MetaMethod(AllowOptimisticOnGlobal = true)]` |
 
-The pin is *runtime grain state*, not persisted. Idle-deactivation drops it; next first-subscriber re-establishes from scratch (Shared session "next day" naturally picks up newer configs and migrates state forward via `[MetaStateVersion]`).
+The pin is *runtime grain state*, not persisted. The last subscriber leaving (or deactivation) drops it; the next first-subscriber re-establishes from scratch (Shared session "next day" naturally picks up newer configs and migrates state forward via `[MetaStateVersion]`).
 
-**Cold calls into a deactivated Private entity** fall back to project policy via `IConfigVersionResolver` (returns `default(MetaConfigVersion)` if not registered, transitional permissive behaviour pending strict-throw follow-up).
+**Cold calls into a Private entity** (no pin) resolve under the caller's version; a server-originated one under the owner's, else `IConfigVersionResolver.CurrentClientVersion`; with none available the call fails naming the missing resolver.
 
 **Admin force-migrate (0.21.0+):** drop support for an old config branch by sweeping entity IDs (from your player DB / storage) and calling `entityGrain.ForceMigrateToFloorAsync("3.0.0")` on each. Runs the full `[MetaStateVersion]` migration ladder up to the floor's required schema, every step under the floor version's configs, and persists; returns `ForceMigrateOutcome`. An entity with live subscribers is skipped (`SkippedActiveSubscribers`) — retry later, or pass `evenWithSubscribers: true` when the old schema must not stay live (an exploit): the subscribers then receive the migrated state.
 

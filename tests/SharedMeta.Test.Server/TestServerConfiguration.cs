@@ -48,6 +48,8 @@ public static class TestServerConfiguration
         new(v => new InitStartKitConfig { Major = v.Major, StartGold = 100 * v.Major });
     public static readonly AsyncOnlyEchoConfigProvider<FreshInitConfig> FreshInitProvider =
         new(v => new FreshInitConfig { Major = v.Major, Minor = v.Minor });
+    public static readonly AsyncOnlyEchoConfigProvider<AsyncFloorConfig> AsyncFloorProvider =
+        new(v => new AsyncFloorConfig { Major = v.Major, Minor = v.Minor });
 
     /// <summary>
     /// Register all test meta services using generated ConfigureMeta.
@@ -85,6 +87,8 @@ public static class TestServerConfiguration
         // 0.33.0 Phase B: [ServiceConfig] schema-floor migration parity fixture.
         services.AddSingleton<IMetaConfigProvider<ServiceConfigMigrationConfig>>(new TestServiceConfigMigrationConfigProvider());
         services.AddSingleton<IMetaConfigProvider<SharedMigrationConfig>>(new TestSharedMigrationConfigProvider());
+        services.AddSingleton<IMetaConfigProvider<BoundaryConfig>>(new TestBoundaryConfigProvider());
+        services.AddSingleton<IMetaConfigProvider<AsyncFloorConfig>>(AsyncFloorProvider);
         // Live-rollout fixture: a provider whose content an admin can republish at runtime.
         // Singleton, and the test mutates the same instance the grains read.
         services.AddSingleton<IMetaConfigProvider<RolloutConfig>>(RolloutConfigProvider);
@@ -366,6 +370,11 @@ public class TestServiceConfigMigrationConfigProvider : IMetaConfigProvider<Serv
         version = Published.Where(v => v < bound).DefaultIfEmpty().Max();
         return version != default;
     }
+}
+
+public class TestBoundaryConfigProvider : IMetaConfigProvider<BoundaryConfig>
+{
+    public BoundaryConfig GetConfig(MetaConfigVersion version) => new BoundaryConfig { Step = version.Major * 10 };
 }
 
 public class TestSharedMigrationConfigProvider : IMetaConfigProvider<SharedMigrationConfig>

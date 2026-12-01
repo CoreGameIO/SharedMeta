@@ -257,7 +257,7 @@ A fresh entity gets one call targeting the highest schema its client allows; a p
 - `State` — entity state to mutate
 - `Context.Random` and `Context.ServerRandom` — deterministic randomness for init
 - `Config` / `[ServiceConfig]` accessors — resolved for the client that triggered init, same as a method call from that client (never a historical branch)
-- `Context.Version` / `Context.ConfigVersion` — current schema and config version (0.19.0+)
+- `Context.Version` / `Context.ConfigVersions` — current schema and the config versions
 
 ### Normalizing Loaded State (`IStateLoadedHook`)
 
@@ -352,18 +352,18 @@ public partial class GameServiceImpl : IGameService
 ```csharp
 public class GameConfigProvider : IMetaConfigProvider<GameConfig>
 {
-    public MetaConfigVersion CurrentVersion => new(2, 0, 0);
     public GameConfig GetConfig(MetaConfigVersion version) => /* fetch by version */;
+    // Optional — the latest published patch of a branch (default: every branch is a single .0 patch).
     public MetaConfigVersion ResolveLatestMatching(int major, int minor) => new(major, minor, 0);
     public string? GetDownloadUrl(MetaConfigVersion version)
-        => $"https://example.com/config/{version.Major}/{version.Minor}";
+        => $"https://example.com/config/{version}";
 }
 
 // Register in DI:
 services.AddSingleton<IMetaConfigProvider<GameConfig>>(new GameConfigProvider());
 ```
 
-`MetaConfigVersion` is `Major.Minor.Patch` as of 0.19.0. `ResolveLatestMatching` is called by the `[MetaConfigVersion]` resolver to materialize `Patch` captures (e.g. `1.6.x` → `1.6.17`).
+`MetaConfigVersion` is `Major.Minor.Patch`. `ResolveLatestMatching` answers a `[MetaConfigVersion]` rule whose config patch is `*` or `N+` (e.g. `1.6.*` → `1.6.17`). With Orleans, `BroadcastingConfigProvider<TConfig>` (registered by `ConfigureMeta()`) serves configs from the registry.
 
 ### 5. Config Admin & Bootstrap (0.27.0+ / 0.28.0)
 
@@ -468,7 +468,7 @@ Declare on the config class which client app version maps to which config:
 public partial class GameConfig { … }
 ```
 
-Pattern grammar — `Major.Minor.Patch` with `x` (capture, propagates to Config), `N+` (range), `*` (wildcard), or literal values. The framework resolves each connecting client per-RPC and binds each config to the matching branch.
+Pattern grammar — `Major.Minor.Patch`. Client side: `N` (exact), `N+` (N or higher), `x` / `*` (any); an omitted component means any. Config side: `N`, `x` (the client's value), and in the patch `*` (latest published) or `N+` (latest, at least N); an omitted component means 0. The most specific Client pattern wins, compared from Major; a duplicate Client pattern or a malformed component is a build error (`SMCFG001`/`SMCFG002`).
 
 #### Schema migration breakpoints
 
@@ -481,11 +481,11 @@ Declare on a state class that schema N requires config ≥ X:
 public partial class ProfileState : ISharedState { … }
 ```
 
-Migration is **client-aware** — a 1.x client connecting to a fresh entity gets schema 1. A 2.x client creating a fresh entity gets it directly at schema 2; reaching an existing schema-1 entity, it triggers the 1→2 step. Both run under the 2.x client's own config. The per-entity `IsClientConfigCompatible` gate rejects subscribes from clients whose config branch can't satisfy the entity's persisted schema.
+Migration is **client-aware** — a 1.x client connecting to a fresh entity gets schema 1. A 2.x client creating a fresh entity gets it directly at schema 2; reaching an existing schema-1 entity, it triggers the 1→2 step. Both run under the 2.x client's own config. While a session holds a config pin, a newer joiner does not migrate it. For a step declared `Breaking = true`, the per-entity `IsClientConfigCompatible` gate rejects subscribes from clients whose config branch can't satisfy the entity's persisted schema; non-breaking steps let them in.
 
 #### Per-method controls
 
-- **`[NoMigrate]`** — skip lazy migration; pin each gated config to its schema-floor branch. Use for cross-entity "administrative" calls (gift sending) so the recipient isn't force-upgraded.
+- **`[NoMigrate]`** — skip lazy migration; each gated config runs at the highest branch not requiring migration past the entity's schema. Use for cross-entity "administrative" calls (gift sending) so the recipient isn't force-upgraded.
 - **`[MinStateVersion(N)]`** — cap migration target at schema N for this method.
 
 ```csharp
@@ -528,8 +528,8 @@ public partial class Clan : ISharedState { … }
 
 | Scope | Subscribers | Config-version pin | Optimistic? |
 |---|---|---|---|
-| `Private` | Owner only (others may cross-entity-call without subscribing) | Established on owner's first connect; lives for grain's active lifetime | Safe |
-| `Shared` | First subscriber establishes pin; joiners validated (`Major.Minor` must match; patch downgrade allowed) | First subscriber's resolved versions | Safe |
+| `Private` | Owner only (others may cross-entity-call without subscribing) | Established on owner's first connect; dropped when the last subscriber leaves | Safe |
+| `Shared` | First subscriber establishes pin; joiners run under it (a joiner below a `[MetaConfigStructureBoundary]` the pin is past is force-patched) | First subscriber's resolved versions | Safe |
 | `Global` | Open subscribe gated on schema compatibility | **Never pinned** — always `IConfigVersionResolver.CurrentClientVersion`-resolved | Not safe for config-reading bodies — use Server / ServerPatch. With a declared config, `Optimistic` (the default) is a build error `SHMETA_OPT_GLOBAL`; opt out with `[MetaMethod(AllowOptimisticOnGlobal = true)]` for bodies that don't read config |
 
 Set up `MetaClientOptions.ClientAppVersion` on the client so server-side resolution can route per-client config branches:

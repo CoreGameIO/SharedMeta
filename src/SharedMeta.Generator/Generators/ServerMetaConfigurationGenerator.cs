@@ -588,7 +588,7 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine();
 
             // 3c. Generate IConfigByteSource (0.26.2+): non-generic byte source paired with
-            //     app.MapMetaConfigDownload() (no generic) — auto-routes by stateTypeName.
+            //     app.MapMetaConfigDownload() (no generic) — auto-routes by config type name.
             GenerateConfigByteSource(sb, byStateType, stateless);
             sb.AppendLine();
 
@@ -688,7 +688,7 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine();
 
             // 3c. Generate IConfigByteSource (0.26.2+): non-generic byte source paired with
-            //     app.MapMetaConfigDownload() (no generic) — auto-routes by stateTypeName.
+            //     app.MapMetaConfigDownload() (no generic) — auto-routes by config type name.
             GenerateConfigByteSource(sb, byStateType, stateless);
             sb.AppendLine();
 
@@ -2512,7 +2512,7 @@ namespace SharedMeta.Generator.Generators
 
         /// <summary>
         /// Generate IConfigByteSource implementation — non-generic,
-        /// auto-routes (stateTypeName, configTypeName, version) to the right
+        /// auto-routes (configTypeName, version) to the right
         /// IMetaConfigProvider&lt;TConfig&gt; using the same state→config map as
         /// GeneratedConfigDownloadUrlResolver, serializes via the supplied IMetaSerializer.
         /// </summary>
@@ -2527,7 +2527,7 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("    /// <summary>");
             sb.AppendLine("    /// Generated non-generic config byte source. Pair with app.MapMetaConfigDownload()");
             sb.AppendLine("    /// (no generic parameter) to serve all configs from a single endpoint, routed by");
-            sb.AppendLine("    /// (stateTypeName, configTypeName) at request time.");
+            sb.AppendLine("    /// configTypeName (Type.FullName) at request time.");
             sb.AppendLine("    /// </summary>");
             sb.AppendLine("    public sealed class GeneratedConfigByteSource : SharedMeta.Server.Core.IConfigByteSource");
             sb.AppendLine("    {");
@@ -2695,7 +2695,7 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("    /// <summary>");
             sb.AppendLine("    /// Generated config download URL resolver.");
             sb.AppendLine("    /// Resolves download URLs via IMetaConfigProvider instances from DI, routed by");
-            sb.AppendLine("    /// (stateTypeName, configTypeName).");
+            sb.AppendLine("    /// configTypeName (Type.FullName).");
             sb.AppendLine("    /// </summary>");
             sb.AppendLine("    public sealed class GeneratedConfigDownloadUrlResolver : SharedMeta.Server.Core.IConfigDownloadUrlResolver");
             sb.AppendLine("    {");

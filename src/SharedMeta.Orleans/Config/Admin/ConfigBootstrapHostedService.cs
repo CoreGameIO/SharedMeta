@@ -138,9 +138,14 @@ namespace SharedMeta.Orleans.Config.Admin
                     return;
                 }
 
-                var outcome = await _owner._registry.PublishIfChangedAsync<TConfig>(version.Value, seed.Bytes).ConfigureAwait(false);
+                // LoadAlways is the dev strategy whose point is that an edited file overwrites the
+                // version it reports; every other strategy refuses to change a published version.
+                var outcome = await _owner._registry.PublishIfChangedAsync<TConfig>(version.Value, seed.Bytes,
+                    failOnDrift: _owner._options.Strategy != ConfigSeedStrategy.LoadAlways).ConfigureAwait(false);
 
-                await _owner.RecordAuditAsync(fullName, version.Value, seed).ConfigureAwait(false);
+                // Unchanged wrote nothing: the audit keeps the original publish (who, when, origin).
+                if (outcome != ConfigPublishOutcome.Unchanged)
+                    await _owner.RecordAuditAsync(fullName, version.Value, seed).ConfigureAwait(false);
 
                 log.LogInformation(
                     "ConfigBootstrap: {Name} v{Version} ({Size} B, {Origin}, {Strategy}) → {Outcome}",

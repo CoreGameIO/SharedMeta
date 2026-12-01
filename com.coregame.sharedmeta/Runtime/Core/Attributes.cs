@@ -79,9 +79,10 @@ namespace SharedMeta.Core
         /// <summary>
         /// Global / shared-world entity — e.g. a clan, a leaderboard, a global PvP arena.
         /// No per-session pin; the entity always operates under the versions resolved from
-        /// <c>IConfigVersionResolver.CurrentClientVersion</c>. Subscribers must support those
-        /// versions or are rejected. Admin-driven config rollouts cause a push notification
-        /// to active subscribers, who fetch the new configs to keep replaying broadcasts.
+        /// <c>IConfigVersionResolver.CurrentClientVersion</c>; a subscriber is rejected only when
+        /// a <c>Breaking</c> schema step needs a config branch it cannot resolve. After a rollout,
+        /// subscribers learn the new versions from the <c>ExecutedConfigVersions</c> of the
+        /// broadcasts and fetch them on demand — there is no push.
         ///
         /// <see cref="ExecutionMode.Optimistic"/> and <see cref="ExecutionMode.CrossOptimistic"/>
         /// are unsafe on Global entities: the client cannot guarantee its local config matches

@@ -90,7 +90,7 @@ namespace SharedMeta.Orleans.Config.Admin
         }
 
         public async Task<ConfigOverview> UploadAsync(
-            string name, string version, byte[] bytes, string origin, string publishedBy, string? notes = null, bool failOnDrift = false)
+            string name, string version, byte[] bytes, string origin, string publishedBy, string? notes = null, bool failOnDrift = true)
         {
             if (bytes is null) throw new ArgumentNullException(nameof(bytes));
             var v = StrictVersion(version);
@@ -250,9 +250,10 @@ namespace SharedMeta.Orleans.Config.Admin
             public async Task HandleAsync<TConfig>(string fullName, string displayName, CancellationToken ct) where TConfig : class
             {
                 var outcome = await _registry.PublishIfChangedAsync<TConfig>(_version, _bytes, _failOnDrift);
-                await _grains.GetGrain<IConfigMetadataGrain>(fullName)
-                    .RecordPublishAsync(_version.ToString(), _bytes.Length, _origin, _publishedBy, _notes)
-                    ;
+                // Nothing was written: the audit row keeps who published these bytes and when.
+                if (outcome != ConfigPublishOutcome.Unchanged)
+                    await _grains.GetGrain<IConfigMetadataGrain>(fullName)
+                        .RecordPublishAsync(_version.ToString(), _bytes.Length, _origin, _publishedBy, _notes);
                 _logger.LogInformation(
                     "ConfigAdmin: upload {Name} v{Version} ({Bytes} B, origin={Origin}, by={By}) → {Outcome}",
                     fullName, _version, _bytes.Length, _origin, _publishedBy, outcome);

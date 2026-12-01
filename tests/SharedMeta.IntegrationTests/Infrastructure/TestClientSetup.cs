@@ -92,6 +92,8 @@ public class TestClientSetup : IAsyncDisposable
         _client.Resolver.RegisterConfigProvider(
             new VersionEchoConfigProvider<SharedMeta.Test.Meta1.SharedMigrationConfig>(v => new SharedMeta.Test.Meta1.SharedMigrationConfig { Major = v.Major }));
         _client.Resolver.RegisterConfigProvider(
+            new VersionEchoConfigProvider<SharedMeta.Test.Meta1.BoundaryConfig>(v => new SharedMeta.Test.Meta1.BoundaryConfig { Step = v.Major * 10 }));
+        _client.Resolver.RegisterConfigProvider(
             new VersionEchoConfigProvider<SharedMeta.Test.Meta1.GlobalScopeConfig>(v => new SharedMeta.Test.Meta1.GlobalScopeConfig
             {
                 Major = v.Major,

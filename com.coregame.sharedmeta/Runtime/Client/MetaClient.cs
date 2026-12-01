@@ -319,10 +319,8 @@ namespace SharedMeta.Client
         /// <summary>
         /// Convenience helper for <see cref="DownloadingConfigProvider{TConfig}"/>: maps a
         /// <see cref="MetaConfigVersion"/> to the server-issued download URL by calling
-        /// <see cref="IConnection.GetConfigDownloadUrlAsync"/>. <paramref name="stateTypeName"/>
-        /// must match the state that owns the config; <paramref name="configTypeName"/>
-        /// disambiguates which config on that state (0.33.0+ — a state can expose several
-        /// independently-typed configs via <see cref="SharedMeta.Core.ServiceConfigAttribute"/>).
+        /// <see cref="IConnection.GetConfigDownloadUrlAsync"/>, keyed by the config's
+        /// <c>Type.FullName</c> and version — no state involved.
         /// </summary>
         public ConfigProvider.UrlResolverDelegate ConfigDownloadUrlResolver => Connection.GetConfigDownloadUrlAsync;
 

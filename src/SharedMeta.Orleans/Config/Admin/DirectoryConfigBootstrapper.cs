@@ -37,7 +37,8 @@ namespace SharedMeta.Orleans.Config.Admin
     {
         private readonly string _root;
         private readonly ILogger<DirectoryConfigBootstrapper> _logger;
-        private readonly Dictionary<Type, (string Path, MetaConfigVersion Version, string Folder)> _resolved = new();
+        // A DI singleton: the bootstrap and an admin re-seed may scan at the same time.
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<Type, (string Path, MetaConfigVersion Version, string Folder)> _resolved = new();
 
         public DirectoryConfigBootstrapper(string root, ILogger<DirectoryConfigBootstrapper>? logger = null)
         {
@@ -59,9 +60,11 @@ namespace SharedMeta.Orleans.Config.Admin
                 return Task.FromResult<MetaConfigVersion?>(null);
             }
 
+            // Strict: "1.2.old.bin" or "notes.bin" is not a version (Parse would read the first as 1.2.0).
             var latest = Directory.EnumerateFiles(folder, "*.bin")
-                .Select(path => (path, version: MetaConfigVersion.Parse(Path.GetFileNameWithoutExtension(path))))
-                .Where(x => x.version != default)
+                .Select(path => (path, ok: MetaConfigVersion.TryParse(Path.GetFileNameWithoutExtension(path), out var v), version: v))
+                .Where(x => x.ok)
+                .Select(x => (x.path, x.version))
                 .OrderByDescending(x => x.version)
                 .FirstOrDefault();
 
