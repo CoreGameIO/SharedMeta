@@ -90,6 +90,8 @@ public class TestClientSetup : IAsyncDisposable
                 Patch = v.Patch,
             }));
         _client.Resolver.RegisterConfigProvider(
+            new VersionEchoConfigProvider<SharedMeta.Test.Meta1.SharedMigrationConfig>(v => new SharedMeta.Test.Meta1.SharedMigrationConfig { Major = v.Major }));
+        _client.Resolver.RegisterConfigProvider(
             new VersionEchoConfigProvider<SharedMeta.Test.Meta1.GlobalScopeConfig>(v => new SharedMeta.Test.Meta1.GlobalScopeConfig
             {
                 Major = v.Major,

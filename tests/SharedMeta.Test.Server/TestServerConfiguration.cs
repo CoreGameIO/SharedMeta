@@ -84,6 +84,7 @@ public static class TestServerConfiguration
         services.AddSingleton<IMetaConfigProvider<ServiceConfigGlobalScopeConfig>>(new TestServiceConfigGlobalScopeConfigProvider());
         // 0.33.0 Phase B: [ServiceConfig] schema-floor migration parity fixture.
         services.AddSingleton<IMetaConfigProvider<ServiceConfigMigrationConfig>>(new TestServiceConfigMigrationConfigProvider());
+        services.AddSingleton<IMetaConfigProvider<SharedMigrationConfig>>(new TestSharedMigrationConfigProvider());
         // Live-rollout fixture: a provider whose content an admin can republish at runtime.
         // Singleton, and the test mutates the same instance the grains read.
         services.AddSingleton<IMetaConfigProvider<RolloutConfig>>(RolloutConfigProvider);
@@ -350,11 +351,26 @@ public class TestMigrationConfigProvider : IMetaConfigProvider<MigrationConfig>
 /// <summary>Provider for <see cref="ServiceConfigMigrationConfig"/> — Major/Minor echo the resolved version, same pattern as <see cref="TestMigrationConfigProvider"/>.</summary>
 public class TestServiceConfigMigrationConfigProvider : IMetaConfigProvider<ServiceConfigMigrationConfig>
 {
+    /// <summary>What this provider reports as published, for [NoMigrate] floor resolution.</summary>
+    public static readonly MetaConfigVersion[] Published =
+        { new(0, 5, 0), new(1, 0, 0), new(1, 3, 0), new(2, 0, 0) };
+
     public ServiceConfigMigrationConfig GetConfig(MetaConfigVersion version) => new ServiceConfigMigrationConfig
     {
         Major = version.Major,
         Minor = version.Minor,
     };
+
+    public bool TryResolveLatestBelow(MetaConfigVersion bound, out MetaConfigVersion version)
+    {
+        version = Published.Where(v => v < bound).DefaultIfEmpty().Max();
+        return version != default;
+    }
+}
+
+public class TestSharedMigrationConfigProvider : IMetaConfigProvider<SharedMigrationConfig>
+{
+    public SharedMigrationConfig GetConfig(MetaConfigVersion version) => new SharedMigrationConfig { Major = version.Major };
 }
 
 /// <summary>

@@ -155,6 +155,23 @@ namespace SharedMeta.Generator.Utilities
             }
         }
 
+        /// <summary>
+        /// Impl-declared meta methods found in the interface's own assembly — where impls live —
+        /// for callers that have no <see cref="Compilation"/> (policy checks shared by several
+        /// generators).
+        /// </summary>
+        public static List<IMethodSymbol> SymbolsInDeclaringAssembly(INamedTypeSymbol serviceInterface)
+        {
+            var assembly = serviceInterface.ContainingAssembly;
+            if (assembly == null || !IndexFor(assembly).TryGetValue(serviceInterface.ToDisplayString(), out var candidates))
+                return new List<IMethodSymbol>();
+            var declared = new HashSet<string>(serviceInterface.GetMembers()
+                .OfType<IMethodSymbol>()
+                .Where(m => m.MethodKind == MethodKind.Ordinary)
+                .Select(Key));
+            return candidates.Where(m => !declared.Contains(Key(m))).ToList();
+        }
+
         /// <summary>Syntax-only view, for generators driven by the interface declaration node.</summary>
         public static List<MethodDeclarationSyntax> SyntaxForService(INamedTypeSymbol serviceInterface, Compilation compilation) =>
             ForService(serviceInterface, compilation)

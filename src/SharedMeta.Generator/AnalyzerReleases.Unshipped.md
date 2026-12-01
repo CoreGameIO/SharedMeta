@@ -17,3 +17,5 @@ SMHASH001 | SharedMeta.Desync | Warning | CanonicalHashGenerator
 SMORDER001 | SharedMeta.Determinism | Warning | IterationOrderAnalyzer
 SMORDER002 | SharedMeta.Determinism | Warning | IterationOrderAnalyzer
 SMORDER003 | SharedMeta.Determinism | Warning | IterationOrderAnalyzer
+SMCFG001 | SharedMeta.Config | Error | ConfigVersionRuleAnalyzer
+SMCFG002 | SharedMeta.Config | Error | ConfigVersionRuleAnalyzer

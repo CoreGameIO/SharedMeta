@@ -89,6 +89,33 @@ public class InitServiceConfigTests
         var query = FreshQuery(client, entityId);
         Assert.Equal(3, await query.GetValueAsync());
         Assert.Equal("0>3@3.2", await query.GetCallsAsync());
+
+        // The sibling service's [MetaInit] is outside the schema steps; the stepped service having
+        // already moved the schema to 3 must not make it skip a fresh entity's initialization.
+        var wallet = new FreshInitWalletServiceQueryApi(client.Connection, client.Serializer).EntityApi(entityId);
+        Assert.Equal(100, await wallet.GetWalletAsync());
+    }
+
+    /// <summary>
+    /// A server-originated call on an entity nobody owns migrates under the server's current
+    /// client version — the same version its configs resolve under — instead of skipping
+    /// migration for want of a caller version.
+    /// </summary>
+    [Fact(Timeout = 60_000)]
+    public async Task ServerOriginatedCall_WithoutOwner_MigratesUnderServerVersion()
+    {
+        var entityId = UniqueId("srv-mig-");
+        var prev = TestServerConfiguration.ConfigVersionResolver.CurrentClientVersion;
+        try
+        {
+            var api = _fixture.GrainFactory.GetServerApi<IFreshInitService>(entityId);
+            TestServerConfiguration.ConfigVersionResolver.CurrentClientVersion = "2.1.0";
+            Assert.Equal(2, await api.ReadValueAsync());
+
+            TestServerConfiguration.ConfigVersionResolver.CurrentClientVersion = "3.2.0";
+            Assert.Equal(3, await api.ReadValueAsync());
+        }
+        finally { TestServerConfiguration.ConfigVersionResolver.CurrentClientVersion = prev; }
     }
 
     /// <summary>

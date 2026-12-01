@@ -819,8 +819,17 @@ public abstract class MetaProviderBase<TState> : IMetaProvider<TState>, SharedMe
     /// </summary>
     public bool TryGetConfigPin(string configTypeFullName, out MetaConfigVersion version)
     {
+        if (_pinsSuspended)
+        {
+            version = default;
+            return false;
+        }
         return _activeConfigPins.TryGetValue(configTypeFullName, out version);
     }
+
+    // An admin migration runs under the floor version it was given, not under the live session's
+    // pin — that pin is exactly the old branch being retired.
+    private bool _pinsSuspended;
 
     /// <summary>
     /// Drops all active pins. Called by EntityGrain when the last subscriber leaves — the
@@ -858,9 +867,9 @@ public abstract class MetaProviderBase<TState> : IMetaProvider<TState>, SharedMe
     /// Resolving a version at subscribe time does not fetch it, so the first sync <c>GetConfig</c>
     /// call (from <c>GetCachedServiceConfigsForClient</c>, invoked on every
     /// <c>HandleCallAsync</c>) could race an async-backed provider's cache and throw.
-    /// This pre-populates the same per-client memoization dictionary
-    /// (<c>_serviceConfigCacheByClient_X</c>) that call uses, keyed identically, so the first
-    /// real call is guaranteed a cache hit instead of a cold synchronous fetch.
+    /// This pre-populates the per-version instance cache that call reads, resolving the version
+    /// the same way, so the first real call is guaranteed a cache hit instead of a cold
+    /// synchronous fetch.
     /// </para>
     /// <para>
     /// Default base implementation is a no-op — used by states without any
@@ -908,14 +917,22 @@ public abstract class MetaProviderBase<TState> : IMetaProvider<TState>, SharedMe
     /// true when migration ran. Use case: dropping support for an old config branch, iterate
     /// known entity IDs and call on each. EntityGrain force-persists on true.
     /// </summary>
-    public Task<bool> ForceMigrateToFloorAsync(string floorClientVersion)
+    public async Task<bool> ForceMigrateToFloorAsync(string floorClientVersion)
     {
         if (string.IsNullOrEmpty(floorClientVersion))
             throw new ArgumentException("floorClientVersion must be non-empty", nameof(floorClientVersion));
         // Uncapped — admin force-migrate runs the full migration ladder up to the floor.
         // ComputeRequiredStateSchema inside the call resolves floorClientVersion against
         // [MetaConfigVersion] rules to derive the actual schema floor.
-        return CheckAndRunLazyMigrationAsync(floorClientVersion, schemaCap: null);
+        _pinsSuspended = true;
+        try
+        {
+            return await CheckAndRunLazyMigrationAsync(floorClientVersion, schemaCap: null);
+        }
+        finally
+        {
+            _pinsSuspended = false;
+        }
     }
 
     /// <summary>
@@ -942,25 +959,25 @@ public abstract class MetaProviderBase<TState> : IMetaProvider<TState>, SharedMe
     protected virtual ExecutionMode GetDeclaredExecutionMode(ushort methodId) => ExecutionMode.Optimistic;
 
     /// <summary>
-    /// For <c>[NoMigrate]</c> calls: for each <c>[ServiceConfig]</c> entry linked to a
-    /// <c>[MetaStateVersion(N, ..., typeof(TConfig))]</c> condition, the config object for the
-    /// branch that does not require migration past <paramref name="stateSchema"/>. Positional,
+    /// For <c>[NoMigrate]</c> calls: each <c>[ServiceConfig]</c> entry's config — for a config a
+    /// <c>[MetaStateVersion]</c> condition names, the highest branch that does not require migration
+    /// past <paramref name="stateSchema"/>; for any other, the caller's usual one. Positional,
     /// parallel to <see cref="ServiceConfigTypes"/>. Default returns empty (no entries declared).
     /// </summary>
-    protected virtual object?[] GetSchemaFloorServiceConfigsForClient(int stateSchema) => System.Array.Empty<object?>();
+    protected virtual object?[] GetSchemaFloorServiceConfigsForClient(int stateSchema, string? clientVersion) => System.Array.Empty<object?>();
 
     /// <summary>
     /// Async-fetches the <see cref="GetSchemaFloorServiceConfigsForClient"/> branches so the sync
     /// accessor reads a materialized config. Generated providers override when a method carries
     /// <c>[NoMigrate]</c>.
     /// </summary>
-    protected virtual Task WarmSchemaFloorConfigsAsync(int stateSchema) => Task.CompletedTask;
+    protected virtual Task WarmSchemaFloorConfigsAsync(int stateSchema, string? clientVersion) => Task.CompletedTask;
 
     /// <summary>
     /// Resolved <see cref="MetaConfigVersion"/> for each <see cref="GetSchemaFloorServiceConfigsForClient"/>
     /// entry, same positional order. Default returns empty.
     /// </summary>
-    protected virtual MetaConfigVersion[] GetSchemaFloorServiceConfigVersionsForClient(int stateSchema) => System.Array.Empty<MetaConfigVersion>();
+    protected virtual MetaConfigVersion[] GetSchemaFloorServiceConfigVersionsForClient(int stateSchema, string? clientVersion) => System.Array.Empty<MetaConfigVersion>();
 
     // Per-method validation (e.g. IsClientCallable guards for [GenerateClientApi=false]) is
     // emitted inline by the generator as a HandleCallAsync override that runs the switch then
@@ -996,7 +1013,10 @@ public abstract class MetaProviderBase<TState> : IMetaProvider<TState>, SharedMe
         if (!skipMigration && !pinLocksMigration)
         {
             var methodCap = GetMethodMinStateVersion(call.MethodId);
-            var migrationDriver = Scope == EntityScope.Global ? ResolveMigrationDriverForGlobal(call.CallerClientVersion) : call.CallerClientVersion;
+            // A server-originated call migrates under the version its configs resolve under below
+            // (the owner's, else the server default) — never under none, which skipped migration
+            // while the configs already came from a newer branch.
+            var migrationDriver = Scope == EntityScope.Global ? ResolveMigrationDriverForGlobal(call.CallerClientVersion) : EffectiveCallerVersion(call);
             var clientCap = ComputeSchemaCapForClient(migrationDriver);
             schemaCap = methodCap.HasValue && clientCap.HasValue
                 ? System.Math.Min(methodCap.Value, clientCap.Value)
@@ -1006,19 +1026,19 @@ public abstract class MetaProviderBase<TState> : IMetaProvider<TState>, SharedMe
 
         if (skipMigration)
         {
-            // Pin each config to its schema-floor branch so this call sees what the entity was
-            // last persisted under — never the latest branch (which would require migration).
-            // A config no [MetaStateVersion] gate names falls back to (1,0,0). The floor branch is
-            // usually one nobody subscribes under, so an async-backed provider has to fetch it
-            // before the sync accessor can read it.
-            await WarmSchemaFloorConfigsAsync(CurrentStateSchemaVersion);
+            // A config a [MetaStateVersion] gate names is capped below the entity's next threshold
+            // — the call must not see a branch that would require migrating. The floor branch is
+            // often one nobody subscribes under, so an async-backed provider has to fetch it before
+            // the sync accessor can read it.
+            var floorCaller = EffectiveCallerVersion(call);
+            await WarmSchemaFloorConfigsAsync(CurrentStateSchemaVersion, floorCaller);
             // `!`: the floor accessor returns object?[] because a [ServiceConfig] slot with no
             // registered provider stays null, while MetaContext.Configs is IReadOnlyList<object>.
             // The disagreement is benign — ServiceConfigLookup.Find skips non-matching entries,
             // null included — and closing it properly would widen ICrossEntityResolver and
             // IMetaServiceResolver, a source break for a nullability annotation.
-            MetaContext.Configs = GetSchemaFloorServiceConfigsForClient(CurrentStateSchemaVersion)!;
-            MetaContext.ConfigVersions = GetSchemaFloorServiceConfigVersionsForClient(CurrentStateSchemaVersion);
+            MetaContext.Configs = GetSchemaFloorServiceConfigsForClient(CurrentStateSchemaVersion, floorCaller)!;
+            MetaContext.ConfigVersions = GetSchemaFloorServiceConfigVersionsForClient(CurrentStateSchemaVersion, floorCaller);
         }
         else
         {
@@ -1565,11 +1585,14 @@ public abstract class MetaProviderBase<TState> : IMetaProvider<TState>, SharedMe
         // Pin locks schema for Private/Shared with an active pin; Global substitutes
         // CurrentClientVersion as the migration driver instead of the caller's own version.
         bool pinLocksMigration = ActiveConfigPins.Count > 0 && Scope != EntityScope.Global;
+        // The version this query's configs resolve under (below): migration follows the same one.
+        var queryDriver = Scope == EntityScope.Global
+            ? ResolveMigrationDriverForGlobal(call.CallerClientVersion)
+            : fromEntity ? EffectiveCallerVersion(call) : call.CallerClientVersion;
         if (!skipMigration && !pinLocksMigration)
         {
             var methodCap = GetMethodMinStateVersion(call.MethodId);
-            var migrationDriver = Scope == EntityScope.Global ? ResolveMigrationDriverForGlobal(call.CallerClientVersion) : call.CallerClientVersion;
-            var clientCap = ComputeSchemaCapForClient(migrationDriver);
+            var clientCap = ComputeSchemaCapForClient(queryDriver);
             schemaCap = methodCap.HasValue && clientCap.HasValue
                 ? System.Math.Min(methodCap.Value, clientCap.Value)
                 : (methodCap ?? clientCap);
@@ -1580,21 +1603,21 @@ public abstract class MetaProviderBase<TState> : IMetaProvider<TState>, SharedMe
         // persist inline via SaveStateHandler when migration ran.
         if (!skipMigration && !pinLocksMigration)
         {
-            var queryDriver = Scope == EntityScope.Global ? ResolveMigrationDriverForGlobal(call.CallerClientVersion) : call.CallerClientVersion;
             if (await CheckAndRunLazyMigrationAsync(queryDriver, schemaCap) && SaveStateHandler != null)
                 await SaveStateHandler();
         }
 
         if (skipMigration)
         {
-            await WarmSchemaFloorConfigsAsync(CurrentStateSchemaVersion);
+            var floorCaller = fromEntity ? EffectiveCallerVersion(call) : call.CallerClientVersion;
+            await WarmSchemaFloorConfigsAsync(CurrentStateSchemaVersion, floorCaller);
             // `!`: the floor accessor returns object?[] because a [ServiceConfig] slot with no
             // registered provider stays null, while MetaContext.Configs is IReadOnlyList<object>.
             // The disagreement is benign — ServiceConfigLookup.Find skips non-matching entries,
             // null included — and closing it properly would widen ICrossEntityResolver and
             // IMetaServiceResolver, a source break for a nullability annotation.
-            MetaContext.Configs = GetSchemaFloorServiceConfigsForClient(CurrentStateSchemaVersion)!;
-            MetaContext.ConfigVersions = GetSchemaFloorServiceConfigVersionsForClient(CurrentStateSchemaVersion);
+            MetaContext.Configs = GetSchemaFloorServiceConfigsForClient(CurrentStateSchemaVersion, floorCaller)!;
+            MetaContext.ConfigVersions = GetSchemaFloorServiceConfigVersionsForClient(CurrentStateSchemaVersion, floorCaller);
         }
         else
         {

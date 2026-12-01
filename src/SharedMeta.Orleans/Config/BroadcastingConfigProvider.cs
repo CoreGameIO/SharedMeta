@@ -308,20 +308,34 @@ namespace SharedMeta.Orleans.Config
         /// route only versions they know are supported.
         /// </summary>
         public MetaConfigVersion ResolveLatestMatching(int major, int minor)
+            => ResolveLatestMatching(major, minor, minPatch: 0);
+
+        public MetaConfigVersion ResolveLatestMatching(int major, int minor, int minPatch)
         {
             var known = Volatile.Read(ref _knownVersions);
             MetaConfigVersion best = default;
             bool found = false;
             foreach (var v in known)
             {
-                if (v.Major != major || v.Minor != minor) continue;
+                if (v.Major != major || v.Minor != minor || v.Patch < minPatch) continue;
                 if (!found || v.Patch > best.Patch) { best = v; found = true; }
             }
             if (!found)
                 throw new InvalidOperationException(
-                    $"[BroadcastingConfigProvider:{typeof(TConfig).Name}] no published version in branch {major}.{minor}. " +
+                    $"[BroadcastingConfigProvider:{typeof(TConfig).Name}] no published version in branch {major}.{minor}" +
+                    (minPatch > 0 ? $" at patch {minPatch} or later" : "") + ". " +
                     $"Available versions: {AvailableVersionsForDiagnostics()}");
             return best;
+        }
+
+        public bool TryResolveLatestBelow(MetaConfigVersion bound, out MetaConfigVersion version)
+        {
+            foreach (var v in Volatile.Read(ref _knownVersions).Reverse())
+            {
+                if (v < bound) { version = v; return true; }
+            }
+            version = default;
+            return false;
         }
 
         public MetaConfigVersion ResolveForClient(string? clientAppVersion, MetaConfigVersionResolver? resolver)
@@ -345,7 +359,7 @@ namespace SharedMeta.Orleans.Config
                 return default;
 
             return request.PatchIsLatest
-                ? ResolveLatestMatching(request.Major, request.Minor)
+                ? ResolveLatestMatching(request.Major, request.Minor, request.PatchMin)
                 : new MetaConfigVersion(request.Major, request.Minor, request.PatchMin);
         }
 

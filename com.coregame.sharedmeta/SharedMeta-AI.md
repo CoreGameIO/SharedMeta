@@ -854,7 +854,7 @@ The pin is *runtime grain state*, not persisted. Idle-deactivation drops it; nex
 
 **Cold calls into a deactivated Private entity** fall back to project policy via `IConfigVersionResolver` (returns `default(MetaConfigVersion)` if not registered, transitional permissive behaviour pending strict-throw follow-up).
 
-**Admin force-migrate (0.21.0+):** drop support for an old config branch by sweeping entity IDs (from your player DB / storage) and calling `entityGrain.ForceMigrateToFloorAsync("3.0.0")` on each. Runs the full `[MetaStateVersion]` migration ladder up to the floor's required schema and persists. No subscriber required.
+**Admin force-migrate (0.21.0+):** drop support for an old config branch by sweeping entity IDs (from your player DB / storage) and calling `entityGrain.ForceMigrateToFloorAsync("3.0.0")` on each. Runs the full `[MetaStateVersion]` migration ladder up to the floor's required schema, every step under the floor version's configs, and persists; returns `ForceMigrateOutcome`. An entity with live subscribers is skipped (`SkippedActiveSubscribers`) — retry later, or pass `evenWithSubscribers: true` when the old schema must not stay live (an exploit): the subscribers then receive the migrated state.
 
 ### `IConfigVersionResolver` (0.21.0+)
 

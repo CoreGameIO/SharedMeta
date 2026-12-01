@@ -85,6 +85,32 @@ namespace SharedMeta.Test.Meta1
         [MemoryPackOrder(0)] public int Value { get; set; }
         /// <summary>One entry per [MetaInit] call: "from>target@configMajor.configMinor".</summary>
         [MemoryPackOrder(1)] public List<string> Calls { get; set; } = new();
+        /// <summary>Set by the sibling service's [MetaInit], which no schema step covers.</summary>
+        [MemoryPackOrder(2)] public int Wallet { get; set; }
+    }
+
+    /// <summary>
+    /// A second service on <see cref="FreshInitState"/> whose [MetaInit] is outside the schema
+    /// steps (it binds no gating config): it must still initialize a fresh entity.
+    /// </summary>
+    [MetaService(StateType = typeof(FreshInitState))]
+    public interface IFreshInitWalletService : IMetaService
+    {
+        [MetaMethod(Alias = "GetWallet", Mode = ExecutionMode.Query)]
+        int GetWallet();
+    }
+
+    [MetaServiceImpl(typeof(IFreshInitWalletService), typeof(FreshInitState))]
+    public partial class FreshInitWalletService : IFreshInitWalletService
+    {
+        public int GetWallet() => State.Wallet;
+
+        [MetaInit]
+        public Task<int> Init(int version)
+        {
+            if (version < 1) { State.Wallet = 100; return Task.FromResult(1); }
+            return Task.FromResult(version);
+        }
     }
 
     [MetaService(StateType = typeof(FreshInitState))]
@@ -96,6 +122,10 @@ namespace SharedMeta.Test.Meta1
 
         [MetaMethod(Alias = "GetCalls", Mode = ExecutionMode.Query)]
         string GetCalls();
+
+        /// <summary>Admin-shaped entry point: a server-originated call with no client version.</summary>
+        [MetaMethod(Alias = "ReadValue", Mode = ExecutionMode.Server, GenerateClientApi = false)]
+        int ReadValue();
     }
 
     [MetaServiceImpl(typeof(IFreshInitService), typeof(FreshInitState))]
@@ -104,6 +134,8 @@ namespace SharedMeta.Test.Meta1
         public int GetValue() => State.Value;
 
         public string GetCalls() => string.Join(";", State.Calls);
+
+        public int ReadValue() => State.Value;
 
         [MetaInit]
         public Task<int> Init(int version, int target)

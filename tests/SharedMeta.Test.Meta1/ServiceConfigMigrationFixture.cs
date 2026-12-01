@@ -50,6 +50,18 @@ namespace SharedMeta.Test.Meta1
         /// </summary>
         [MetaMethod(Alias = "GetFloorConfigMajor", Mode = ExecutionMode.Server), NoMigrate]
         Task<int> GetFloorConfigMajor();
+
+        /// <summary>[NoMigrate] query: the config it ran under and the schema it left untouched.</summary>
+        [MetaMethod(Alias = "GetFloorView", Mode = ExecutionMode.Query), NoMigrate]
+        FloorView GetFloorView();
+    }
+
+    [MemoryPackable]
+    public partial class FloorView
+    {
+        [MemoryPackOrder(0)] public int Major { get; set; }
+        [MemoryPackOrder(1)] public int Minor { get; set; }
+        [MemoryPackOrder(2)] public int Value { get; set; }
     }
 
     [MetaServiceImpl(typeof(IServiceConfigMigrationService), typeof(ServiceConfigMigrationState))]
@@ -60,6 +72,8 @@ namespace SharedMeta.Test.Meta1
         public int GetValue() => S.Value;
 
         public Task<int> GetFloorConfigMajor() => Task.FromResult(Config.Major);
+
+        public FloorView GetFloorView() => new FloorView { Major = Config.Major, Minor = Config.Minor, Value = S.Value };
 
         [MetaInit]
         public Task<int> Init(int version)

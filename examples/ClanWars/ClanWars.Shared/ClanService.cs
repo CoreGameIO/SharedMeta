@@ -15,6 +15,13 @@ namespace ClanWars.Shared
         private ClanState S => State;
         private ClanConfig C => (ClanConfig)Config!;
 
+        /// <summary>
+        /// Schema 2 changes no data — the clan is built by <see cref="Initialize"/>. It marks the
+        /// entity as created under ClanConfig 2.0, which is what the structure boundary compares.
+        /// </summary>
+        [MetaInit]
+        public Task<int> Init(int version, int target) => Task.FromResult(System.Math.Max(version, target));
+
         public async Task<bool> Initialize(string leaderId, string name)
         {
             if (S.Members.Count > 0) return false;  // already initialized

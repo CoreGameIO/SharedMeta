@@ -112,12 +112,30 @@ namespace SharedMeta.Server.Core.Grains
 
         /// <summary>
         /// Admin force-migrate: drives state schema up to the floor required by
-        /// <paramref name="floorClientVersion"/>. No subscriber required — works on cold or
-        /// active entities. Use case: dropping support for an old config branch — iterate
-        /// known entity IDs and call on each. Active pins are not overwritten; only
-        /// <c>state.Version</c> advances.
+        /// <paramref name="floorClientVersion"/>, with every <c>[MetaInit]</c> step bound to that
+        /// version's configs. Use case: dropping support for an old config branch — iterate known
+        /// entity IDs and call on each.
+        /// <para>
+        /// An entity with live subscribers is left alone (<see cref="ForceMigrateOutcome.SkippedActiveSubscribers"/>):
+        /// they hold the state and config branch being retired. <paramref name="evenWithSubscribers"/>
+        /// migrates it anyway — for an old schema that must not stay live (an exploit) — and sends
+        /// every subscriber the migrated state under a new sequence number. Their config pins are
+        /// left as they are.
+        /// </para>
         /// </summary>
-        Task<bool> ForceMigrateToFloorAsync(string floorClientVersion);
+        Task<ForceMigrateOutcome> ForceMigrateToFloorAsync(string floorClientVersion, bool evenWithSubscribers = false);
+    }
+
+    /// <summary>Result of <see cref="IEntityGrainBase.ForceMigrateToFloorAsync"/>.</summary>
+    [GenerateSerializer]
+    public enum ForceMigrateOutcome : byte
+    {
+        /// <summary>The entity's schema already meets the floor.</summary>
+        AlreadyAtFloor = 0,
+        /// <summary>Migrated and persisted.</summary>
+        Migrated = 1,
+        /// <summary>Not migrated: the entity has live subscribers and the call did not ask to override.</summary>
+        SkippedActiveSubscribers = 2,
     }
 
     /// <summary>

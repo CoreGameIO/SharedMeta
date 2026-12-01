@@ -1077,14 +1077,14 @@ namespace SharedMeta.Client
         }
 
         /// <summary>
-        /// A method failed on the server: its state (and random positions) replace the local ones,
-        /// whatever this client predicted or replayed.
+        /// The server's state (and random positions) replace the local ones, whatever this client
+        /// predicted or replayed — after a method failed there, or an administrator migrated it.
         /// </summary>
         private void InstallStateResync(EntityConnection connection, Core.Network.NetworkStateResync resync)
         {
             Core.Logging.MetaLog.Warning(
-                $"[MetaServiceResolver] Entity '{connection.EntityId}': methodId={resync.MethodId} failed on the server " +
-                $"({resync.Error}); installing the server's state.");
+                $"[MetaServiceResolver] Entity '{connection.EntityId}': installing the server's state " +
+                $"(methodId={resync.MethodId}: {resync.Error}).");
             InstallSnapshot(connection, resync.StateBytes, resync.OptimisticRandomBytes, resync.NamedRandomsBytes);
         }
 

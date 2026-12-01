@@ -556,7 +556,7 @@ public class MyResolver : IConfigVersionResolver
 }
 ```
 
-**Admin force-migrate:** drop support for an old config branch by iterating entity IDs and calling `entityGrain.ForceMigrateToFloorAsync("3.0.0")` on each. Runs the full `[MetaStateVersion]` migration ladder up to the floor's required schema and persists. No subscriber required.
+**Admin force-migrate:** drop support for an old config branch by iterating entity IDs and calling `entityGrain.ForceMigrateToFloorAsync("3.0.0")` on each. Runs the full `[MetaStateVersion]` migration ladder up to the floor's required schema, every step under the floor version's configs, and persists; returns `ForceMigrateOutcome`. An entity with live subscribers is skipped (`SkippedActiveSubscribers`) — retry later, or pass `evenWithSubscribers: true` when the old schema must not stay live (an exploit): the subscribers then receive the migrated state.
 
 ### Client-Side Config (0.15.0+)
 

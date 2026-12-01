@@ -369,8 +369,8 @@ namespace SharedMeta.Server.Core.Grains
             // Establish runtime config-version pin (first subscriber) or validate against
             // an existing pin (subsequent Shared joiners). Global scope never pins — it
             // resolves freshly from IConfigVersionResolver.CurrentClientVersion every call.
-            // Patch differences tolerated on Shared (joiner downgrades to pinned patch);
-            // Major.Minor mismatch rejects so mixed-branch clients can't share a session.
+            // A Shared joiner runs under the session's pin whatever its own branch; one whose
+            // branch lies across a [MetaConfigStructureBoundary] is force-patched instead.
             if (_provider is MetaProviderBase<TState> mpbPin && mpbPin.Scope != EntityScope.Global)
             {
                 if (mpbPin.ActiveConfigPins.Count == 0)
@@ -747,6 +747,10 @@ namespace SharedMeta.Server.Core.Grains
         private async Task<bool> InitOrMigrateForSubscriberAsync(string? clientVersion)
         {
             if (_provider is not MetaProviderBase<TState> mpbInit) return false;
+            // A live session holds the pin and the state shape it was opened under. A joiner on a
+            // newer client must not migrate it underneath the subscribers already there (who would
+            // never hear of it), nor run [MetaInit] under their pin — calls follow the same rule.
+            if (mpbInit.ActiveConfigPins.Count > 0 && mpbInit.Scope != EntityScope.Global) return false;
             // Without the subscriber's version (resubscribe that didn't capture it) fall back to the
             // server's CurrentClientVersion so config resolution has a version to resolve against.
             var migrationDriverVersion = mpbInit.Scope == EntityScope.Global
@@ -1314,21 +1318,45 @@ namespace SharedMeta.Server.Core.Grains
             return _serializer.Pack(state.UserState).ToArray();
         }
 
-        public async Task<bool> ForceMigrateToFloorAsync(string floorClientVersion)
+        public async Task<ForceMigrateOutcome> ForceMigrateToFloorAsync(string floorClientVersion, bool evenWithSubscribers = false)
         {
-            if (_provider is not MetaProviderBase<TState> mpb) return false;
-            // Drives the standard migration pipeline under the floor's resolved client version.
-            // Per-step [MetaInit] runs under each transition config (set by the framework).
+            if (_provider is not MetaProviderBase<TState> mpb) return ForceMigrateOutcome.AlreadyAtFloor;
+            if (Subscribers.Count > 0 && !evenWithSubscribers)
+                return ForceMigrateOutcome.SkippedActiveSubscribers;
+
             var migrated = await mpb.ForceMigrateToFloorAsync(floorClientVersion);
-            if (!migrated) return false;
+            if (!migrated) return ForceMigrateOutcome.AlreadyAtFloor;
             var state = _persistentState.State;
             state.Version = mpb.LazyMigrationNewVersion;
             mpb.LazyMigrationCompleted = false;
+
+            // Subscribers hold the pre-migration state: it is replaced under a sequence number of
+            // its own, so every session orders it against the calls around it.
+            long sequence = 0;
+            if (_subscriberRefs.Count > 0)
+            {
+                sequence = ++state.EntitySequenceNumber;
+                _activeProviderBase?.SeedEntitySequence(sequence);
+            }
+
             PersistRandomBytes();
             await _persistentState.WriteStateAsync();
             ResetPersistenceTracking();
             _logger.EntityStateInitialized(typeof(TState).Name, _entityId, state.Version);
-            return true;
+
+            if (sequence != 0)
+            {
+                var named = _provider!.GetNamedRandomsBytes();
+                var resync = (ReadOnlyMemory<byte>)_serializer.PackForExternalUsage(new MetaOperation
+                {
+                    Error = $"State migrated to schema {state.Version} by an administrator.",
+                    StateBytes = _provider.GetStateBytes(),
+                    OptimisticRandomBytes = _provider.GetOptimisticRandomBytes(),
+                    NamedRandomsBytes = named.Length > 0 ? named : null,
+                });
+                await DistributeBroadcasts(resync, default, string.Empty, nameof(ForceMigrateToFloorAsync), 0, sequence, excludePlayerId: null);
+            }
+            return ForceMigrateOutcome.Migrated;
         }
 
         /// <summary>

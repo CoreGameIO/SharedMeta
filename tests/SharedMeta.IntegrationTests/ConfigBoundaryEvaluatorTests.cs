@@ -31,10 +31,29 @@ public class ConfigBoundaryEvaluatorTests
         => new() { ConfigTypeFullName = configType, MinConfigVersion = minVer };
 
     private static ServerMethodEntry ServerMethod(string service, params string[] configTypes)
-        => new() { ServiceName = service, Alias = "X", Version = 0, ConfigTypeFullNames = configTypes };
+        => new() { ServiceName = service, Alias = "X", Version = 0, ConfigTypeFullNames = configTypes, Mode = ExecutionMode.Optimistic };
 
     private static ServerMethodEntry ServerMethod(string service, string configType, bool patchTracking)
-        => new() { ServiceName = service, Alias = "X", Version = 0, ConfigTypeFullNames = new[] { configType }, PatchTrackingAvailable = patchTracking };
+        => new() { ServiceName = service, Alias = "X", Version = 0, ConfigTypeFullNames = new[] { configType }, PatchTrackingAvailable = patchTracking, Mode = ExecutionMode.Optimistic };
+
+    [Theory]
+    [InlineData(ExecutionMode.Query, true)]
+    [InlineData(ExecutionMode.ServerReplace, true)]
+    [InlineData(ExecutionMode.Signal, true)]
+    [InlineData(ExecutionMode.Optimistic, false)]   // server-only: no client body to diverge
+    public void ServiceWithoutAClientRunBody_IsNotAffected(ExecutionMode mode, bool clientApi)
+    {
+        // Such a service has no patch-tracked copy (PatchTrackingAvailable = false); counting it as
+        // affected would reject the subscription as if it had opted out of patch tracking.
+        var method = new ServerMethodEntry
+        {
+            ServiceName = "IReads", Alias = "X", ConfigTypeFullNames = new[] { "Cfg" },
+            Mode = mode, GenerateClientApi = clientApi,
+        };
+        var result = Compute(new[] { Boundary("Cfg", "2.0") }, new[] { method },
+            pinned: At(V(2, 0)), clientCode: At(V(1, 0)));
+        Assert.Empty(result);
+    }
 
     private static List<string> Compute(
         ConfigBoundaryEntry[] boundaries, ServerMethodEntry[] methods,

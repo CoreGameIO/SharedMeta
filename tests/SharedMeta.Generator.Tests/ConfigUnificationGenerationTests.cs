@@ -139,6 +139,41 @@ public class ConfigUnificationGenerationTests
         Assert.Contains(result.Errors, e => e.GetMessage().Contains("names no config type"));
     }
 
+    private static string GatedService(string init) => GenericHeader + $$"""
+        namespace GenTest
+        {
+            [MetaConfig] public class GateCfg { public int V { get; set; } }
+            [MessagePack.MessagePackObject]
+            [MetaStateVersion(2, "2.0", typeof(GateCfg))]
+            public partial class GState : ISharedState { [MessagePack.Key(0)] public int V { get; set; } }
+
+            [MetaService(StateType = typeof(GState))]
+            [ServiceConfig(typeof(GateCfg), "Gate")]
+            public interface IGated : IMetaService
+            {
+                [MetaMethod(Mode = ExecutionMode.Server)] int Get();
+            }
+
+            [MetaServiceImpl(typeof(IGated), typeof(GState))]
+            public partial class Gated : IGated
+            {
+                {{init}}
+                public int Get() => State.V;
+            }
+        }
+        """;
+
+    [Theory]
+    [InlineData("", "none of its services has a [MetaInit]")]
+    [InlineData("[MetaInit] public Task<int> A(int v) => Task.FromResult(v); [MetaInit] public Task<int> B(int v) => Task.FromResult(v);", "a service has one [MetaInit] method")]
+    [InlineData("[MetaInit] public Task<int> Init(string v) => Task.FromResult(1);", "must be an instance method 'Task<int> Init(int version)'")]
+    [InlineData("[MetaInit] public int Init(int v) => v;", "must be an instance method 'Task<int> Init(int version)'")]
+    public void InvalidMetaInitSetup_IsAnError(string init, string message)
+    {
+        var result = RunServer(GatedService(init));
+        Assert.Contains(result.Errors, e => e.GetMessage().Contains(message));
+    }
+
     [Fact]
     public void GateOnlyConfig_IsResolvedThroughItsOwnProvider()
     {

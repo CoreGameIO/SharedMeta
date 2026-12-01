@@ -103,6 +103,37 @@ public class ServiceConfigMigrationTests
     }
 
     /// <summary>
+    /// [NoMigrate] from a client newer than the entity's schema: its own branch would require
+    /// migrating, so the call runs under the newest published version below the entity's next
+    /// threshold (the provider publishes 0.5, 1.0, 1.3, 2.0) — and the schema stays put.
+    /// </summary>
+    [Theory(Timeout = 60_000)]
+    [InlineData("1.0.0", 1, 1, 3)]   // schema 1, next threshold 2.0 → 1.3
+    [InlineData("0.5.0", 0, 0, 5)]   // schema 0, next threshold 1.0 → 0.5
+    public async Task NoMigrate_NewerCaller_RunsUnderHighestBranchBelowNextThreshold(
+        string primerVersion, int schema, int major, int minor)
+    {
+        var server = CreateServer();
+        var playerId = UniqueId("scm-floor-");
+
+        await using (var primer = new TestClientSetup(server, playerId, clientAppVersion: primerVersion))
+        {
+            RegisterClientProvider(primer);
+            await primer.ConnectAsync();
+            Assert.Equal(schema, await GetQueryApi(primer, playerId).GetValueAsync());
+        }
+
+        await using var newer = new TestClientSetup(server, playerId, clientAppVersion: "2.0.0");
+        RegisterClientProvider(newer);
+        await newer.ConnectAsync();
+        var view = await GetQueryApi(newer, playerId).GetFloorViewAsync();
+
+        Assert.Equal(major, view.Major);
+        Assert.Equal(minor, view.Minor);
+        Assert.Equal(schema, view.Value);
+    }
+
+    /// <summary>
     /// Schema 2 is declared Breaking=true. Once an entity has migrated to schema 2 (via a
     /// 2.x subscriber), a legacy 1.x client's subscribe must be rejected with
     /// IncompatibleFeatureException — same behavior GlobalScopeState's Breaking gate already

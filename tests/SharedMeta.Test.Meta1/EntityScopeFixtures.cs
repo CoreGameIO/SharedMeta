@@ -87,6 +87,48 @@ namespace SharedMeta.Test.Meta1
         }
     }
 
+    // ── Shared scope with schema steps ──────────────────────────────────────────
+
+    [MetaConfigVersion(Client = "1.x.*", Config = "1.x.*")]
+    [MetaConfigVersion(Client = "2.x.*", Config = "2.x.*")]
+    public class SharedMigrationConfig
+    {
+        public int Major { get; set; }
+    }
+
+    /// <summary>A Shared match whose schema a newer joiner could otherwise advance mid-session.</summary>
+    [SharedState]
+    [EntityScope(EntityScope.Shared)]
+    [MetaStateVersion(1, "1.0", typeof(SharedMigrationConfig))]
+    [MetaStateVersion(2, "2.0", typeof(SharedMigrationConfig))]
+    [MemoryPackable]
+    public partial class SharedMigrationState : ISharedState
+    {
+        [MemoryPackOrder(0)] public int Value { get; set; }
+    }
+
+    [MetaService(StateType = typeof(SharedMigrationState))]
+    [ServiceConfig(typeof(SharedMigrationConfig), "Config")]
+    public interface ISharedMigrationService : IMetaService
+    {
+        [MetaMethod(Mode = ExecutionMode.Query)]
+        int GetValue();
+    }
+
+    [MetaServiceImpl(typeof(ISharedMigrationService), typeof(SharedMigrationState))]
+    public partial class SharedMigrationService : ISharedMigrationService
+    {
+        public int GetValue() => State.Value;
+
+        [MetaInit]
+        public Task<int> Init(int version)
+        {
+            if (version < 1) { State.Value = 1; return Task.FromResult(1); }
+            if (version < 2) { State.Value = 2; return Task.FromResult(2); }
+            return Task.FromResult(version);
+        }
+    }
+
     // ── Global scope ────────────────────────────────────────────────────────────
 
     /// <summary>

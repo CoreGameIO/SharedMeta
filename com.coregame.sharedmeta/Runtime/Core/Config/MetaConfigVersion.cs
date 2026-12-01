@@ -68,14 +68,23 @@ namespace SharedMeta.Core
 
         /// <summary>Parse "Major.Minor" or "Major.Minor.Patch". Returns default on failure.</summary>
         public static MetaConfigVersion Parse(string? s)
+            => TryParseLenient(s, out var version) ? version : default;
+
+        /// <summary>
+        /// The <see cref="Parse"/> rules (an unreadable patch reads as 0, anything after it is
+        /// ignored), but reporting failure — so a real 0.0.0 is not mistaken for unreadable input.
+        /// </summary>
+        public static bool TryParseLenient(string? s, out MetaConfigVersion version)
         {
-            if (string.IsNullOrEmpty(s)) return default;
-            var parts = s.Split('.');
-            if (parts.Length < 2) return default;
+            version = default;
+            if (string.IsNullOrEmpty(s)) return false;
+            var parts = s!.Split('.');
+            if (parts.Length < 2) return false;
             if (!int.TryParse(parts[0], out var major) || !int.TryParse(parts[1], out var minor))
-                return default;
+                return false;
             var patch = parts.Length > 2 && int.TryParse(parts[2], out var p) ? p : 0;
-            return new MetaConfigVersion(major, minor, patch);
+            version = new MetaConfigVersion(major, minor, patch);
+            return true;
         }
 
         /// <summary>

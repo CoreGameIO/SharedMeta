@@ -58,7 +58,12 @@ namespace SharedMeta.Generator.Generators
                 .Any(cfg => cfg != null
                     && cfg.GetAttributes().Any(a => a.AttributeClass?.ToDisplayString() == ConfigBoundaryAttr));
 
-            foreach (var m in serviceInterface.GetMembers().OfType<IMethodSymbol>())
+            // The service surface: its own methods plus those of an inherited contract whose
+            // [MetaMethod] sits on the impl — the same surface the server signature lists, so a
+            // boundary never force-patches a method this check did not count.
+            var surface = serviceInterface.GetMembers().OfType<IMethodSymbol>()
+                .Concat(Utilities.ImplDeclaredMethods.SymbolsInDeclaringAssembly(serviceInterface));
+            foreach (var m in surface)
             {
                 if (m.MethodKind != MethodKind.Ordinary) continue;
                 var mm = m.GetAttributes()
