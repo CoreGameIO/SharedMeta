@@ -32,3 +32,6 @@ CLAUDE.md
 /docs/RELEASE.md
 /logs/
 .tmp/
+
+# BenchmarkDotNet results
+BenchmarkDotNet.Artifacts/
