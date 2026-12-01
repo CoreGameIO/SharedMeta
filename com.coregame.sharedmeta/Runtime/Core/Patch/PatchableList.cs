@@ -22,6 +22,7 @@ namespace SharedMeta.Core.Patch
     {
         private readonly List<T> _list;
         private readonly PatchNode? _parentNode;
+        private readonly IPatchNodeOwner? _owner;
         private readonly int _fieldId;
         private readonly IMetaSerializer? _serializer;
 
@@ -34,11 +35,20 @@ namespace SharedMeta.Core.Patch
             _node = PatchNode.BindField(parentNode, fieldId, serializer);
         }
 
+        /// <summary>Member <paramref name="fieldId"/> of the object <paramref name="owner"/> wraps; the node is created on the first op.</summary>
+        public PatchableList(List<T> list, IPatchNodeOwner? owner, int fieldId, IMetaSerializer? serializer)
+        {
+            _list = list;
+            _owner = owner;
+            _fieldId = fieldId;
+            _serializer = serializer;
+        }
+
         // The collection's own node under the parent, kept between ops: after the field is assigned
         // another list, this one's ops stay off the new node. Looked up again when the parent was
         // re-recorded whole (SetDirty) — the ops then layer on top of that value.
         private PatchNode? _node;
-        private PatchNode _collectionNode => PatchNode.FieldNode(ref _node, _parentNode!, _fieldId);
+        private PatchNode? _collectionNode => PatchNode.ResolveField(ref _node, _owner, _parentNode, _fieldId, _list);
 
         /// <summary>
         /// Explicitly mark this collection as dirty by emitting a FullReplace op.
@@ -54,7 +64,7 @@ namespace SharedMeta.Core.Patch
         object? IPatchRawView.RawObject => _list;
 
         /// <summary>Implicit conversion from List for assignment compatibility in PatchWrapper setters.</summary>
-        public static implicit operator PatchableList<T>(List<T> list) => new(list, null, 0, null);
+        public static implicit operator PatchableList<T>(List<T> list) => new(list, (PatchNode?)null, 0, null);
 
         [global::SharedMeta.Core.PatchFallback("raw List handed to code patch tracking cannot follow; the collection travels whole")]
         [return: System.Diagnostics.CodeAnalysis.NotNullIfNotNull("l")]
@@ -65,19 +75,19 @@ namespace SharedMeta.Core.Patch
             {
                 var list = l._list;
                 var serializer = l._serializer!;
-                l._collectionNode!.MarkSelfTerminalDeferred(() => serializer.Pack(list).ToArray());
+                l._collectionNode?.MarkSelfTerminalDeferred(() => serializer.Pack(list).ToArray());
             }
             return l._list;
         }
 
         // === Op emission ===
 
-        private bool TrackingEnabled => _parentNode != null && _serializer != null;
+        private bool TrackingEnabled => (_parentNode != null || _owner != null) && _serializer != null;
 
         private void EmitInsert(int index, T item)
         {
             if (!TrackingEnabled) return;
-            _collectionNode!.AddStructuralOp(new PatchListOp
+            _collectionNode?.AddStructuralOp(new PatchListOp
             {
                 Kind = PatchListOpKind.Insert,
                 Index = index,
@@ -88,7 +98,7 @@ namespace SharedMeta.Core.Patch
         private void EmitRemoveAt(int index)
         {
             if (!TrackingEnabled) return;
-            _collectionNode!.AddStructuralOp(new PatchListOp
+            _collectionNode?.AddStructuralOp(new PatchListOp
             {
                 Kind = PatchListOpKind.RemoveAt,
                 Index = index,
@@ -98,7 +108,7 @@ namespace SharedMeta.Core.Patch
         private void EmitSet(int index, T item)
         {
             if (!TrackingEnabled) return;
-            _collectionNode!.AddStructuralOp(new PatchListOp
+            _collectionNode?.AddStructuralOp(new PatchListOp
             {
                 Kind = PatchListOpKind.Set,
                 Index = index,
@@ -109,15 +119,15 @@ namespace SharedMeta.Core.Patch
         private void EmitClear()
         {
             if (!TrackingEnabled) return;
-            _collectionNode!.ClearCollectionState();
-            _collectionNode.AddStructuralOp(new PatchListOp { Kind = PatchListOpKind.Clear });
+            _collectionNode?.ClearCollectionState();
+            _collectionNode?.AddStructuralOp(new PatchListOp { Kind = PatchListOpKind.Clear });
         }
 
         private void EmitFullReplace()
         {
             if (!TrackingEnabled) return;
-            _collectionNode!.ClearCollectionState();
-            _collectionNode.AddStructuralOp(new PatchListOp
+            _collectionNode?.ClearCollectionState();
+            _collectionNode?.AddStructuralOp(new PatchListOp
             {
                 Kind = PatchListOpKind.FullReplace,
                 ElementBytes = _serializer!.Pack(_list).ToArray(),

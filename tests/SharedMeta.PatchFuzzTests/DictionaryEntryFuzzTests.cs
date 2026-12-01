@@ -59,11 +59,41 @@ public class DictionaryEntryFuzzTests
         var ops = rng.Next(1, 12);
         for (int i = 0; i < ops; i++)
         {
-            if (rng.Next(4) == 0) CounterOp(rng, w);
+            var pick = rng.Next(6);
+            if (pick == 0) CounterOp(rng, w);
+            else if (pick == 1) SetAndArrayOp(rng, w, seq++);
             else HeroOp(rng, w, seq++);
         }
         root.Prune();
         return root;
+    }
+
+    // Hash set items and array elements travel one by one too.
+    private static void SetAndArrayOp(Random rng, FuzzStatePatchWrapper w, int seq)
+    {
+        var slot = rng.Next(w.Party.Length);
+        switch (rng.Next(0, 11))
+        {
+            case 0: w.Flags.Add(rng.Next(0, 6)); break;
+            case 1: w.Flags.Remove(rng.Next(0, 6)); break;
+            case 2: if (rng.Next(6) == 0) w.Flags.Clear(); break;
+            case 3: if (rng.Next(6) == 0) w.Flags.UnionWith(new[] { 7, 8 }); break;
+            case 4: w.Scores[rng.Next(w.Scores.Length)] = rng.Next(); break;
+            case 5: if (rng.Next(6) == 0) { int[] raw = w.Scores; raw[0] += 1; } break;   // whole array
+            case 6: w.Party[slot].Hp = rng.Next(1, 100); break;
+            case 7: w.Party[slot].Equipment.Add(new Item { ItemId = seq, Name = $"P{seq}" }); break;
+            case 8: w.Party[slot] = NewHero(seq, rng); break;
+            case 9:
+            {
+                var old = w.Party[slot];
+                w.Party[slot] = NewHero(seq, rng);
+                old.Hp = -1;                                // no longer in the array
+                break;
+            }
+            case 10:
+                if (rng.Next(6) == 0) w.Party = new[] { NewHero(seq, rng), NewHero(seq + 1, rng), NewHero(seq + 2, rng) };
+                break;
+        }
     }
 
     [Fact]

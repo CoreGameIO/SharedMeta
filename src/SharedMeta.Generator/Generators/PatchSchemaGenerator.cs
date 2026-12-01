@@ -141,17 +141,29 @@ namespace SharedMeta.Generator.Generators
                 .Where(f => f.Kind == PatchFieldKind.Collection && f.CollectionWrapperType == "PatchableDictionary"
                             && f.KeyTypeFullName != null && f.ValueTypeFullName != null)
                 .ToList();
+            // Hash set items travel as entry keys too.
+            var sets = typeInfo.Fields
+                .Where(f => f.Kind == PatchFieldKind.Collection && f.CollectionWrapperType == "PatchableHashSet" && f.ElementTypeFullName != null)
+                .ToList();
             sb.AppendLine($"{ii}public object? DecodeEntryKey(long fieldId, byte[] bytes, IMetaSerializer serializer) => fieldId switch");
             sb.AppendLine($"{ii}{{");
             foreach (var f in dictionaries)
                 sb.AppendLine($"{ii}    {f.FieldId} => serializer.Unpack<{f.KeyTypeFullName}>(bytes),");
+            foreach (var f in sets)
+                sb.AppendLine($"{ii}    {f.FieldId} => serializer.Unpack<{f.ElementTypeFullName}>(bytes),");
             sb.AppendLine($"{ii}    _ => null");
             sb.AppendLine($"{ii}}};");
             sb.AppendLine();
+            // Array elements assigned whole travel as a value under their index, like a dictionary entry.
+            var arrays = typeInfo.Fields
+                .Where(f => f.Kind == PatchFieldKind.Collection && f.CollectionWrapperType == "PatchableArray" && f.ElementTypeFullName != null)
+                .ToList();
             sb.AppendLine($"{ii}public object? DecodeEntryValue(long fieldId, byte[] bytes, IMetaSerializer serializer) => fieldId switch");
             sb.AppendLine($"{ii}{{");
             foreach (var f in dictionaries)
                 sb.AppendLine($"{ii}    {f.FieldId} => serializer.Unpack<{f.ValueTypeFullName}>(bytes),");
+            foreach (var f in arrays)
+                sb.AppendLine($"{ii}    {f.FieldId} => serializer.Unpack<{f.ElementTypeFullName}>(bytes),");
             sb.AppendLine($"{ii}    _ => null");
             sb.AppendLine($"{ii}}};");
 

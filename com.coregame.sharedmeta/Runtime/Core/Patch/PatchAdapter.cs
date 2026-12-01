@@ -10,6 +10,7 @@ namespace SharedMeta.Core.Patch
     public abstract class PatchAdapter<T> : IPatchRawView where T : class
     {
         private readonly PatchNode? _parentNode;
+        private readonly IPatchNodeOwner? _owner;
         private readonly int _fieldId;
         private readonly IMetaSerializer? _serializer;
 
@@ -22,6 +23,15 @@ namespace SharedMeta.Core.Patch
             _node = PatchNode.BindField(parentNode, fieldId, serializer);
         }
 
+        /// <summary>Member <paramref name="fieldId"/> of the object <paramref name="owner"/> wraps; the node is created on the first write.</summary>
+        protected PatchAdapter(T raw, IPatchNodeOwner? owner, int fieldId, IMetaSerializer? serializer)
+        {
+            Raw = raw;
+            _owner = owner;
+            _fieldId = fieldId;
+            _serializer = serializer;
+        }
+
         /// <summary>The adapted object. Writes made directly on it are not tracked.</summary>
         protected T Raw { get; }
 
@@ -30,15 +40,15 @@ namespace SharedMeta.Core.Patch
         object? IPatchRawView.RawObject => Raw;
 
         /// <summary>True when writes reach a patch.</summary>
-        public bool IsTracking => _parentNode != null && _serializer != null;
+        public bool IsTracking => (_parentNode != null || _owner != null) && _serializer != null;
 
         /// <summary>Record that the member changed. Serialized once, when the patch is finalized.</summary>
         protected void MarkChanged()
         {
-            if (_parentNode == null || _serializer == null) return;
+            if (_serializer == null) return;
             var raw = Raw;
             var serializer = _serializer;
-            PatchNode.FieldNode(ref _node, _parentNode, _fieldId).MarkTerminalDeferred(() => serializer.Pack(raw).ToArray());
+            PatchNode.ResolveField(ref _node, _owner, _parentNode, _fieldId, raw)?.MarkTerminalDeferred(() => serializer.Pack(raw).ToArray());
         }
 
         // Kept: after the member is assigned another object, this adapter's writes stay off the new node.

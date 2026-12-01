@@ -162,13 +162,22 @@ namespace SharedMeta.Core.Patch
         // Children and the entry index go together: an index entry pointing at a dropped child
         // would route later writes into a node that is no longer part of the patch. The dropped
         // children still stand for the same objects (the value was re-recorded whole), so a wrapper
-        // holding one looks its node up again before the next write.
+        // holding one — at any depth below — looks its node up again before the next write; cut off
+        // from the parent, a stale write cannot mark anything either.
         private void DropChildren()
         {
             if (Children != null)
-                for (int i = 0; i < Children.Count; i++) Children[i].Orphaned = true;
+                for (int i = 0; i < Children.Count; i++) OrphanSubtree(Children[i], detach: true);
             Children = null;
             EntryIndex = null;
+        }
+
+        private static void OrphanSubtree(PatchNode node, bool detach)
+        {
+            node.Orphaned = true;
+            if (detach) node.Parent = null;
+            if (node.Children == null) return;
+            for (int i = 0; i < node.Children.Count; i++) OrphanSubtree(node.Children[i], detach);
         }
 
         /// <summary>
@@ -214,6 +223,63 @@ namespace SharedMeta.Core.Patch
         {
             if (cached == null || cached.Orphaned) cached = parent.GetOrCreateFieldChild(fieldId);
             return cached;
+        }
+
+        /// <summary>
+        /// The node of member <paramref name="fieldId"/> holding <paramref name="value"/>, created on the
+        /// first write. With an <paramref name="owner"/> the node is looked up only while the owner's
+        /// member still holds this very object: a wrapper of a replaced value records nothing (null),
+        /// and one whose node was dropped with its value still current (<see cref="Orphaned"/>: the
+        /// owner re-recorded whole, pruned, covered) finds its node again. A kept node that is in the
+        /// tree, or was taken out of it by an assignment, is used as is — writes into a replaced value
+        /// land outside the tree. Without an owner, <paramref name="parent"/> is the node to use
+        /// (wrappers bound to a parent node when created).
+        /// </summary>
+        public static PatchNode? ResolveField(ref PatchNode? cached, IPatchNodeOwner? owner, PatchNode? parent, long fieldId, object? value)
+        {
+            if (cached != null && !cached.Orphaned) return cached;
+            if (owner != null)
+            {
+                if (!owner.Holds(fieldId, value)) return null;
+                return cached = owner.ResolveNode()?.GetOrCreateFieldChild(fieldId);
+            }
+            return parent != null ? cached = parent.GetOrCreateFieldChild(fieldId) : null;
+        }
+
+        /// <summary>
+        /// Element <paramref name="index"/> of the array this node stands for was assigned: it travels
+        /// whole, read at <see cref="Prune"/> (final — writes into the new element afterwards are in it).
+        /// A fresh node replaces the element's previous one, whose wrappers now write outside the tree.
+        /// </summary>
+        public void MarkElementSet(int index, Func<byte[]> produce)
+        {
+            if (IsCoveredByPendingValue())
+            {
+                HasChanges = true;
+                PropagateChanges();
+                return;
+            }
+            if (Children != null)
+            {
+                for (int i = 0; i < Children.Count; i++)
+                {
+                    var c = Children[i];
+                    if (c.Kind != PatchChildKind.ElementByIndex || c.FieldId != index) continue;
+                    Children.RemoveAt(i);
+                    c.Detached = true;
+                    c.Parent = null;
+                    break;
+                }
+            }
+            var child = new PatchNode(PatchChildKind.ElementByIndex, index)
+            {
+                Parent = this,
+                PendingValue = produce,
+                PendingIsFinal = true,
+                HasChanges = true,
+            };
+            (Children ??= new List<PatchNode>()).Add(child);
+            child.PropagateChanges();
         }
 
         /// <summary>
@@ -284,6 +350,7 @@ namespace SharedMeta.Core.Patch
                 if (c.Kind == PatchChildKind.ElementByIndex && c.FieldId == index)
                 {
                     Children.RemoveAt(i);
+                    c.Parent = null;
                     return true;
                 }
             }
@@ -526,6 +593,7 @@ namespace SharedMeta.Core.Patch
                 if (existing.Orphaned)
                 {
                     existing.Orphaned = false;
+                    existing.Parent = this;
                     (Children ??= new List<PatchNode>()).Add(existing);
                 }
                 return existing;
@@ -588,6 +656,23 @@ namespace SharedMeta.Core.Patch
         // Null when the dictionary is covered by a deferred value, which already carries the change.
         private PatchNode? ReplaceEntryChild<TKey, TValue>(Dictionary<TKey, TValue> dict, TKey key, IMetaSerializer serializer)
             where TKey : notnull
+            => ReplaceEntryChild(dict.Comparer, key, serializer);
+
+        /// <summary>
+        /// <paramref name="item"/> was added to (or removed from) the hash set this node stands for: an
+        /// entry with the item as its key, <see cref="PatchChildKind.EntryByKey"/> for added and
+        /// <see cref="PatchChildKind.EntryRemoved"/> for removed. The last change of an item wins.
+        /// </summary>
+        public void MarkSetItem<T>(HashSet<T> set, T item, IMetaSerializer serializer, bool added)
+        {
+            var entry = ReplaceEntryChild(set.Comparer, item, serializer);
+            if (entry != null && !added) entry.Kind = PatchChildKind.EntryRemoved;
+        }
+
+        // Unconstrained TKey: a hash set's item type may be nullable; a null item never reaches here
+        // (PatchableHashSet sends the whole set for it), so the index never sees a null key.
+#pragma warning disable CS8714
+        private PatchNode? ReplaceEntryChild<TKey>(IEqualityComparer<TKey> comparer, TKey key, IMetaSerializer serializer)
         {
             if (IsCoveredByPendingValue())
             {
@@ -595,7 +680,7 @@ namespace SharedMeta.Core.Patch
                 PropagateChanges();
                 return null;
             }
-            var index = EntryIndexFor(dict);
+            var index = EntryIndexFor(comparer);
             if (index.TryGetValue(key, out var previous))
             {
                 index.Remove(key);
@@ -609,7 +694,6 @@ namespace SharedMeta.Core.Patch
         }
 
         private PatchNode AddEntryChild<TKey>(Dictionary<TKey, PatchNode> index, TKey key, IMetaSerializer serializer)
-            where TKey : notnull
         {
             var child = new PatchNode(PatchChildKind.EntryByKey, 0)
             {
@@ -623,12 +707,17 @@ namespace SharedMeta.Core.Patch
 
         private Dictionary<TKey, PatchNode> EntryIndexFor<TKey, TValue>(Dictionary<TKey, TValue> dict)
             where TKey : notnull
+            => EntryIndexFor(dict.Comparer);
+
+        // Keyed with the collection's own comparer: two keys the collection treats as one share a node.
+        private Dictionary<TKey, PatchNode> EntryIndexFor<TKey>(IEqualityComparer<TKey> comparer)
         {
             if (EntryIndex is Dictionary<TKey, PatchNode> index) return index;
-            index = new Dictionary<TKey, PatchNode>(dict.Comparer);
+            index = new Dictionary<TKey, PatchNode>(comparer);
             EntryIndex = index;
             return index;
         }
+#pragma warning restore CS8714
 
         /// <summary>
         /// Walk up the Parent chain setting HasChanges = true.
@@ -673,7 +762,8 @@ namespace SharedMeta.Core.Patch
                 }
                 else if (!child.HasChanges)
                 {
-                    child.Orphaned = true;
+                    // The whole unchanged subtree leaves; wrappers holding any node of it find theirs again.
+                    OrphanSubtree(child, detach: false);
                     Children.RemoveAt(i);
                 }
                 else

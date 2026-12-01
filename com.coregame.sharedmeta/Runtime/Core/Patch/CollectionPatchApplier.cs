@@ -165,6 +165,66 @@ namespace SharedMeta.Core.Patch
             return dict;
         }
 
+        /// <summary>
+        /// Apply an array-field patch: the whole array (<see cref="PatchNode.Value"/>) first, then element
+        /// children by index — a new element (its <see cref="PatchNode.Value"/>), changes inside it.
+        /// </summary>
+        /// <returns>The field's new value — assign it back.</returns>
+        public static T[]? ApplyArrayToField<T>(
+            T[]? array,
+            PatchNode arrayNode,
+            IMetaSerializer serializer,
+            Action<T, PatchNode>? applyElementSubtree = null)
+        {
+            if (arrayNode.Value != null)
+                array = serializer.Unpack<T[]?>(arrayNode.Value);
+            if (array == null || arrayNode.Children == null) return array;
+
+            foreach (var element in arrayNode.Children)
+            {
+                if (element.Kind != PatchChildKind.ElementByIndex) continue;
+                var index = element.FieldId;
+                if (index < 0 || index >= array.Length) continue;
+                if (element.Value != null)
+                    array[index] = serializer.Unpack<T>(element.Value);
+                var current = array[index];
+                if (element.Children != null && applyElementSubtree != null && current != null)
+                    applyElementSubtree(current, element);
+            }
+            return array;
+        }
+
+        /// <summary>
+        /// Apply a hash-set-field patch: the whole set (<see cref="PatchNode.Value"/>) first, then a clear,
+        /// then items added (<see cref="PatchChildKind.EntryByKey"/>) and removed
+        /// (<see cref="PatchChildKind.EntryRemoved"/>), each item serialized in <see cref="PatchNode.Key"/>.
+        /// </summary>
+        /// <returns>The field's new value — assign it back.</returns>
+        public static HashSet<T>? ApplyHashSetToField<T>(HashSet<T>? set, PatchNode setNode, IMetaSerializer serializer)
+        {
+            if (setNode.Value != null)
+                set = serializer.Unpack<HashSet<T>?>(setNode.Value);
+
+            if (setNode.StructuralOps != null)
+            {
+                foreach (var op in setNode.StructuralOps)
+                {
+                    if (op.Kind != PatchListOpKind.Clear) continue;
+                    if (set == null) set = new HashSet<T>();
+                    else set.Clear();
+                }
+            }
+
+            if (set == null || setNode.Children == null) return set;
+            foreach (var item in setNode.Children)
+            {
+                if (item.Key == null) continue;
+                if (item.Kind == PatchChildKind.EntryByKey) set.Add(serializer.Unpack<T>(item.Key));
+                else if (item.Kind == PatchChildKind.EntryRemoved) set.Remove(serializer.Unpack<T>(item.Key));
+            }
+            return set;
+        }
+
         private static void ApplyOp<T>(IList<T> list, PatchListOp op, Func<byte[], T> unpackElement)
         {
             switch (op.Kind)

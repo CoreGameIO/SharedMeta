@@ -14,3 +14,6 @@ SMPATCH001 | SharedMeta.Patch | Warning | StatePatchGenerator
 SMPATCH002 | SharedMeta.Patch | Warning | PatchFallbackAnalyzer
 SMPATCH003 | SharedMeta.Patch | Warning | StatePatchGenerator
 SMHASH001 | SharedMeta.Desync | Warning | CanonicalHashGenerator
+SMORDER001 | SharedMeta.Determinism | Warning | IterationOrderAnalyzer
+SMORDER002 | SharedMeta.Determinism | Warning | IterationOrderAnalyzer
+SMORDER003 | SharedMeta.Determinism | Warning | IterationOrderAnalyzer

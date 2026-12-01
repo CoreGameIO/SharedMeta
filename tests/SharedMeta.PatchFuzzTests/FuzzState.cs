@@ -114,4 +114,8 @@ public partial class FuzzState : ISharedState
 
     // ── Dictionary of wrapped values (per-entry patches) ─────────────
     [MemoryPackOrder(18)] public Dictionary<string, Hero> HeroesById { get; set; } = new();
+
+    // ── Arrays (per-element patches) ─────────────────────────────────
+    [MemoryPackOrder(19)] public int[] Scores { get; set; } = new int[4];
+    [MemoryPackOrder(20)] public Hero[] Party { get; set; } = { new Hero { Id = 1 }, new Hero { Id = 2 }, new Hero { Id = 3 } };
 }

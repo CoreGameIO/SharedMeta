@@ -16,6 +16,7 @@ namespace SharedMeta.Core.Patch
     {
         private readonly Dictionary<TKey, TValue> _dict;
         private readonly PatchNode? _parentNode;
+        private readonly IPatchNodeOwner? _owner;
         private readonly int _fieldId;
         private readonly IMetaSerializer? _serializer;
 
@@ -26,6 +27,15 @@ namespace SharedMeta.Core.Patch
             _fieldId = fieldId;
             _serializer = serializer;
             _node = PatchNode.BindField(parentNode, fieldId, serializer);
+        }
+
+        /// <summary>Member <paramref name="fieldId"/> of the object <paramref name="owner"/> wraps; the node is created on the first write.</summary>
+        public PatchableDictionary(Dictionary<TKey, TValue> dict, IPatchNodeOwner? owner, int fieldId, IMetaSerializer? serializer)
+        {
+            _dict = dict;
+            _owner = owner;
+            _fieldId = fieldId;
+            _serializer = serializer;
         }
 
         /// <summary>Explicitly mark this collection as dirty.</summary>
@@ -39,7 +49,7 @@ namespace SharedMeta.Core.Patch
         object? IPatchRawView.RawObject => _dict;
 
         /// <summary>Implicit conversion from Dictionary for assignment compatibility in PatchWrapper setters.</summary>
-        public static implicit operator PatchableDictionary<TKey, TValue>(Dictionary<TKey, TValue> dict) => new(dict, null, 0, null);
+        public static implicit operator PatchableDictionary<TKey, TValue>(Dictionary<TKey, TValue> dict) => new(dict, (PatchNode?)null, 0, null);
 
         [global::SharedMeta.Core.PatchFallback("raw Dictionary handed to code patch tracking cannot follow; the collection travels whole")]
         [return: System.Diagnostics.CodeAnalysis.NotNullIfNotNull("d")]
@@ -52,7 +62,7 @@ namespace SharedMeta.Core.Patch
 
         // Kept: after the field is assigned another dictionary, this one's writes stay off the new node.
         private PatchNode? _node;
-        private PatchNode? Node() => _parentNode != null && _serializer != null ? PatchNode.FieldNode(ref _node, _parentNode, _fieldId) : null;
+        private PatchNode? Node() => _serializer != null ? PatchNode.ResolveField(ref _node, _owner, _parentNode, _fieldId, _dict) : null;
 
         // Serialized once, when the patch is finalized — not on every write.
         private void MarkChanged() => Node()?.MarkTerminalDeferred(() => PatchCanonical.Pack(_dict, _serializer!));

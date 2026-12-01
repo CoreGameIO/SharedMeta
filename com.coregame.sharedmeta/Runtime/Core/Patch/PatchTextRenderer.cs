@@ -196,7 +196,10 @@ namespace SharedMeta.Core.Patch
                     AppendString(sb, "[" + elem.FieldId.ToString(CultureInfo.InvariantCulture) + "]");
                     sb.Append(':');
                     if (indent >= 0) sb.Append(' ');
-                    if (elementSchema != null)
+                    // An array element assigned whole carries its value; an element changed in place, its fields.
+                    if (elem.Value != null)
+                        WriteEntry(sb, elem, node.FieldId, schema as IPatchEntrySchema, elementSchema, serializer, indent + 2);
+                    else if (elementSchema != null)
                         WriteNode(sb, elem, elementSchema, serializer, indent + 2);
                     else
                         sb.Append("\"<element, no nested schema>\"");
@@ -216,6 +219,12 @@ namespace SharedMeta.Core.Patch
             if (entry.Kind == PatchChildKind.EntryRemoved)
             {
                 AppendString(sb, "<removed>");
+                return;
+            }
+            // A hash set item: the key is the item, nothing else travels.
+            if (entry.Value == null && entry.Children == null)
+            {
+                AppendString(sb, "<added>");
                 return;
             }
             if (entry.Value != null)

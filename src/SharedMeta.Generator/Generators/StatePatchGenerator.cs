@@ -51,6 +51,8 @@ namespace SharedMeta.Generator.Generators
         public string? ElementSubTypeName { get; set; }
         // Adapted
         public string? AdapterTypeFullName { get; set; }
+        /// <summary>The adapter has a constructor taking an <c>IPatchNodeOwner</c> (lazy node).</summary>
+        public bool AdapterTakesOwner { get; set; }
     }
 
     public class PatchTypeInfo
@@ -280,10 +282,7 @@ namespace SharedMeta.Generator.Generators
             var full = open.ToDisplayString();
             if (!_ctx!.Adapters.Add(full)) return;
             // Only a partial adapter declared in this compilation can be completed.
-            var isPartialHere = open.DeclaringSyntaxReferences.Any(r =>
-                r.GetSyntax() is Microsoft.CodeAnalysis.CSharp.Syntax.ClassDeclarationSyntax c
-                && c.Modifiers.Any(m => m.Text == "partial"));
-            if (!isPartialHere) return;
+            if (!IsPartialInSource(open)) return;
             var baseAdapter = open.BaseType;
             while (baseAdapter != null && baseAdapter.OriginalDefinition.ToDisplayString() != "SharedMeta.Core.Patch.PatchAdapter<T>")
                 baseAdapter = baseAdapter.BaseType;
@@ -299,6 +298,11 @@ namespace SharedMeta.Generator.Generators
                 FullName = full,
             });
         }
+
+        private static bool IsPartialInSource(INamedTypeSymbol type)
+            => type.DeclaringSyntaxReferences.Any(r =>
+                r.GetSyntax() is Microsoft.CodeAnalysis.CSharp.Syntax.ClassDeclarationSyntax c
+                && c.Modifiers.Any(m => m.Text == "partial"));
 
         private static void ReportOpaque(IPropertySymbol prop, ITypeSymbol type, string why)
         {
@@ -602,6 +606,9 @@ namespace SharedMeta.Generator.Generators
                     {
                         field.Kind = PatchFieldKind.Adapted;
                         field.AdapterTypeFullName = adapter.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
+                        // A partial adapter gets the owner constructor generated; a hand-written one may declare it.
+                        field.AdapterTakesOwner = IsPartialInSource(adapter.OriginalDefinition)
+                            || adapter.Constructors.Any(c => c.Parameters.Length == 4 && c.Parameters[1].Type.Name == "IPatchNodeOwner");
                         return field;
                     }
                     var why = OpaqueReason(named);
@@ -930,21 +937,59 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine($"{indent}/// Patch-tracking wrapper for {typeInfo.TypeName}. Partial: a project may declare members");
             sb.AppendLine($"{indent}/// here (a tracked version of a method); the generator then does not emit its own.");
             sb.AppendLine($"{indent}/// </summary>");
-            sb.AppendLine($"{indent}public partial class {wrapperName} : SharedMeta.Core.Patch.IPatchWrapper, SharedMeta.Core.Patch.IPatchRawView");
+            sb.AppendLine($"{indent}public partial class {wrapperName} : SharedMeta.Core.Patch.IPatchWrapper, SharedMeta.Core.Patch.IPatchRawView, SharedMeta.Core.Patch.IPatchNodeOwner");
             sb.AppendLine($"{indent}{{");
 
             // Fields
             sb.AppendLine($"{ii}private readonly {stateType} _state;");
-            sb.AppendLine($"{ii}private readonly PatchNode? _node;");
+            sb.AppendLine($"{ii}private PatchNode? _node;");
+            sb.AppendLine($"{ii}private readonly SharedMeta.Core.Patch.IPatchNodeOwner? _owner;");
+            sb.AppendLine($"{ii}private readonly long _ownerField;");
             sb.AppendLine($"{ii}private readonly IMetaSerializer _serializer;");
             sb.AppendLine();
 
-            // Constructor
+            // Constructors: with a node (root, list element) or lazily under an owner.
             sb.AppendLine($"{ii}public {wrapperName}({stateType} state, PatchNode? node, IMetaSerializer serializer)");
             sb.AppendLine($"{ii}{{");
             sb.AppendLine($"{ii}    _state = state;");
             sb.AppendLine($"{ii}    _node = node;");
             sb.AppendLine($"{ii}    _serializer = serializer;");
+            sb.AppendLine($"{ii}}}");
+            sb.AppendLine();
+            sb.AppendLine($"{ii}/// <summary>Member <paramref name=\"ownerField\"/> of the object <paramref name=\"owner\"/> wraps; the node is created on the first write.</summary>");
+            sb.AppendLine($"{ii}public {wrapperName}({stateType} state, SharedMeta.Core.Patch.IPatchNodeOwner? owner, long ownerField, IMetaSerializer serializer)");
+            sb.AppendLine($"{ii}{{");
+            sb.AppendLine($"{ii}    _state = state;");
+            sb.AppendLine($"{ii}    _owner = owner;");
+            sb.AppendLine($"{ii}    _ownerField = ownerField;");
+            sb.AppendLine($"{ii}    _serializer = serializer;");
+            sb.AppendLine($"{ii}}}");
+            sb.AppendLine();
+
+            // Node resolution: reads create no nodes; the first write does, if the object is still
+            // where this wrapper found it (a wrapper of a replaced object records nothing).
+            sb.AppendLine($"{ii}/// <summary>The node kept for this object (set by a subclass that resolves it itself).</summary>");
+            sb.AppendLine($"{ii}protected PatchNode? __NodeCache {{ get => _node; set => _node = value; }}");
+            sb.AppendLine();
+            sb.AppendLine($"{ii}/// <summary>This object's node, created on demand; null when untracked or no longer in the state.</summary>");
+            sb.AppendLine($"{ii}protected virtual PatchNode? __ResolveNode()");
+            sb.AppendLine($"{ii}{{");
+            sb.AppendLine($"{ii}    if (_node != null && !_node.Orphaned) return _node;");
+            sb.AppendLine($"{ii}    if (_owner == null) return _node;");
+            sb.AppendLine($"{ii}    if (!_owner.Holds(_ownerField, _state)) return null;");
+            sb.AppendLine($"{ii}    return _node = _owner.ResolveNode()?.GetOrCreateFieldChild(_ownerField);");
+            sb.AppendLine($"{ii}}}");
+            sb.AppendLine();
+            sb.AppendLine($"{ii}PatchNode? SharedMeta.Core.Patch.IPatchNodeOwner.ResolveNode() => __ResolveNode();");
+            sb.AppendLine();
+            sb.AppendLine($"{ii}bool SharedMeta.Core.Patch.IPatchNodeOwner.Holds(long fieldId, object? value)");
+            sb.AppendLine($"{ii}{{");
+            sb.AppendLine($"{ii}    switch (fieldId)");
+            sb.AppendLine($"{ii}    {{");
+            foreach (var f in typeInfo.Fields.Where(f => f.Kind != PatchFieldKind.Terminal))
+                sb.AppendLine($"{ii}        case {f.FieldId}: return ReferenceEquals(_state.{f.Name}, value);");
+            sb.AppendLine($"{ii}        default: return false;");
+            sb.AppendLine($"{ii}    }}");
             sb.AppendLine($"{ii}}}");
             sb.AppendLine();
 
@@ -975,15 +1020,20 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine($"{ii}object? SharedMeta.Core.Patch.IPatchRawView.RawObject => _state;");
             sb.AppendLine();
             sb.AppendLine($"{ii}/// <summary>True when patch tracking is active.</summary>");
-            sb.AppendLine($"{ii}public bool IsTracking => _node != null;");
+            sb.AppendLine($"{ii}public bool IsTracking => _serializer != null && (_node != null || _owner != null || __ResolvesItself);");
+            sb.AppendLine();
+            sb.AppendLine($"{ii}/// <summary>A subclass resolves the node itself (an element of a dictionary or array).</summary>");
+            sb.AppendLine($"{ii}protected virtual bool __ResolvesItself => false;");
             sb.AppendLine();
             sb.AppendLine($"{ii}/// <summary>The underlying PatchNode tree (for CRC computation in deep desync detection).</summary>");
-            sb.AppendLine($"{ii}public PatchNode? Node => _node;");
+            sb.AppendLine($"{ii}public PatchNode? Node => __ResolveNode();");
             sb.AppendLine();
-            sb.AppendLine($"{ii}/// <summary>Mark the entire {typeInfo.TypeName} as dirty (full replacement).</summary>");
+            // Field by field, final values: a terminal on this node would be ignored where it is the
+            // root or a list element, and a snapshot taken now would miss writes made after it.
+            sb.AppendLine($"{ii}/// <summary>Mark the entire {typeInfo.TypeName} as dirty: every field travels whole, as it is at the end of the call.</summary>");
             sb.AppendLine($"{ii}public void SetDirty()");
             sb.AppendLine($"{ii}{{");
-            sb.AppendLine($"{ii}    _node?.MarkTerminal(_serializer.Pack(_state));");
+            sb.AppendLine($"{ii}    if (_serializer != null) __ResolveNode()?.MarkFieldsWholeDeferred(__fieldIds, __PackField);");
             sb.AppendLine($"{ii}}}");
             sb.AppendLine();
 
@@ -1010,8 +1060,9 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine($"{ii}/// <summary>The raw object is about to be used where writes cannot be seen: it travels whole.</summary>");
             sb.AppendLine($"{ii}public void MarkWholeForRawUse()");
             sb.AppendLine($"{ii}{{");
-            sb.AppendLine($"{ii}    if (_node == null || _serializer == null) return;");
-            sb.AppendLine($"{ii}    _node.MarkFieldsWholeDeferred(__fieldIds, __PackField);");
+            sb.AppendLine($"{ii}    var node = _serializer == null ? null : __ResolveNode();");
+            sb.AppendLine($"{ii}    if (node == null) return;");
+            sb.AppendLine($"{ii}    node.MarkFieldsWholeDeferred(__fieldIds, __PackField);");
             foreach (var f in typeInfo.Fields.Where(f => f.Kind != PatchFieldKind.Terminal))
                 sb.AppendLine($"{ii}    _{char.ToLower(f.Name[0])}{f.Name.Substring(1)} = null;");
             sb.AppendLine($"{ii}}}");
@@ -1058,8 +1109,10 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine($"{ii}public {adapter}{nullable} {field.Name}");
             sb.AppendLine($"{ii}{{");
             // Re-created when raw code replaced the member: the adapter must view the current object.
-            sb.AppendLine($"{ii}    get => _state.{field.Name} == null ? null{(field.IsNullable ? "" : "!")} : ({fieldVar} != null && ReferenceEquals({fieldVar}.Inner, _state.{field.Name}) ? {fieldVar} : ({fieldVar} = new {adapter}(_state.{field.Name}, _node, {field.FieldId}, _serializer)));");
-            sb.AppendLine($"{ii}    set {{ _state.{field.Name} = value?.Inner!; _node?.AssignChild({field.FieldId}).MarkTerminal(_serializer.Pack(_state.{field.Name})); {fieldVar} = null; }}");
+            // A hand-written adapter without an owner constructor is bound to the node when created.
+            var where = field.AdapterTakesOwner ? "(SharedMeta.Core.Patch.IPatchNodeOwner)this" : "__ResolveNode()";
+            sb.AppendLine($"{ii}    get => _state.{field.Name} == null ? null{(field.IsNullable ? "" : "!")} : ({fieldVar} != null && ReferenceEquals({fieldVar}.Inner, _state.{field.Name}) ? {fieldVar} : ({fieldVar} = new {adapter}(_state.{field.Name}, {where}, {field.FieldId}, _serializer)));");
+            sb.AppendLine($"{ii}    set {{ _state.{field.Name} = value?.Inner!; __ResolveNode()?.AssignChild({field.FieldId}).MarkTerminal(_serializer.Pack(_state.{field.Name})); {fieldVar} = null; }}");
             sb.AppendLine($"{ii}}}");
         }
 
@@ -1076,10 +1129,13 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine($"        public {a.SimpleName}({a.AdaptedType} raw, global::SharedMeta.Core.Patch.PatchNode? parentNode, int fieldId, global::SharedMeta.Core.IMetaSerializer? serializer)");
             sb.AppendLine("            : base(raw, parentNode, fieldId, serializer) { }");
             sb.AppendLine();
+            sb.AppendLine($"        public {a.SimpleName}({a.AdaptedType} raw, global::SharedMeta.Core.Patch.IPatchNodeOwner? owner, int fieldId, global::SharedMeta.Core.IMetaSerializer? serializer)");
+            sb.AppendLine("            : base(raw, owner, fieldId, serializer) { }");
+            sb.AppendLine();
             sb.AppendLine("        /// <summary>An untracked view, for assigning a fresh object through a wrapper.</summary>");
             sb.AppendLine("        [return: System.Diagnostics.CodeAnalysis.NotNullIfNotNull(\"raw\")]");
             sb.AppendLine($"        public static implicit operator {a.Declaration}?({a.AdaptedType}? raw)");
-            sb.AppendLine($"            => raw == null ? null : new {a.Declaration}(raw, null, 0, null);");
+            sb.AppendLine($"            => raw == null ? null : new {a.Declaration}(raw, (global::SharedMeta.Core.Patch.PatchNode?)null, 0, null);");
             sb.AppendLine();
             sb.AppendLine($"        [global::SharedMeta.Core.PatchFallback(\"raw {a.SimpleName} target handed to code the adapter does not cover; the member travels whole\")]");
             sb.AppendLine("        [return: System.Diagnostics.CodeAnalysis.NotNullIfNotNull(\"adapter\")]");
@@ -1121,35 +1177,41 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine($"{ii}      System.Collections.Generic.IReadOnlyList<{elemWrapper}>, SharedMeta.Core.Patch.IPatchRawView");
             sb.AppendLine($"{ii}{{");
             sb.AppendLine($"{inner}private readonly {listType} _list;");
-            sb.AppendLine($"{inner}private readonly PatchNode? _collectionNode;");
+            sb.AppendLine($"{inner}private readonly SharedMeta.Core.Patch.IPatchNodeOwner? _owner;");
+            sb.AppendLine($"{inner}private readonly long _fieldId;");
             sb.AppendLine($"{inner}private readonly IMetaSerializer? _serializer;");
             sb.AppendLine();
-            sb.AppendLine($"{inner}public {className}({listType} list, PatchNode? collectionNode, IMetaSerializer? serializer)");
+            sb.AppendLine($"{inner}public {className}({listType} list, SharedMeta.Core.Patch.IPatchNodeOwner? owner, long fieldId, IMetaSerializer? serializer)");
             sb.AppendLine($"{inner}{{");
             sb.AppendLine($"{inner}    _list = list;");
-            sb.AppendLine($"{inner}    _collectionNode = collectionNode;");
+            sb.AppendLine($"{inner}    _owner = owner;");
+            sb.AppendLine($"{inner}    _fieldId = fieldId;");
             sb.AppendLine($"{inner}    _serializer = serializer;");
             sb.AppendLine($"{inner}}}");
+            sb.AppendLine();
+            sb.AppendLine($"{inner}// The list's node, created on the first op; null once the field holds another list.");
+            sb.AppendLine($"{inner}private PatchNode? _node;");
+            sb.AppendLine($"{inner}private PatchNode? _collectionNode => _serializer == null ? null : PatchNode.ResolveField(ref _node, _owner, null, _fieldId, _list);");
             sb.AppendLine();
             sb.AppendLine($"{inner}/// <summary>Access the underlying List directly.</summary>");
             sb.AppendLine($"{inner}public {listType} Inner => _list;");
             sb.AppendLine($"{inner}object? SharedMeta.Core.Patch.IPatchRawView.RawObject => _list;");
             sb.AppendLine();
             sb.AppendLine($"{inner}/// <summary>Implicit conversion from raw List for setter compatibility on the parent wrapper.</summary>");
-            sb.AppendLine($"{inner}public static implicit operator {className}({listType} list) => new {className}(list, null, null);");
+            sb.AppendLine($"{inner}public static implicit operator {className}({listType} list) => new {className}(list, null, 0, null);");
             sb.AppendLine($"{inner}[global::SharedMeta.Core.PatchFallback(\"raw collection handed to code patch tracking cannot follow; the collection travels whole\")]");
             sb.AppendLine($"{inner}[return: System.Diagnostics.CodeAnalysis.NotNullIfNotNull(\"l\")]");
             sb.AppendLine($"{inner}public static implicit operator {listType}?({className}? l)");
             sb.AppendLine($"{inner}{{");
             sb.AppendLine($"{inner}    if (l == null) return null;");
-            sb.AppendLine($"{inner}    if (l.TrackingEnabled) {{ var list = l._list; var s = l._serializer!; l._collectionNode!.MarkSelfTerminalDeferred(() => s.Pack(list).ToArray()); }}");
+            sb.AppendLine($"{inner}    if (l.TrackingEnabled) {{ var list = l._list; var s = l._serializer!; l._collectionNode?.MarkSelfTerminalDeferred(() => s.Pack(list).ToArray()); }}");
             sb.AppendLine($"{inner}    return l._list;");
             sb.AppendLine($"{inner}}}");
             sb.AppendLine();
             sb.AppendLine($"{inner}public int Count => _list.Count;");
             sb.AppendLine($"{inner}public bool IsReadOnly => false;");
             sb.AppendLine();
-            sb.AppendLine($"{inner}private bool TrackingEnabled => _collectionNode != null && _serializer != null;");
+            sb.AppendLine($"{inner}private bool TrackingEnabled => _owner != null && _serializer != null;");
             sb.AppendLine();
             sb.AppendLine($"{inner}/// <summary>");
             sb.AppendLine($"{inner}/// Indexer get returns a wrapper bound to the per-element subtree node so");
@@ -1165,8 +1227,8 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine($"{inner}        _list[index] = value.Raw;");
             sb.AppendLine($"{inner}        if (TrackingEnabled)");
             sb.AppendLine($"{inner}        {{");
-            sb.AppendLine($"{inner}            _collectionNode!.RemoveElementChild(index);");
-            sb.AppendLine($"{inner}            _collectionNode.AddStructuralOp(new SharedMeta.Core.Patch.PatchListOp");
+            sb.AppendLine($"{inner}            _collectionNode?.RemoveElementChild(index);");
+            sb.AppendLine($"{inner}            _collectionNode?.AddStructuralOp(new SharedMeta.Core.Patch.PatchListOp");
             sb.AppendLine($"{inner}            {{");
             sb.AppendLine($"{inner}                Kind = SharedMeta.Core.Patch.PatchListOpKind.Set,");
             sb.AppendLine($"{inner}                Index = index,");
@@ -1181,7 +1243,7 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine($"{inner}    _list.Add(item.Raw);");
             sb.AppendLine($"{inner}    if (TrackingEnabled)");
             sb.AppendLine($"{inner}    {{");
-            sb.AppendLine($"{inner}        _collectionNode!.AddStructuralOp(new SharedMeta.Core.Patch.PatchListOp");
+            sb.AppendLine($"{inner}        _collectionNode?.AddStructuralOp(new SharedMeta.Core.Patch.PatchListOp");
             sb.AppendLine($"{inner}        {{");
             sb.AppendLine($"{inner}            Kind = SharedMeta.Core.Patch.PatchListOpKind.Insert,");
             sb.AppendLine($"{inner}            Index = _list.Count - 1,");
@@ -1193,11 +1255,11 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine($"{inner}public void Insert(int index, {elemWrapper} item)");
             sb.AppendLine($"{inner}{{");
             sb.AppendLine($"{inner}    if (TrackingEnabled)");
-            sb.AppendLine($"{inner}        _collectionNode!.ShiftElementChildren(fromIndex: index, delta: +1);");
+            sb.AppendLine($"{inner}        _collectionNode?.ShiftElementChildren(fromIndex: index, delta: +1);");
             sb.AppendLine($"{inner}    _list.Insert(index, item.Raw);");
             sb.AppendLine($"{inner}    if (TrackingEnabled)");
             sb.AppendLine($"{inner}    {{");
-            sb.AppendLine($"{inner}        _collectionNode!.AddStructuralOp(new SharedMeta.Core.Patch.PatchListOp");
+            sb.AppendLine($"{inner}        _collectionNode?.AddStructuralOp(new SharedMeta.Core.Patch.PatchListOp");
             sb.AppendLine($"{inner}        {{");
             sb.AppendLine($"{inner}            Kind = SharedMeta.Core.Patch.PatchListOpKind.Insert,");
             sb.AppendLine($"{inner}            Index = index,");
@@ -1218,13 +1280,13 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine($"{inner}{{");
             sb.AppendLine($"{inner}    if (TrackingEnabled)");
             sb.AppendLine($"{inner}    {{");
-            sb.AppendLine($"{inner}        _collectionNode!.RemoveElementChild(index);");
-            sb.AppendLine($"{inner}        _collectionNode.ShiftElementChildren(fromIndex: index + 1, delta: -1);");
+            sb.AppendLine($"{inner}        _collectionNode?.RemoveElementChild(index);");
+            sb.AppendLine($"{inner}        _collectionNode?.ShiftElementChildren(fromIndex: index + 1, delta: -1);");
             sb.AppendLine($"{inner}    }}");
             sb.AppendLine($"{inner}    _list.RemoveAt(index);");
             sb.AppendLine($"{inner}    if (TrackingEnabled)");
             sb.AppendLine($"{inner}    {{");
-            sb.AppendLine($"{inner}        _collectionNode!.AddStructuralOp(new SharedMeta.Core.Patch.PatchListOp");
+            sb.AppendLine($"{inner}        _collectionNode?.AddStructuralOp(new SharedMeta.Core.Patch.PatchListOp");
             sb.AppendLine($"{inner}        {{");
             sb.AppendLine($"{inner}            Kind = SharedMeta.Core.Patch.PatchListOpKind.RemoveAt,");
             sb.AppendLine($"{inner}            Index = index,");
@@ -1237,8 +1299,8 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine($"{inner}    _list.Clear();");
             sb.AppendLine($"{inner}    if (TrackingEnabled)");
             sb.AppendLine($"{inner}    {{");
-            sb.AppendLine($"{inner}        _collectionNode!.ClearCollectionState();");
-            sb.AppendLine($"{inner}        _collectionNode.AddStructuralOp(new SharedMeta.Core.Patch.PatchListOp");
+            sb.AppendLine($"{inner}        _collectionNode?.ClearCollectionState();");
+            sb.AppendLine($"{inner}        _collectionNode?.AddStructuralOp(new SharedMeta.Core.Patch.PatchListOp");
             sb.AppendLine($"{inner}        {{");
             sb.AppendLine($"{inner}            Kind = SharedMeta.Core.Patch.PatchListOpKind.Clear,");
             sb.AppendLine($"{inner}        }});");
@@ -1253,13 +1315,13 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine($"{inner}public int RemoveAll(System.Predicate<{elemWrapper}> match)");
             sb.AppendLine($"{inner}{{");
             sb.AppendLine($"{inner}    int removed = _list.RemoveAll(e => match(new {elemWrapper}(e, null, null!)));");
-            sb.AppendLine($"{inner}    if (removed > 0 && TrackingEnabled) {{ var list = _list; var s = _serializer!; _collectionNode!.MarkSelfTerminalDeferred(() => s.Pack(list).ToArray()); }}");
+            sb.AppendLine($"{inner}    if (removed > 0 && TrackingEnabled) {{ var list = _list; var s = _serializer!; _collectionNode?.MarkSelfTerminalDeferred(() => s.Pack(list).ToArray()); }}");
             sb.AppendLine($"{inner}    return removed;");
             sb.AppendLine($"{inner}}}");
             sb.AppendLine($"{inner}public void Sort(System.Comparison<{elemWrapper}> comparison)");
             sb.AppendLine($"{inner}{{");
             sb.AppendLine($"{inner}    _list.Sort((a, b) => comparison(new {elemWrapper}(a, null, null!), new {elemWrapper}(b, null, null!)));");
-            sb.AppendLine($"{inner}    if (TrackingEnabled) {{ var list = _list; var s = _serializer!; _collectionNode!.MarkSelfTerminalDeferred(() => s.Pack(list).ToArray()); }}");
+            sb.AppendLine($"{inner}    if (TrackingEnabled) {{ var list = _list; var s = _serializer!; _collectionNode?.MarkSelfTerminalDeferred(() => s.Pack(list).ToArray()); }}");
             sb.AppendLine($"{inner}}}");
             sb.AppendLine($"{inner}public bool Contains({elemWrapper} item) => _list.Contains(item.Raw);");
             sb.AppendLine($"{inner}public int IndexOf({elemWrapper} item) => _list.IndexOf(item.Raw);");
@@ -1277,37 +1339,54 @@ namespace SharedMeta.Generator.Generators
         }
 
         /// <summary>
-        /// Members of the array class whose elements have a PatchWrapper.
-        /// Such an array travels whole (a terminal, serialized when the patch is finalized):
-        /// the elements it hands out are wrappers bound to a detached node under the collection's
-        /// field node, so a write into any element puts the collection into the patch, and a
-        /// method that only reads leaves it out.
+        /// Members shared by the dictionary and array classes whose elements have a PatchWrapper. The
+        /// collection's node is created on the first write, under the owner's node, and only while
+        /// the owner's member still holds this collection. An element wrapper is a subclass that
+        /// resolves its own node (entry by key / element by index) on its first write, and only while
+        /// the collection still holds that element there: a read creates nothing, and a wrapper of a
+        /// replaced or removed element records nothing.
         /// </summary>
-        private static void EmitWholeCollectionPlumbing(StringBuilder sb, string inner, string elemType, string elemWrapper, string packTarget)
+        private static void EmitElementCollectionPlumbing(StringBuilder sb, string inner, string className, string rawField)
         {
-            sb.AppendLine($"{inner}private bool TrackingEnabled => _parentNode != null && _serializer != null;");
+            sb.AppendLine($"{inner}private readonly SharedMeta.Core.Patch.IPatchNodeOwner? _owner;");
+            sb.AppendLine($"{inner}private readonly long _fieldId;");
+            sb.AppendLine($"{inner}private readonly IMetaSerializer? _serializer;");
             sb.AppendLine();
-            sb.AppendLine($"{inner}private byte[] Pack() => _serializer!.Pack({packTarget}).ToArray();");
+            sb.AppendLine($"{inner}private bool TrackingEnabled => _owner != null && _serializer != null;");
             sb.AppendLine();
-            sb.AppendLine($"{inner}// Kept: after the field is assigned another collection, this one's writes stay off the new node.");
+            sb.AppendLine($"{inner}// The collection's node, created on the first write; null once the field holds another collection.");
             sb.AppendLine($"{inner}private PatchNode? _node;");
-            sb.AppendLine($"{inner}private PatchNode CollectionNode => PatchNode.FieldNode(ref _node, _parentNode!, _fieldId);");
+            sb.AppendLine($"{inner}private PatchNode? CollectionNode => TrackingEnabled ? PatchNode.ResolveField(ref _node, _owner, null, _fieldId, {rawField}) : null;");
             sb.AppendLine();
-            sb.AppendLine($"{inner}private void MarkChanged()");
-            sb.AppendLine($"{inner}{{");
-            sb.AppendLine($"{inner}    if (TrackingEnabled) CollectionNode.MarkTerminalDeferred(Pack);");
-            sb.AppendLine($"{inner}}}");
-            sb.AppendLine();
-            sb.AppendLine($"{inner}private {elemWrapper} Wrap({elemType}? element)");
-            sb.AppendLine($"{inner}{{");
-            sb.AppendLine($"{inner}    if (element == null) return null!;");
-            sb.AppendLine($"{inner}    if (!TrackingEnabled) return new {elemWrapper}(element, null, null!);");
-            sb.AppendLine($"{inner}    var collectionNode = CollectionNode.WithWholeDeferred(Pack);");
-            sb.AppendLine($"{inner}    return new {elemWrapper}(element, collectionNode.CreateDetachedChild(), _serializer!);");
-            sb.AppendLine($"{inner}}}");
-            sb.AppendLine();
-            sb.AppendLine($"{inner}/// <summary>Explicitly mark the collection as changed.</summary>");
+            sb.AppendLine($"{inner}/// <summary>Explicitly mark the whole collection as changed.</summary>");
             sb.AppendLine($"{inner}public void SetDirty() => MarkChanged();");
+        }
+
+        // A subclass of the element wrapper that resolves its node through the collection.
+        private static void EmitElementWrapperSubclass(StringBuilder sb, string inner, string name, string elemWrapper,
+            string elemType, string ownerType, string positionType, string resolveCall)
+        {
+            sb.AppendLine($"{inner}private sealed class {name} : {elemWrapper}");
+            sb.AppendLine($"{inner}{{");
+            sb.AppendLine($"{inner}    private readonly {ownerType} _collection;");
+            sb.AppendLine($"{inner}    private readonly {positionType} _position;");
+            sb.AppendLine();
+            sb.AppendLine($"{inner}    public {name}({elemType} raw, {ownerType} collection, {positionType} position, IMetaSerializer serializer)");
+            sb.AppendLine($"{inner}        : base(raw, (PatchNode?)null, serializer)");
+            sb.AppendLine($"{inner}    {{");
+            sb.AppendLine($"{inner}        _collection = collection;");
+            sb.AppendLine($"{inner}        _position = position;");
+            sb.AppendLine($"{inner}    }}");
+            sb.AppendLine();
+            sb.AppendLine($"{inner}    protected override bool __ResolvesItself => true;");
+            sb.AppendLine();
+            sb.AppendLine($"{inner}    protected override PatchNode? __ResolveNode()");
+            sb.AppendLine($"{inner}    {{");
+            sb.AppendLine($"{inner}        var cached = __NodeCache;");
+            sb.AppendLine($"{inner}        if (cached != null && !cached.Orphaned) return cached;");
+            sb.AppendLine($"{inner}        return __NodeCache = _collection.{resolveCall}(_position, Raw);");
+            sb.AppendLine($"{inner}    }}");
+            sb.AppendLine($"{inner}}}");
         }
 
         private static void GenerateElementDictionaryClass(StringBuilder sb, PatchFieldInfo field, string ii)
@@ -1323,21 +1402,19 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine($"{ii}/// Dictionary of {field.ElementSubTypeName} values that hands out {elemWrapper}s. Changes travel");
             sb.AppendLine($"{ii}/// per entry: a write into a value records the changed fields under the entry's key, setting or");
             sb.AppendLine($"{ii}/// removing a key records that entry, Clear records a clear. Raw access sends the whole dictionary.");
+            sb.AppendLine($"{ii}/// Reading values creates nothing in the patch.");
             sb.AppendLine($"{ii}/// </summary>");
             sb.AppendLine($"{ii}public class {className}<TKey> : System.Collections.Generic.IEnumerable<{pair}>, SharedMeta.Core.Patch.IPatchRawView where TKey : notnull");
             sb.AppendLine($"{ii}{{");
             sb.AppendLine($"{inner}private readonly {dictType} _dict;");
-            sb.AppendLine($"{inner}private readonly PatchNode? _parentNode;");
-            sb.AppendLine($"{inner}private readonly int _fieldId;");
-            sb.AppendLine($"{inner}private readonly IMetaSerializer? _serializer;");
+            EmitElementCollectionPlumbing(sb, inner, className, "_dict");
             sb.AppendLine();
-            sb.AppendLine($"{inner}public {className}({dictType} dict, PatchNode? parentNode, int fieldId, IMetaSerializer? serializer)");
+            sb.AppendLine($"{inner}public {className}({dictType} dict, SharedMeta.Core.Patch.IPatchNodeOwner? owner, long fieldId, IMetaSerializer? serializer)");
             sb.AppendLine($"{inner}{{");
             sb.AppendLine($"{inner}    _dict = dict;");
-            sb.AppendLine($"{inner}    _parentNode = parentNode;");
+            sb.AppendLine($"{inner}    _owner = owner;");
             sb.AppendLine($"{inner}    _fieldId = fieldId;");
             sb.AppendLine($"{inner}    _serializer = serializer;");
-            sb.AppendLine($"{inner}    _node = PatchNode.BindField(parentNode, fieldId, serializer);");
             sb.AppendLine($"{inner}}}");
             sb.AppendLine();
             sb.AppendLine($"{inner}/// <summary>Access the underlying Dictionary directly (writes through it are not tracked).</summary>");
@@ -1350,37 +1427,25 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine($"{inner}[return: System.Diagnostics.CodeAnalysis.NotNullIfNotNull(\"d\")]");
             sb.AppendLine($"{inner}public static implicit operator {dictType}?({className}<TKey>? d) {{ if (d == null) return null; d.MarkChanged(); return d._dict; }}");
             sb.AppendLine();
-            sb.AppendLine($"{inner}private bool TrackingEnabled => _parentNode != null && _serializer != null;");
+            sb.AppendLine($"{inner}private void MarkChanged() => CollectionNode?.MarkTerminalDeferred(() => global::SharedMeta.Core.Patch.PatchCanonical.Pack(_dict, _serializer!));");
+            sb.AppendLine($"{inner}private void MarkEntrySet(TKey key) => CollectionNode?.MarkEntrySet(_dict, key, _serializer!);");
+            sb.AppendLine($"{inner}private void MarkEntryRemoved(TKey key) => CollectionNode?.MarkEntryRemoved(_dict, key, _serializer!);");
             sb.AppendLine();
-            sb.AppendLine($"{inner}// Kept: after the field is assigned another dictionary, this one's writes stay off the new node.");
-            sb.AppendLine($"{inner}private PatchNode? _node;");
-            sb.AppendLine($"{inner}private PatchNode DictNode => PatchNode.FieldNode(ref _node, _parentNode!, _fieldId);");
-            sb.AppendLine();
-            sb.AppendLine($"{inner}private void MarkChanged()");
+            sb.AppendLine($"{inner}// The entry's node, for a value wrapper's first write: only while the key still holds that value.");
+            sb.AppendLine($"{inner}private PatchNode? ResolveEntryNode(TKey key, {elemType} raw)");
             sb.AppendLine($"{inner}{{");
-            sb.AppendLine($"{inner}    if (TrackingEnabled) DictNode.MarkTerminalDeferred(() => global::SharedMeta.Core.Patch.PatchCanonical.Pack(_dict, _serializer!));");
+            sb.AppendLine($"{inner}    if (!_dict.TryGetValue(key, out var current) || !ReferenceEquals(current, raw)) return null;");
+            sb.AppendLine($"{inner}    return CollectionNode?.GetOrCreateEntryChild(_dict, key, _serializer!);");
             sb.AppendLine($"{inner}}}");
             sb.AppendLine();
-            sb.AppendLine($"{inner}private void MarkEntrySet(TKey key)");
-            sb.AppendLine($"{inner}{{");
-            sb.AppendLine($"{inner}    if (TrackingEnabled) DictNode.MarkEntrySet(_dict, key, _serializer!);");
-            sb.AppendLine($"{inner}}}");
+            EmitElementWrapperSubclass(sb, inner, "Entry", elemWrapper, elemType, $"{className}<TKey>", "TKey", "ResolveEntryNode");
             sb.AppendLine();
-            sb.AppendLine($"{inner}private void MarkEntryRemoved(TKey key)");
-            sb.AppendLine($"{inner}{{");
-            sb.AppendLine($"{inner}    if (TrackingEnabled) DictNode.MarkEntryRemoved(_dict, key, _serializer!);");
-            sb.AppendLine($"{inner}}}");
-            sb.AppendLine();
-            sb.AppendLine($"{inner}// The value's wrapper records into the entry's node: only the fields written travel.");
             sb.AppendLine($"{inner}private {elemWrapper} Wrap(TKey key, {elemType}? element)");
             sb.AppendLine($"{inner}{{");
             sb.AppendLine($"{inner}    if (element == null) return null!;");
-            sb.AppendLine($"{inner}    if (!TrackingEnabled) return new {elemWrapper}(element, null, null!);");
-            sb.AppendLine($"{inner}    return new {elemWrapper}(element, DictNode.GetOrCreateEntryChild(_dict, key, _serializer!), _serializer!);");
+            sb.AppendLine($"{inner}    if (!TrackingEnabled) return new {elemWrapper}(element, (PatchNode?)null, null!);");
+            sb.AppendLine($"{inner}    return new Entry(element, this, key, _serializer!);");
             sb.AppendLine($"{inner}}}");
-            sb.AppendLine();
-            sb.AppendLine($"{inner}/// <summary>Explicitly mark the whole dictionary as changed.</summary>");
-            sb.AppendLine($"{inner}public void SetDirty() => MarkChanged();");
             sb.AppendLine();
             sb.AppendLine($"{inner}public {elemWrapper} this[TKey key]");
             sb.AppendLine($"{inner}{{");
@@ -1397,7 +1462,7 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine($"{inner}    return true;");
             sb.AppendLine($"{inner}}}");
             sb.AppendLine($"{inner}public bool Remove(TKey key) {{ var removed = _dict.Remove(key); if (removed) MarkEntryRemoved(key); return removed; }}");
-            sb.AppendLine($"{inner}public void Clear() {{ _dict.Clear(); if (TrackingEnabled) DictNode.MarkCollectionCleared(); }}");
+            sb.AppendLine($"{inner}public void Clear() {{ _dict.Clear(); CollectionNode?.MarkCollectionCleared(); }}");
             sb.AppendLine();
             sb.AppendLine($"{inner}public int Count => _dict.Count;");
             sb.AppendLine($"{inner}public bool ContainsKey(TKey key) => _dict.ContainsKey(key);");
@@ -1433,23 +1498,21 @@ namespace SharedMeta.Generator.Generators
             var inner = ii + "    ";
 
             sb.AppendLine($"{ii}/// <summary>");
-            sb.AppendLine($"{ii}/// Array of {field.ElementSubTypeName} that hands out {elemWrapper}s, so writes into an");
-            sb.AppendLine($"{ii}/// element reach the patch. The array travels whole.");
+            sb.AppendLine($"{ii}/// Array of {field.ElementSubTypeName} that hands out {elemWrapper}s. Changes travel per element:");
+            sb.AppendLine($"{ii}/// a write into an element records the changed fields under its index, assigning an element");
+            sb.AppendLine($"{ii}/// records that element. Raw access sends the whole array. Reading creates nothing in the patch.");
             sb.AppendLine($"{ii}/// </summary>");
             sb.AppendLine($"{ii}public class {className} : System.Collections.Generic.IEnumerable<{elemWrapper}>, SharedMeta.Core.Patch.IPatchRawView");
             sb.AppendLine($"{ii}{{");
             sb.AppendLine($"{inner}private readonly {arrayType} _array;");
-            sb.AppendLine($"{inner}private readonly PatchNode? _parentNode;");
-            sb.AppendLine($"{inner}private readonly int _fieldId;");
-            sb.AppendLine($"{inner}private readonly IMetaSerializer? _serializer;");
+            EmitElementCollectionPlumbing(sb, inner, className, "_array");
             sb.AppendLine();
-            sb.AppendLine($"{inner}public {className}({arrayType} array, PatchNode? parentNode, int fieldId, IMetaSerializer? serializer)");
+            sb.AppendLine($"{inner}public {className}({arrayType} array, SharedMeta.Core.Patch.IPatchNodeOwner? owner, long fieldId, IMetaSerializer? serializer)");
             sb.AppendLine($"{inner}{{");
             sb.AppendLine($"{inner}    _array = array;");
-            sb.AppendLine($"{inner}    _parentNode = parentNode;");
+            sb.AppendLine($"{inner}    _owner = owner;");
             sb.AppendLine($"{inner}    _fieldId = fieldId;");
             sb.AppendLine($"{inner}    _serializer = serializer;");
-            sb.AppendLine($"{inner}    _node = PatchNode.BindField(parentNode, fieldId, serializer);");
             sb.AppendLine($"{inner}}}");
             sb.AppendLine();
             sb.AppendLine($"{inner}/// <summary>Access the underlying array directly (writes through it are not tracked).</summary>");
@@ -1462,12 +1525,35 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine($"{inner}[return: System.Diagnostics.CodeAnalysis.NotNullIfNotNull(\"a\")]");
             sb.AppendLine($"{inner}public static implicit operator {arrayType}?({className}? a) {{ if (a == null) return null; a.MarkChanged(); return a._array; }}");
             sb.AppendLine();
-            EmitWholeCollectionPlumbing(sb, inner, elemType, elemWrapper, "_array");
+            sb.AppendLine($"{inner}private void MarkChanged() => CollectionNode?.MarkTerminalDeferred(() => _serializer!.Pack(_array).ToArray());");
+            sb.AppendLine();
+            sb.AppendLine($"{inner}// The element's node, for its wrapper's first write: only while the index still holds that element.");
+            sb.AppendLine($"{inner}private PatchNode? ResolveElementNode(int index, {elemType} raw)");
+            sb.AppendLine($"{inner}{{");
+            sb.AppendLine($"{inner}    if (index >= _array.Length || !ReferenceEquals(_array[index], raw)) return null;");
+            sb.AppendLine($"{inner}    return CollectionNode?.GetOrCreateElementChild(index);");
+            sb.AppendLine($"{inner}}}");
+            sb.AppendLine();
+            EmitElementWrapperSubclass(sb, inner, "Slot", elemWrapper, elemType, className, "int", "ResolveElementNode");
+            sb.AppendLine();
+            sb.AppendLine($"{inner}private {elemWrapper} Wrap(int index)");
+            sb.AppendLine($"{inner}{{");
+            sb.AppendLine($"{inner}    var element = _array[index];");
+            sb.AppendLine($"{inner}    if (element == null) return null!;");
+            sb.AppendLine($"{inner}    if (!TrackingEnabled) return new {elemWrapper}(element, (PatchNode?)null, null!);");
+            sb.AppendLine($"{inner}    return new Slot(element, this, index, _serializer!);");
+            sb.AppendLine($"{inner}}}");
             sb.AppendLine();
             sb.AppendLine($"{inner}public {elemWrapper} this[int index]");
             sb.AppendLine($"{inner}{{");
-            sb.AppendLine($"{inner}    get => Wrap(_array[index]);");
-            sb.AppendLine($"{inner}    set {{ _array[index] = value?.Raw!; MarkChanged(); }}");
+            sb.AppendLine($"{inner}    get => Wrap(index);");
+            sb.AppendLine($"{inner}    set");
+            sb.AppendLine($"{inner}    {{");
+            sb.AppendLine($"{inner}        _array[index] = value?.Raw!;");
+            sb.AppendLine($"{inner}        var array = _array;");
+            sb.AppendLine($"{inner}        var serializer = _serializer;");
+            sb.AppendLine($"{inner}        CollectionNode?.MarkElementSet(index, () => serializer!.Pack(array[index]).ToArray());");
+            sb.AppendLine($"{inner}    }}");
             sb.AppendLine($"{inner}}}");
             sb.AppendLine();
             sb.AppendLine($"{inner}public int Length => _array.Length;");
@@ -1475,7 +1561,7 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine();
             sb.AppendLine($"{inner}public System.Collections.Generic.IEnumerator<{elemWrapper}> GetEnumerator()");
             sb.AppendLine($"{inner}{{");
-            sb.AppendLine($"{inner}    for (int i = 0; i < _array.Length; i++) yield return Wrap(_array[i]);");
+            sb.AppendLine($"{inner}    for (int i = 0; i < _array.Length; i++) yield return Wrap(i);");
             sb.AppendLine($"{inner}}}");
             sb.AppendLine($"{inner}System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();");
             sb.AppendLine($"{ii}}}");
@@ -1488,7 +1574,7 @@ namespace SharedMeta.Generator.Generators
                 sb.AppendLine($"{ii}public {field.TypeFullName} {field.Name}");
                 sb.AppendLine($"{ii}{{");
                 sb.AppendLine($"{ii}    get => _state.{field.Name};");
-                sb.AppendLine($"{ii}    set {{ _state.{field.Name} = value; _node?.MarkChildTerminal({field.FieldId}, _serializer.Pack(value)); }}");
+                sb.AppendLine($"{ii}    set {{ _state.{field.Name} = value; __ResolveNode()?.MarkChildTerminal({field.FieldId}, _serializer.Pack(value)); }}");
                 sb.AppendLine($"{ii}}}");
             }
         }
@@ -1522,19 +1608,19 @@ namespace SharedMeta.Generator.Generators
                 sb.AppendLine($"{ii}private {listClassName}? {fieldVar};");
                 sb.AppendLine($"{ii}public {listClassName}{nullableSuffix} {field.Name}");
                 sb.AppendLine($"{ii}{{");
-                sb.AppendLine($"{ii}    get => {NullPreservingGet(field, fieldVar, $"new {listClassName}(_state.{field.Name}, _node?.GetOrCreateChild({field.FieldId}), _serializer)")};");
+                sb.AppendLine($"{ii}    get => {NullPreservingGet(field, fieldVar, $"new {listClassName}(_state.{field.Name}, this, {field.FieldId}, _serializer)")};");
                 // Setter records a FullReplace structural op rather than a terminal Value.
                 // Keeps the invariant: list nodes never have Value; subsequent in-place
                 // mutations (Add, indexer Set, etc.) chain in submission order with the
                 // replacement instead of being silently dropped by the receiver.
-                sb.AppendLine($"{ii}    set {{ _state.{field.Name} = {InnerOf(field)}; _node?.AssignChild({field.FieldId}).MarkFullReplace(_serializer.Pack(_state.{field.Name})); {fieldVar} = null; }}");
+                sb.AppendLine($"{ii}    set {{ _state.{field.Name} = {InnerOf(field)}; __ResolveNode()?.AssignChild({field.FieldId}).MarkFullReplace(_serializer.Pack(_state.{field.Name})); {fieldVar} = null; }}");
                 sb.AppendLine($"{ii}}}");
                 sb.AppendLine();
                 sb.AppendLine($"{ii}/// <summary>Replace the entire {field.Name} collection.</summary>");
                 sb.AppendLine($"{ii}public void Set{field.Name}({field.CollectionBaseType}{(field.IsNullable ? "?" : "")} value)");
                 sb.AppendLine($"{ii}{{");
                 sb.AppendLine($"{ii}    _state.{field.Name} = value{(field.IsNullable ? "" : "!")};");
-                sb.AppendLine($"{ii}    _node?.AssignChild({field.FieldId}).MarkFullReplace(_serializer.Pack(value));");
+                sb.AppendLine($"{ii}    __ResolveNode()?.AssignChild({field.FieldId}).MarkFullReplace(_serializer.Pack(value));");
                 sb.AppendLine($"{ii}    {fieldVar} = null;");
                 sb.AppendLine($"{ii}}}");
                 return;
@@ -1579,15 +1665,15 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine($"{ii}private {patchableType}? {fieldVar};");
             sb.AppendLine($"{ii}public {patchableType}{nullableSuffix} {field.Name}");
             sb.AppendLine($"{ii}{{");
-            sb.AppendLine($"{ii}    get => {NullPreservingGet(field, fieldVar, $"new {patchableType}(_state.{field.Name}, _node, {field.FieldId}, _serializer)")};");
-            sb.AppendLine($"{ii}    set {{ _state.{field.Name} = {InnerOf(field)}; _node?.AssignChild({field.FieldId}).{replaceCall}({PackOf($"_state.{field.Name}")}); {fieldVar} = null; }}");
+            sb.AppendLine($"{ii}    get => {NullPreservingGet(field, fieldVar, $"new {patchableType}(_state.{field.Name}, this, {field.FieldId}, _serializer)")};");
+            sb.AppendLine($"{ii}    set {{ _state.{field.Name} = {InnerOf(field)}; __ResolveNode()?.AssignChild({field.FieldId}).{replaceCall}({PackOf($"_state.{field.Name}")}); {fieldVar} = null; }}");
             sb.AppendLine($"{ii}}}");
             sb.AppendLine();
             sb.AppendLine($"{ii}/// <summary>Replace the entire {field.Name} collection.</summary>");
             sb.AppendLine($"{ii}public void Set{field.Name}({field.CollectionBaseType}{(field.IsNullable ? "?" : "")} value)");
             sb.AppendLine($"{ii}{{");
             sb.AppendLine($"{ii}    _state.{field.Name} = value{(field.IsNullable ? "" : "!")};");
-            sb.AppendLine($"{ii}    _node?.AssignChild({field.FieldId}).{replaceCall}({PackOf("value")});");
+            sb.AppendLine($"{ii}    __ResolveNode()?.AssignChild({field.FieldId}).{replaceCall}({PackOf("value")});");
             sb.AppendLine($"{ii}    {fieldVar} = null;");
             sb.AppendLine($"{ii}}}");
         }
@@ -1616,12 +1702,12 @@ namespace SharedMeta.Generator.Generators
                 sb.AppendLine($"{ii}    {{");
                 sb.AppendLine($"{ii}        if (_state.{field.Name} == null) return null;");
                 sb.AppendLine($"{ii}        return {fieldVar} ??= new {subWrapper}(");
-                sb.AppendLine($"{ii}            _state.{field.Name}, _node?.GetOrCreateChild({field.FieldId}), _serializer);");
+                sb.AppendLine($"{ii}            _state.{field.Name}, this, {field.FieldId}, _serializer);");
                 sb.AppendLine($"{ii}    }}");
                 sb.AppendLine($"{ii}    set");
                 sb.AppendLine($"{ii}    {{");
                 sb.AppendLine($"{ii}        _state.{field.Name} = value?.Raw;");
-                sb.AppendLine($"{ii}        _node?.AssignChild({field.FieldId}).MarkTerminal(_serializer.Pack(_state.{field.Name}));");
+                sb.AppendLine($"{ii}        __ResolveNode()?.AssignChild({field.FieldId}).MarkTerminal(_serializer.Pack(_state.{field.Name}));");
                 sb.AppendLine($"{ii}        {fieldVar} = null;");
                 sb.AppendLine($"{ii}    }}");
                 sb.AppendLine($"{ii}}}");
@@ -1631,11 +1717,11 @@ namespace SharedMeta.Generator.Generators
                 sb.AppendLine($"{ii}public {subWrapper} {field.Name}");
                 sb.AppendLine($"{ii}{{");
                 sb.AppendLine($"{ii}    get => {fieldVar} ??= new {subWrapper}(");
-                sb.AppendLine($"{ii}        _state.{field.Name}, _node?.GetOrCreateChild({field.FieldId}), _serializer);");
+                sb.AppendLine($"{ii}        _state.{field.Name}, this, {field.FieldId}, _serializer);");
                 sb.AppendLine($"{ii}    set");
                 sb.AppendLine($"{ii}    {{");
                 sb.AppendLine($"{ii}        _state.{field.Name} = value.Raw;");
-                sb.AppendLine($"{ii}        _node?.AssignChild({field.FieldId}).MarkTerminal(_serializer.Pack(value.Raw));");
+                sb.AppendLine($"{ii}        __ResolveNode()?.AssignChild({field.FieldId}).MarkTerminal(_serializer.Pack(value.Raw));");
                 sb.AppendLine($"{ii}        {fieldVar} = null;");
                 sb.AppendLine($"{ii}    }}");
                 sb.AppendLine($"{ii}}}");
@@ -1646,7 +1732,7 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine($"{ii}public void Set{field.Name}({field.TypeFullName} value)");
             sb.AppendLine($"{ii}{{");
             sb.AppendLine($"{ii}    _state.{field.Name} = value;");
-            sb.AppendLine($"{ii}    _node?.AssignChild({field.FieldId}).MarkTerminal(_serializer.Pack(value));");
+            sb.AppendLine($"{ii}    __ResolveNode()?.AssignChild({field.FieldId}).MarkTerminal(_serializer.Pack(value));");
             sb.AppendLine($"{ii}    {fieldVar} = null;");
             sb.AppendLine($"{ii}}}");
         }
@@ -1783,6 +1869,23 @@ namespace SharedMeta.Generator.Generators
                     : "";
                 sb.AppendLine($"{ii}                state.{field.Name} = SharedMeta.Core.Patch.CollectionPatchApplier.ApplyDictionaryToField<{field.KeyTypeFullName}, {field.ValueTypeFullName}>(");
                 sb.AppendLine($"{ii}                    state.{field.Name}, child, serializer{entrySubtree}){suppress};");
+            }
+            else if (field.Kind == PatchFieldKind.Collection && field.CollectionWrapperType == "PatchableArray")
+            {
+                // Whole array, then elements by index (new element / changes inside it).
+                var suppress = field.IsNullable ? "" : "!";
+                var elementSubtree = field.IsElementSubWrappable
+                    ? $", applyElementSubtree: (element, subtree) => Apply{field.ElementSubTypeName}(element!, subtree, serializer)"
+                    : "";
+                sb.AppendLine($"{ii}                state.{field.Name} = SharedMeta.Core.Patch.CollectionPatchApplier.ApplyArrayToField<{field.ElementTypeFullName}>(");
+                sb.AppendLine($"{ii}                    state.{field.Name}, child, serializer{elementSubtree}){suppress};");
+            }
+            else if (field.Kind == PatchFieldKind.Collection && field.CollectionWrapperType == "PatchableHashSet")
+            {
+                // Whole set, then a clear, then items added / removed.
+                var suppress = field.IsNullable ? "" : "!";
+                sb.AppendLine($"{ii}                state.{field.Name} = SharedMeta.Core.Patch.CollectionPatchApplier.ApplyHashSetToField<{field.ElementTypeFullName}>(");
+                sb.AppendLine($"{ii}                    state.{field.Name}, child, serializer){suppress};");
             }
             else if (field.Kind == PatchFieldKind.SubWrappable)
             {

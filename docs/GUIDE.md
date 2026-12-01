@@ -1197,7 +1197,9 @@ Terminal nodes contain the serialized value. Non-terminal nodes have children re
 
 - `List<T>`: granular — insert / remove / set / clear travel as structural ops; with an element type that has its own wrapper, writes into an element travel as that element's subtree.
 - `Dictionary<K, V>`: per entry — see "Dictionaries travel per entry" below. When `V` has its own wrapper (a class with `[Id]` / `[Key]` / `[MemoryPackOrder]` members), the indexer, `TryGetValue`, `Values` and enumeration hand out wrappers, so `PatchState.ById[id].Hp -= 10` ships `{id}.Hp`; a method that only reads elements leaves it out.
-- `HashSet<T>`, `T[]`: the whole collection travels as one terminal, serialized once when the patch is finalized (not on every write); an array of wrapped elements hands out element wrappers the same way.
+- `HashSet<T>`: per item — `Add` / `Remove` ship that item (as an entry key), `Clear` a clear op; bulk operations (`UnionWith`, `RemoveWhere`…) ship the whole set.
+- `T[]`: per element — `arr[i] = x` ships element `i`; with a wrapped element type, a write into an element ships the written fields under its index.
+- Nodes are created by writes, not reads: iterating `State.Npcs.Values` and reading fields adds nothing to the patch.
 - `Inner` gives the raw collection — writes through it, or through a raw element reference kept from it, are not tracked.
 - A wrapper obtained before its field was assigned a new value (`var d = State.Dict; State.Dict = new(); d[k] = v;`) writes into the old object; those writes stay out of the patch.
 - Members inherited from a base class are tracked like the type's own.
@@ -4484,6 +4486,7 @@ Entries read but not written stay out of the patch. **Iteration order is not rep
 1. **Using `System.Random`** instead of `Context.Random` — different seeds
 2. **Using `DateTime.Now`** instead of `Context.ServerTimeTicks` — clock difference
 3. **Dictionary / HashSet iteration order** — the order is the history of inserts and removals, not the content: a server dictionary that had removals and the client's copy rebuilt from a snapshot or patch enumerate the same entries differently. Per-entry ServerPatch dictionaries diverge in order the same way. Logic that iterates them (first match, accumulation with side effects, a random draw per element, float sums) diverges. `DeepStateCheck` and deep desync compare content and do not flag order alone; logic that depends on order is still a bug. Iterate in a defined order (`OrderBy(k => k)`), or keep a list.
+   The analyzer checks client-run code — Optimistic, Server (the client replays the body), CrossOptimistic, and the methods they call — for loops and queries over dictionaries / hash sets that come from state (method arguments and configs are deserialized identically on both sides and are not reported): SMORDER001 for `First` / `ElementAt` / `Take` / `ToList` / `MinBy` / floating-point `Sum`… without an `OrderBy`, SMORDER002 for a `foreach`. A loop whose result does not depend on the order (a count, an integer sum, removal by key, a lookup of a unique key) states it with `.Unordered()` (`foreach (var p in State.Players.Values.Unordered())`, no allocation); SMORDER003 then checks its body for what does depend on the order — a random draw, a floating-point accumulation, appending to a list.
 4. **Floating point operations** — platform-dependent precision (see below)
 5. **LINQ with unordered collections** — `FirstOrDefault` on HashSet
 6. **Async methods in broadcast replay** — must complete synchronously. If a method returns `Task`, the framework logs an error if the Task is not immediately completed. Check for network calls or async subscribe in the replay path.
