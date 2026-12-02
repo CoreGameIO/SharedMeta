@@ -2910,7 +2910,9 @@ public interface IMetaSessionRecoveryHandler
 public enum SessionRecoveryAction { Reconnect, Restart, Disconnect }
 ```
 
-Before the handler runs, every pending RPC of the lost session fails with `SessionLostException` (an `InvalidOperationException`).
+Before the handler runs, every pending RPC of the lost session fails with `SessionLostException` (an `InvalidOperationException`). A call the game issues while the handler runs belongs to the lost session too: it fails with `SessionLostException` when the new session opens, and is never sent to it — the new session has no subscriptions yet, and the `Refreshed` snapshot would overwrite the call's optimistic effect. Issue new calls after `OnConnectionStatusChanged(Connected, …)`.
+
+A new session (`StartNew`, any recovery action) numbers RPCs from 1 again, as the server's ordering buffer expects; a `Resume` continues the old numbering.
 
 | Action | Behavior |
 |---|---|
