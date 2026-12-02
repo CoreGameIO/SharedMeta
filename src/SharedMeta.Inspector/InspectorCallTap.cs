@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using Orleans.Runtime;
+using SharedMeta.Core;
 using SharedMeta.Core.Diagnostics;
 using SharedMeta.Server.Core.Diagnostics;
 
@@ -45,13 +46,18 @@ internal sealed class RawEvent
     public string? SessionId;
     public string? ClientVersion;
     public string? Reason;
+    // Failures: the exception is formatted on the encoder, not on the grain turn.
+    public Exception? Exception;
+    public ushort? FailedTriggerId;
+    public string[]? CallChain;
+    public int SuppressedBefore;
 }
 
 /// <summary>
 /// The inspector's <see cref="IMetaCallTap"/>. Runs on the grain turn: decides, copies the bytes it
 /// keeps, stamps causality, and queues. Everything else is the encoder's job.
 /// </summary>
-internal sealed class InspectorCallTap : IMetaCallTap
+internal sealed class InspectorCallTap : IMetaCallTap, IMetaFailureTap
 {
     /// <summary>Orleans request-context key with the calling entity's key, set by the outgoing filter.</summary>
     internal const string CallerEntityKey = "sm.ie";
@@ -202,6 +208,14 @@ internal sealed class InspectorCallTap : IMetaCallTap
         Leave(s);
         var raw = s.Raw;
         Finish(raw, error);
+        // A refused root call gives its operation number back to the next call; Begin saw the
+        // number before the refusal.
+        if (error is MetaPermissionDeniedException or MetaNotClientCallableException
+            && raw.CallKind is "rpc" or "cross_entity" && raw.Sequence > 0)
+        {
+            raw.Sequence--;
+            s.Frame.State.Sequence = long.MinValue;
+        }
         if (raw.Level >= InspectorLevel.ArgsResult && error == null && !resultBytes.IsEmpty)
             _runtime.CopyPayload(resultBytes.Span, out raw.ResultBytes, out raw.ResultSkipped);
         CaptureState(s, raw);
@@ -250,6 +264,74 @@ internal sealed class InspectorCallTap : IMetaCallTap
         var bytes = s.Target.GetStateBytes();
         if (bytes.Length <= _runtime.Options.MaxStateSnapshotBytes) raw.StateBytes = bytes;
         else raw.StateSkipped = bytes.Length;
+    }
+
+    // ── failures ───────────────────────────────────────────────────────────────
+
+    /// <summary>
+    /// A failure that took an operation number (a call that ran and failed): after the operation's
+    /// own dispatches and before its broadcast and reply — the outcome of the work it interrupted.
+    /// </summary>
+    internal const int FailureSubOrder = int.MaxValue - 2;
+
+    public bool CapturesFailures => _runtime.Rules.FailureLevel != InspectorLevel.Off;
+
+    public void OnFailure(in MetaTapFailure failure)
+    {
+        var level = _runtime.Rules.FailureLevel;
+        if (level == InspectorLevel.Off) return;
+        var fallbackKind = failure.Rejected ? "Refused" : "Error";
+        var errorType = failure.Exception?.GetType().FullName ?? fallbackKind;
+        if (!_runtime.FailureBudget.TryTake(failure.MethodId, errorType, out var suppressedBefore)) return;
+
+        // A refusal, a query and a signal take no operation number: their sequence is the last
+        // applied operation's, which they came after, so they go after its broadcast and reply too.
+        bool ownsOperation = !failure.Rejected && failure.Kind is MetaDispatchKind.Rpc or MetaDispatchKind.CrossEntity;
+
+        var target = failure.Target;
+        var context = failure.CallContext;
+        var chain = failure.CallChain;
+        var raw = new RawEvent
+        {
+            Kind = InspectorEventKinds.CallFailed,
+            Level = level,
+            CallId = string.IsNullOrEmpty(context?.CallId) ? null : context!.CallId,
+            SpanId = context?.Trace.IsValid == true ? context.Trace.SpanId : NewSpanId(),
+            ParentSpanId = context?.ParentSpanId ?? 0,
+            StateType = target.StateTypeName,
+            EntityId = target.EntityId,
+            Sequence = target.CurrentEntitySequence,
+            SubOrder = ownsOperation ? FailureSubOrder : InspectorRuntime.ReplySubOrder,
+            StartedAtUtc = DateTime.UtcNow,
+            MethodId = failure.MethodId,
+            CallKind = KindName(failure.Kind),
+            CallerId = failure.CallerId,
+            CallerEntity = chain is { Length: >= 2 } ? ChainEntityKey(chain[chain.Length - 2]) : null,
+            Result = failure.Rejected ? "rejected" : "error",
+            ErrorKind = failure.Exception?.GetType().Name ?? fallbackKind,
+            Error = failure.Error,
+            Exception = failure.Exception,
+            FailedTriggerId = failure.FailedTriggerId,
+            CallChain = chain,
+            SuppressedBefore = suppressedBefore,
+        };
+        if (level >= InspectorLevel.Args && !failure.Payload.IsEmpty)
+            _runtime.CopyPayload(failure.Payload.Span, out raw.Payload, out raw.PayloadSkipped);
+        // Packed now: the state as the failure left it, which is also what the subscribers get.
+        if (level >= InspectorLevel.Full)
+        {
+            var bytes = target.GetStateBytes();
+            if (bytes.Length <= _runtime.Options.MaxStateSnapshotBytes) raw.StateBytes = bytes;
+            else raw.StateSkipped = bytes.Length;
+        }
+        _runtime.Enqueue(raw);
+    }
+
+    /// <summary>Entity key of a call-chain entry (<c>StateTypeFullName|entityId</c>).</summary>
+    internal static string ChainEntityKey(string chainKey)
+    {
+        var bar = chainKey.IndexOf('|');
+        return bar < 0 ? chainKey : MetaInspectorEvent.MakeEntityKey(chainKey.Substring(0, bar), chainKey.Substring(bar + 1));
     }
 
     internal static string KindName(MetaDispatchKind kind) => kind switch

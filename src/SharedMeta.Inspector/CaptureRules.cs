@@ -43,7 +43,11 @@ internal sealed class CaptureRules
         IsActive = AnyMethodLevel || _entities.Count > 0 || _players.Count > 0;
         HasPlayerWatches = _players.Count > 0;
         HasEntityWatches = _entities.Count > 0;
+        FailureLevel = settings.Failures == InspectorLevel.ArgsResult ? InspectorLevel.Args : settings.Failures;
     }
+
+    /// <summary>Level of the failure capture; independent of <see cref="IsActive"/>.</summary>
+    public InspectorLevel FailureLevel { get; }
 
     /// <summary>A call from another entity may be captured for its watched sender.</summary>
     public bool HasEntityWatches { get; }

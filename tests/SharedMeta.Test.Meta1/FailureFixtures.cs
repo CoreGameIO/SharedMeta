@@ -33,6 +33,13 @@ namespace SharedMeta.Test.Meta1
 
         [MetaMethod(Alias = "Roll", Mode = ExecutionMode.Optimistic)]
         int Roll();
+
+        /// <summary>Succeeds; its trigger changes state further and throws.</summary>
+        [MetaMethod(Alias = "AddThenTriggerThrows", Mode = ExecutionMode.Server)]
+        void AddThenTriggerThrows(int amount);
+
+        [MetaMethod(Alias = "OnAddedThenThrow", Mode = ExecutionMode.Server)]
+        void OnAddedThenThrow();
     }
 
     [MetaServiceImpl(typeof(IFailureService), typeof(FailureState))]
@@ -61,6 +68,15 @@ namespace SharedMeta.Test.Meta1
         {
             State.LastRoll = Context.Random!.Next(1000);
             return State.LastRoll;
+        }
+
+        public void AddThenTriggerThrows(int amount) => State.Value += amount;
+
+        [Trigger(On = "AddThenTriggerThrows")]
+        public void OnAddedThenThrow()
+        {
+            State.Value += 1;
+            throw new InvalidOperationException("OnAddedThenThrow failed in the trigger");
         }
     }
 }

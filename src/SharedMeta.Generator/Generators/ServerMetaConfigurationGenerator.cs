@@ -1418,7 +1418,7 @@ namespace SharedMeta.Generator.Generators
                 sb.AppendLine("            };");
                 sb.AppendLine("            if (!isSignal)");
                 sb.AppendLine("            {");
-                sb.AppendLine("                LogProviderCallError(new System.InvalidOperationException($\"Method id {call.MethodId} is not a signal method\"), call.MethodId);");
+                sb.AppendLine("                RefuseSignal(call, new System.InvalidOperationException($\"Method id {call.MethodId} is not a signal method\"));");
                 sb.AppendLine("                return;");
                 sb.AppendLine("            }");
                 sb.AppendLine();
@@ -1434,7 +1434,7 @@ namespace SharedMeta.Generator.Generators
                     sb.AppendLine("                    allowed = await CheckAccessAsync(call.CallerId ?? \"\");");
                     sb.AppendLine("                if (!allowed)");
                     sb.AppendLine("                {");
-                    sb.AppendLine("                    LogProviderCallError(new System.UnauthorizedAccessException($\"Access denied for signal id {call.MethodId} from caller '{call.CallerId}' on entity '{MetaContext!.EntityId}'\"), call.MethodId);");
+                    sb.AppendLine("                    RefuseSignal(call, new System.UnauthorizedAccessException($\"Access denied for signal id {call.MethodId} from caller '{call.CallerId}' on entity '{MetaContext!.EntityId}'\"));");
                     sb.AppendLine("                    return;");
                     sb.AppendLine("                }");
                     sb.AppendLine("            }");
@@ -1456,7 +1456,7 @@ namespace SharedMeta.Generator.Generators
                         sb.AppendLine("                    }");
                         sb.AppendLine("                    catch (global::SharedMeta.Core.MetaPermissionDeniedException __denied)");
                         sb.AppendLine("                    {");
-                        sb.AppendLine("                        LogProviderCallError(__denied, call.MethodId);");
+                        sb.AppendLine("                        RefuseSignal(call, __denied);");
                         sb.AppendLine("                        return;");
                         sb.AppendLine("                    }");
                         sb.AppendLine("                    break;");

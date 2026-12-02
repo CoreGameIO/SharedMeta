@@ -995,6 +995,8 @@ namespace SharedMeta.Server.Core.Grains
                     : SharedMeta.Core.Diagnostics.MetaCallErrorKinds.Exception);
                 _logger.ErrorHandlingCall(ex);
                 failed = true;
+                _activeProviderBase?.ReportCallFailure(SharedMeta.Server.Core.Diagnostics.MetaDispatchKind.Rpc,
+                    call, ex, ex.Message, MetaProviderBase<TState>.IsRejection(ex));
                 // Reaches here only from outside the provider's own catch — a permission gate in
                 // the generated override, or the grain's own post-dispatch work.
                 var (sequence, opBytes) = await SettleFailedCallAsync(
@@ -1015,6 +1017,7 @@ namespace SharedMeta.Server.Core.Grains
                 // released as a safety net by MetaProviderBase.FlushPendingOutgoing at the
                 // next provider entry.
                 // Lifecycle work only — telemetry flushes via RpcMeasurement.Dispose.
+                _activeProviderBase?.EndFailureScope();
                 if (!failed) await PersistIfNeeded(forcePersist);
             }
         }
@@ -1180,6 +1183,8 @@ namespace SharedMeta.Server.Core.Grains
                 __m.MarkError();
                 _logger.ErrorHandlingCrossEntityCall(ex);
                 failed = true;
+                _activeProviderBase?.ReportCallFailure(SharedMeta.Server.Core.Diagnostics.MetaDispatchKind.CrossEntity,
+                    call, ex, ex.Message, MetaProviderBase<TState>.IsRejection(ex));
                 var (sequence, _) = await SettleFailedCallAsync(
                     call, ex.Message, MetaProviderBase<TState>.IsRejection(ex), operationSequence, default,
                     callServiceName, callMethodName, excludePlayerId: null);
@@ -1192,6 +1197,7 @@ namespace SharedMeta.Server.Core.Grains
             finally
             {
                 _incomingCallChain = null;
+                _activeProviderBase?.EndFailureScope();
                 // Outgoing pool tokens are NOT released here — receivers own them.
                 // Lifecycle work only — telemetry flushes via CrossEntityCallMeasurement.Dispose.
                 if (!failed) await PersistIfNeeded(forcePersist);
@@ -1236,14 +1242,24 @@ namespace SharedMeta.Server.Core.Grains
             try
             {
                 var response = await _provider.HandleQueryAsync(call);
-                if (response.Error != null) __m.MarkError(SharedMeta.Core.Diagnostics.MetaCallErrorKinds.ProviderError);
+                if (response.Error != null)
+                {
+                    __m.MarkError(SharedMeta.Core.Diagnostics.MetaCallErrorKinds.ProviderError);
+                    ReportRefusedQuery(call, response.Error);
+                }
                 return response;
             }
             catch (Exception ex)
             {
                 __m.MarkError();
                 _logger.ErrorHandlingCall(ex);
+                _activeProviderBase?.ReportCallFailure(SharedMeta.Server.Core.Diagnostics.MetaDispatchKind.Query,
+                    call, ex, ex.Message, MetaProviderBase<TState>.IsRejection(ex));
                 return new QueryCallResponse { Error = ex.Message };
+            }
+            finally
+            {
+                _activeProviderBase?.EndFailureScope();
             }
         }
 
@@ -1270,18 +1286,25 @@ namespace SharedMeta.Server.Core.Grains
             try
             {
                 var response = await _provider.HandleQueryFromEntityAsync(call);
-                if (response.Error != null) __m.MarkError();
+                if (response.Error != null)
+                {
+                    __m.MarkError();
+                    ReportRefusedQuery(call, response.Error);
+                }
                 return response;
             }
             catch (Exception ex)
             {
                 __m.MarkError();
                 _logger.ErrorHandlingCrossEntityCall(ex);
+                _activeProviderBase?.ReportCallFailure(SharedMeta.Server.Core.Diagnostics.MetaDispatchKind.Query,
+                    call, ex, ex.Message, MetaProviderBase<TState>.IsRejection(ex));
                 return new QueryCallResponse { Error = ex.Message };
             }
             finally
             {
                 _incomingCallChain = null;
+                _activeProviderBase?.EndFailureScope();
             }
         }
 
@@ -1306,11 +1329,26 @@ namespace SharedMeta.Server.Core.Grains
             {
                 await _provider.HandleSignalAsync(call);
             }
-            catch
+            catch (Exception ex)
             {
                 __m.MarkError();
+                _activeProviderBase?.ReportCallFailure(SharedMeta.Server.Core.Diagnostics.MetaDispatchKind.Signal,
+                    call, ex, ex.Message, MetaProviderBase<TState>.IsRejection(ex));
                 throw;
             }
+            finally
+            {
+                _activeProviderBase?.EndFailureScope();
+            }
+        }
+
+        // An error answer the provider's own catch did not report: a generated gate refused the
+        // query (wrong method kind, access policy) without throwing.
+        private void ReportRefusedQuery(RpcCall call, string error)
+        {
+            var provider = _activeProviderBase;
+            if (provider == null || provider.IsFailureReported(call)) return;
+            provider.ReportCallFailure(SharedMeta.Server.Core.Diagnostics.MetaDispatchKind.Query, call, null, error, rejected: true);
         }
 
         public Task<byte[]?> GetEntityStateAsync() => Task.FromResult(PackStateIfExists());
@@ -1761,7 +1799,8 @@ namespace SharedMeta.Server.Core.Grains
                     if (key == targetKey)
                         throw new CrossEntityCycleException(
                             $"Cross-entity call cycle: {string.Join(" → ", incoming)} → {SelfChainKey} → {targetKey}. " +
-                            "The target is waiting for this call; restructure so the inner call does not call back.");
+                            "The target is waiting for this call; restructure so the inner call does not call back.",
+                            CrossEntityCallScope.Append(CrossEntityCallScope.Append(incoming, SelfChainKey), targetKey));
             }
 
             var chain = new string[(incoming?.Length ?? 0) + 1];

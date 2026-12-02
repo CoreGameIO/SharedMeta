@@ -47,8 +47,17 @@ public sealed class InspectorCaptureSettings
     /// </summary>
     public DateTime? GlobalLevelExpiresAtUtc { get; set; }
 
+    /// <summary>
+    /// Failed calls (exceptions, cross-entity cycles, refusals) are recorded at this level whatever
+    /// the other rules say, into a separate failure journal: Off; Ids — the call and the full
+    /// exception; Args — plus arguments; Full — plus the entity state at the failure (ArgsResult
+    /// counts as Args: a failed call has no result). Costs nothing while calls succeed.
+    /// </summary>
+    public InspectorLevel Failures { get; set; } = InspectorLevel.Args;
+
     public InspectorCaptureSettings Clone() => new()
     {
+        Failures = Failures,
         Level = Level,
         MethodLevels = new Dictionary<string, InspectorLevel>(MethodLevels, StringComparer.Ordinal),
         WatchedEntities = new Dictionary<string, InspectorLevel>(WatchedEntities, StringComparer.Ordinal),
@@ -88,6 +97,19 @@ public sealed class InspectorOptions
 
     /// <summary>Most events of one entity read back from a broker's history per query (the newest are kept).</summary>
     public int MaxHistoryEvents { get; set; } = 20_000;
+
+    /// <summary>Failed calls kept in the failure journal, apart from the event store so a flood of events cannot evict them.</summary>
+    public int MaxFailures { get; set; } = 5_000;
+
+    /// <summary>Approximate memory budget of the failure journal.</summary>
+    public long MaxFailureBytes { get; set; } = 64L * 1024 * 1024;
+
+    /// <summary>
+    /// Failures recorded per minute for one method and exception type; the rest are only counted
+    /// (the next recorded one carries the count). Keeps a bug that fails every call from turning
+    /// into a state snapshot per call. 0 = no limit.
+    /// </summary>
+    public int MaxFailuresPerMinute { get; set; } = 60;
 
     // ── Security: set from code / configuration only, never through MCP ────────
 

@@ -683,6 +683,47 @@ public abstract class MetaProviderBase<TState> : IMetaProvider<TState>, SharedMe
         catch (Exception ex) { Logger.CallTapError(ex, "EndCall", methodId); }
     }
 
+    // The call reported during the grain call in progress, so the grain's catch does not report
+    // again what the provider's own catch already did. Cleared by the grain when its call ends:
+    // holding it longer would pin the payload and hide a later failure of the same instance.
+    private RpcCall? _reportedCall;
+
+    /// <summary>True when <paramref name="call"/> has already been reported through <see cref="ReportCallFailure"/>.</summary>
+    public bool IsFailureReported(RpcCall call) => ReferenceEquals(_reportedCall, call);
+
+    /// <summary>Ends the grain call's failure reporting; the hosting grain calls it when the call returns.</summary>
+    public void EndFailureScope() => _reportedCall = null;
+
+    /// <summary>
+    /// Hands a failed call to the tap when it captures failures. Once per call: the innermost site
+    /// reports, the grain's catch around it finds the call already reported. Never throws.
+    /// </summary>
+    public void ReportCallFailure(SharedMeta.Server.Core.Diagnostics.MetaDispatchKind kind, RpcCall call,
+        Exception? exception, string error, bool rejected, ushort? failedTriggerId = null)
+    {
+        if (ReferenceEquals(_reportedCall, call)) return;
+        _reportedCall = call;
+        if (CallTap is not SharedMeta.Server.Core.Diagnostics.IMetaFailureTap tap || Context == null) return;
+        try
+        {
+            if (!tap.CapturesFailures) return;
+            tap.OnFailure(new SharedMeta.Server.Core.Diagnostics.MetaTapFailure(kind, call.MethodId, call.Payload,
+                call.CallerId, SharedMeta.Core.Diagnostics.MetaCallContext.Current, this, exception, error, rejected,
+                failedTriggerId, CrossEntityCallScope.CurrentChain));
+        }
+        catch (Exception ex)
+        {
+            Logger.CallTapError(ex, "OnFailure", call.MethodId);
+        }
+    }
+
+    /// <summary>Logs a signal the generated gate refused, and reports it as a failed call.</summary>
+    protected void RefuseSignal(RpcCall call, Exception refusal)
+    {
+        Logger.ProviderCallError(refusal, call.MethodId);
+        ReportCallFailure(SharedMeta.Server.Core.Diagnostics.MetaDispatchKind.Signal, call, refusal, refusal.Message, rejected: true);
+    }
+
     /// <summary>
     /// Resolves a sibling-service impl by interface type. Default returns null; generated
     /// providers override with a switch over services hosted on this entity's TState so
@@ -1073,6 +1114,7 @@ public abstract class MetaProviderBase<TState> : IMetaProvider<TState>, SharedMe
         // session holds that entity's later broadcasts forever.
         List<CrossEntityOperationInfo>? crossEntityCalls = null;
         bool inTrigger = false;
+        ushort runningTrigger = 0;
 
         try
         {
@@ -1298,6 +1340,7 @@ public abstract class MetaProviderBase<TState> : IMetaProvider<TState>, SharedMe
                     MetaContext.BeginOperation();
                     DispatchKind = SharedMeta.Server.Core.Diagnostics.MetaDispatchKind.Trigger;
                     inTrigger = true;
+                    runningTrigger = triggerMethodId;
                     var triggerResult = await DispatchCall(triggerMethodId, default(ReadOnlyMemory<byte>));
                     anyTriggerForcePersist |= triggerResult.ForcePersist;
                     // BeginOperation started a fresh list for this trigger; its cross-entity calls
@@ -1471,6 +1514,15 @@ public abstract class MetaProviderBase<TState> : IMetaProvider<TState>, SharedMe
         catch (Exception ex)
         {
             Logger.ProviderCallError(ex, call.MethodId);
+            var rejected = IsRejection(ex);
+            // A refusal gives its sequence number back (EntityGrain.SettleFailedCallAsync). Taken
+            // back here already, so the failure record sits after the last applied operation
+            // instead of sharing a number with the next one.
+            if (rejected && entitySequenceNumber != 0) CurrentEntitySequence = entitySequenceNumber - 1;
+            ReportCallFailure(isClientOriginated
+                    ? SharedMeta.Server.Core.Diagnostics.MetaDispatchKind.Rpc
+                    : SharedMeta.Server.Core.Diagnostics.MetaDispatchKind.CrossEntity,
+                call, ex, ex.Message, rejected, inTrigger ? runningTrigger : (ushort?)null);
             // Build an error-only response op so the wire payload is well-formed (client
             // dispatchers always Unpack OpBytes). Error path stays byte[]-backed (Ref=0):
             // hot path is the success branch, error allocations are not on a budget.
@@ -1668,6 +1720,7 @@ public abstract class MetaProviderBase<TState> : IMetaProvider<TState>, SharedMe
         catch (Exception ex)
         {
             Logger.ProviderCallError(ex, call.MethodId);
+            ReportCallFailure(SharedMeta.Server.Core.Diagnostics.MetaDispatchKind.Query, call, ex, ex.Message, IsRejection(ex));
             return new QueryCallResponse { Error = ex.Message };
         }
         finally
@@ -1727,6 +1780,7 @@ public abstract class MetaProviderBase<TState> : IMetaProvider<TState>, SharedMe
             // Signal is fire-and-forget by contract — log and swallow so the entity grain
             // does not see an exception that would become a transport-level error on the session.
             Logger.ProviderCallError(ex, call.MethodId);
+            ReportCallFailure(SharedMeta.Server.Core.Diagnostics.MetaDispatchKind.Signal, call, ex, ex.Message, IsRejection(ex));
         }
         finally
         {

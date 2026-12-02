@@ -108,3 +108,75 @@ public interface IMetaCallTap
 
     void EndInit(object scope, int fromVersion, int toVersion, Exception? error);
 }
+
+/// <summary>
+/// A call that failed on an entity: an exception from the method, a trigger, migration, config
+/// resolution or a permission gate, or a gate's refusal answered without one.
+/// </summary>
+public readonly struct MetaTapFailure
+{
+    public MetaTapFailure(MetaDispatchKind kind, ushort methodId, ReadOnlyMemory<byte> payload, string? callerId,
+        MetaCallContext? callContext, IMetaCallTapTarget target, Exception? exception, string error, bool rejected,
+        ushort? failedTriggerId, string[]? callChain)
+    {
+        Kind = kind;
+        MethodId = methodId;
+        Payload = payload;
+        CallerId = callerId;
+        CallContext = callContext;
+        Target = target;
+        Exception = exception;
+        Error = error;
+        Rejected = rejected;
+        FailedTriggerId = failedTriggerId;
+        CallChain = callChain;
+    }
+
+    /// <summary>How the call reached the entity: Rpc, CrossEntity, Query or Signal.</summary>
+    public MetaDispatchKind Kind { get; }
+
+    /// <summary>The call's method id (the caller's method, also when one of its triggers threw).</summary>
+    public ushort MethodId { get; }
+
+    /// <summary>The call's argument bytes. May point into a pooled buffer — copy before keeping.</summary>
+    public ReadOnlyMemory<byte> Payload { get; }
+
+    public string? CallerId { get; }
+
+    public MetaCallContext? CallContext { get; }
+
+    /// <summary>The entity, its state as it is at the failure (a throwing method's changes are not undone).</summary>
+    public IMetaCallTapTarget Target { get; }
+
+    /// <summary>The exception as caught; null when a gate refused with an error answer and threw nothing.</summary>
+    public Exception? Exception { get; }
+
+    /// <summary>The error text the caller receives.</summary>
+    public string Error { get; }
+
+    /// <summary>Refused before the method body ran (permission, access policy, wrong method kind).</summary>
+    public bool Rejected { get; }
+
+    /// <summary>The trigger that threw after the method itself completed; null when the method failed.</summary>
+    public ushort? FailedTriggerId { get; }
+
+    /// <summary>
+    /// Entities waiting on this call, outermost first, ending with this one
+    /// (<c>StateTypeFullName|entityId</c>); null when unknown.
+    /// </summary>
+    public string[]? CallChain { get; }
+}
+
+/// <summary>
+/// Optional second face of an <see cref="IMetaCallTap"/>: told about every failed call, whether or
+/// not <see cref="IMetaCallTap.ShouldCapture"/> picked it. Reached only on the failure path, so it
+/// costs nothing while calls succeed. Called on the grain's turn, at most once per call per entity;
+/// exceptions it throws are logged and swallowed.
+/// </summary>
+public interface IMetaFailureTap
+{
+    /// <summary>False skips building the failure record.</summary>
+    bool CapturesFailures { get; }
+
+    void OnFailure(in MetaTapFailure failure);
+}

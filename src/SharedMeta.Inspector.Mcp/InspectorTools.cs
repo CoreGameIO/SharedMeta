@@ -38,7 +38,7 @@ public sealed class InspectorTools
     // ── capture settings ───────────────────────────────────────────────────────
 
     [McpServerTool(Name = "get_capture_config", ReadOnly = true, Idempotent = true)]
-    [Description("Current capture settings: global level, per-method levels, watched entities and players, sample rate. Levels: Off, Ids, Args, ArgsResult, Full (Full adds the entity state after each call).")]
+    [Description("Current capture settings: global level, per-method levels, watched entities and players, sample rate, failure capture level. Levels: Off, Ids, Args, ArgsResult, Full (Full adds the entity state after each call).")]
     public string GetCaptureConfig() => Write(Runtime.GetCaptureSettings());
 
     [McpServerTool(Name = "set_capture_config", Idempotent = true)]
@@ -48,9 +48,11 @@ public sealed class InspectorTools
         [Description("Per-method levels, e.g. {\"IShopService.Buy\": \"Full\", \"IChatService.*\": \"Off\"}.")] Dictionary<string, InspectorLevel>? methodLevels = null,
         [Description("Fraction (0..1) of calls kept at method/global level. Watches are never sampled.")] double? sampleRate = null,
         [Description("One broadcast event per subscriber instead of one per operation.")] bool? broadcastPerSubscriber = null,
-        [Description("Auto-revert a non-Off global level back to Off after this many minutes (0 clears the timer; watches stay).")] int? globalTtlMinutes = null)
+        [Description("Auto-revert a non-Off global level back to Off after this many minutes (0 clears the timer; watches stay).")] int? globalTtlMinutes = null,
+        [Description("Failed calls are recorded at this level whatever the rules above say: Off; Ids = call + full exception; Args = + arguments; Full = + entity state at the failure. Free while calls succeed.")] InspectorLevel? failures = null)
         => await Explain(async () => Write(await Runtime.UpdateCaptureSettingsAsync(s =>
         {
+            if (failures.HasValue) s.Failures = failures.Value;
             if (level.HasValue) s.Level = level.Value;
             if (methodLevels != null) s.MethodLevels = new Dictionary<string, InspectorLevel>(methodLevels, StringComparer.Ordinal);
             if (sampleRate.HasValue) s.SampleRate = sampleRate.Value;
@@ -97,7 +99,7 @@ public sealed class InspectorTools
     // ── events ─────────────────────────────────────────────────────────────────
 
     [McpServerTool(Name = "recent_calls", ReadOnly = true)]
-    [Description("Newest captured events, newest first, optionally filtered. Kinds: call_completed, call_sent, broadcast_sent, client_responded, subscribed, reclaimed, unsubscribed, session_started, session_ended. callKind: rpc, cross_entity, trigger, nested, query, signal, init. Use the returned id as sinceId to poll for newer events.")]
+    [Description("Newest captured events, newest first, optionally filtered. Kinds: call_completed, call_failed, call_sent, broadcast_sent, client_responded, subscribed, reclaimed, unsubscribed, session_started, session_ended. callKind: rpc, cross_entity, trigger, nested, query, signal, init. Use the returned id as sinceId to poll for newer events.")]
     public string RecentCalls(
         [Description("Entity id filter.")] string? entityId = null,
         [Description("State type (short or full name) — with entityId narrows to one entity.")] string? stateType = null,
@@ -133,6 +135,44 @@ public sealed class InspectorTools
         [Description("Call id (trace id).")] string callId,
         [Description("Include decoded args / result / state.")] bool includePayloads = true)
         => Write(_inspector.CallTree(callId, includePayloads));
+
+    // ── failures ───────────────────────────────────────────────────────────────
+
+    [McpServerTool(Name = "list_failures", ReadOnly = true)]
+    [Description("Failed calls from the failure journal, newest first: exceptions in methods and triggers, cross-entity cycles, migration/config errors, refusals by permission and access gates. Recorded whatever the capture rules (failure capture level in get_capture_config), one record per entity the error passed through, kept apart from ordinary events. Use callId with get_failure_chain to unwind one failure across entities.")]
+    public string ListFailures(
+        [Description("Entity id filter.")] string? entityId = null,
+        [Description("State type (short or full name) — with entityId narrows to one entity.")] string? stateType = null,
+        [Description("Player id filter (caller).")] string? playerId = null,
+        [Description("'IService.Method' or a method alias.")] string? method = null,
+        [Description("Exception type short name, e.g. CrossEntityCycleException, MetaPermissionDeniedException; 'Refused' for a gate's answer without an exception.")] string? errorKind = null,
+        [Description("Dispatch kind filter: rpc, cross_entity, query, signal.")] string? callKind = null,
+        [Description("Only failures with a journal id greater than this.")] long? sinceId = null,
+        [Description("Maximum failures returned.")] int limit = 50,
+        [Description("Include the full exception, decoded args and state.")] bool includePayloads = false)
+    {
+        var query = new InspectorQuery
+        {
+            EntityKey = stateType != null && entityId != null ? _inspector.EntityKey(stateType, entityId) : null,
+            EntityId = stateType == null ? entityId : null,
+            StateType = stateType != null && entityId == null ? Runtime.ResolveStateTypeName(stateType) : null,
+            PlayerId = playerId,
+            Method = method,
+            ErrorKind = errorKind,
+            CallKind = callKind,
+            SinceId = sinceId,
+            Limit = Math.Clamp(limit, 1, 1000),
+        };
+        var failures = _inspector.RecentFailures(query, includePayloads);
+        return Write(new JsonObject { ["count"] = failures.Count, ["failures"] = InspectorService.ToJson(failures, includePayloads) });
+    }
+
+    [McpServerTool(Name = "get_failure_chain", ReadOnly = true)]
+    [Description("Unwinds one failed call across entities: every entity the error passed through, from where it started (origin) back to the entity the call entered first, each with the full exception, arguments and its state at the failure (per the failure capture level), plus the state before the failure where ordinary capture recorded one; the refused path of a cross-entity cycle; and a Mermaid flowchart. callId is the trace id from list_failures.")]
+    public async Task<string> GetFailureChain(
+        [Description("Call id (trace id).")] string callId,
+        [Description("Include exceptions, args, states.")] bool includePayloads = true)
+        => await Explain(async () => Write(await _inspector.FailureChainAsync(callId, includePayloads)));
 
     // ── TimeMachine ────────────────────────────────────────────────────────────
 
