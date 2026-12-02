@@ -275,7 +275,7 @@ Server-only execution. Instead of replay payload, server sends a state diff patc
 
 **Use case:** Hotfixing server logic when clients can't be updated.
 
-**Patch-tracking copy (0.24.2+):** to produce a diff the server runs a generated `{Impl}_PatchTracked` copy of the service where `State` is rebound to the typed `{State}PatchWrapper` — so ordinary `State.X = …` writes track without manual `PatchState`. The copy is auto-generated (decoupled from `DeepDesync`) for any **force-patch-able** service: a client-callable `Optimistic`/`Server`/`CrossOptimistic` method with `Version > MinCompatibleVersion`, or a `[MetaConfigStructureBoundary]` config, or any `ServerPatch` method. Generation is **per state, including siblings** — every service on a force-patch-able state gets the copy, and `ResolveSiblingByType` returns the sibling's copy under patch tracking, so a force-patched call fanning out to a sibling (`BuyEnergy → EnergyService.AddPurchasedEnergy`) tracks the sibling's mutations too. Opt out with `[MetaService(PatchTracking = false)]`: no copy, and force-patch clients are **rejected** at negotiation (method-level → `Rejected`) or subscribe (config-boundary → `FeatureRequirement`) instead of being served an empty patch. Bodies must be copy-compatible (mutate via `State`, wrapper-typed helpers, no `wrapper→raw` collection leaks — the type system enforces it; see *DeepDesync*).
+**Patch-tracking copy (0.24.2+):** to produce a diff the server runs a generated `{Impl}_PatchTracked` copy of the service where `State` is rebound to the typed `{State}PatchWrapper` — so ordinary `State.X = …` writes track without manual `PatchState`. The copy is auto-generated (decoupled from `DeepDesync`) for any **force-patch-able** service: a client-callable `Optimistic`/`Server`/`CrossOptimistic` method with `Version > MinCompatibleVersion`, or a `[MetaConfigStructureBoundary]` config, or any `ServerPatch` method. Generation is **per state, including siblings** — every service on a force-patch-able state gets the copy, and `ResolveSiblingByType` returns the sibling's copy under patch tracking, so a force-patched call fanning out to a sibling (`BuyEnergy → EnergyService.AddPurchasedEnergy`) tracks the sibling's mutations too. Opt out with `[MetaService(PatchTracking = false)]`: no copy, and force-patch clients are **rejected** at negotiation (method-level → `Rejected`) or subscribe (config-boundary → `FeatureRequirement`) instead of being served an empty patch. Mutate via `State`. What the copy cannot follow still compiles and travels whole, with a warning: a wrapper handed to code taking the raw type converts back (`[PatchFallback]`), the object is put into the patch whole, and SMPATCH002 marks the line — see *Granular Collection Patches → Helpers, raw objects and adapters*.
 
 ### ServerReplace
 
@@ -1919,7 +1919,7 @@ Full reference: [docs/INSPECTOR.md](../docs/INSPECTOR.md).
 
 1. **Using `System.Random`** instead of `Context.Random` — different seeds
 2. **Using `DateTime.Now`** instead of `Context.ServerTimeTicks` — clock difference
-3. **Dictionary iteration order** — different on client vs server
+3. **Dictionary / HashSet iteration order** — the order is the history of inserts and removals, not the content, and it is **not replicated** (snapshots and per-entry patches rebuild it differently). Iterate in a defined order (`OrderBy(k => k)`) or keep a list. The analyzer reports loops over state dictionaries / sets in client-run code (Optimistic, Server, CrossOptimistic and what they call): SMORDER001 for `First` / `ElementAt` / `Take` / `ToList` / `MinBy` / float `Sum`… without `OrderBy`, SMORDER002 for `foreach`. A loop whose result does not depend on the order (count, integer sum, removal by key, lookup of a unique key) says so with `.Unordered()` — `foreach (var p in State.Players.Values.Unordered())`, no allocation; SMORDER003 then flags a random draw, float accumulation or list append inside it. Method arguments and configs are not reported (deserialized identically on both sides).
 4. **Floating point operations** — platform-dependent precision (use int/long/fixed-point)
 5. **LINQ with unordered collections** — `FirstOrDefault` on HashSet
 6. **Async methods in broadcast replay** — must complete synchronously
@@ -1999,7 +1999,7 @@ the client computes nothing there, it applies what the server sent.
 
 ## Granular Collection Patches (0.9.0+)
 
-When a service has a `{Impl}_PatchTracked` copy (via `[MetaServiceImpl(DeepDesync = true)]` **or**, since 0.24.2, because it's force-patch-able — see *ServerPatch → Patch-tracking copy*), list-typed fields use a fine-grained patch representation instead of dumping the whole list on every mutation. The compile-time tracking guard below (wrapper-typed helpers, no reverse `wrapper→raw` operator) applies to both.
+When a service has a `{Impl}_PatchTracked` copy (via `[MetaServiceImpl(DeepDesync = true)]` **or**, since 0.24.2, because it's force-patch-able — see *ServerPatch → Patch-tracking copy*), collections use a fine-grained patch representation instead of dumping the whole collection on every mutation: lists as ops, dictionaries per entry, hash sets per item, arrays per element. The rules for helpers, raw objects and adapters below apply to both.
 
 ### List of sub-wrappable elements
 
@@ -2043,27 +2043,48 @@ public partial class PartyService : IPartyService
 }
 ```
 
-### Compile-time tracking guard
+### Helpers, raw objects and adapters
 
-Helper methods that look up an element must be **typed as `{Element}PatchWrapper`**, not raw `{Element}`. The same source compiles in both the regular service and the generated `_PatchTracked` copy thanks to a one-way implicit conversion from raw → wrapper. The reverse direction is intentionally absent — returning raw `Hero` from a helper compiles fine in the regular branch but fails the `_PatchTracked` copy with `CS0029`, catching the silent-loss-of-tracking bug at compile time.
+In the `_PatchTracked` copy state values are wrappers; the original code keeps raw types. Everything compiles; what the copy cannot follow travels whole and is reported:
+
+- **The service's own methods** are retyped in the copy (signatures, typed locals): `Hero? FindById(int id)` returns `HeroPatchWrapper` there. Use `var` for locals.
+- **Static helpers in `partial` classes** get a generated wrapper overload: pass-through when the helper only reads its arguments, a tracked copy of its body when it writes. Copies are trial-compiled; one that fails is dropped and its callers fall back as below.
+- **Anything else receiving a raw state object** (a helper in a non-`partial` class, another assembly, a store into a raw field) gets it through the wrapper's `[PatchFallback]` conversion: the object is marked whole and final, and **SMPATCH002** reports the line with the fix — make the class `partial`, add a wrapper overload, declare the member on the `partial` wrapper, or `[PatchWhole]` on the parameter / method to accept whole and silence it.
+- Arguments only read are passed raw and unmarked (`PatchRead.Raw`).
 
 ```csharp
-private PartyStatePatchWrapper.HeroPatchWrapper? FindById(int heroId)
-    => state.Heroes.FirstOrDefault(h => h.Id == heroId);
+public static partial class HeroRules            // partial → tracked overload generated
+{
+    public static void Award(Hero hero, int exp) => hero.Exp += exp;
+}
 
 public void AwardExpById(int heroId, int amount)
 {
-    var hero = FindById(heroId);   // var = HeroPatchWrapper in _PatchTracked
-    if (hero != null) hero.Exp += amount;
+    var hero = state.Heroes.FirstOrDefault(h => h.Id == heroId);   // HeroPatchWrapper in the copy
+    if (hero != null) HeroRules.Award(hero, amount);                // patch: Heroes/[i]/Exp only
 }
 ```
 
-If you write `Hero? FindById(...)` instead, the regular branch compiles fine (raw `Hero` is what `FirstOrDefault` returns from `List<Hero>`), but the `_PatchTracked` branch fails:
+**Opaque member types** (serialized member with a non-public setter, a ref indexer, an API of its own — e.g. an `EnumArray`) cannot be wrapped: they are terminals, travel whole when written, and get **SMPATCH001**. Fix with an adapter:
+
+```csharp
+[PatchAdapter(typeof(BagPatchAdapter<,>))]   // foreign type: [assembly: PatchAdapter(typeof(Bag<,>), typeof(BagPatchAdapter<,>))]
+public sealed partial class Bag<TKey, TValue> where TKey : struct, Enum { /* private setter, ref indexer */ }
+
+public sealed partial class BagPatchAdapter<TKey, TValue> : PatchAdapter<Bag<TKey, TValue>>
+    where TKey : struct, Enum
+{
+    public TValue this[TKey key]
+    {
+        get => Raw[key];
+        set { Raw[key] = value; MarkChanged(); }   // member travels whole, serialized once at the end of the call
+    }
+}
 ```
-error CS0029: Cannot implicitly convert type
-'PartyStatePatchWrapper.HeroPatchWrapper' to 'Hero'
-```
-Use `var` for locals to avoid having to spell out the wrapper type.
+
+The generator completes the adapter (constructor, conversions). `MarkWholeAndGetRaw()` hands out the raw object for code the adapter does not cover.
+
+**SMPATCH003** (patched states only): a collection of collections, abstract / interface elements or members, a struct holding a mutable reference, `Queue` / `Stack` / `SortedDictionary` — in-place changes there are invisible; assign a new value instead.
 
 ### Structural ops
 
@@ -2091,14 +2112,14 @@ for (int i = 0; i < totalCells; i++)
 state.Cells[5] = wallValue;                  // chained Set op
 ```
 
-The receiver applies `FullReplace` → `Insert` × N → `Set` in order, so the final list matches the sender. Dict/HashSet/Array fields use the simpler terminal-Value path (each mutation writes a fresh snapshot wholesale, no op stream needed).
+The receiver applies `FullReplace` → `Insert` × N → `Set` in order, so the final list matches the sender.
 
 ### Mixed structural + element mutations
 
 ```csharp
 public void MixedShift(int firstIdxToRemove, int targetHeroId, int expDelta)
 {
-    var target = FindById(targetHeroId);
+    var target = FindById(targetHeroId);          // service helper `Hero? FindById(int)`, retyped in the copy
     if (target != null) target.Exp += expDelta;   // element subtree at current index
     state.Heroes.RemoveAt(firstIdxToRemove);       // shifts target's element child down
 }
@@ -2110,7 +2131,21 @@ public void MixedShift(int firstIdxToRemove, int targetHeroId, int expDelta)
 
 `PatchableList<T>` (for `List<int>`, `List<byte>`, `List<string>`, etc.) also uses op-based recording in 0.9.0. A single `state.Cells[5] = newValue` writes one `Set` op instead of dumping the entire array — important for things like `List<byte> Cells` map data in Expedition.
 
-`Dictionary<K, V>`, `HashSet<T>` and `T[]` travel whole, serialized once when the patch is finalized (`PatchNode.Prune`), however many writes the call made. With a sub-wrappable `V` / `T` the generator emits `{Element}PatchableDictionary<TKey>` / `{Element}PatchableArray`: indexer, `TryGetValue`, `Values` and enumeration hand out `{Element}PatchWrapper`, so `PatchState.ById[id].Hp -= 10` reaches the patch; reading elements alone does not. Writes through `Inner` or a kept raw element are untracked.
+### Dictionaries, sets and arrays
+
+| Collection / operation | Patch |
+|---|---|
+| `State.Players[id].Gold += 5` (value has a wrapper) | entry `{id}` with `Gold` only (`PatchChildKind.EntryByKey`, key in `PatchNode.Key`) |
+| `dict[id] = v`, `Add`, `TryAdd` | entry `{id}` with the value as it is at the end of the call |
+| `dict.Remove(id)` | `EntryRemoved` for `{id}` |
+| `dict.Clear()` | a `Clear` op, then the entries set afterwards |
+| `HashSet.Add` / `Remove` | that item (as an entry key / `EntryRemoved`); `Clear` an op; bulk ops (`UnionWith`, `RemoveWhere`…) the whole set |
+| `arr[i] = x` | element `i`; with a wrapped element type, writes into it ship the written fields under `[i]` |
+| raw access (`Inner`, SMPATCH002), `SetDirty()`, reassigning the field | the whole collection, packed in key order |
+
+With a sub-wrappable `V` / `T` the indexer, `TryGetValue`, `Values` and enumeration hand out `{Element}PatchWrapper`. Nodes are created by writes, not reads: iterating `Values` and reading fields adds nothing. Values are serialized once, when the patch is finalized (`PatchNode.Prune`). The patch tree travels in its own format (`PatchCodec`), the same for MemoryPack and MessagePack projects — never serialize `PatchNode` with `IMetaSerializer`.
+
+**Iteration order is not replicated.** After per-entry patches the client has the same entries, not necessarily the same order. Desync tooling compares content: patch entries are sorted by key, whole dictionaries / sets are packed in key order, and `DeepStateCheck` uses the generated `{State}CanonicalHash` (dictionaries and sets hashed as unordered). A member type the hash cannot walk is hashed through its bytes; if it visibly holds a dictionary or set, **SMHASH001** — implement `ICanonicalHashable`. Logic that depends on the order is a bug: see *Common Desync Causes*, item 3 (SMORDER001–003, `.Unordered()`).
 
 ---
 
@@ -2187,7 +2222,8 @@ new MetaClient(connection, serializer, new MetaClientOptions
 7. **Reusing `[MemoryPackOrder(n)]`/`[Key(n)]` after removing fields** — safe to skip numbers, but never reuse old values for new fields
 8. **Using `float`/`double` in Optimistic logic** — platform-dependent, causes desync
 9. **Using `DateTime.Now`** — clock difference between client and server
-10. **Dictionary iteration in deterministic logic** — order is not guaranteed across platforms
+10. **Dictionary / HashSet iteration in client-run logic** — the order is not replicated; use `OrderBy`, or `.Unordered()` when the result does not depend on it (SMORDER001–003)
+11. **Ignoring SMPATCH001 / SMPATCH002 / SMPATCH003** — the patch is still correct but ships whole objects (001/002) or misses in-place changes (003); apply the fix the warning names
 
 ---
 

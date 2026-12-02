@@ -1027,6 +1027,32 @@ See [docs/GUIDE.md § Notification Methods](../docs/GUIDE.md#notification-method
 
 ---
 
+## ServerPatch: What Reaches the Patch
+
+ServerPatch, force-patch (an old client receiving a fixed method's result) and deep desync send a diff of the state instead of a replay. The server runs a generated copy of your service in which `State` is a tracking wrapper; ordinary `State.X = …` code works unchanged.
+
+| Change | In the patch |
+|---|---|
+| a field | that field |
+| `List<T>` | insert / remove / set / clear ops; writes into an element ship only its changed fields |
+| `Dictionary<K, V>` | per entry: a write into a value ships that entry's fields, set / add the entry, remove a removal, `Clear` an op |
+| `HashSet<T>` | per item; bulk operations (`UnionWith`, `RemoveWhere`…) the whole set |
+| `T[]` | per element |
+| an object handed to code the copy cannot follow | the whole object |
+
+Reading creates nothing: iterating `State.Npcs.Values` adds nothing to the patch.
+
+The build tells you where the patch is coarser than it could be — it is still correct there, only larger:
+
+- **SMPATCH002** — a state object reaches code taking the raw type: a helper in a non-`partial` class, another assembly, a raw field. The fix is named in the warning: make the helper class `partial` (its static helpers then get tracked overloads), add a wrapper overload, or mark the parameter `[PatchWhole]` to accept the whole object and silence the warning.
+- **SMPATCH001** — a member type the generator cannot wrap (non-public setter, ref indexer, own API, such as an `EnumArray`). Write a `[PatchAdapter]` for it: a `partial` class deriving `PatchAdapter<T>` exposing the API your services use and calling `MarkChanged()` on writes. See [docs/GUIDE.md § Deep Desync Detection](../docs/GUIDE.md#deep-desync-detection-070), "Opaque types and `[PatchAdapter]`", for an example.
+- **SMPATCH003** — in-place changes the wrapper cannot see at all: a collection of collections, abstract / interface elements, a struct holding a mutable reference, `Queue` / `Stack` / `SortedDictionary`. Assign a new value instead of changing it in place.
+- **SMHASH001** — a state type the canonical state hash cannot walk holds a dictionary or set; implement `ICanonicalHashable` on it.
+
+Opt a service out with `[MetaService(PatchTracking = false)]`; force-patch clients are then refused instead of being served an empty patch.
+
+---
+
 ## Calling a Service from Server Code (0.35.0+)
 
 Admin tools, framework grains and background jobs run outside any meta call, so they have no `Context` and no cross-entity accessor. The generator emits a typed server-side API for every service that declares a `StateType`:
@@ -1133,6 +1159,35 @@ public void Move(Fp dx)
 ```
 
 `Fp` has built-in MemoryPack/MessagePack serialization — use it directly in state fields.
+
+---
+
+## Dictionary and HashSet Iteration Order
+
+The order in which a `Dictionary` or `HashSet` enumerates is the history of its inserts and removals, not its content — and it is **not replicated**. A client that got the entity from a snapshot, or received dictionary changes per entry, can hold the same entries in a different order than the server. Logic that depends on the order (first match, a random draw per element, float sums, appending to a list) desyncs.
+
+```csharp
+// ✗ the winner depends on the enumeration order
+var first = State.Players.Values.First(p => p.Ready);
+
+// ✓ a defined order
+var first = State.Players.OrderBy(kv => kv.Key).First(kv => kv.Value.Ready).Value;
+
+// ✓ the result does not depend on the order — say so
+int ready = 0;
+foreach (var p in State.Players.Values.Unordered())
+    if (p.Ready) ready++;
+```
+
+The analyzer checks client-run code (Optimistic, Server — the client replays the body — CrossOptimistic, and the methods they call) for loops and queries over dictionaries and sets that come from state:
+
+| Code | Reported for |
+|---|---|
+| SMORDER001 | `First` / `ElementAt` / `Take` / `ToList` / `MinBy` / float `Sum`… without `OrderBy` |
+| SMORDER002 | `foreach` |
+| SMORDER003 | inside an `.Unordered()` loop: a random draw, a float accumulation, appending to a list |
+
+`.Unordered()` is a no-allocation marker. Method arguments and configs are not reported: both sides deserialize them identically. Desync tooling (`DeepStateCheck`, deep desync) compares content and does not flag order alone.
 
 ---
 

@@ -1170,12 +1170,12 @@ A service is force-patch-able when it declares a client-callable `Optimistic` / 
 
 - **Per-state, including siblings.** The copy is emitted for *every* service on a force-patch-able state, because a force-patched call fans out across sibling services on the same state (e.g. `ProfileService.BuyEnergy` → `EnergyService.AddPurchasedEnergy` via `GetIEnergyServiceSiblingAsync`). `ResolveSiblingByType` hands out the sibling's copy under patch tracking, so the sibling's mutations to the shared state land in the diff instead of bypassing the wrapper.
 - **Opt out** with `[MetaService(PatchTracking = false)]` when a body can't be expressed in the copy-compatible style (see the wrapper-typed-helper rule under *Deep Desync*). Opting out generates no copy and **rejects** force-patch clients at negotiation (method-level → `Rejected`; config-boundary → subscribe rejected with a `FeatureRequirement`) rather than shipping an empty patch. Opt-out does not suppress the copy when a *sibling* on the same state forces tracking — the copy is still needed to track that service; opt-out only governs the per-method negotiation verdict.
-- **Body must be copy-compatible:** mutate via `State` (or a `State` alias), avoid leaking wrapper collections into raw `List<>` fields, and type helper returns as `{State}PatchWrapper.{Dto}PatchWrapper` (see *Deep Desync → compile-time tracking guard*). Incompatible bodies fail to compile on the generated `_PatchTracked.g.cs` — a visible error, never a silent empty patch.
+- **What the copy cannot follow travels whole, with a warning.** Mutate via `State` (or a `State` alias). A wrapper handed to code that takes the raw type — a helper in a non-`partial` class, a method of another assembly, a raw field — converts back to the raw object: that object goes into the patch whole (correct, larger), and **SMPATCH002** marks the line with the fix (see *Deep Desync → helpers and raw objects*).
 
 **Property types:**
 - **Value types** (int, bool, enum, string): get/set with automatic tracking
 - **Nested state objects** (types with `[Id]` properties): sub-wrappers with recursive tracking. Both get and set are supported — `state.Profile = new Profile { ... }` assigns via the implicit operator; assign-then-mutate in the same call works (`state.Profile = new Profile { Level = 1 }; state.Profile.Level += 5`)
-- **Collections**: `PatchableList<T>`, `PatchableDictionary<K,V>`, `PatchableHashSet<T>`, `PatchableArray<T>` — auto-mark dirty on any mutation (Add, Remove, Clear, indexed set, etc.)
+- **Collections**: `PatchableList<T>`, `PatchableDictionary<K,V>`, `PatchableHashSet<T>`, `PatchableArray<T>` — record each mutation at the finest grain they support (list ops, dictionary entries, set items, array elements; see *Collections* below)
 - **`SetDirty()`**: Available on all wrappers for explicit marking (e.g., after mutating via `Raw`)
 
 #### Patch Tree Structure
@@ -4309,7 +4309,7 @@ public partial class ExpeditionService : IExpeditionService { … }
 
 The generator produces a `_PatchTracked` copy of the service class where every `State.X = …` write routes through a generated `{State}PatchWrapper`, recording the field id and serialized value into a `PatchNode` tree. Server computes FNV-1a CRC of the serialized tree after each call; client does the same for its local execution; the CRCs are compared in the existing `OnResult/OnRandom` validation pipeline. Mismatch fires `OnPatchDesync`.
 
-> **0.24.2+:** the `_PatchTracked` copy is no longer DeepDesync-exclusive. It is also auto-generated (per state, including siblings) for **force-patch-able** services so force-patch produces a real diff — see *ServerPatch Mode → Auto-generated patch-tracking copy*. `DeepDesync = true` still forces the copy (for CRC detection) even when the service isn't force-patch-able. The compile-time tracking guard below applies to both.
+> **0.24.2+:** the `_PatchTracked` copy is no longer DeepDesync-exclusive. It is also auto-generated (per state, including siblings) for **force-patch-able** services so force-patch produces a real diff — see *ServerPatch Mode → Auto-generated patch-tracking copy*. `DeepDesync = true` still forces the copy (for CRC detection) even when the service isn't force-patch-able. The rules for helpers, raw objects and adapters below apply to both.
 
 **Runtime activation** is a separate, server-owned decision:
 
@@ -4435,25 +4435,47 @@ public partial class PartyService : IPartyService
 }
 ```
 
-**Compile-time tracking guard.** Helper methods that look up an element must be typed as `{Element}PatchWrapper`, not raw `{Element}`. The same source compiles in both the regular service class and the generated `_PatchTracked` copy thanks to a one-way `implicit operator {Wrapper}({State}?)`. The reverse direction is intentionally absent — returning raw `Hero` from a helper compiles in the regular branch but fails the `_PatchTracked` copy with `CS0029`, catching silent loss of patch tracking at compile time.
+**Helpers and raw objects.** In the `_PatchTracked` copy, state values are wrappers; the original code keeps raw types and still compiles:
+- Methods of the service itself are retyped in the copy (signatures, typed locals), so a private helper `Hero? FindById(int id)` returns a `HeroPatchWrapper` there. Use `var` for locals.
+- A **static helper in a `partial` class** gets a generated wrapper overload: a pass-through when it only reads its arguments, a tracked copy of its body when it writes. Overload resolution picks it in tracked code.
+- Anything else that receives a raw state object — a helper in a non-`partial` class, a method of another assembly, a store into a raw field — gets it through the wrapper's conversion to the raw type. That object is **marked whole and final** (it travels whole, serialized at the end of the call), and **SMPATCH002** reports the line with the fix: make the class `partial`, add a wrapper overload, declare the member on the `partial` wrapper, or mark the parameter `[PatchWhole]` to accept whole and silence the warning.
+- Arguments a helper only reads are passed raw and unmarked (`PatchRead.Raw`), so lookups cost nothing.
 
 ```csharp
-private PartyStatePatchWrapper.HeroPatchWrapper? FindById(int heroId)
-    => state.Heroes.FirstOrDefault(h => h.Id == heroId);
+public static partial class HeroRules           // partial → tracked overload generated
+{
+    public static void Award(Hero hero, int exp) => hero.Exp += exp;
+}
 
 public void AwardExpById(int heroId, int amount)
 {
-    var hero = FindById(heroId);    // var = HeroPatchWrapper in _PatchTracked
-    if (hero != null) hero.Exp += amount;
+    var hero = state.Heroes.FirstOrDefault(h => h.Id == heroId);   // HeroPatchWrapper in the copy
+    if (hero != null) HeroRules.Award(hero, amount);                // tracked: Heroes/[i]/Exp only
 }
 ```
 
-If you write `Hero? FindById(...)` instead, the regular branch compiles fine (it returns raw `Hero` from `List<Hero>.FirstOrDefault`), but the `_PatchTracked` branch fails:
+**Opaque types and `[PatchAdapter]`.** A member type the generator cannot wrap — a serialized member with a non-public setter, a ref indexer, an API of its own — is a terminal: it travels whole when written, and SMPATCH001 reports it. An adapter makes its writes visible:
+
+```csharp
+[PatchAdapter(typeof(BagPatchAdapter<,>))]          // or [assembly: PatchAdapter(typeof(Bag<,>), typeof(BagPatchAdapter<,>))]
+public sealed partial class Bag<TKey, TValue> where TKey : struct, Enum   // [MemoryPackable], constructors omitted
+{
+    [MemoryPackOrder(0)] public TValue[] Values { get; private set; }
+    public ref TValue this[TKey key] => ref Values[Convert.ToInt32(key)];
+}
+
+public sealed partial class BagPatchAdapter<TKey, TValue> : PatchAdapter<Bag<TKey, TValue>>
+    where TKey : struct, Enum
+{
+    public TValue this[TKey key]
+    {
+        get => Raw[key];
+        set { Raw[key] = value; MarkChanged(); }     // the member travels whole, once, at the end of the call
+    }
+}
 ```
-error CS0029: Cannot implicitly convert type
-'PartyStatePatchWrapper.HeroPatchWrapper' to 'Hero'
-```
-Use `var` for locals so the same source works in both branches.
+
+The generator completes the adapter's constructor and conversions; services write `State.Cargo[res] += 5` unchanged.
 
 **Structural ops.** `Add` / `Insert` / `RemoveAt` / `Remove` / `Clear` and indexer assignment record individual `PatchListOp` entries on the collection node's `StructuralOps` list:
 
