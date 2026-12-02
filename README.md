@@ -15,6 +15,7 @@
   <a href="https://unity.com"><img src="https://img.shields.io/badge/Unity-6000.0%2B-black?style=flat-square&logo=unity" alt="Unity 6000.0+"></a>
   <a href="https://dotnet.microsoft.com"><img src="https://img.shields.io/badge/.NET-8%20%7C%2010%20%7C%2011-512BD4?style=flat-square&logo=dotnet" alt=".NET 8 | 10 | 11"></a>
   <a href="https://learn.microsoft.com/dotnet/orleans/"><img src="https://img.shields.io/badge/Orleans-10-orange?style=flat-square" alt="Orleans 10"></a>
+  <a href="https://discord.gg/AkNe7Zh7uc"><img src="https://img.shields.io/badge/Discord-Join%20Community-5865F2?style=flat-square&logo=discord&logoColor=white" alt="Discord"></a>
 </p>
 
 <p align="center">
@@ -348,6 +349,17 @@ Download the pre-built archive from [`SharedLibs/RiderPlugin/dist/`](https://git
 - [Inspector, MCP & TimeMachine (`docs/INSPECTOR.md`)](docs/INSPECTOR.md) — Web Viewer walkthrough, 17 MCP tools, NATS JetStream multi-silo setup, and dev-server deployment.
 - [Architecture (`docs/ARCHITECTURE.md`)](docs/ARCHITECTURE.md) — layer design and core technical decisions.
 - [Changelog (`CHANGELOG.md`)](CHANGELOG.md) — release history and migration notes.
+
+## Community
+
+<a href="https://discord.gg/AkNe7Zh7uc">
+  <img src="docs/images/discord-icon.png" alt="SharedMeta Discord" width="48" align="left"/>
+</a>
+
+Have questions, feedback, or want to discuss game meta-architecture with SharedMeta?
+**[Join the SharedMeta Discord](https://discord.gg/AkNe7Zh7uc)**
+
+<br clear="left"/>
 
 ## License
 
