@@ -1,8 +1,8 @@
 # Changelog
 
-## [Unreleased]
+## [0.50.0] - 2026-12-02
 
-Generator audit: modes read as the compiler sees them, ValueTask everywhere, new build errors. One config model: `[ServiceConfig]` only, versions keyed by type. Lockstep client/server deploy.
+Audit release: generator, one config model, server sessions and security, client dispatch, ServerPatch per collection element, config versioning and transformers. Lockstep client/server deploy.
 
 ### Changed
 
@@ -36,7 +36,19 @@ Generator audit: modes read as the compiler sees them, ValueTask everywhere, new
 - `IClientDispatcher.IsInSnapshot`; call responses carry `ContainedInSnapshot`.
 - **Breaking:** removed `IMetaServiceResolver.OnMethodReplayed` (both overloads), `IMethodSubscription`, `MethodReplayedContext`, the unimplemented `IMetaClient` and its delegates (`LocalMethodInvoker`, `DirectLocalInvoker`, …), `MetaServiceConfig.LocalInvokerFactory` / `ConnectFactory`, and `ExecutionModeManifest`. Migration: declare `[MetaMethod(ReplayEvents = ReplayEvents.After)]` and subscribe to `api.On{Method}_Replayed`.
 - **Breaking:** `ChangeNode.ChildStartIndex` → `FirstChildIndex` / `LastChildIndex` / `NextSiblingIndex`.
-- ServerPatch: `Dictionary<K, V>` / `T[]` with a sub-wrappable element type use generated `{Element}PatchableDictionary<TKey>` / `{Element}PatchableArray` — indexer, `TryGetValue`, `Values` and enumeration return element wrappers. `Dictionary` / `HashSet` / array patches are serialized once per call (`PatchNode.PendingValue`, resolved by `Prune`).
+- **Breaking (wire):** ServerPatch ships dictionaries per entry, hash sets per item and arrays per element; element wrappers come from the indexer, `TryGetValue`, `Values` and enumeration. The patch tree has its own format, `PatchCodec`, for MemoryPack and MessagePack projects. Migration: code that serialized `PatchNode` itself uses `PatchCodec.Encode` / `Decode`.
+- **Breaking (behaviour):** dictionary and hash set iteration order is not replicated. `DeepStateCheck` compares the generated `{State}CanonicalHash`, which ignores it.
+- **Breaking:** `[MetaConfigVersion]` patterns: an omitted Config component is 0, `*` and `N+` (latest patch ≥ N) are allowed only in the Config patch, and priority is by position. A malformed or duplicate pattern throws and fails the build (`SMCFG001` / `SMCFG002`).
+- **Breaking:** `IConfigRegistry.PublishIfChangedAsync` and `IConfigAdminGrain.UploadAsync` refuse different bytes under a published version by default (`failOnDrift: true`); `ConfigSeedStrategy.LoadAlways` is the only overwriting bootstrap.
+- **Breaking:** `EntityGrain.ForceMigrateToFloorAsync(floor, evenWithSubscribers = false)` returns `ForceMigrateOutcome` and skips entities with live subscribers. When forced, it revokes their subscriptions and the clients re-subscribe.
+- **Breaking (behaviour):** an active config pin also locks the schema on subscribe (Private / Shared).
+- **Breaking:** an argument transformer boxes once before the body and unboxes under the configs the call ran with. A method whose parameter needs state the call site cannot have is `[Obsolete(error)]`: on `*QueryApi` this also covers config-aware transformers; on a cross-entity caller and `*ServerApi`, state-aware ones only.
+- **Breaking:** new build errors — two `[MetaInit]` in one class, a wrong `[MetaInit]` signature, `[MetaStateVersion]` without `[MetaInit]`, a transformer for another state, an unusable `[Transform]`.
+- `[NoMigrate]` runs under the highest published config below the next schema threshold (`IMetaConfigProvider.TryResolveLatestBelow`).
+- Server-originated calls migrate under the version their configs resolve with: the owner's, else the server default.
+- Nested `[MetaConfig]` types are named by `Type.FullName` everywhere, so their signature hash changes. Configs used only by stateless services are registered, served and catalogued.
+- The client waits for a config version it lacks before delivering a response that ran under it, and before installing a Refreshed snapshot.
+- The config download route parameter is `{configType}`. `TransformerAttribute.UseResolver` is obsolete.
 - `FileConfigCache.KeepVersions` (default 3); `UnityConfigDownloader.TimeoutSeconds` (default 30); `HttpMetaAuthProvider(HttpClient)`.
 
 ### Added
@@ -45,6 +57,15 @@ Generator audit: modes read as the compiler sees them, ValueTask everywhere, new
 - `MetaServerSignature.MethodIdCapacity` — size for tables indexed by method id.
 - `IDesyncDiagnostics.OnCrossEntityResultMismatch` — CrossOptimistic now compares nested cross-entity results with the server's: paired by (entity, method), null results compared by declared type, a local call with no server counterpart reported.
 - `CollectionPatchApplier.ApplyToField` — field-level list patching where either side may be null.
+- ServerPatch project support: `[PatchAdapter]` / `PatchAdapter<T>` for member types the generator cannot wrap; tracked overloads of static helpers in `partial` classes; `[PatchWhole]` to accept an object travelling whole.
+- Diagnostics:
+  - `SMPATCH001` — opaque member type;
+  - `SMPATCH002` — a state object travels whole;
+  - `SMPATCH003` — in-place changes the patch cannot see;
+  - `SMHASH001` — implement `ICanonicalHashable`;
+  - `SMORDER001`–`003` — code that depends on dictionary / set iteration order; mark order-free loops with `.Unordered()`.
+- `IMetaConfigProvider.ResolveLatestMatching(major, minor, minPatch)` and `TryResolveLatestBelow`; `MetaConfigVersion.TryParseLenient`.
+- `ISessionManagerReference.NotifySubscriptionRevokedAsync` — an entity revokes a session's subscription; the client re-subscribes.
 
 ### Fixed
 
@@ -119,6 +140,19 @@ Generator audit: modes read as the compiler sees them, ValueTask everywhere, new
 - Foreign-service replay validates every awaitable; async replay bodies report their exceptions.
 - `MetaRandom.Next(min, max)` overflow on wide ranges.
 - NuGet: `SharedMeta.Core` (netstandard2.1) references `MessagePack.Annotations` instead of bundling stubs (CS0433 next to MessagePack).
+- ServerPatch and deep desync failed on MessagePack projects (`PatchNode is not registered in resolver`).
+- ServerPatch: generic sub-types collided by name (CS0101), and types with private setters broke the build once wrapped (CS0272). Inherited members were not tracked.
+- A pinned call could run under a config cached for another client version, or report versions it did not run under.
+- Transformers:
+  - a value was boxed after the body had changed the state;
+  - broadcasts unboxed under the session's configs;
+  - the ServerPatch / ServerReplace fallback replay got the caller's raw object;
+  - the client's local cross-entity caller skipped box / unbox.
+- Sibling services re-resolved configs past the pin. Nested configs were not found by the byte source, download URL or stateless resolution.
+- A replay at a config version the client had not downloaded ran under the session's config, and the state diverged until the next snapshot.
+- An unchanged republish rewrote the publish audit. `ConfigContentDriftException` could not cross a grain boundary.
+- A client refused on automatic re-subscribe kept claiming the entity and failed the next Resume.
+- `ServiceConfigLookup.Find<T>` could return a derived config. `FileConfigCache` kept `+` in nested type names. `DirectoryConfigBootstrapper` read `1.2.old.bin` as 1.2.0.
 
 ## [0.49.0] - 2026-11-24
 

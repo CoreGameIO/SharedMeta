@@ -11,7 +11,7 @@ Framework for shared game meta-logic between Client and Server with deterministi
 - **Deterministic random** — `Context.Random` (optimistic) and `Context.ServerRandom` (server-only with replay)
 - **Push-based change tracking** — `[Tracked]` fields for reactive UI binding (client-only, zero server overhead)
 - **Cross-entity calls** — call methods on other entities from server-side logic
-- **State patching** — ServerPatch mode for efficient partial state updates
+- **State patching** — ServerPatch mode ships only what changed: list ops, dictionary entries, set items, array elements
 - **Resilient sync** — subscriptions survive entity deactivation, reconnect and session loss re-install server state, and a method failing on the server resyncs every client instead of stalling them
 - **Pluggable transport** — SignalR, HTTP polling, in-process (testing)
 - **Pluggable serialization** — MemoryPack, MessagePack

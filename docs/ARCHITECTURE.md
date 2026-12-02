@@ -3,8 +3,8 @@
 > Single source of truth for architectural decisions, chosen technologies, and their rationale.
 > Maintained alongside the codebase. Check this document when evaluating consistency of new changes.
 
-**Current version:** 0.49.0  
-**Last updated:** 2026-11-27 (header, execution modes, target frameworks, PRNG sampling; sections on 0.42–0.49 changes not yet written up)
+**Current version:** 0.50.0  
+**Last updated:** 2026-12-02 (version history: 0.50.0; sections on 0.42–0.50 changes not yet written up)
 
 ---
 
@@ -597,6 +597,7 @@ The same business code runs on Orleans server and local backend without modifica
 
 | Version | Architectural change |
 |---|---|
+| 0.50.0 | **Audit release, lockstep deploy.** **One config model:** `[ServiceConfig]` only. Versions travel as `ConfigVersionEntry` keyed by type. Each grain keeps two caches per config type — the version per client version, and the instance per version — and pins take precedence. The client keeps one config pool per entity and waits for an executed version it lacks before delivering the response. **Sessions:** RPC ordering is always on; session-bound `ISessionManager` calls; verified SHA-256 client signatures; an entity can revoke a subscription (`NotifySubscriptionRevokedAsync`). **Client dispatch:** real frame mode, a replay hold per reply, a single drainer, snapshot-first Resume. **ServerPatch:** dictionary entries by key, set items and array elements, lazy nodes, own wire format `PatchCodec`. Project-level support covers what wrappers cannot: `[PatchAdapter]`, helper copies, whole-object fallback with SMPATCH002. **Iteration order is not part of the contract:** canonical patch order, `{State}CanonicalHash`, SMORDER analyzer. **Several service assemblies per process** (`[MetaMethodIdRange]`, signature merge) |
 | 0.49.0 | **Inspector call tap (preview module)** — a server project referencing an assembly with `[assembly: MetaCallTapProvider]` gets `IMetaCallTap` wrappers around the provider's non-async `DispatchCall` / `DispatchSignal` / init (async tail only on a real suspend) and `GeneratedMetaMethodDescriptors` with wire-type codecs; without the marker the generated code is unchanged. `MetaCallContext.ParentSpanId` rebuilds call trees; `IMetaCallObservationGate` keeps an idle observer from costing a `MetaCallInfo` per call. Capture is copied raw in the grain turn and encoded to JSON on a background worker; multi-silo goes through a broker contract (`IMetaEventSource` / `IMetaEventHistory` / `IInspectorControlChannel`), first implementation NATS JetStream + KV |
 | 0.48.0 | **Init under the triggering client's configs** — `MetaProviderBase.InitializeStateAsync` binds `Config` / `Configs` for the driving client before `[MetaInit]` (all init paths). Fresh entities get one call at the client's capped schema; persisted ones climb steps. `[MetaStateVersion]` thresholds gate reachability only — no historical config fetches. **Behaviour-breaking** |
 | 0.47.0 | **Call identity and opt-in observability** — W3C trace id per call (client `MetaCallScope` → `TraceParent` on requests and `RpcCall`), `ILogger` scope on every server hop, `MetaTelemetryOptions` (per-method series, hub/endpoint metrics, log scopes, analytics log), `IMetaServerObserver` / `IMetaClientCallObserver`. The trace travels inside `RpcCall`, not Orleans `RequestContext` (too costly on the hot path). **Breaking** |

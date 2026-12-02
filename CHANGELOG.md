@@ -1,5 +1,159 @@
 # Changelog
 
+## [0.50.0] - 2026-12-02
+
+Audit release: generator, one config model, server sessions and security, client dispatch, ServerPatch per collection element, config versioning and transformers. Lockstep client/server deploy.
+
+### Changed
+
+- **Breaking:** `[ServiceConfig(typeof(T), "Name")]` is the only config declaration. Removed: `[MetaService(ConfigType / DefaultConfig)]`, `[MetaConfig(Default)]`, `Context.Config` / `ConfigVersion`, `MetaServiceConfig.ConfigType`, `ICrossEntityResolver.GetEntityConfig`, the primary-config provider members (`InitializeConfig[Async]`, `ResolveClientConfigVersion`, `ResolveEffectiveConfigVersion`, `GetCachedConfigForClient`, `GetSchemaFloorConfig[Version]`). Migration: `ConfigType = typeof(C)` → `[ServiceConfig(typeof(C), "Config")]`; register the client provider explicitly (no auto-default).
+- **Breaking:** `[MetaStateVersion]` requires the config type; a gate may name a config no service binds.
+- **Breaking:** `IConfigVersionResolver.ResolveVersion(configTypeName, stateTypeName, entityId, defaultVersion)` — called per config on Private/Shared pin and unpinned resolution, never for Global.
+- **Breaking:** `IsClientConfigCompatible(callerClientVersion, out requirement)`; `FeatureRequirement.MinRequiredVersion` names the unmet condition (`"{Config} >= M.m"`).
+- **Breaking (wire):** config versions travel as `List<ConfigVersionEntry>` (type key + version) under new field ids.
+- `SubscribedEntityInfo.Configs` lists every `(type, version, instance)`; `ConfigType` / `ConfigVersion` / `Config` removed.
+- `ServerMethodEntry.ConfigTypeFullNames` replaces `ConfigTypeFullName`.
+
+- **Breaking (behaviour):** a `[MetaMethod]` without `Mode` runs **Optimistic** on the client, as documented. The client generator had used Server since 0.1.0, so `SkipServerOnFalse`, `Sync` and `DeepStateCheck` on such methods had no effect. Check those bodies for determinism.
+- **Breaking (wire):** `SignatureHash` treats `ValueTask[<T>]` as `Task[<T>]`; `ArgHash` includes the transformer of each transformed parameter. Old clients are rejected for affected methods.
+- **Breaking:** Query methods no longer get a synchronous member on `*ApiClient` (it did not compile for `Task<T>`). Use `*QueryApi`, or `Mode = LocalQuery` for reads over a subscribed entity.
+- **Breaking:** new build errors — `SHMETA_OPT_GLOBAL` (Optimistic on a Global service with a config; opt out with `AllowOptimisticOnGlobal = true`), `SHMETA_DSC_MODE` (`DeepStateCheck` outside Optimistic), misdeclared `[Tracked]` fields, more than 100 `[Tracked]` fields per type.
+- `{Method}Sync` throws when the server forces ServerPatch for this client, whatever the `SyncPolicy`.
+- `*ServerApi` no longer emits Signal methods (they could only fail).
+- Generated file names are namespace-qualified.
+- `[OrderedExecution]` removed (never implemented).
+- **Breaking (wire):** the client signature hash is `MetaClientSignature.ComputeHash()` — SHA-256 of the canonical content — and the server recomputes it on registration, refusing a mismatch, repeated method ids or oversized signatures. Every client re-registers once.
+- **Breaking:** session-bound `ISessionManager` methods take the caller's `sessionId` (`SetObserverAsync`, `ClearObserverAsync`, `OnTransportDisconnectedAsync`, `Subscribe/UnsubscribeFromEntityAsync`, `AcknowledgeSequenceAsync`); a stale or empty id is ignored. `GracefulDisconnectAsync(Guid.Empty)` no longer matches any session.
+- **Breaking:** the debug API is closed unless `MetaTransportOptions.AllowDebugApi = true` is registered (it was open when no options were registered).
+- **Breaking:** RPC ordering is always on; `SessionManagerOptions.EnforceRpcOrder` is removed. Request id 0 is refused. Refusals before the session (`ISessionManager.RejectRequestAsync`), unsubscribed targets and failed calls are error ops in their turn; an unreachable session answers `SessionErrorKind.Retryable` (the client keeps the call). Stall stages run on a timer and `MaxStallDuration` ends the session. Queries and signals go straight to the entity grain. `ConnectAsync` takes the observer.
+- **Breaking:** `FileGrainStorage` layout and format: encoded, case-safe names and an ETag header — old files are not read (one warning; migration in the guide).
+- **Breaking:** `ILobbyGrain.RequestMatchAsync(profileEntityId, playerId, MatchRequest)`; `MatchRequestResult` removed (unused). Reference lobby: player count 2..64, `MaxWaitSeconds` → `OnMatchCancelled(Timeout)`, `SkillRating` matching, `OnMatchmakingUpdate`; no callback into a cancelling caller. `AddSharedMetaLobby()` registers `ILobbyRequester`.
+- **Breaking (behaviour):** `Context.GetState<T>` returns null for an entity nobody created, as documented (it returned a default state). A cross-entity call back into an entity waiting further up the chain (A → B → A) throws `CrossEntityCycleException` at once instead of timing out; cross-entity calls carry `RpcCall.CallChain`.
+- **Breaking (behaviour):** frame mode works again (lost in 0.12.1): with `ImmediateMode = false` (default) other clients' broadcasts are applied only in `ProcessPendingBroadcasts()`; replies to own calls still arrive on their own. Clients without a frame loop set `MetaClientOptions.ImmediateMode = true`. `ProcessPendingBroadcasts()` returns the number of responses applied.
+- **Breaking (behaviour):** a broadcast handler that blocks on an RPC (`.Wait()`, `.Result`) now hangs — handlers must continue with `await`. A delivery stuck over 5 s is logged.
+- `SessionRecoveryAction.Restart` performs the full restart (`MetaClient.RestartSessionAsync` after a transport re-dial); it only disconnected. `ClientDispatcher.RestartHandler`.
+- **Breaking:** `ICrossEntityResolver`: `GetEntityConfigs` / `RecordCrossEntityResult` / `TakeRecordedResults` replaced by `PrepareTargetContext` and `NotifyEntitiesMutated`; locally run cross-entity results are collected per call in `MetaContext.CrossEntityResults` (`CrossEntityLocalResult.StateTypeName` added). `CrossOptimisticMetaContext` takes the serializer. `MetaServiceConfig.EntityReplayDispatcher` takes the entity id; `MetaServiceConfig.StateRefresher` removed — snapshots reach API clients through `IRefreshableApiClient`.
+- `IClientDispatcher.IsInSnapshot`; call responses carry `ContainedInSnapshot`.
+- **Breaking:** removed `IMetaServiceResolver.OnMethodReplayed` (both overloads), `IMethodSubscription`, `MethodReplayedContext`, the unimplemented `IMetaClient` and its delegates (`LocalMethodInvoker`, `DirectLocalInvoker`, …), `MetaServiceConfig.LocalInvokerFactory` / `ConnectFactory`, and `ExecutionModeManifest`. Migration: declare `[MetaMethod(ReplayEvents = ReplayEvents.After)]` and subscribe to `api.On{Method}_Replayed`.
+- **Breaking:** `ChangeNode.ChildStartIndex` → `FirstChildIndex` / `LastChildIndex` / `NextSiblingIndex`.
+- **Breaking (wire):** ServerPatch ships dictionaries per entry, hash sets per item and arrays per element; element wrappers come from the indexer, `TryGetValue`, `Values` and enumeration. The patch tree has its own format, `PatchCodec`, for MemoryPack and MessagePack projects. Migration: code that serialized `PatchNode` itself uses `PatchCodec.Encode` / `Decode`.
+- **Breaking (behaviour):** dictionary and hash set iteration order is not replicated. `DeepStateCheck` compares the generated `{State}CanonicalHash`, which ignores it.
+- **Breaking:** `[MetaConfigVersion]` patterns: an omitted Config component is 0, `*` and `N+` (latest patch ≥ N) are allowed only in the Config patch, and priority is by position. A malformed or duplicate pattern throws and fails the build (`SMCFG001` / `SMCFG002`).
+- **Breaking:** `IConfigRegistry.PublishIfChangedAsync` and `IConfigAdminGrain.UploadAsync` refuse different bytes under a published version by default (`failOnDrift: true`); `ConfigSeedStrategy.LoadAlways` is the only overwriting bootstrap.
+- **Breaking:** `EntityGrain.ForceMigrateToFloorAsync(floor, evenWithSubscribers = false)` returns `ForceMigrateOutcome` and skips entities with live subscribers. When forced, it revokes their subscriptions and the clients re-subscribe.
+- **Breaking (behaviour):** an active config pin also locks the schema on subscribe (Private / Shared).
+- **Breaking:** an argument transformer boxes once before the body and unboxes under the configs the call ran with. A method whose parameter needs state the call site cannot have is `[Obsolete(error)]`: on `*QueryApi` this also covers config-aware transformers; on a cross-entity caller and `*ServerApi`, state-aware ones only.
+- **Breaking:** new build errors — two `[MetaInit]` in one class, a wrong `[MetaInit]` signature, `[MetaStateVersion]` without `[MetaInit]`, a transformer for another state, an unusable `[Transform]`.
+- `[NoMigrate]` runs under the highest published config below the next schema threshold (`IMetaConfigProvider.TryResolveLatestBelow`).
+- Server-originated calls migrate under the version their configs resolve with: the owner's, else the server default.
+- Nested `[MetaConfig]` types are named by `Type.FullName` everywhere, so their signature hash changes. Configs used only by stateless services are registered, served and catalogued.
+- The client waits for a config version it lacks before delivering a response that ran under it, and before installing a Refreshed snapshot.
+- The config download route parameter is `{configType}`. `TransformerAttribute.UseResolver` is obsolete.
+- `FileConfigCache.KeepVersions` (default 3); `UnityConfigDownloader.TimeoutSeconds` (default 30); `HttpMetaAuthProvider(HttpClient)`.
+
+### Added
+
+- Several service assemblies in one process: `[assembly: MetaMethodIdRange(start)]` gives an assembly its own method-id range; overlapping ranges or a shared interface namespace fail the build (`SHMETA_ID_RANGE`, `SHMETA_ID_OVERFLOW`, `SHMETA_SERVICE_NS`). Services of one state may come from different assemblies. The server registers `MetaServerSignature.Merge(...)` over all of them; `ClientSignatureDefault.Add` merges client signatures (`ClientSignatureDefault.Value` is now read-only — pin through `MetaClientOptions.ClientSignature`). One service assembly needs nothing — its ids are unchanged.
+- `MetaServerSignature.MethodIdCapacity` — size for tables indexed by method id.
+- `IDesyncDiagnostics.OnCrossEntityResultMismatch` — CrossOptimistic now compares nested cross-entity results with the server's: paired by (entity, method), null results compared by declared type, a local call with no server counterpart reported.
+- `CollectionPatchApplier.ApplyToField` — field-level list patching where either side may be null.
+- ServerPatch project support: `[PatchAdapter]` / `PatchAdapter<T>` for member types the generator cannot wrap; tracked overloads of static helpers in `partial` classes; `[PatchWhole]` to accept an object travelling whole.
+- Diagnostics:
+  - `SMPATCH001` — opaque member type;
+  - `SMPATCH002` — a state object travels whole;
+  - `SMPATCH003` — in-place changes the patch cannot see;
+  - `SMHASH001` — implement `ICanonicalHashable`;
+  - `SMORDER001`–`003` — code that depends on dictionary / set iteration order; mark order-free loops with `.Unordered()`.
+- `IMetaConfigProvider.ResolveLatestMatching(major, minor, minPatch)` and `TryResolveLatestBelow`; `MetaConfigVersion.TryParseLenient`.
+- `ISessionManagerReference.NotifySubscriptionRevokedAsync` — an entity revokes a session's subscription; the client re-subscribes.
+
+### Fixed
+
+- **Security:** a Resume reclaim at an unchanged entity sequence skipped the access policy — any player could claim another's `OwnerOnly` / `UserOwned` / `Authorized` entity. It also skipped `[MetaInit]` and the schema compatibility check.
+- **Security:** a superseded connection closing late tore down the session that replaced it; its observer renewal re-attached it to the new session's broadcasts.
+- **Security:** `RegisterClientSignature` from a connection without a session, or with another `SessionId`, is refused. HTTP polling disconnect checks the connection owner.
+- A reconnect after graceful disconnect could hit a null pending-packet list.
+- The signature registry publishes a signature only after persisting it; its silo cache is bounded.
+- Removed a dead Orleans surrogate for `RpcCall` that carried 4 of its 11 fields (the generated codec took precedence).
+- `[MetaInit]` / migration run lazily by a cross-entity or `ServerApi` call persisted the state with the old schema version, so the next activation ran it again over migrated data.
+- A method or trigger that threw left the patch wrapper set for the next call.
+- `Context.GetState<T>` in a Query method failed ("Writer already completed").
+- A force-patched subscriber got the replay of a body that changed nothing instead of an empty patch (method and trigger).
+- Cross-entity calls made by triggers, by a nested self-call, or before the method failed were dropped from the result, leaving the caller's session holding that entity's broadcasts.
+- `AugmentedCapabilities` reached no client (subscribe response, repeat subscribe, Resume verdicts).
+- Ordering: an in-order request that failed or targeted an unsubscribed entity, or was refused by the handler, never advanced the baseline and stalled every later call; `AdvanceLastDispatched` on Resume misaligned the ring; a resend carrying an ack of its own response missed the cache.
+- A subscribe or reclaim overwrote broadcasts already held for the entity; Resume could lose broadcasts between the response and `SetObserver`; ops of one entity could be reordered in batches over 16; deferred responses released together came out reversed.
+- A stash-overflow termination kept the session's subscriptions; a partially failed Resume kept the reclaimed ones; cross-call slot markers were created for entities the session does not follow.
+- Lobby: `PlayerCount <= 0` spun the grain forever; `CancelMatchAsync` called back into the waiting caller (30 s deadlock); the request that completed a match reported position 0 with a wait estimate.
+- Config invalidation stopped reaching a silo once the directory grain deactivated (subscription now renewed and version lists reconciled); a failed provider start could not be retried; an unpublish could be undone by an in-flight refresh; providers were never warmed up without a bootstrapper; `DefaultClientVersionService` required `MetaTransportOptions`.
+- `FileGrainStorage`: two grain ids differing in case shared a file on case-insensitive file systems; ETag checks missed blind writes, writes after delete and same-tick writes; clear ignored the ETag.
+- Config download endpoints reject malformed versions (they became 0.0.0), the typed one no longer 500s on a cold silo and answers 404 for an unpublished version; both send `Cache-Control: immutable`. The admin grain refuses malformed versions instead of publishing 0.0.0.
+- A permission push older than the connection's current set is ignored. `ServerApi` notifications with the generic serializer no longer hand the receiver a returned pool buffer.
+- Resume verdicts dropped `AugmentedCapabilities` on the wire, clearing the client's per-entity overlay on every reconnect.
+- A superseded or terminated connection stayed bound and kept serving queries and signals under its last permissions; a `SessionConnect` kept a higher-generation permission set from the connection's previous player.
+- Client signatures with separators in names, repeated (service, alias, version) or empty state types are refused (they could reproduce another build's hash).
+- A method that changed nothing sends an empty patch, not a missing one, to a force-patched caller's own response too.
+- A `Retryable` answer is resent by the dispatcher itself (it waited for `ProcessPendingBroadcasts`).
+- Broadcasts arriving while a subscribe / reclaim snapshot is in flight are held until it lands; the snapshot never moves the baseline back.
+- Persisted subscribers whose config can no longer resolve no longer block activation; queries carry the call chain; multi-hop CrossOptimistic calls report every entity they moved; a migration whose call failed is written by the next successful call; lobby deliveries run in order; a refresh that lost to an unpublish no longer resurrects the version; the multi-config download endpoint answers 404 for an unpublished version.
+- Signals bind the caller's configs and version; a nested self-call runs as server-internal; trigger `ForcePersist` is honoured; config pins come back on reactivation and a rejected subscribe releases its pin.
+- Client: a broadcast sequenced after a Server / ServerPatch / ServerReplace reply could be applied before the caller replayed that reply (continuation posted to a `SynchronizationContext`, reply delivered by another thread).
+- Client: two threads could deliver responses at once when one was started from a broadcast handler.
+- Client on Resume: missed packets were applied before the Refreshed snapshots and the snapshot moved the entity sequence back; broadcasts already contained in a snapshot are now dropped.
+- Pending calls of a lost session fail with `SessionLostException` (an `InvalidOperationException`), as documented.
+- A client that only listens acknowledges received packets (every 64 / 5 s); the server kept up to 1000 of them.
+- A delayed retry stops on dispose / restart; a resend that failed on a live connection is retried; `Dispose` detaches `OnRequireSessionReconnect`.
+- CrossOptimistic, local target: no `EntityId`, `CallerId`, randoms (NRE on `Context.Random` / `[NamedRandom]`), serializer or siblings; the target's `OnStateMutated` never fired; two concurrent calls shared one results list.
+- An entity subscribed lazily by a CrossOptimistic call dropped every broadcast of its service for good.
+- Foreign-service replay had no `Context.EntityId` and no sibling resolution.
+- A Refreshed snapshot / failed-call resync bumped `MutationCount` once per API client plus once, fired `OnStateMutated` before the clients had the new randoms and error reset, and ran game handlers under the resolver lock. A disposed API client stayed subscribed to `OnMutated`.
+- A Server / ServerPatch / ServerReplace reply already contained in a Refreshed snapshot was applied on top of it again (ServerReplace rolled the snapshot back).
+- Resolver registries are locked; an unknown method's state bytes are no longer applied to every state type sharing the entity id when the client has no state-type map.
+- `[Tracked]`: a field changed after a change to another tracked object (CrossOptimistic, nested tracked objects) was missed or reported under the other object; a field written twice reported the first write. A throwing change subscriber left the tracker current and skipped the remaining subscribers; subscriptions were not thread-safe.
+- ServerPatch: a write into a `Dictionary` value or array element (`PatchState.ById[id].Hp -= 10`) changed only the server — the patch stayed empty. Each write to a dictionary / set / array re-serialized the whole collection.
+- Deep desync report: differences in list ops (insert / remove / set / clear / replace) were not reported, element paths of one-sided subtrees were wrong, and a patch present on one side only produced an empty diff.
+- `DebugConnectionWrapper`: `RequestHang` now hangs (it threw at once); stateless config resolution passes through (it threw `NotSupportedException`); a failed reconnect in `SimulateTemporaryDisconnectAsync` no longer mutes the connection for good.
+- A cross-entity cycle through server code (A → `[ServerMetaService]` → `ServerApi` → B → A, or server code calling back into its own entity) blocked until the grain call timeout; a `ServerApi` call made inside an entity call now carries and checks the call chain (`CrossEntityCallScope`).
+- `FileConfigCache` wrote non-atomically and evicted every other version of the config type; `MetaClient.LoginAsync` and `HttpMetaAuthProvider` created an `HttpClient` per call; `UnityConfigDownloader` had no timeout and resumed awaiters inside the request callback.
+
+- Configs on a state served by several services: the client read a sibling's config at another service's index; the client now keeps one config pool per entity, so a service it never opened replays under its own config.
+- Replay under the executed config version for every config, not only the primary (`Server` responses, patch fallbacks, broadcasts, trigger ops).
+- `[MetaConfigStructureBoundary]` on a `[ServiceConfig]` config force-patches the services binding it.
+- Executed config versions on normal calls could be stale (`Context.ConfigVersions` was not set).
+- A refreshed subscription re-materializes its configs; `[NoMigrate]` floor configs are fetched asynchronously before the call.
+- `ValueTask` / `ValueTask<T>` on cross-entity callers, Notification, `[ServerMetaService]` bridges and QueryApi.
+- `[ServerMetaService]` bridges with types from other namespaces (`List<T>`, DTOs) compile.
+- A `[MetaServiceImpl]` class with any name, or in another namespace than its interface, compiles on client and server (it had to be `{interface namespace}.{interface name without I}`).
+- With several service assemblies the server registered the first one's signature only and the client kept the last one loaded.
+- Foreign-service replay unboxes `[Transformer]` arguments.
+- A nullable `List<T>` patched while null on the receiver kept its old value; reading it through `PatchState` threw.
+- `PatchState` reads a null collection (list, dictionary, set, array) as null, like the raw state, so `_PatchTracked` and DeepDesync branch the same as Optimistic and a pure read ships no patch; nullable collection properties are nullable on the wrapper and accept null.
+- `[Tracked]` types in several namespaces compile.
+- `using static ExecutionMode` and named constants in `[MetaMethod]`: a `Mode = Signal` method became an RPC; a constant `GenerateClientApi = false` lost the dispatcher gate.
+- `DeepStateCheck` was ignored on the server for parameterless methods.
+- The server signature reported `DeepStateCheck = None` for every method.
+- Partial service interfaces, impls and states; states inheriting `ISharedState` from a base class.
+- Same-named services or stateless configs in different namespaces no longer abort the generator.
+- Contract methods declared on the impl are on every surface (method ids, replay, cross-entity, QueryApi).
+- Keyword parameter names (`@event`) in generated callers.
+- Read-only validator catches `++` / `--`, uses the state's real `[NamedRandom]` and dependency names, and checks legacy `Query = true` methods.
+- Foreign-service replay validates every awaitable; async replay bodies report their exceptions.
+- `MetaRandom.Next(min, max)` overflow on wide ranges.
+- NuGet: `SharedMeta.Core` (netstandard2.1) references `MessagePack.Annotations` instead of bundling stubs (CS0433 next to MessagePack).
+- ServerPatch and deep desync failed on MessagePack projects (`PatchNode is not registered in resolver`).
+- ServerPatch: generic sub-types collided by name (CS0101), and types with private setters broke the build once wrapped (CS0272). Inherited members were not tracked.
+- A pinned call could run under a config cached for another client version, or report versions it did not run under.
+- Transformers:
+  - a value was boxed after the body had changed the state;
+  - broadcasts unboxed under the session's configs;
+  - the ServerPatch / ServerReplace fallback replay got the caller's raw object;
+  - the client's local cross-entity caller skipped box / unbox.
+- Sibling services re-resolved configs past the pin. Nested configs were not found by the byte source, download URL or stateless resolution.
+- A replay at a config version the client had not downloaded ran under the session's config, and the state diverged until the next snapshot.
+- An unchanged republish rewrote the publish audit. `ConfigContentDriftException` could not cross a grain boundary.
+- A client refused on automatic re-subscribe kept claiming the entity and failed the next Resume.
+- `ServiceConfigLookup.Find<T>` could return a derived config. `FileConfigCache` kept `+` in nested type names. `DirectoryConfigBootstrapper` read `1.2.old.bin` as 1.2.0.
+
 ## [0.49.0] - 2026-11-24
 
 Inspector (preview): call capture, TimeMachine timeline and graph, MCP endpoint and web viewer for a running server.
