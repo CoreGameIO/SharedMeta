@@ -125,7 +125,8 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("            var clientAppVersion = client.ClientAppVersion ?? throw new InvalidOperationException(\"MetaClient.ClientAppVersion must be set to resolve a StatelessMetaService.\");");
             // Full name: two configs may share a short name across namespaces. The server source
             // has always accepted both forms, so this stays compatible with older servers.
-            sb.AppendLine($"            var resolved = await client.Connection.ResolveStatelessConfigVersionAsync(\"{info.ConfigFullName}\", clientAppVersion).ConfigureAwait(false);");
+            // Type.FullName, as the server's version source compares (Outer+Inner for a nested config).
+            sb.AppendLine($"            var resolved = await client.Connection.ResolveStatelessConfigVersionAsync(typeof({info.ConfigFullName}).FullName!, clientAppVersion).ConfigureAwait(false);");
             sb.AppendLine("            if (!resolved.Success)");
             sb.AppendLine($"                throw new InvalidOperationException($\"Failed to resolve config version for {info.InterfaceName}: {{resolved.Error}}\");");
             sb.AppendLine("            if (!resolved.Found)");

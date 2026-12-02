@@ -1837,6 +1837,24 @@ namespace SharedMeta.Server.Core.Session
             return Task.CompletedTask;
         }
 
+        public async Task NotifySubscriptionRevokedAsync(string entityId, string stateTypeName)
+        {
+            if (!RemoveSubscription(entityId, stateTypeName, out _)) return;
+            RemoveEntityState(entityId, stateTypeName);
+            _deferredResponses.RemoveAll(d => d.EntityId == entityId && d.StateTypeName == stateTypeName);
+            _logger.LogWarning(
+                "[SessionManager:{Player}] Entity {EntityId} revoked this subscription; the client re-subscribes",
+                _playerId, entityId);
+
+            // Unsequenced: a broadcast still queued from before the revoke carries an entity
+            // sequence inside the client's new snapshot and is skipped there.
+            var notice = new SessionNotice
+            {
+                SubscriptionLost = new SubscriptionLostNotice { EntityId = entityId, StateTypeId = StateTypeIdOf(stateTypeName) },
+            };
+            await _observerManager.Notify(o => o.OnNotice(notice));
+        }
+
         #endregion
 
         #region Query

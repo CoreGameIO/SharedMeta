@@ -812,7 +812,7 @@ void UseSeasonalAbility(int abilityId);       // cap migration target at schema 
 | `MetaProviderBase.HandleCallAsync` | `min(method's [MinStateVersion], ComputeSchemaCapForClient(caller's version))` — server-originated: the owner's version, else `CurrentClientVersion` |
 | `MetaProviderBase.HandleQueryAsync` | same |
 | `OnActivateAsync` | **not driven by activation** — only loads persisted state |
-| `IEntityGrain.ForceMigrateToFloorAsync(floor, evenWithSubscribers)` | admin: migrates under the floor version's configs; skipped with live subscribers unless forced (then they receive the migrated state) |
+| `IEntityGrain.ForceMigrateToFloorAsync(floor, evenWithSubscribers)` | admin: migrates under the floor version's configs; skipped with live subscribers unless forced (then their subscriptions and pins are revoked, `ISessionManagerReference.NotifySubscriptionRevokedAsync` → `SubscriptionLostNotice`, and each client re-subscribes through the full checks) |
 
 A 1.x client subscribing to a fresh entity gets schema 1 (base init only). A 2.x client subscribing later triggers lazy migration to schema 2. Cross-entity calls propagate the originating client's version through `MetaContext.CallerClientVersion` → next entity's `RpcCall.CallerClientVersion`, so the migration cap follows the chain.
 
@@ -860,7 +860,7 @@ The pin is *runtime grain state*, not persisted. The last subscriber leaving (or
 
 **Cold calls into a Private entity** (no pin) resolve under the caller's version; a server-originated one under the owner's, else `IConfigVersionResolver.CurrentClientVersion`; with none available the call fails naming the missing resolver.
 
-**Admin force-migrate (0.21.0+):** drop support for an old config branch by sweeping entity IDs (from your player DB / storage) and calling `entityGrain.ForceMigrateToFloorAsync("3.0.0")` on each. Runs the full `[MetaStateVersion]` migration ladder up to the floor's required schema, every step under the floor version's configs, and persists; returns `ForceMigrateOutcome`. An entity with live subscribers is skipped (`SkippedActiveSubscribers`) — retry later, or pass `evenWithSubscribers: true` when the old schema must not stay live (an exploit): the subscribers then receive the migrated state.
+**Admin force-migrate (0.21.0+):** drop support for an old config branch by sweeping entity IDs (from your player DB / storage) and calling `entityGrain.ForceMigrateToFloorAsync("3.0.0")` on each. Runs the full `[MetaStateVersion]` migration ladder up to the floor's required schema, every step under the floor version's configs, and persists; returns `ForceMigrateOutcome`. An entity with live subscribers is skipped (`SkippedActiveSubscribers`) — retry later, or pass `evenWithSubscribers: true` when the old schema must not stay live (an exploit): their subscriptions are then revoked, and each client re-subscribes — getting the migrated state with the new schema's configs, or a refusal when a `Breaking` step excludes its version.
 
 ### `IConfigVersionResolver` (0.21.0+)
 

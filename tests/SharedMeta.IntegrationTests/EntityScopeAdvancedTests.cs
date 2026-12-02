@@ -246,10 +246,11 @@ public class EntityScopeAdvancedTests
     //  The owner subscribes at "1.0.0" → pin 1.x, schema 1. A plain force-migrate leaves the
     //  entity alone (its subscriber holds the branch being retired). With evenWithSubscribers
     //  the schema advances to 3, the [MetaInit] steps run under the floor's config (3.x) — not
-    //  under the owner's 1.x pin — and the owner receives the migrated state.
+    //  under the owner's 1.x pin — and the owner's subscription is revoked: it re-subscribes
+    //  and gets the migrated state.
     // ═════════════════════════════════════════════════════════════════════════════
     [Fact(Timeout = 60_000)]
-    public async Task ForceMigrate_WithLiveSubscriber_SkipsUnlessForced_ThenResyncsIt()
+    public async Task ForceMigrate_WithLiveSubscriber_SkipsUnlessForced_ThenTheSubscriberReloads()
     {
         var ownerId = UniqueId("force-pinned-");
         var server = CreateServer();

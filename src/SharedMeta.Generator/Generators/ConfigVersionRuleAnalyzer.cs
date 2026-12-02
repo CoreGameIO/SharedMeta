@@ -130,6 +130,9 @@ namespace SharedMeta.Generator.Generators
             return trimmed.Length == 0 ? "0" : trimmed;
         }
 
-        private static bool IsNumber(string s) => s.Length > 0 && s.All(c => c >= '0' && c <= '9');
+        // Digits that also fit an int: the runtime parser rejects an overflowing component.
+        private static bool IsNumber(string s)
+            => s.Length > 0 && s.All(c => c >= '0' && c <= '9')
+               && int.TryParse(s, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out _);
     }
 }

@@ -40,6 +40,8 @@ public class ConfigVersionRuleAnalyzerTests
     [InlineData("v1.0.0", "1.0.0", "Client")]
     [InlineData("1.x.*", "1.*.0", "Config")]
     [InlineData("1.x.*", "2+.0.0", "Config")]
+    [InlineData("99999999999.0.0", "1.0.0", "Client")]
+    [InlineData("1.x.*", "1.0.99999999999+", "Config")]
     public void MalformedComponent_IsReported(string client, string config, string side)
     {
         var d = Assert.Single(Run($"    [MetaConfigVersion(Client = \"{client}\", Config = \"{config}\")]"));

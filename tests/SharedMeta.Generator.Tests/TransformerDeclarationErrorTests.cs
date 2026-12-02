@@ -97,6 +97,10 @@ public class TransformerDeclarationErrorTests
         var generated = string.Join("\n", result.Run.GeneratedTrees.Select(t => t.ToString()));
         Assert.Contains("Peek: parameter 'item' uses transformer GenTest.ItemTransformer, which needs the entity's state or config", generated);
         Assert.Contains("Use: parameter 'item' uses state-aware transformer GenTest.ItemTransformer, which cannot box against another entity's state", generated);
+
+        // Server code reaches the entity through ServerApi with no state of the target at hand.
+        var serverApi = result.File("TargetServerApi.g.cs");
+        Assert.Contains("Use: parameter 'item' uses state-aware transformer GenTest.ItemTransformer, which cannot box against the target entity's state from server code", serverApi);
     }
 
     [Fact]

@@ -118,9 +118,11 @@ namespace SharedMeta.Server.Core.Grains
         /// <para>
         /// An entity with live subscribers is left alone (<see cref="ForceMigrateOutcome.SkippedActiveSubscribers"/>):
         /// they hold the state and config branch being retired. <paramref name="evenWithSubscribers"/>
-        /// migrates it anyway — for an old schema that must not stay live (an exploit) — and sends
-        /// every subscriber the migrated state under a new sequence number. Their config pins are
-        /// left as they are.
+        /// migrates it anyway — for an old schema that must not stay live (an exploit). Every
+        /// subscription is then revoked along with the config pins: each client is told it lost the
+        /// subscription and subscribes again through the full checks, so it gets the migrated state,
+        /// its config versions and force-patch overlay for the new schema — or a refusal when its
+        /// code cannot run it (<c>Breaking</c>).
         /// </para>
         /// </summary>
         Task<ForceMigrateOutcome> ForceMigrateToFloorAsync(string floorClientVersion, bool evenWithSubscribers = false);

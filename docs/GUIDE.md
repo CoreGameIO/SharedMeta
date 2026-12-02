@@ -2474,8 +2474,8 @@ the config (e.g. an owned instance from state joined with its definition from co
 - Paths that cannot have what a transformer needs fail to **compile where they are called**
   (`[Obsolete(error)]` on the generated method): the client query proxy (`…QueryApi`) for a
   parameter needing state or config — call the query through the subscribed ApiClient — and a
-  cross-entity call for a parameter with a state-aware transformer, which would box against another
-  entity's state.
+  cross-entity call or a `GetServerApi` call for a parameter with a state-aware transformer, which
+  would box against another entity's state (or none).
 - A state-aware transformer must belong to the service's own state; a transformer for another
   state, an unusable class named in `[Transform]`, or one for another parameter type is a build error.
 - Each side resolves its own config, so keep the wire value stable across config versions (an id,

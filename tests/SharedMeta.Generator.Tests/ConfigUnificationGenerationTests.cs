@@ -219,6 +219,26 @@ public class ConfigUnificationGenerationTests
     }
 
     [Fact]
+    public void StatelessClientExtension_AsksForTheNestedConfigByTypeFullName()
+    {
+        var shared = RunShared(GenericHeader + """
+            namespace GenTest
+            {
+                public static class Shop
+                {
+                    [MetaConfig] public class PriceCfg { public int Cost { get; set; } }
+                }
+                [StatelessMetaService(typeof(Shop.PriceCfg))] public interface IPrices { int Get(); }
+                [StatelessMetaServiceImpl(typeof(IPrices))] public partial class Prices : IPrices { public int Get() => Config.Cost; }
+            }
+            """);
+        Assert.True(shared.Errors.Count == 0, shared.ErrorText);
+        var generated = string.Join("\n", shared.Run.GeneratedTrees.Select(t => t.ToString()));
+        Assert.Contains("ResolveStatelessConfigVersionAsync(typeof(GenTest.Shop.PriceCfg).FullName!", generated);
+        Assert.DoesNotContain("ResolveStatelessConfigVersionAsync(\"GenTest.Shop.PriceCfg\"", generated);
+    }
+
+    [Fact]
     public void StatelessOnlyConfig_IsServedAndCatalogued()
     {
         var server = RunServer(GenericHeader + NestedAndStatelessSource);

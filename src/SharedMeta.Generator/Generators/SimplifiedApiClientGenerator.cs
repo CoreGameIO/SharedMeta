@@ -1867,6 +1867,9 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("                {");
             sb.AppendLine("                    // Fallback: server didn't generate patch, replay normally");
             sb.AppendLine("                    SetContext(response.ReplayContext, _network.PlayerId, response.ServerTimeTicks, response.ExecutedConfigVersions);");
+            // No patch is the normal outcome when the body changed no tracked field; the replay then
+            // needs the value the server unboxed, not the caller's object.
+            EmitUnboxFromWire(sb, transforms, TransformScope.Context("MetaContextAccessor.Current!"), "                    ");
             if (isVoidReturn)
             {
                 sb.AppendLine($"                    {awaitPrefix}_service.{methodName}({callArgs});");
@@ -1960,6 +1963,7 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("                {");
             sb.AppendLine("                    // Fallback: server didn't send StateBytes, replay normally");
             sb.AppendLine("                    SetContext(response.ReplayContext, _network.PlayerId, response.ServerTimeTicks, response.ExecutedConfigVersions);");
+            EmitUnboxFromWire(sb, transforms, TransformScope.Context("MetaContextAccessor.Current!"), "                    ");
             sb.AppendLine($"                    {awaitPrefix}_service.{methodName}({callArgs});");
             sb.AppendLine("                    ClearContext();");
             sb.AppendLine($"                    ReplayTriggerOperations(response.TriggerOperations, _network.PlayerId, response.ServerTimeTicks);");

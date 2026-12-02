@@ -1755,7 +1755,7 @@ namespace SharedMeta.Generator.Generators
                             sb.AppendLine("                {");
                             sb.AppendLine($"                    var _rc{ci} = {provider}.ResolveForClient(callerClientVersion, {ConditionPolicy(cond)});");
                             sb.AppendLine($"                    bool _gc{ci} = _rc{ci}.Major > {cond.Major} || (_rc{ci}.Major == {cond.Major} && _rc{ci}.Minor >= {cond.Minor});");
-                            sb.AppendLine($"                    if (!_gc{ci}) {{ requirement = \"{cond.ConfigTypeFullName} >= {cond.Major}.{cond.Minor}\"; return false; }}");
+                            sb.AppendLine($"                    if (!_gc{ci}) {{ requirement = typeof({cond.ConfigTypeFullName}).FullName + \" >= {cond.Major}.{cond.Minor}\"; return false; }}");
                             sb.AppendLine("                }");
                         }
                         sb.AppendLine("            }");

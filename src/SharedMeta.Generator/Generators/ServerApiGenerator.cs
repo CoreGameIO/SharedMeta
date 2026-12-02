@@ -170,6 +170,12 @@ namespace SharedMeta.Generator.Generators
 
             sb.AppendLine();
             sb.AppendLine($"        [global::SharedMeta.Core.GeneratedFromMetaMethod(typeof(global::{symbol.ToDisplayString()}), \"{method.Name}\")]");
+            // The ambient state is the calling entity's (or none, from a timer or admin code), never
+            // the target's: a state-aware transformer would box against the wrong data. A compile
+            // error where it is called.
+            var stateful = transforms.FirstOrDefault(t => t.StateType != null);
+            if (stateful != null)
+                sb.AppendLine($"        [System.Obsolete(\"{method.Name}: parameter '{stateful.Name}' uses state-aware transformer {TransformScope.Display(stateful.TransformerType)}, which cannot box against the target entity's state from server code. Pass a plain value or use [SkipTransform].\", true)]");
 
             // Notification is fire-and-forget by declaration: the [OneWay] grain entry suppresses
             // the reply envelope, so the returned Task completes on dispatch, not on completion.

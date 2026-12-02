@@ -1196,8 +1196,11 @@ namespace SharedMeta.Client
 
             var ready = PrefetchExecutedConfigs(response);
             _ordering.Push(response, AnswersPendingRequest(response), ready);
+            // The held responses go out after this method returned, so they are acknowledged there
+            // too — a pure observer may receive nothing else to piggyback on.
             if (ready != null)
-                ready.ContinueWith(_ => Drain(), CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
+                ready.ContinueWith(_ => { Drain(); AdvanceAcknowledgement(); },
+                    CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
             Drain();
             AdvanceAcknowledgement();
         }
@@ -1851,6 +1854,15 @@ namespace SharedMeta.Client
                     var sub = await _connection.SubscribeAsync(entityId, ClientStateTypeId(stateTypeName));
                     if (!sub.Success)
                     {
+                        // The server refused (e.g. a Breaking schema this client cannot run): the
+                        // subscription is gone. Claimed on the next Resume it would fail the whole
+                        // reclaim and send the session into recovery.
+                        lock (_lock)
+                        {
+                            _subscribedEntities.Remove((entityId, stateTypeName));
+                            _lastKnownEntitySeq.Remove((entityId, stateTypeName));
+                            _snapshotSeq.Remove((entityId, stateTypeName));
+                        }
                         MetaLog.Error($"[ClientDispatcher] Failed to re-subscribe to {entityId}: {sub.Error}");
                         continue;
                     }

@@ -842,6 +842,15 @@ namespace SharedMeta.Server.Core.Grains
 
         public async Task UnsubscribeAsync(string playerId)
         {
+            DropSubscriber(playerId);
+            _logger.PlayerUnsubscribed(_entityId, playerId);
+            ClearPinsWhenUnsubscribed();
+            await WriteSubscribersAsync();
+        }
+
+        // Everything RegisterSubscriberAsync wrote for the player; does not persist.
+        private void DropSubscriber(string playerId)
+        {
             // Telemetry: decrement subscriber gauge regardless of whether the player was
             // actually present (idempotency — UnsubscribeAsync may fire from disposed sessions).
             if (Subscribers.ContainsKey(playerId))
@@ -862,12 +871,13 @@ namespace SharedMeta.Server.Core.Grains
                 foreach (var svc in svcContributions)
                     DecrementServiceRef(svc);
             }
+        }
 
-            _logger.PlayerUnsubscribed(_entityId, playerId);
-
-            // Pin lives only while there are active subscribers. When the last leaves,
-            // drop pins so the next first-subscriber re-establishes fresh — picks up any
-            // patch published while the entity was effectively idle.
+        // Pin lives only while there are active subscribers. When the last leaves, drop pins so
+        // the next first-subscriber re-establishes fresh — picks up any patch published while the
+        // entity was effectively idle.
+        private void ClearPinsWhenUnsubscribed()
+        {
             if (Subscribers.Count == 0
                 && _provider is MetaProviderBase<TState> mpbClear
                 && mpbClear.ActiveConfigPins.Count > 0)
@@ -877,8 +887,6 @@ namespace SharedMeta.Server.Core.Grains
                     "[EntityGrain] Cleared config pins on '{EntityId}' — no active subscribers remain.",
                     _entityId);
             }
-
-            await WriteSubscribersAsync();
         }
 
         public async ValueTask<EntityCallResult> HandleCallAsync(RpcCall call)
@@ -1330,31 +1338,37 @@ namespace SharedMeta.Server.Core.Grains
             state.Version = mpb.LazyMigrationNewVersion;
             mpb.LazyMigrationCompleted = false;
 
-            // Subscribers hold the pre-migration state: it is replaced under a sequence number of
-            // its own, so every session orders it against the calls around it.
-            long sequence = 0;
-            if (_subscriberRefs.Count > 0)
-            {
-                sequence = ++state.EntitySequenceNumber;
-                _activeProviderBase?.SeedEntitySequence(sequence);
-            }
+            // The state changed outside any call: a new sequence number, so a session that knew the
+            // old one sees a gap on its next reclaim and gets the new state instead of Continued.
+            var sequence = ++state.EntitySequenceNumber;
+            _activeProviderBase?.SeedEntitySequence(sequence);
+
+            // Every live subscription was admitted against the old schema: its pin, config versions,
+            // force-patch overlay and Breaking check all describe a branch the state has left. They
+            // are dropped, and each client subscribes again through the full checks — one whose
+            // code cannot run the new schema is refused there.
+            var evicted = new List<(string PlayerId, ISessionManagerReference Session)>(_subscriberRefs.Count);
+            foreach (var (playerId, session) in _subscriberRefs) evicted.Add((playerId, session));
+            foreach (var playerId in Subscribers.Keys.ToList()) DropSubscriber(playerId);
+            ClearPinsWhenUnsubscribed();
 
             PersistRandomBytes();
             await _persistentState.WriteStateAsync();
             ResetPersistenceTracking();
+            if (evicted.Count > 0) await WriteSubscribersAsync();
             _logger.EntityStateInitialized(typeof(TState).Name, _entityId, state.Version);
 
-            if (sequence != 0)
+            foreach (var (playerId, session) in evicted)
             {
-                var named = _provider!.GetNamedRandomsBytes();
-                var resync = (ReadOnlyMemory<byte>)_serializer.PackForExternalUsage(new MetaOperation
+                try
                 {
-                    Error = $"State migrated to schema {state.Version} by an administrator.",
-                    StateBytes = _provider.GetStateBytes(),
-                    OptimisticRandomBytes = _provider.GetOptimisticRandomBytes(),
-                    NamedRandomsBytes = named.Length > 0 ? named : null,
-                });
-                await DistributeBroadcasts(resync, default, string.Empty, nameof(ForceMigrateToFloorAsync), 0, sequence, excludePlayerId: null);
+                    await session.NotifySubscriptionRevokedAsync(_entityId, StateTypeName);
+                }
+                catch (Exception ex)
+                {
+                    // The session learns on its next call (CallerNotSubscribed) and reloads then.
+                    _logger.LogWarning(ex, "[EntityGrain] Revoking {PlayerId}'s subscription to {EntityId} failed", playerId, _entityId);
+                }
             }
             return ForceMigrateOutcome.Migrated;
         }

@@ -2,6 +2,7 @@ using SharedMeta.Client;
 using SharedMeta.Core;
 using SharedMeta.Debug.InProcess;
 using SharedMeta.IntegrationTests.Infrastructure;
+using SharedMeta.Server.Core.Grains;
 using SharedMeta.Test.Meta1;
 using SharedMeta.Test.Meta1.Client;
 using Xunit;
@@ -184,6 +185,52 @@ public class ServiceConfigMigrationTests
             await legacy.CreateResolver().GetServiceAsync<ServiceConfigMigrationServiceApiClient>(entityId));
         Assert.Equal("State", ex.Requirement.FeatureKind);
         Assert.Contains(nameof(ServiceConfigMigrationState), ex.Requirement.Identifier);
+    }
+
+    /// <summary>
+    /// An administrator force-migrates past a Breaking step while a 1.x client is subscribed. Its
+    /// subscription is revoked and its re-subscribe refused, so its calls fail — rather than run
+    /// on schema 2 under the 1.x pin it was admitted with.
+    /// </summary>
+    [Fact(Timeout = 60_000)]
+    public async Task ForceMigrate_PastABreakingStep_RevokesTheOldSubscriber()
+    {
+        var entityId = UniqueId("scm-force-breaking-");
+        var server = CreateServer();
+
+        await using var legacy = new TestClientSetup(server, UniqueId("legacy-"), clientAppVersion: "1.0.0");
+        RegisterClientProvider(legacy);
+        await legacy.ConnectAsync();
+        var svc = await legacy.CreateResolver().GetServiceAsync<ServiceConfigMigrationServiceApiClient>(entityId);
+        Assert.Equal(1, await svc.GetFloorConfigMajorAsync());
+
+        var grain = _fixture.GrainFactory.GetGrain<IEntityGrain<ServiceConfigMigrationState>>(entityId);
+        Assert.Equal(ForceMigrateOutcome.Migrated, await grain.ForceMigrateToFloorAsync("2.0.0", evenWithSubscribers: true));
+
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        while (true)
+        {
+            try
+            {
+                await svc.GetFloorConfigMajorAsync();
+            }
+            catch (InvalidOperationException ex)
+            {
+                // Revoked, and the re-subscribe was refused by the Breaking gate.
+                Assert.Contains("Not subscribed", ex.Message);
+                break;
+            }
+            if (DateTime.UtcNow > deadline) throw new TimeoutException("The legacy client kept calling the migrated entity.");
+            await Task.Delay(20);
+        }
+
+        // The refused subscription is no longer claimed — a later Resume of the session's other
+        // entities must not fail on it.
+        while (legacy.MetaClient.Dispatcher.IsSubscribed(entityId))
+        {
+            if (DateTime.UtcNow > deadline) throw new TimeoutException("The refused subscription is still tracked.");
+            await Task.Delay(20);
+        }
     }
 
     private sealed class VersionEchoConfigProvider<T> : IClientMetaConfigProvider<T> where T : class
