@@ -29,7 +29,7 @@ namespace SharedMeta.Generator.Generators
 
         public static string Generate(string symbol, string namespaceName, InterfaceDeclarationSyntax node, INamedTypeSymbol? interfaceSymbol = null, Compilation? compilation = null)
         {
-            var methods = node.Members.OfType<MethodDeclarationSyntax>().ToList();
+            var methods = PartialDeclarations.Methods(node, interfaceSymbol);
 
             // Methods whose contract is inherited from a base interface have no declaration on this
             // node; their [MetaMethod] sits on the implementing class. Dispatch targets an
@@ -40,7 +40,7 @@ namespace SharedMeta.Generator.Generators
             // Detect serializer type
             var serializer = compilation != null ? SerializerDetector.Detect(compilation) : DetectedSerializer.Generic;
 
-            // 0.26.6+ Resolve the service's state type from [MetaService(StateType = typeof(TState))].
+            // Resolve the service's state type from [MetaService(StateType = typeof(TState))].
             // Required by the deep-state-check emit (per-method snapshot of MetaContext<TState>.State).
             // Null when interfaceSymbol is unavailable — DeepStateCheck emit is skipped in that case.
             string? stateTypeFullName = null;
@@ -118,10 +118,10 @@ namespace SharedMeta.Generator.Generators
             var asyncTails = new StringBuilder();
 
             // Generate dispatch method signature - returns DispatchResult for trigger support.
-            // 0.22.0: 'methodVersion' selects between coexisting [MetaMethod(Alias = X, Version = N)]
+            // 'methodVersion' selects between coexisting [MetaMethod(Alias = X, Version = N)]
             // declarations sharing an alias. Callers pass 0 for legacy/unversioned dispatch, which
             // resolves to the lowest declared Version under the alias.
-            // 0.23.0+ Non-async ValueTask entry. Sync-completed service methods skip the async
+            // Non-async ValueTask entry. Sync-completed service methods skip the async
             // state-machine box entirely (`<Dispatch>d__0` was ~12 MB/s of allocation at 25K RPS).
             // Tasks that actually suspend fall through to a per-method `Await_{alias}_v{version}`
             // helper emitted after the switch.
@@ -129,7 +129,7 @@ namespace SharedMeta.Generator.Generators
             sbServer.AppendLine("        {");
             sbServer.AppendLine("            var context = MetaContextAccessor.Current ?? throw new InvalidOperationException(\"MetaContext not set. Ensure MetaContextAccessor.Current is set before calling Dispatch.\");");
 
-            // 0.24.0+ Switch on global ushort method id from GameMethodIds. Each (alias, version)
+            // Switch on global ushort method id from GameMethodIds. Each (alias, version)
             // tuple is its own case label — version is encoded into the index, no nested switch.
             // Jump table on ushort lowers to a computed branch (much faster than string-pair match).
             // LocalQuery methods never reach the server — the client runs them synchronously over
@@ -137,8 +137,8 @@ namespace SharedMeta.Generator.Generators
             // (DispatchCall excludes them too, so nothing routes here). Signals have their own
             // dispatcher class and are likewise not regular RPC targets in this switch.
             var flatMethods = methods
-                .Where(m => !IsLocalQueryMethod(m))
-                .Select(m => new { Method = m, Info = ReadMetaMethodInfo(m) })
+                .Where(m => !IsLocalQueryMethod(m, compilation))
+                .Select(m => new { Method = m, Info = ReadMetaMethodInfo(m, compilation) })
                 .ToList();
 
             sbServer.AppendLine("            switch (methodId)");
@@ -186,14 +186,14 @@ namespace SharedMeta.Generator.Generators
             System.Collections.Generic.List<MethodDeclarationSyntax> methods, DetectedSerializer serializer,
             Compilation? compilation)
         {
-            var signalMethods = methods.Where(IsSignalMethod).ToList();
+            var signalMethods = methods.Where(m => IsSignalMethod(m, compilation)).ToList();
             if (signalMethods.Count == 0) return;
 
             sb.AppendLine();
             sb.AppendLine($"    /// <summary>");
             sb.AppendLine($"    /// Server-side dispatcher for <c>[MetaMethod(Mode = ExecutionMode.Signal)]</c> methods on {symbol}.");
             sb.AppendLine($"    /// Called from the generated MetaProvider's DispatchSignal override.");
-            sb.AppendLine($"    /// 0.24.0+ keyed by client-local <c>ushort MethodId</c> — each (alias, version) tuple");
+            sb.AppendLine($"    /// keyed by client-local <c>ushort MethodId</c> — each (alias, version) tuple");
             sb.AppendLine($"    /// is a distinct constant in <c>GameMethodIds</c>, so no inner version switch is needed.");
             sb.AppendLine($"    /// </summary>");
             sb.AppendLine($"    public static class {symbol}SignalDispatcher");
@@ -208,7 +208,7 @@ namespace SharedMeta.Generator.Generators
 
             foreach (var method in signalMethods)
             {
-                var info = ReadMetaMethodInfo(method);
+                var info = ReadMetaMethodInfo(method, compilation);
                 var idConst = "global::" + namespaceName + ".Generated.GameMethodIds." +
                     SignatureHashGenerator.MakeMethodIdConstName(symbol, info.Alias, info.Version);
                 sb.AppendLine($"                case {idConst}:");
@@ -266,14 +266,14 @@ namespace SharedMeta.Generator.Generators
                     if (t.Transformed)
                     {
                         sb.AppendLine($"                    var {t.WireLocal} = reader.Read<{t.WireType}>();");
-                        sb.AppendLine($"                    var {t.Name} = {TransformerAnalysis.UnboxExpr(t, t.WireLocal, TransformScope.Context("_ctx"))};");
+                        sb.AppendLine($"                    var {Identifiers.Escape(t.Name)} = {TransformerAnalysis.UnboxExpr(t, t.WireLocal, TransformScope.Context("_ctx"))};");
                     }
                     else
                     {
-                        sb.AppendLine($"                    var {t.Name} = reader.Read<{t.DeclaredType}>();");
+                        sb.AppendLine($"                    var {Identifiers.Escape(t.Name)} = reader.Read<{t.DeclaredType}>();");
                     }
                 }
-                var callArgs = string.Join(", ", transforms.Select(t => t.Name));
+                var callArgs = string.Join(", ", transforms.Select(t => Identifiers.Escape(t.Name)));
                 sb.AppendLine($"                    service.{methodName}({callArgs});");
             }
         }
@@ -282,46 +282,15 @@ namespace SharedMeta.Generator.Generators
         /// True if this interface method is a signal method — either <c>[MetaMethod(Mode = ExecutionMode.Signal)]</c>
         /// (canonical form) or the legacy <c>[MetaMethod(Signal = true)]</c> bool flag.
         /// </summary>
-        private static bool IsSignalMethod(MethodDeclarationSyntax method)
-        {
-            var metaMethod = method.AttributeLists.SelectMany(a => a.Attributes)
-                .FirstOrDefault(a => a.Name.ToString().Contains("MetaMethod"));
-            if (metaMethod == null) return false;
-
-            foreach (var arg in metaMethod.ArgumentList?.Arguments ?? Enumerable.Empty<AttributeArgumentSyntax>())
-            {
-                if (arg.NameEquals == null) continue;
-                var name = arg.NameEquals.Name.Identifier.Text;
-                if (name == "Signal"
-                    && arg.Expression is LiteralExpressionSyntax lit
-                    && lit.Token.Text == "true")
-                    return true;
-                if (name == "Mode"
-                    && arg.Expression is MemberAccessExpressionSyntax modeAccess
-                    && modeAccess.Name.Identifier.Text == "Signal")
-                    return true;
-            }
-            return false;
-        }
+        private static bool IsSignalMethod(MethodDeclarationSyntax method, Compilation? compilation)
+            => MetaMethodFacts.DeclaredModeName(method, compilation) == "Signal";
 
         /// <summary>
         /// True for <c>[MetaMethod(Mode = ExecutionMode.LocalQuery)]</c> — a client-only synchronous
         /// read over local state. It never reaches the server, so it gets no server dispatch case.
         /// </summary>
-        private static bool IsLocalQueryMethod(MethodDeclarationSyntax method)
-        {
-            var metaMethod = method.AttributeLists.SelectMany(a => a.Attributes)
-                .FirstOrDefault(a => a.Name.ToString().Contains("MetaMethod"));
-            if (metaMethod == null) return false;
-            foreach (var arg in metaMethod.ArgumentList?.Arguments ?? Enumerable.Empty<AttributeArgumentSyntax>())
-            {
-                if (arg.NameEquals?.Name.Identifier.Text == "Mode"
-                    && arg.Expression is MemberAccessExpressionSyntax modeAccess
-                    && modeAccess.Name.Identifier.Text == "LocalQuery")
-                    return true;
-            }
-            return false;
-        }
+        private static bool IsLocalQueryMethod(MethodDeclarationSyntax method, Compilation? compilation)
+            => MetaMethodFacts.DeclaredModeName(method, compilation) == "LocalQuery";
 
         /// <summary>
         /// Generates MemoryPack-specific argument unpacking code.
@@ -329,26 +298,26 @@ namespace SharedMeta.Generator.Generators
         private static void GenerateMemoryPackArgumentUnpacking(StringBuilder sb, MethodDeclarationSyntax method,
             List<ParameterTransform> transforms, string contextExpr, out List<string> argNames)
         {
-            argNames = transforms.Select(t => t.Name).ToList();
+            argNames = transforms.Select(t => Identifiers.Escape(t.Name)).ToList();
 
             // Transformed parameters travel as their boxed type — one wire member, same framing as
             // any other argument, so the fast positional path stays usable.
             if (transforms.Count == 1)
             {
                 var t = transforms[0];
-                var target = t.Transformed ? t.WireLocal : t.Name;
+                var target = t.Transformed ? t.WireLocal : Identifiers.Escape(t.Name);
                 sb.AppendLine($"                    var {target} = MemoryPackSerializer.Deserialize<{t.WireType}>(payload.Span)!;");
             }
             else
             {
                 var typeArgs = string.Join(", ", transforms.Select(t => t.WireType));
-                var targets = string.Join(", ", transforms.Select(t => t.Transformed ? t.WireLocal : t.Name));
+                var targets = string.Join(", ", transforms.Select(t => t.Transformed ? t.WireLocal : Identifiers.Escape(t.Name)));
                 sb.AppendLine($"                    var ({targets}) = UnpackArgs<{typeArgs}>(payload);");
             }
 
             foreach (var t in transforms.Where(t => t.Transformed))
             {
-                sb.AppendLine($"                    var {t.Name} = {TransformerAnalysis.UnboxExpr(t, t.WireLocal, TransformScope.Context(contextExpr))};");
+                sb.AppendLine($"                    var {Identifiers.Escape(t.Name)} = {TransformerAnalysis.UnboxExpr(t, t.WireLocal, TransformScope.Context(contextExpr))};");
             }
         }
 
@@ -423,7 +392,7 @@ namespace SharedMeta.Generator.Generators
                     if (attr.AttributeClass?.Name == "TriggerAttribute" ||
                         attr.AttributeClass?.ToDisplayString() == "SharedMeta.Core.TriggerAttribute")
                     {
-                        // 0.24.0+ Capture alias + version from the trigger method's own [MetaMethod]
+                        // Capture alias + version from the trigger method's own [MetaMethod]
                         // so the dispatcher can emit the GameMethodIds constant directly. Default
                         // alias = C# method name, default version = 0 (matches the convention
                         // used everywhere else for method-id resolution).
@@ -497,7 +466,7 @@ namespace SharedMeta.Generator.Generators
         /// <summary>
         /// Generates code to collect triggers that should execute (evaluates conditions, does NOT execute).
         /// Returns the variable name containing the trigger list, or null if no triggers.
-        /// 0.24.0+ Trigger entries are emitted as <c>ushort</c> ids from <c>GameMethodIds</c>
+        /// Trigger entries are emitted as <c>ushort</c> ids from <c>GameMethodIds</c>
         /// so the provider's trigger loop dispatches via the same id-keyed jump table as the
         /// main call — no runtime alias-to-id lookup, no string allocation per trigger.
         /// </summary>
@@ -560,7 +529,7 @@ namespace SharedMeta.Generator.Generators
             // and AsTask() below is the single one.
             string tailArg = isValueTaskShape ? "__t.AsTask()" : "__t";
 
-            // 0.26.6+ Deep-state-check emit gating. When the method is annotated
+            // Deep-state-check emit gating. When the method is annotated
             // [MetaMethod(DeepStateCheck = SnapshotTiming.X)] and we know the state type,
             // we wrap the impl call with a pre/post snapshot + CRC compare against
             // context.ClientDebug, then thread Debug onto DispatchResult.
@@ -573,7 +542,7 @@ namespace SharedMeta.Generator.Generators
                 {
                     EmitDeepStateCheckBlockOpen(sb, indent, deepStateCheck, stateTypeFullName!);
                     sb.AppendLine($"{indent}service.{methodName}({callArgs});");
-                    EmitDeepStateCheckBlockPost(sb, indent, deepStateCheck);
+                    EmitDeepStateCheckBlockPost(sb, indent, deepStateCheck, stateTypeFullName!);
                 }
                 else
                 {
@@ -592,7 +561,7 @@ namespace SharedMeta.Generator.Generators
                 sb.AppendLine($"{indent}    if (__t.IsCompletedSuccessfully)");
                 sb.AppendLine($"{indent}    {{");
                 if (emitDsc)
-                    EmitDeepStateCheckBlockPost(sb, indent + "        ", deepStateCheck);
+                    EmitDeepStateCheckBlockPost(sb, indent + "        ", deepStateCheck, stateTypeFullName!);
                 var triggersVar = GenerateTriggerCollection(sb, methodName, triggersByMethod, indent + "        ", interfaceName, namespaceName);
                 EmitSyncDispatchReturn(sb, indent + "        ", resultVar: null, returnType: null, triggersVar, forcePersistPart, dsDebugPart);
                 sb.AppendLine($"{indent}    }}");
@@ -619,7 +588,7 @@ namespace SharedMeta.Generator.Generators
                 sb.AppendLine($"{indent}    {{");
                 sb.AppendLine($"{indent}        var result = __t.Result;");
                 if (emitDsc)
-                    EmitDeepStateCheckBlockPost(sb, indent + "        ", deepStateCheck);
+                    EmitDeepStateCheckBlockPost(sb, indent + "        ", deepStateCheck, stateTypeFullName!);
                 var triggersVar = GenerateTriggerCollection(sb, methodName, triggersByMethod, indent + "        ", interfaceName, namespaceName);
                 EmitSyncDispatchReturn(sb, indent + "        ", resultVar: "result", returnType: taskGenericType, triggersVar, forcePersistPart, dsDebugPart);
                 sb.AppendLine($"{indent}    }}");
@@ -637,7 +606,7 @@ namespace SharedMeta.Generator.Generators
                 {
                     EmitDeepStateCheckBlockOpen(sb, indent, deepStateCheck, stateTypeFullName!);
                     sb.AppendLine($"{indent}var result = service.{methodName}({callArgs});");
-                    EmitDeepStateCheckBlockPost(sb, indent, deepStateCheck);
+                    EmitDeepStateCheckBlockPost(sb, indent, deepStateCheck, stateTypeFullName!);
                 }
                 else
                 {
@@ -649,7 +618,7 @@ namespace SharedMeta.Generator.Generators
         }
 
         /// <summary>
-        /// 0.26.6+ Emit pre-dispatch part of deep-state-check: declare locals, capture client
+        /// Emit pre-dispatch part of deep-state-check: declare locals, capture client
         /// debug, and (if Before-flag set) snapshot State and seed _dsDebug on Before mismatch.
         /// </summary>
         private static void EmitDeepStateCheckBlockOpen(StringBuilder sb, string indent, int deepStateCheck, string stateTypeFullName)
@@ -657,24 +626,27 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine($"{indent}var _dsCtxTyped = (global::SharedMeta.Core.MetaContext<{stateTypeFullName}>)context;");
             sb.AppendLine($"{indent}var _dsClientDebug = _dsCtxTyped.ClientDebug;");
             sb.AppendLine($"{indent}global::SharedMeta.Core.PayloadDebug? _dsDebug = null;");
-            // 0.26.6+ Helper-call form so a breakpoint inside DeepStateHashing.CheckBefore/After
+            // Helper-call form so a breakpoint inside DeepStateHashing.CheckBefore/After
             // works for users debugging in Unity / IL2CPP where stepping into .g.cs is awkward.
+            // The hash ignores dictionary / hash set iteration order, which legitimately differs
+            // between server and client copies of the same content.
             if ((deepStateCheck & 1) != 0)
             {
-                sb.AppendLine($"{indent}_dsDebug = global::SharedMeta.Core.Diagnostics.DeepStateHashing.CheckBefore(serializer, _dsCtxTyped.State, _dsClientDebug);");
+                sb.AppendLine($"{indent}if (_dsClientDebug != null)");
+                sb.AppendLine($"{indent}    _dsDebug = global::SharedMeta.Core.Diagnostics.DeepStateHashing.CheckBefore(serializer, _dsCtxTyped.State, {stateTypeFullName}CanonicalHash.Compute(_dsCtxTyped.State, serializer), _dsClientDebug);");
             }
         }
 
         /// <summary>
-        /// 0.26.6+ Emit post-dispatch part of deep-state-check: invoke <c>CheckAfter</c> helper
+        /// Emit post-dispatch part of deep-state-check: invoke <c>CheckAfter</c> helper
         /// when (After-flag) is set AND no Before mismatch was already captured. Subsequent
         /// <c>EmitSyncDispatchReturn</c> picks up the resulting <c>_dsDebug</c>.
         /// </summary>
-        private static void EmitDeepStateCheckBlockPost(StringBuilder sb, string indent, int deepStateCheck)
+        private static void EmitDeepStateCheckBlockPost(StringBuilder sb, string indent, int deepStateCheck, string stateTypeFullName)
         {
             if ((deepStateCheck & 2) == 0) return;
-            sb.AppendLine($"{indent}if (_dsDebug == null)");
-            sb.AppendLine($"{indent}    _dsDebug = global::SharedMeta.Core.Diagnostics.DeepStateHashing.CheckAfter(serializer, _dsCtxTyped.State, _dsClientDebug);");
+            sb.AppendLine($"{indent}if (_dsDebug == null && _dsClientDebug != null)");
+            sb.AppendLine($"{indent}    _dsDebug = global::SharedMeta.Core.Diagnostics.DeepStateHashing.CheckAfter(serializer, _dsCtxTyped.State, {stateTypeFullName}CanonicalHash.Compute(_dsCtxTyped.State, serializer), _dsClientDebug);");
         }
 
         /// <summary>
@@ -702,7 +674,7 @@ namespace SharedMeta.Generator.Generators
         private static string BuildDispatchResultExpr(string? resultVar, string? returnType, string? triggersVar, string forcePersistPart, string dsDebugPart = "")
         {
             string triggersPart = triggersVar != null ? $", TriggersToExecute = {triggersVar}.Count > 0 ? {triggersVar} : null" : "";
-            // 0.26.6+ When deep-state-check is in play (dsDebugPart non-empty), we can't return
+            // When deep-state-check is in play (dsDebugPart non-empty), we can't return
             // a cached static — the Debug field would be lost. Force fresh struct construction.
             bool canCacheStruct = triggersVar == null && string.IsNullOrEmpty(forcePersistPart) && string.IsNullOrEmpty(dsDebugPart);
 
@@ -799,7 +771,7 @@ namespace SharedMeta.Generator.Generators
             public int Version { get; set; }
             public bool ForcePersist { get; set; }
             public bool GenerateClientApi { get; set; } = true;
-            // 0.26.6+ SnapshotTiming bitmask (1 = Before, 2 = After, 3 = Both, 0 = None).
+            // SnapshotTiming bitmask (1 = Before, 2 = After, 3 = Both, 0 = None).
             // Parsed from [MetaMethod(DeepStateCheck = SnapshotTiming.X)]; drives per-case
             // emit of state pre/post snapshot + CRC compare against context.ClientDebug.
             public int DeepStateCheck { get; set; }
@@ -811,13 +783,25 @@ namespace SharedMeta.Generator.Generators
         /// <c>GenerateClientApi</c>. Used by the dispatcher emit to group declarations sharing
         /// an alias and route by <c>(Alias, Version)</c>.
         /// </summary>
-        private static MetaMethodInfo ReadMetaMethodInfo(MethodDeclarationSyntax method)
+        private static MetaMethodInfo ReadMetaMethodInfo(MethodDeclarationSyntax method, Compilation? compilation)
         {
             var info = new MetaMethodInfo { Alias = method.Identifier.Text };
 
             // Covers the explicit flag AND structurally server-only modes; the gate below must
             // fire for both, otherwise a forged client packet reaches the method body.
-            info.GenerateClientApi = !MetaMethodFacts.IsClientApiSuppressed(method);
+            info.GenerateClientApi = !MetaMethodFacts.IsClientApiSuppressed(method, compilation);
+
+            // Bound attribute first: constants, `using static` enums and computed aliases read the
+            // same here as in discovery, which assigns the ids this switch dispatches on.
+            var data = MetaMethodFacts.MetaMethodData(method, compilation);
+            if (data != null)
+            {
+                if (MetaMethodFacts.NamedValue(data, "Alias") is string alias && alias.Length > 0) info.Alias = alias;
+                if (MetaMethodFacts.NamedValue(data, "Version") is int version) info.Version = version;
+                info.ForcePersist = MetaMethodFacts.NamedValue(data, "ForcePersist") is true;
+                info.DeepStateCheck = (MetaMethodFacts.NamedInt(data, "DeepStateCheck") ?? 0) & 3;
+                return info;
+            }
 
             var metaMethod = method.AttributeLists.SelectMany(a => a.Attributes)
                 .FirstOrDefault(a => a.Name.ToString().Contains("MetaMethod"));
@@ -881,7 +865,7 @@ namespace SharedMeta.Generator.Generators
             var returnType = method.ReturnType.ToString();
             var paramCount = method.ParameterList.Parameters.Count;
 
-            // 0.20.0 security gate (mirrored): see main switch comment for the rationale.
+            // security gate (mirrored): see main switch comment for the rationale.
             if (!info.GenerateClientApi)
             {
                 sb.AppendLine("                    if (context.IsClientCall)");
@@ -906,20 +890,20 @@ namespace SharedMeta.Generator.Generators
                         if (t.Transformed)
                         {
                             sb.AppendLine($"                    var {t.WireLocal} = reader.Read<{t.WireType}>();");
-                            sb.AppendLine($"                    var {t.Name} = {TransformerAnalysis.UnboxExpr(t, t.WireLocal, TransformScope.Context("context"))};");
+                            sb.AppendLine($"                    var {Identifiers.Escape(t.Name)} = {TransformerAnalysis.UnboxExpr(t, t.WireLocal, TransformScope.Context("context"))};");
                         }
                         else
                         {
-                            sb.AppendLine($"                    var {t.Name} = reader.Read<{t.DeclaredType}>();");
+                            sb.AppendLine($"                    var {Identifiers.Escape(t.Name)} = reader.Read<{t.DeclaredType}>();");
                         }
                     }
-                    var callArgs = string.Join(", ", transforms.Select(t => t.Name));
+                    var callArgs = string.Join(", ", transforms.Select(t => Identifiers.Escape(t.Name)));
                     GenerateMethodCallWithTriggers(sb, asyncTails, symbol, info, methodName, callArgs, returnType, triggersByMethod, symbol, namespaceName, serializer, info.ForcePersist, info.DeepStateCheck, stateTypeFullName);
                 }
             }
             else
             {
-                GenerateMethodCallWithTriggers(sb, asyncTails, symbol, info, methodName, "", returnType, triggersByMethod, symbol, namespaceName, serializer, info.ForcePersist);
+                GenerateMethodCallWithTriggers(sb, asyncTails, symbol, info, methodName, "", returnType, triggersByMethod, symbol, namespaceName, serializer, info.ForcePersist, info.DeepStateCheck, stateTypeFullName);
             }
         }
     }

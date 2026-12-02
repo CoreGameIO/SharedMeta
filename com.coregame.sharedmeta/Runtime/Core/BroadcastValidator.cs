@@ -8,19 +8,27 @@ namespace SharedMeta.Core
     /// All broadcast replay methods must complete synchronously — if a method
     /// returns an incomplete Task, it means an async operation (e.g., network subscribe)
     /// leaked into the replay path, which causes race conditions and desyncs.
+    /// <para>
+    /// A completed awaitable is always observed via <c>GetAwaiter().GetResult()</c>: an
+    /// <c>async</c> body stores its exception in the returned task instead of throwing, so
+    /// checking <c>IsCompleted</c> alone would silently drop a failed replay (and, for a
+    /// pooled <c>IValueTaskSource</c>, never release the token).
+    /// </para>
     /// </summary>
     public static class BroadcastValidator
     {
         /// <summary>
         /// Validates that a Task returned from broadcast replay completed synchronously.
-        /// Logs error if the Task is not yet complete.
+        /// Logs error if the Task is not yet complete; rethrows its exception if it faulted.
         /// </summary>
         public static void EnsureSyncCompletion(Task task, string serviceName, string methodName)
         {
             if (!task.IsCompleted)
             {
                 ReportIncomplete(serviceName, methodName);
+                return;
             }
+            task.GetAwaiter().GetResult();
         }
 
         /// <summary>
@@ -33,7 +41,9 @@ namespace SharedMeta.Core
             if (!task.IsCompleted)
             {
                 ReportIncomplete(serviceName, methodName);
+                return;
             }
+            task.GetAwaiter().GetResult();
         }
 
         /// <summary>
@@ -49,7 +59,9 @@ namespace SharedMeta.Core
             if (!task.IsCompleted)
             {
                 ReportIncomplete(serviceName, methodName);
+                return;
             }
+            task.GetAwaiter().GetResult();
         }
 
         private static void ReportIncomplete(string serviceName, string methodName)

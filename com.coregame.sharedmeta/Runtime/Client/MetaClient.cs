@@ -110,6 +110,15 @@ namespace SharedMeta.Client
         public bool LogConnectionStatusToMetaLog { get; set; } = true;
 
         /// <summary>
+        /// Where server pushes are applied. False (default, game engines): pure broadcasts wait
+        /// for <c>Dispatcher.ProcessPendingBroadcasts()</c>, called once per frame from the game
+        /// loop, so state changes and UI callbacks happen on that thread. True (console tools,
+        /// bots, servers hosting a client): everything is applied as it arrives, on the transport's
+        /// thread. Replies to this client's own calls are delivered on arrival in both modes.
+        /// </summary>
+        public bool ImmediateMode { get; set; }
+
+        /// <summary>
         /// 0.30.1+ Re-acquirable token source (typically your <c>MetaTokenManager</c>). When set, the
         /// client auto-recovers from a connect the server rejected as unauthenticated — e.g. a cached
         /// access token that's still locally valid but signed with a now-changed JWT key: it calls
@@ -247,7 +256,10 @@ namespace SharedMeta.Client
                 _dispatcher.ConnectionHealthOptions = options.ConnectionHealthOptions;
             _dispatcher.OnSessionSuperseded += reason => OnSessionSuperseded?.Invoke(reason);
             _dispatcher.OnConnectionStatusChanged += (status, detail) => OnConnectionStatusChanged?.Invoke(status, detail);
-            _dispatcher.OnSubscriptionsReclaimed += verdicts => _resolver!.ApplySubscriptionVerdicts(verdicts);
+            _dispatcher.SubscriptionsReclaimedHandler = verdicts => _resolver!.ApplySubscriptionVerdictsAsync(verdicts);
+            _dispatcher.ExecutedConfigsPrefetch = (op, stateTypeName) => _resolver?.PrefetchExecutedConfigs(op, stateTypeName);
+            _dispatcher.RestartHandler = RestartSessionAsync;
+            _dispatcher.ImmediateMode = options.ImmediateMode;
 
             // 0.26.7+ Default connection-status logger — routes Reconnecting/Disconnected/Failed
             // transitions to MetaLog so noisy boilerplate doesn't show up in every game's startup
@@ -308,10 +320,8 @@ namespace SharedMeta.Client
         /// <summary>
         /// Convenience helper for <see cref="DownloadingConfigProvider{TConfig}"/>: maps a
         /// <see cref="MetaConfigVersion"/> to the server-issued download URL by calling
-        /// <see cref="IConnection.GetConfigDownloadUrlAsync"/>. <paramref name="stateTypeName"/>
-        /// must match the state that owns the config; <paramref name="configTypeName"/>
-        /// disambiguates which config on that state (0.33.0+ — a state can expose several
-        /// independently-typed configs via <see cref="SharedMeta.Core.ServiceConfigAttribute"/>).
+        /// <see cref="IConnection.GetConfigDownloadUrlAsync"/>, keyed by the config's
+        /// <c>Type.FullName</c> and version — no state involved.
         /// </summary>
         public ConfigProvider.UrlResolverDelegate ConfigDownloadUrlResolver => Connection.GetConfigDownloadUrlAsync;
 
@@ -594,6 +604,10 @@ namespace SharedMeta.Client
         }
 
 #if !NETSTANDARD2_1
+        // One client for the process: a new HttpClient per login leaves a socket in TIME_WAIT
+        // each time, which a bot swarm logging in runs out of.
+        private static readonly HttpClient LoginHttp = new();
+
         /// <summary>
         /// Authenticate with the server using a DeviceId.
         /// Returns a login result with JWT token and PlayerId.
@@ -603,8 +617,7 @@ namespace SharedMeta.Client
         /// <param name="deviceId">Unique device identifier.</param>
         public static async Task<MetaLoginResult> LoginAsync(string authUrl, string deviceId)
         {
-            using var http = new HttpClient();
-            var response = await http.PostAsJsonAsync(
+            var response = await LoginHttp.PostAsJsonAsync(
                 $"{authUrl.TrimEnd('/')}/login",
                 new { DeviceId = deviceId });
             response.EnsureSuccessStatusCode();

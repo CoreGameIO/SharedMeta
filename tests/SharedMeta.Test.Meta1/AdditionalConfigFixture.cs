@@ -5,18 +5,12 @@ using SharedMeta.Core;
 namespace SharedMeta.Test.Meta1
 {
     // ════════════════════════════════════════════════════════════════════════════
-    //  [ServiceConfig] fixture (0.33.0) — a service with a legacy primary ConfigType PLUS
-    //  two independently-versioned/published [ServiceConfig] entries (this combination
-    //  exercises the Obsolete-but-functional back-compat path — legacy ConfigType and new
-    //  ServiceConfig coexist). Resolved synchronously in every execution mode (unlike
-    //  multi-config siblings / StatelessMetaService, which are server-only). Balance/Season
-    //  carry their own [MetaConfigVersion] rules, distinct from each other and from the
-    //  primary, so tests can assert independent resolution — not sharing the primary's branch.
+    //  [ServiceConfig] fixture — three independently-versioned/published configs on one
+    //  service, resolved synchronously in every execution mode (unlike multi-config siblings /
+    //  StatelessMetaService, which are server-only). Each carries its own [MetaConfigVersion]
+    //  rules, so tests can assert independent resolution per config.
     // ════════════════════════════════════════════════════════════════════════════
 
-    // Not [MetaConfig(Default = true)] — CounterConfig already claims that role in this shared
-    // test assembly ("only one config class should be marked as default per assembly"). Uses
-    // explicit ConfigType instead.
     [MetaConfig]
     public class AdditionalFixturePrimaryConfig
     {
@@ -51,15 +45,14 @@ namespace SharedMeta.Test.Meta1
         [MemoryPackOrder(3)] public int LastSeasonMinor { get; set; }
     }
 
-#pragma warning disable CS0618 // ConfigType is Obsolete — deliberately exercised here for legacy+ServiceConfig coexistence coverage.
-    [MetaService(StateType = typeof(AdditionalConfigState), ConfigType = typeof(AdditionalFixturePrimaryConfig))]
-#pragma warning restore CS0618
+    [MetaService(StateType = typeof(AdditionalConfigState))]
+    [ServiceConfig(typeof(AdditionalFixturePrimaryConfig), "Config")]
     [ServiceConfig(typeof(AdditionalFixtureBalanceConfig), "Balance")]
     [ServiceConfig(typeof(AdditionalFixtureSeasonConfig), "Season")]
     public interface IAdditionalConfigService : IMetaService
     {
         /// <summary>
-        /// Reads legacy primary Config + both [ServiceConfig] entries into State, returns
+        /// Reads all three [ServiceConfig] entries into State, returns
         /// Season.Major so tests can assert which branch resolved. Optimistic — runs on BOTH
         /// client (predictive) and server; unlike multi-config-sibling / StatelessMetaService's
         /// server-only Path 1, [ServiceConfig] resolves synchronously everywhere.
@@ -73,11 +66,9 @@ namespace SharedMeta.Test.Meta1
     }
 
     // DeepDesync here is a compile-time regression guard, not a diagnostics choice: it forces the
-    // {Impl}_PatchTracked copy to be generated for a service that reads a legacy Config AND two
-    // [ServiceConfig] entries. The copy is a separate class that inherits nothing, so every one of
-    // those accessors has to be emitted into it — when they weren't, any service on the 0.33.0
-    // config API simply failed to build the moment it asked for patch tracking. If that regresses,
-    // this assembly stops compiling.
+    // {Impl}_PatchTracked copy to be generated for a service that reads several [ServiceConfig]
+    // entries. The copy is a separate class that inherits nothing, so every accessor has to be
+    // emitted into it; if that regresses, this assembly stops compiling.
     [MetaServiceImpl(typeof(IAdditionalConfigService), typeof(AdditionalConfigState), DeepDesync = true)]
     public partial class AdditionalConfigService : IAdditionalConfigService
     {

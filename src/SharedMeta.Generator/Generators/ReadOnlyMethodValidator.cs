@@ -8,7 +8,7 @@ using Microsoft.CodeAnalysis.CSharp.Syntax;
 namespace SharedMeta.Generator.Generators
 {
     /// <summary>
-    /// 0.29.1+ Walks every <c>[MetaServiceImpl]</c> method whose owning interface declaration
+    /// Walks every <c>[MetaServiceImpl]</c> method whose owning interface declaration
     /// has <c>[MetaMethod(Mode = LocalQuery)]</c> or <c>[MetaMethod(Mode = Query)]</c> and
     /// validates the body satisfies the read-only contract:
     /// <list type="bullet">
@@ -42,7 +42,11 @@ namespace SharedMeta.Generator.Generators
             var serviceInterfaceSymbol = attr.ConstructorArguments[0].Value as INamedTypeSymbol;
             if (serviceInterfaceSymbol == null) return null;
 
-            // 0.29.1+ State-alias detection. The walker checks left-chain roots against
+            // Every partial part of the impl: a read-only method or the helper it calls may live in
+            // a file other than the one carrying [MetaServiceImpl].
+            var parts = Utilities.PartialDeclarations.Parts(node, symbol);
+
+            // State-alias detection. The walker checks left-chain roots against
             // "State" plus any class member whose declared type matches the impl's state type.
             // Catches the very common `private GameState profile => State;` / `=> Context.State;`
             // shortcut where a developer mutates State via the alias and the literal-"State" check
@@ -56,7 +60,7 @@ namespace SharedMeta.Generator.Generators
             {
                 var stateTypeName = stateTypeSymbol.Name;        // simple name, e.g. "GameState"
                 var stateTypeFqn  = stateTypeSymbol.ToDisplayString();
-                foreach (var member in node.Members)
+                foreach (var member in parts.SelectMany(p => p.Members))
                 {
                     switch (member)
                     {
@@ -71,31 +75,41 @@ namespace SharedMeta.Generator.Generators
                 }
             }
 
-            // Build map of interface method name → declared ExecutionMode (only LocalQuery / Query).
+            // Interface method name → read-only mode. The surface includes contract methods whose
+            // [MetaMethod] sits on the impl, and the legacy Query = true flag counts as Query.
             var readOnlyMethods = new Dictionary<string, string>();
-            foreach (var member in serviceInterfaceSymbol.GetMembers().OfType<IMethodSymbol>())
+            var surface = serviceInterfaceSymbol.GetMembers().OfType<IMethodSymbol>()
+                .Concat(Utilities.ImplDeclaredMethods.SymbolsForService(serviceInterfaceSymbol, compilation));
+            foreach (var member in surface)
             {
                 var mm = member.GetAttributes().FirstOrDefault(a =>
                     a.AttributeClass?.ToDisplayString() == "SharedMeta.Core.MetaMethodAttribute");
-                if (mm == null) continue;
-                var modeArg = mm.NamedArguments.FirstOrDefault(a => a.Key == "Mode");
-                if (modeArg.Value.IsNull) continue;
-                if (modeArg.Value.Value is not int modeInt) continue;
-                // LocalQuery = 0 (post-rename in 0.29.0), Query = 6. Both are read-only.
-                string? modeName = modeInt switch
-                {
-                    0 => "LocalQuery",
-                    6 => "Query",
-                    _ => null,
-                };
-                if (modeName != null) readOnlyMethods[member.Name] = modeName;
+                var modeName = Utilities.MetaMethodFacts.DeclaredModeName(mm);
+                if (modeName == "LocalQuery" || modeName == "Query") readOnlyMethods[member.Name] = modeName;
             }
             if (readOnlyMethods.Count == 0) return null;
+
+            // Exact names of the generated accessors the body must not touch, instead of name
+            // heuristics: "{Name}Random" for each [NamedRandom] on the state, and the getters of
+            // declared entity and [ServerMetaService] dependencies.
+            var randomAccessors = new HashSet<string>();
+            if (stateTypeSymbol != null)
+            {
+                foreach (var nr in stateTypeSymbol.GetAttributes()
+                    .Where(a => a.AttributeClass?.ToDisplayString() == "SharedMeta.Core.NamedRandomAttribute"))
+                {
+                    if (nr.ConstructorArguments.Length > 0 && nr.ConstructorArguments[0].Value is string n && n.Length > 0)
+                        randomAccessors.Add(n + "Random");
+                }
+            }
+            var crossCalls = new HashSet<string>();
+            var bridgeProperties = new HashSet<string>();
+            CollectDependencyAccessors(attr, crossCalls, bridgeProperties);
 
             // Build same-class method map so the walker can recurse into helper bodies. Key by
             // declared name (overloads collapse — fine, walker will analyze every body with that name).
             var classMethods = new Dictionary<string, List<MethodDeclarationSyntax>>();
-            foreach (var m in node.Members.OfType<MethodDeclarationSyntax>())
+            foreach (var m in parts.SelectMany(p => p.Members.OfType<MethodDeclarationSyntax>()))
             {
                 if (!classMethods.TryGetValue(m.Identifier.Text, out var list))
                 {
@@ -108,7 +122,7 @@ namespace SharedMeta.Generator.Generators
             // Walk impl class methods. For each whose name matches a read-only interface method,
             // collect violations from the body.
             var diagnostics = new List<string>();
-            foreach (var methodDecl in node.Members.OfType<MethodDeclarationSyntax>())
+            foreach (var methodDecl in parts.SelectMany(p => p.Members.OfType<MethodDeclarationSyntax>()))
             {
                 if (!readOnlyMethods.TryGetValue(methodDecl.Identifier.Text, out var modeName)) continue;
                 var body = (SyntaxNode?)methodDecl.Body ?? methodDecl.ExpressionBody;
@@ -118,7 +132,8 @@ namespace SharedMeta.Generator.Generators
                     modeName,
                     $"{symbol.Name}.{methodDecl.Identifier.Text}",
                     classMethods,
-                    stateAliases);
+                    stateAliases,
+                    new AccessorNames(randomAccessors, crossCalls, bridgeProperties));
                 walker.Visit(body);
                 diagnostics.AddRange(walker.Errors);
             }
@@ -138,6 +153,55 @@ namespace SharedMeta.Generator.Generators
                 sb.AppendLine($"#error {msg}");
             }
             return sb.ToString();
+        }
+
+        /// <summary>
+        /// Generated accessor names a read-only body must not reach, resolved from the
+        /// declarations that produce them.
+        /// </summary>
+        private sealed class AccessorNames
+        {
+            public AccessorNames(HashSet<string> randoms, HashSet<string> crossCalls, HashSet<string> bridgeProperties)
+            {
+                Randoms = randoms;
+                CrossCalls = crossCalls;
+                BridgeProperties = bridgeProperties;
+            }
+
+            /// <summary><c>{Name}Random</c> per <c>[NamedRandom]</c> on the state.</summary>
+            public HashSet<string> Randoms { get; }
+
+            /// <summary><c>Get{IService}</c> methods of entity and <c>[ServerMetaService]</c> dependencies.</summary>
+            public HashSet<string> CrossCalls { get; }
+
+            /// <summary>Property form of a <c>[ServerMetaService]</c> dependency (<c>IRandomService</c> → <c>RandomService</c>).</summary>
+            public HashSet<string> BridgeProperties { get; }
+        }
+
+        /// <summary>
+        /// Mirrors <see cref="ContextInjectionGenerator.GenerateDependencyAccessors"/>: same
+        /// dependency list, same classification, so the names checked are exactly the ones emitted.
+        /// Stateless services are pure functions of their config and stay allowed; sibling
+        /// accessors (<c>Get{IService}SiblingAsync</c>) address the same entity and stay allowed.
+        /// </summary>
+        private static void CollectDependencyAccessors(AttributeData implAttribute, HashSet<string> crossCalls, HashSet<string> bridgeProperties)
+        {
+            if (implAttribute.ConstructorArguments.Length <= 2) return;
+            var deps = implAttribute.ConstructorArguments[2];
+            if (deps.IsNull) return;
+
+            foreach (var dep in deps.Values)
+            {
+                if (dep.Value is not INamedTypeSymbol depSymbol) continue;
+                if (ContextInjectionGenerator.IsStatelessMetaService(depSymbol)) continue;
+
+                crossCalls.Add("Get" + depSymbol.Name);
+                if (!ContextInjectionGenerator.IsEntityService(depSymbol))
+                {
+                    var name = depSymbol.Name;
+                    bridgeProperties.Add(name.StartsWith("I") && name.Length > 1 && char.IsUpper(name[1]) ? name.Substring(1) : name);
+                }
+            }
         }
 
         /// <summary>
@@ -166,7 +230,7 @@ namespace SharedMeta.Generator.Generators
             private readonly Dictionary<string, List<MethodDeclarationSyntax>> _classMethods;
             private readonly HashSet<string> _stateAliases;
 
-            // 0.29.1+ Level-1 local-variable alias tracking. Per-walker (not shared with parent
+            // Level-1 local-variable alias tracking. Per-walker (not shared with parent
             // / sub-walkers) so a helper's local 'p' doesn't accidentally alias the caller's
             // State-bound 'p'. Catches the common pattern
             //   var p = State;      → p is State
@@ -177,17 +241,20 @@ namespace SharedMeta.Generator.Generators
 
             private readonly HashSet<string> _visited;
             private readonly int _depth;
+            private readonly AccessorNames _accessors;
             public List<string> Errors { get; } = new();
 
             public ReadOnlyBodyWalker(string modeName, string methodFqn,
                 Dictionary<string, List<MethodDeclarationSyntax>> classMethods,
                 HashSet<string> stateAliases,
+                AccessorNames accessors,
                 HashSet<string>? visited = null, int depth = 0)
             {
                 _modeName = modeName;
                 _methodFqn = methodFqn;
                 _classMethods = classMethods;
                 _stateAliases = stateAliases;
+                _accessors = accessors;
                 _visited = visited ?? new HashSet<string>();
                 _depth = depth;
             }
@@ -231,16 +298,49 @@ namespace SharedMeta.Generator.Generators
                 base.VisitForEachStatement(node);
             }
 
+            /// <summary>
+            /// A write reaches State only through a member or element access. A bare identifier —
+            /// a local copy (`var n = State.Count; n++;`) or an alias being rebound — changes only
+            /// the variable itself.
+            /// </summary>
+            private bool WritesThroughState(ExpressionSyntax target, out string? root)
+            {
+                root = LeftChainRoot(target);
+                return IsStateRoot(root) && target is not IdentifierNameSyntax;
+            }
+
             public override void VisitAssignmentExpression(AssignmentExpressionSyntax node)
             {
-                var root = LeftChainRoot(node.Left);
-                if (IsStateRoot(root))
+                if (WritesThroughState(node.Left, out var root))
                 {
                     var via = root == "State" ? "State" : $"State alias '{root}'";
                     Report(node, $"must not mutate {via} (direct assignment detected). " +
                                  "Switch to ExecutionMode.Optimistic / Server for writes, or move the write out of this method.");
                 }
                 base.VisitAssignmentExpression(node);
+            }
+
+            // `State.Count++` / `--State.Count` are unary expressions, not assignments.
+            public override void VisitPrefixUnaryExpression(PrefixUnaryExpressionSyntax node)
+            {
+                if (node.IsKind(SyntaxKind.PreIncrementExpression) || node.IsKind(SyntaxKind.PreDecrementExpression))
+                    ReportIncrement(node, node.Operand);
+                base.VisitPrefixUnaryExpression(node);
+            }
+
+            public override void VisitPostfixUnaryExpression(PostfixUnaryExpressionSyntax node)
+            {
+                if (node.IsKind(SyntaxKind.PostIncrementExpression) || node.IsKind(SyntaxKind.PostDecrementExpression))
+                    ReportIncrement(node, node.Operand);
+                base.VisitPostfixUnaryExpression(node);
+            }
+
+            private void ReportIncrement(SyntaxNode node, ExpressionSyntax operand)
+            {
+                if (!WritesThroughState(operand, out var root)) return;
+                var via = root == "State" ? "State" : $"State alias '{root}'";
+                Report(node, $"must not mutate {via} (increment/decrement detected). " +
+                             "Switch to ExecutionMode.Optimistic / Server for writes, or move the write out of this method.");
             }
 
             public override void VisitMemberAccessExpression(MemberAccessExpressionSyntax node)
@@ -255,12 +355,18 @@ namespace SharedMeta.Generator.Generators
                     }
                 }
 
-                // <Name>Random property (generator-emitted [NamedRandom] accessor — naming
-                // convention is "{NamedRandomName}Random"). Catch any identifier ending with
-                // "Random" used as a member access expression value.
-                if (node.Expression is IdentifierNameSyntax randIdent && randIdent.Identifier.Text.EndsWith("Random"))
+                // Generated [NamedRandom] accessors ("{Name}Random"), matched against the state's
+                // actual declarations so a local such as `allowRandom` is not mistaken for one.
+                if (node.Expression is IdentifierNameSyntax randIdent && _accessors.Randoms.Contains(randIdent.Identifier.Text))
                 {
                     Report(node, $"must not consume named random stream '{randIdent.Identifier.Text}' — advances scroll position non-deterministically.");
+                }
+
+                // Property form of a [ServerMetaService] dependency: `RandomService.Next(6)`.
+                if (node.Expression is IdentifierNameSyntax bridgeIdent && _accessors.BridgeProperties.Contains(bridgeIdent.Identifier.Text))
+                {
+                    Report(node, $"must not call server service '{bridgeIdent.Identifier.Text}' — its results are recorded for replay, " +
+                                 "which a read-only method never takes part in. Move the call into an Optimistic / Server method.");
                 }
 
                 base.VisitMemberAccessExpression(node);
@@ -268,7 +374,7 @@ namespace SharedMeta.Generator.Generators
 
             public override void VisitInvocationExpression(InvocationExpressionSyntax node)
             {
-                // 0.29.1+ Out-var aliasing through state-rooted calls:
+                // Out-var aliasing through state-rooted calls:
                 //   if (State.Map.TryGetValue(k, out var value)) { value.X = 1; }
                 // The out parameter typically lands on an internal slot of the collection
                 // (reference type elements share identity with the dictionary entry; struct
@@ -304,25 +410,22 @@ namespace SharedMeta.Generator.Generators
                     }
                 }
 
-                // Generator-emitted cross-entity helpers follow the pattern
-                //   Get<InterfaceName>(string entityId).<Method>(...)
-                // where InterfaceName begins with 'I'. Detect the inner Get call's identifier.
+                // Generated dependency getters: Get{IService}(entityId) for entity services and
+                // Get{IService}() for [ServerMetaService] bridges, taken from the impl's declared
+                // dependencies rather than guessed from the name.
                 string? calledMethod = node.Expression switch
                 {
                     IdentifierNameSyntax id => id.Identifier.Text,
                     MemberAccessExpressionSyntax m2 => m2.Name.Identifier.Text,
                     _ => null,
                 };
-                if (calledMethod != null
-                    && calledMethod.Length > 4
-                    && calledMethod.StartsWith("GetI")
-                    && calledMethod.EndsWith("Service"))
+                if (calledMethod != null && _accessors.CrossCalls.Contains(calledMethod))
                 {
                     Report(node, $"must not perform cross-entity call '{calledMethod}' — round-trips through grain mesh, " +
                                  "violates read-only contract. Move the cross-entity touch into an Optimistic / Server method.");
                 }
 
-                // 0.29.1+ Recurse into same-class helper body. Catches
+                // Recurse into same-class helper body. Catches
                 //   public int CardsInHand() => CountCards();
                 //   private int CountCards() { State.Count++; return State.Cards.Count; }
                 // Without recursion the State mutation in the helper would slip through.
@@ -339,7 +442,7 @@ namespace SharedMeta.Generator.Generators
                         // Helper FQN keeps the LocalQuery method's FQN as the public-facing label —
                         // the dev opened the LocalQuery method, the helper is the implementation detail.
                         var sub = new ReadOnlyBodyWalker(_modeName, $"{_methodFqn} → {calledMethod}",
-                            _classMethods, _stateAliases, _visited, _depth + 1);
+                            _classMethods, _stateAliases, _accessors, _visited, _depth + 1);
                         sub.Visit(hbody);
                         Errors.AddRange(sub.Errors);
                     }

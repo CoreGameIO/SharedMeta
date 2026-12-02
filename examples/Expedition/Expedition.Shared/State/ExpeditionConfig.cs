@@ -8,7 +8,7 @@ namespace Expedition.Shared
     /// Static configuration for expedition map generation and gameplay balance.
     /// Provided by IMetaConfigProvider on the server, sent to clients on subscribe.
     /// </summary>
-    [MetaConfig(Default = true)]
+    [MetaConfig]
     [MemoryPackable, MessagePackObject]
     // Per-client config delivery: client app 1.x → 1.x.* config (lean economy);
     //                            client app 2.x → 2.x.* config (boosted economy).

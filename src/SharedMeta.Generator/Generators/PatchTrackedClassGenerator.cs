@@ -38,7 +38,7 @@ namespace SharedMeta.Generator.Generators
             var serviceInterfaceSymbol = attr.ConstructorArguments[0].Value as INamedTypeSymbol;
             var serviceInterfaceName = serviceInterfaceSymbol?.ToDisplayString() ?? "";
 
-            // 0.24.2+ Decoupled from DeepDesync, evaluated at STATE level: emit the copy for every
+            // Decoupled from DeepDesync, evaluated at STATE level: emit the copy for every
             // service on a state if any service on that state needs patch tracking (force-patch-able
             // or DeepDesync). This covers siblings — a force-patched call fanning out to a sibling
             // service on the same state must run the sibling's tracked copy too, or its mutations
@@ -52,14 +52,16 @@ namespace SharedMeta.Generator.Generators
             var originalClassName = symbol.Name;
             var patchTrackedClassName = originalClassName + "_PatchTracked";
 
-            // Collect all method bodies from the syntax tree
-            var methods = node.Members.OfType<MethodDeclarationSyntax>().ToList();
-            var fields = node.Members.OfType<FieldDeclarationSyntax>().ToList();
-            var properties = node.Members.OfType<PropertyDeclarationSyntax>().ToList();
+            // Members of every partial part: the copy is a separate class that must implement the
+            // whole interface, so a method kept in a second file has to be copied too — along with
+            // the usings of that file, which its body was written against.
+            var parts = Utilities.PartialDeclarations.Parts(node, symbol);
+            var methods = parts.SelectMany(p => p.Members.OfType<MethodDeclarationSyntax>()).ToList();
+            var fields = parts.SelectMany(p => p.Members.OfType<FieldDeclarationSyntax>()).ToList();
+            var properties = parts.SelectMany(p => p.Members.OfType<PropertyDeclarationSyntax>()).ToList();
 
-            // Collect using directives from the source file
-            var root = node.SyntaxTree.GetRoot();
-            var usings = root.DescendantNodes().OfType<UsingDirectiveSyntax>()
+            var usings = parts.Select(p => p.SyntaxTree).Distinct()
+                .SelectMany(t => t.GetRoot().DescendantNodes().OfType<UsingDirectiveSyntax>())
                 .Select(u => u.ToFullString().Trim())
                 .Distinct()
                 .ToList();
@@ -94,7 +96,7 @@ namespace SharedMeta.Generator.Generators
                 sb.AppendLine($"    public class {patchTrackedClassName}");
             sb.AppendLine("    {");
 
-            // 0.20.0: Context is a typed instance property; user-code hot path no longer
+            // Context is a typed instance property; user-code hot path no longer
             // needs AsyncLocal. Provider's lazy Get{Name}PatchTracked() sets it on server,
             // client-side ApiClient SetContext() before invocation, sibling getters on
             // transient impls. AsyncLocal fallback retained for framework-internal generated
@@ -120,38 +122,14 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("        }");
             sb.AppendLine();
 
-            // Config accessor — same as original
             if (serviceInterfaceSymbol != null)
             {
-                var metaServiceAttr = serviceInterfaceSymbol.GetAttributes().FirstOrDefault(a =>
-                    a.AttributeClass?.ToDisplayString() == "SharedMeta.Core.MetaServiceAttribute");
-                if (metaServiceAttr != null)
-                {
-                    string? configTypeName = null;
-                    var configTypeArg = metaServiceAttr.NamedArguments.FirstOrDefault(a => a.Key == "ConfigType");
-                    if (!configTypeArg.Value.IsNull && configTypeArg.Value.Value is INamedTypeSymbol configTypeSymbol)
-                        configTypeName = configTypeSymbol.ToDisplayString();
-                    else
-                    {
-                        var defaultConfigArg = metaServiceAttr.NamedArguments.FirstOrDefault(a => a.Key == "DefaultConfig");
-                        if (!defaultConfigArg.Value.IsNull && defaultConfigArg.Value.Value is true)
-                            configTypeName = FindDefaultConfigType(compilation);
-                    }
-                    if (configTypeName != null)
-                    {
-                        sb.AppendLine($"        protected {configTypeName} Config => ({configTypeName})Context.Config!;");
-                        sb.AppendLine();
-                    }
-                }
-
-                // 0.33.0+ [ServiceConfig] accessors. The copy is a separate class and inherits
+                // [ServiceConfig] accessors. The copy is a separate class and inherits
                 // nothing, so every name a method body can mention has to exist here too —
                 // without these, a service declaring [ServiceConfig] simply fails to compile the
                 // moment it asks for patch tracking.
                 //
-                // Read-only, unlike the original's settable pair: only the raw impl is pinned by
-                // Get{Iface}SiblingAsync, and the copy reads the shared Context — the same
-                // contract the legacy Config accessor above already follows.
+                // Read-only: the copy reads the call's configs from the shared Context.
                 foreach (var scAttr in serviceInterfaceSymbol.GetAttributes())
                 {
                     if (scAttr.AttributeClass?.ToDisplayString() != "SharedMeta.Core.ServiceConfigAttribute")
@@ -213,118 +191,52 @@ namespace SharedMeta.Generator.Generators
             // Dependency accessors come from the same emitter as the raw impl's Context partial:
             // the copy inherits nothing, and a separately maintained set drifted (a bridge
             // dependency produced a call to a method MetaContext never had).
-            ContextInjectionGenerator.GenerateDependencyAccessors(sb, symbol, attr, stateTypeName);
+            ContextInjectionGenerator.GenerateDependencyAccessors(sb, symbol, attr, stateTypeName, compilation);
 
-            // Build set of methods to skip (server-only, MetaInit, IsAuthorized)
-            var skipMethods = new HashSet<string> { "IsAuthorized" };
-            if (serviceInterfaceSymbol != null)
-            {
-                foreach (var member in serviceInterfaceSymbol.GetMembers().OfType<IMethodSymbol>())
-                {
-                    // Check for [MetaInit] on implementation
-                    // Check for GenerateClientApi = false on interface method
-                    var metaMethodAttr = member.GetAttributes().FirstOrDefault(a =>
-                        a.AttributeClass?.ToDisplayString() == "SharedMeta.Core.MetaMethodAttribute");
-                    if (metaMethodAttr != null)
-                    {
-                        var genApiArg = metaMethodAttr.NamedArguments.FirstOrDefault(a => a.Key == "GenerateClientApi");
-                        if (!genApiArg.Value.IsNull && genApiArg.Value.Value is false)
-                            skipMethods.Add(member.Name);
-                    }
-                }
-            }
-
-            // Copy method bodies — skip server-only methods that never run on client
-            var skippedMethods = new HashSet<string>();
+            // Every method body is copied, server-only and [MetaInit] included: the copy must satisfy
+            // the service interface and serve cross-entity calls. Attributes are stripped so markers
+            // such as [MetaInit] / [Trigger] are not discovered twice.
+            //
+            // State objects stay wrapped through the copy (PatchRetyper): a helper method of the
+            // service that takes a SessionPlayerRecord takes its wrapper here, so its writes are
+            // tracked instead of failing to compile or escaping the patch. Interface methods keep
+            // their signatures (the copy implements the interface); their bodies are retyped too.
+            //
+            // #line maps every copied body back to the user's file: a compile error or a SMPATCH002
+            // in the copy points at the code the user wrote.
+            var patchInfo = StatePatchGenerator.Analyze(stateTypeSymbol, compilation);
+            var typeMap = patchInfo != null ? new PatchTypeMap(patchInfo) : null;
+            var readOnly = new PatchReadOnlyAnalysis(compilation);
             foreach (var method in methods)
             {
-                var methodName = method.Identifier.Text;
-
-                // Check attributes on the implementation
-                var methodAttrs = method.AttributeLists.SelectMany(a => a.Attributes).ToList();
-
-                // Skip [MetaInit] — initialization, not replayed on client
-                if (methodAttrs.Any(a => a.Name.ToString().Contains("MetaInit")))
-                {
-                    skippedMethods.Add(methodName);
-                    continue;
-                }
-
-                // Skip methods marked as server-only in the interface
-                if (skipMethods.Contains(methodName))
-                {
-                    skippedMethods.Add(methodName);
-                    continue;
-                }
-
                 sb.AppendLine();
-                // Strip attributes from the copy
-                var methodWithoutAttrs = method.WithAttributeLists(SyntaxFactory.List<AttributeListSyntax>());
+                MethodDeclarationSyntax emitted = method;
+                if (typeMap != null)
+                {
+                    var model = compilation.GetSemanticModel(method.SyntaxTree);
+                    var methodSymbol = model.GetDeclaredSymbol(method);
+                    bool implementsInterface = methodSymbol != null && (methodSymbol.ExplicitInterfaceImplementations.Length > 0
+                        || methodSymbol.ContainingType.AllInterfaces.SelectMany(i => i.GetMembers())
+                            .Any(m => SymbolEqualityComparer.Default.Equals(methodSymbol.ContainingType.FindImplementationForInterfaceMember(m), methodSymbol)));
+                    var rewriter = new PatchRetyper(model, typeMap, retypeSignature: !implementsInterface && !methodSymbol!.IsOverride, readOnly,
+                        retypedClass: symbol);
+                    emitted = (MethodDeclarationSyntax)rewriter.Visit(method);
+                }
+                var methodWithoutAttrs = emitted.WithAttributeLists(SyntaxFactory.List<AttributeListSyntax>()).WithoutLeadingTrivia();
+                var firstToken = method.Modifiers.Count > 0 ? method.Modifiers[0] : method.ReturnType.GetFirstToken();
+                var line = firstToken.GetLocation().GetLineSpan();
+                var path = method.SyntaxTree.FilePath;
+                if (!string.IsNullOrEmpty(path))
+                    sb.AppendLine($"#line {line.StartLinePosition.Line + 1} \"{path.Replace("\\", "\\\\")}\"");
                 sb.AppendLine("        " + methodWithoutAttrs.ToFullString().Trim());
-            }
-
-            // Server-only and MetaInit methods: copy verbatim (they run on server, not replayed on client)
-            // These need to exist for interface compliance and cross-entity calls
-            foreach (var method in methods)
-            {
-                var methodName = method.Identifier.Text;
-                if (!skippedMethods.Contains(methodName)) continue;
-
-                sb.AppendLine();
-                var methodWithoutAttrs = method.WithAttributeLists(SyntaxFactory.List<AttributeListSyntax>());
-                sb.AppendLine("        " + methodWithoutAttrs.ToFullString().Trim());
+                if (!string.IsNullOrEmpty(path))
+                    sb.AppendLine("#line default");
             }
 
             sb.AppendLine("    }");
             sb.AppendLine("}");
 
             return sb.ToString();
-        }
-
-        private static string? FindDefaultConfigType(Compilation compilation)
-        {
-            // Walk current compilation AND referenced assemblies. Prior to 0.20.2 this only
-            // scanned compilation.SyntaxTrees, so a config class declared in a referenced
-            // project was invisible — see the matching fix in ServiceRegistrationGenerator.
-            var result = FindDefaultConfigTypeInNamespace(compilation.Assembly.GlobalNamespace);
-            if (result != null) return result;
-
-            foreach (var reference in compilation.References)
-            {
-                if (compilation.GetAssemblyOrModuleSymbol(reference) is not IAssemblySymbol asm) continue;
-                var name = asm.Name;
-                if (name.StartsWith("System") || name.StartsWith("Microsoft") ||
-                    name.StartsWith("netstandard") || name == "mscorlib" ||
-                    name.StartsWith("Orleans") || name == "MemoryPack" ||
-                    name == "MemoryPack.Core" || name == "MessagePack" ||
-                    name == "MessagePack.Annotations")
-                    continue;
-
-                result = FindDefaultConfigTypeInNamespace(asm.GlobalNamespace);
-                if (result != null) return result;
-            }
-            return null;
-        }
-
-        private static string? FindDefaultConfigTypeInNamespace(INamespaceSymbol ns)
-        {
-            foreach (var type in ns.GetTypeMembers())
-            {
-                var attr = type.GetAttributes().FirstOrDefault(a =>
-                    a.AttributeClass?.ToDisplayString() == "SharedMeta.Core.MetaConfigAttribute");
-                if (attr != null)
-                {
-                    var defaultArg = attr.NamedArguments.FirstOrDefault(a => a.Key == "Default");
-                    if (!defaultArg.Value.IsNull && defaultArg.Value.Value is true)
-                        return type.ToDisplayString();
-                }
-            }
-            foreach (var childNs in ns.GetNamespaceMembers())
-            {
-                var result = FindDefaultConfigTypeInNamespace(childNs);
-                if (result != null) return result;
-            }
-            return null;
         }
     }
 }

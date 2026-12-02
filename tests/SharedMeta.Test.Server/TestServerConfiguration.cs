@@ -48,6 +48,8 @@ public static class TestServerConfiguration
         new(v => new InitStartKitConfig { Major = v.Major, StartGold = 100 * v.Major });
     public static readonly AsyncOnlyEchoConfigProvider<FreshInitConfig> FreshInitProvider =
         new(v => new FreshInitConfig { Major = v.Major, Minor = v.Minor });
+    public static readonly AsyncOnlyEchoConfigProvider<AsyncFloorConfig> AsyncFloorProvider =
+        new(v => new AsyncFloorConfig { Major = v.Major, Minor = v.Minor });
 
     /// <summary>
     /// Register all test meta services using generated ConfigureMeta.
@@ -72,7 +74,7 @@ public static class TestServerConfiguration
         services.AddSingleton<IMetaConfigProvider<GlobalScopeConfig>>(new TestGlobalScopeConfigProvider());
         services.AddSingleton<IMetaConfigProvider<MultiConfigA>>(new TestMultiConfigAProvider());
         services.AddSingleton<IMetaConfigProvider<MultiConfigB>>(new TestMultiConfigBProvider());
-        // 0.33.0 [ServiceConfig] fixture: legacy primary + two independently-versioned entries.
+        // 0.33.0 [ServiceConfig] fixture: three independently-versioned entries.
         services.AddSingleton<IMetaConfigProvider<AdditionalFixturePrimaryConfig>>(new TestAdditionalFixturePrimaryConfigProvider());
         services.AddSingleton<IMetaConfigProvider<AdditionalFixtureBalanceConfig>>(new TestAdditionalFixtureBalanceConfigProvider());
         services.AddSingleton<IMetaConfigProvider<AdditionalFixtureSeasonConfig>>(new TestAdditionalFixtureSeasonConfigProvider());
@@ -84,6 +86,10 @@ public static class TestServerConfiguration
         services.AddSingleton<IMetaConfigProvider<ServiceConfigGlobalScopeConfig>>(new TestServiceConfigGlobalScopeConfigProvider());
         // 0.33.0 Phase B: [ServiceConfig] schema-floor migration parity fixture.
         services.AddSingleton<IMetaConfigProvider<ServiceConfigMigrationConfig>>(new TestServiceConfigMigrationConfigProvider());
+        services.AddSingleton<IMetaConfigProvider<SharedMigrationConfig>>(new TestSharedMigrationConfigProvider());
+        services.AddSingleton<IMetaConfigProvider<BoundaryConfig>>(new TestBoundaryConfigProvider());
+        services.AddSingleton<IMetaConfigProvider<AsyncFloorConfig>>(AsyncFloorProvider);
+        services.AddSingleton<IMetaConfigProvider<ExecutedReplayConfig>>(new TestExecutedReplayConfigProvider());
         // Live-rollout fixture: a provider whose content an admin can republish at runtime.
         // Singleton, and the test mutates the same instance the grains read.
         services.AddSingleton<IMetaConfigProvider<RolloutConfig>>(RolloutConfigProvider);
@@ -94,8 +100,14 @@ public static class TestServerConfiguration
         services.AddSingleton<IMetaConfigProvider<FreshInitConfig>>(FreshInitProvider);
         // Config-aware argument transformer fixture.
         services.AddSingleton<IMetaConfigProvider<ItemCatalogConfig>>(new TestItemCatalogConfigProvider());
+        // Config pool fixture: two services on one state, each with its own config.
+        services.AddSingleton<IMetaConfigProvider<PoolShopConfig>>(new TestPoolShopConfigProvider());
+        services.AddSingleton<IMetaConfigProvider<PoolVaultConfig>>(new TestPoolVaultConfigProvider());
+        // Second service assembly on this server (SharedMeta.Test.SplitConfig.Services).
+        services.AddSingleton<IMetaConfigProvider<SharedMeta.Test.SplitConfig.Models.SplitConsumerConfig>>(new TestSplitConsumerConfigProvider());
         // _PatchTracked copy dependency fixture: the [ServerMetaService] bridge.
         services.AddTransient<IPatchCopyBridge, TestPatchCopyBridge>();
+        services.AddTransient<ICycleBridge, TestCycleBridge>();
         services.AddSingleton<IConfigVersionResolver>(ConfigVersionResolver);
         return services.ConfigureMeta(configureServices);
     }
@@ -109,14 +121,17 @@ public class TestConfigVersionResolver : IConfigVersionResolver
 {
     public string CurrentClientVersion { get; set; } = "1.0.0";
 
-    public MetaConfigVersion ResolveVersion(string stateTypeName, string entityId, MetaConfigVersion defaultVersion)
-        => defaultVersion;
+    /// <summary>Per-(config type, entity) override for A/B tests; absent → the default.</summary>
+    public Dictionary<(string ConfigType, string EntityId), MetaConfigVersion> Overrides { get; } = new();
+
+    public MetaConfigVersion ResolveVersion(string configTypeName, string stateTypeName, string entityId, MetaConfigVersion defaultVersion)
+        => Overrides.TryGetValue((configTypeName, entityId), out var v) ? v : defaultVersion;
 }
 
 /// <summary>
 /// Provider for <see cref="SharedScopeConfig"/>: returns a config whose Major/Minor/Patch
 /// fields mirror the requested version. Tests assert which version got pinned by reading
-/// these fields back from <c>Context.Config</c> via the service's RecordConfig method.
+/// these fields back from the bound config via the service's RecordConfig method.
 /// </summary>
 public class TestSharedScopeConfigProvider : IMetaConfigProvider<SharedScopeConfig>
 {
@@ -203,6 +218,25 @@ public class TestCounterAltConfigProvider : IMetaConfigProvider<CounterAltConfig
     public CounterAltConfig GetConfig(MetaConfigVersion version) => _instance;
 }
 
+/// <summary>Echoes the version: <c>Price = Major * 100</c>.</summary>
+public class TestPoolShopConfigProvider : IMetaConfigProvider<PoolShopConfig>
+{
+    public PoolShopConfig GetConfig(MetaConfigVersion version) => new() { Price = version.Major * 100 };
+}
+
+/// <summary>Fixed instance for the second service assembly's config.</summary>
+public class TestSplitConsumerConfigProvider : IMetaConfigProvider<SharedMeta.Test.SplitConfig.Models.SplitConsumerConfig>
+{
+    private readonly SharedMeta.Test.SplitConfig.Models.SplitConsumerConfig _instance = new();
+    public SharedMeta.Test.SplitConfig.Models.SplitConsumerConfig GetConfig(MetaConfigVersion version) => _instance;
+}
+
+/// <summary>Echoes the version: <c>Capacity = Major * 1000</c>.</summary>
+public class TestPoolVaultConfigProvider : IMetaConfigProvider<PoolVaultConfig>
+{
+    public PoolVaultConfig GetConfig(MetaConfigVersion version) => new() { Capacity = version.Major * 1000 };
+}
+
 /// <summary>Provider for <see cref="AdditionalFixturePrimaryConfig"/> — fixed value, not version-dependent.</summary>
 public class TestAdditionalFixturePrimaryConfigProvider : IMetaConfigProvider<AdditionalFixturePrimaryConfig>
 {
@@ -254,6 +288,16 @@ public class AsyncOnlyEchoConfigProvider<TConfig> : IMetaConfigProvider<TConfig>
 
     public Task<TConfig> GetConfigAsync(MetaConfigVersion version)
         => Task.FromResult(_cache.GetOrAdd(version, _create));
+}
+
+/// <summary>Server side of <see cref="ICycleBridge"/>: calls the target through its ServerApi.</summary>
+public class TestCycleBridge : ICycleBridge
+{
+    private readonly Orleans.IGrainFactory _grains;
+    public TestCycleBridge(Orleans.IGrainFactory grains) => _grains = grains;
+
+    public Task<int> Ping(string target, string back, int depth)
+        => _grains.GetServerApi<IPingPongService>(target).PingAsync(back, depth);
 }
 
 /// <summary>Server side of <see cref="IPatchCopyBridge"/>.</summary>
@@ -312,11 +356,36 @@ public class TestMigrationConfigProvider : IMetaConfigProvider<MigrationConfig>
 /// <summary>Provider for <see cref="ServiceConfigMigrationConfig"/> — Major/Minor echo the resolved version, same pattern as <see cref="TestMigrationConfigProvider"/>.</summary>
 public class TestServiceConfigMigrationConfigProvider : IMetaConfigProvider<ServiceConfigMigrationConfig>
 {
+    /// <summary>What this provider reports as published, for [NoMigrate] floor resolution.</summary>
+    public static readonly MetaConfigVersion[] Published =
+        { new(0, 5, 0), new(1, 0, 0), new(1, 3, 0), new(2, 0, 0) };
+
     public ServiceConfigMigrationConfig GetConfig(MetaConfigVersion version) => new ServiceConfigMigrationConfig
     {
         Major = version.Major,
         Minor = version.Minor,
     };
+
+    public bool TryResolveLatestBelow(MetaConfigVersion bound, out MetaConfigVersion version)
+    {
+        version = Published.Where(v => v < bound).DefaultIfEmpty().Max();
+        return version != default;
+    }
+}
+
+public class TestBoundaryConfigProvider : IMetaConfigProvider<BoundaryConfig>
+{
+    public BoundaryConfig GetConfig(MetaConfigVersion version) => new BoundaryConfig { Step = version.Major * 10 };
+}
+
+public class TestExecutedReplayConfigProvider : IMetaConfigProvider<ExecutedReplayConfig>
+{
+    public ExecutedReplayConfig GetConfig(MetaConfigVersion version) => new ExecutedReplayConfig { Step = (version.Minor + 1) * 10 };
+}
+
+public class TestSharedMigrationConfigProvider : IMetaConfigProvider<SharedMigrationConfig>
+{
+    public SharedMigrationConfig GetConfig(MetaConfigVersion version) => new SharedMigrationConfig { Major = version.Major };
 }
 
 /// <summary>

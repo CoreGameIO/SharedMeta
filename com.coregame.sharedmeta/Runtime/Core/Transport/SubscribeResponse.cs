@@ -53,11 +53,11 @@ namespace SharedMeta.Core.Transport
         /// </summary>
         [Id(10), Key(10)] public EntityAugmentedCapabilities? AugmentedCapabilities { get; set; }
 
+        // Id 11 (positional version list) is retired — never reuse.
         /// <summary>
-        /// Resolved <see cref="MetaConfigVersion"/> for the entity's legacy primary config
-        /// (index 0, when declared) and every <see cref="SharedMeta.Core.ServiceConfigAttribute"/>
-        /// entry (remaining indices, declaration order). Null/empty means "no config system".
+        /// Resolved config versions for every config type of the entity, keyed by
+        /// <see cref="SharedMeta.Core.ConfigTypeKey"/>. Null/empty means "no configs".
         /// </summary>
-        [Id(11), Key(11)] public System.Collections.Generic.List<MetaConfigVersion>? ConfigVersions { get; set; }
+        [Id(12), Key(12)] public System.Collections.Generic.List<ConfigVersionEntry>? ConfigVersions { get; set; }
     }
 }

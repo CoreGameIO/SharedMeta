@@ -1,4 +1,3 @@
-using MemoryPack;
 
 namespace SharedMeta.Core.Patch
 {
@@ -37,10 +36,9 @@ namespace SharedMeta.Core.Patch
     /// ops accumulate in <see cref="PatchNode.StructuralOps"/> in submission order, and
     /// the receiver applies them via <see cref="CollectionPatchApplier"/> in the same order.
     /// </summary>
-    [MemoryPackable]
     public partial class PatchListOp
     {
-        [MemoryPackOrder(0)] public PatchListOpKind Kind { get; set; }
+        public PatchListOpKind Kind { get; set; }
 
         /// <summary>
         /// Index at the time the op was recorded. Sender keeps element children in sync
@@ -48,13 +46,13 @@ namespace SharedMeta.Core.Patch
         /// reshapes the list, so by the time the op is dispatched the index is canonical
         /// for the post-op state.
         /// </summary>
-        [MemoryPackOrder(1)] public int Index { get; set; }
+        public int Index { get; set; }
 
         /// <summary>
         /// Packed payload — full element bytes for <see cref="PatchListOpKind.Insert"/>,
         /// <see cref="PatchListOpKind.Set"/> and <see cref="PatchListOpKind.FullReplace"/>;
         /// null otherwise.
         /// </summary>
-        [MemoryPackOrder(2)] public byte[]? ElementBytes { get; set; }
+        public byte[]? ElementBytes { get; set; }
     }
 }

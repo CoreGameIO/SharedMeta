@@ -63,6 +63,30 @@ namespace SharedMeta.Server.Core
             => new MetaConfigVersion(major, minor, 0);
 
         /// <summary>
+        /// The latest patch of a <c>Major.Minor</c> branch that is at least <paramref name="minPatch"/>
+        /// — the <c>"M.m.N+"</c> config pattern. The default asks <see cref="ResolveLatestMatching(int, int)"/>
+        /// and, when that is older, names <c>M.m.minPatch</c> itself (a provider without patch
+        /// tracking has nothing better to offer).
+        /// </summary>
+        MetaConfigVersion ResolveLatestMatching(int major, int minor, int minPatch)
+        {
+            var latest = ResolveLatestMatching(major, minor);
+            return latest.Patch >= minPatch ? latest : new MetaConfigVersion(major, minor, minPatch);
+        }
+
+        /// <summary>
+        /// The highest published version strictly below <paramref name="bound"/>. Used by
+        /// <c>[NoMigrate]</c> calls to find the newest config an entity can run under without
+        /// migrating past its schema. Returns false when the provider does not track its published
+        /// versions (the default); the framework then falls back to the schema's threshold branch.
+        /// </summary>
+        bool TryResolveLatestBelow(MetaConfigVersion bound, out MetaConfigVersion version)
+        {
+            version = default;
+            return false;
+        }
+
+        /// <summary>
         /// Resolve the config version for a specific connecting client's app version using
         /// the <see cref="MetaConfigVersionAttribute"/> rules on the config class.
         ///
@@ -76,7 +100,7 @@ namespace SharedMeta.Server.Core
         /// framework's per-call dispatch path. <see cref="EntityScope.Private"/> /
         /// <see cref="EntityScope.Shared"/> entities use the pinned version once a real
         /// subscriber has joined; cold-call dispatch substitutes <c>CurrentClientVersion</c>
-        /// inside the generated <c>GetCachedConfigForClient</c>.
+        /// inside the generated <c>GetCachedServiceConfigsForClient</c>.
         /// </para>
         /// <para>
         /// When no <c>[MetaConfigVersion]</c> rule matches the supplied version, returns
@@ -101,7 +125,7 @@ namespace SharedMeta.Server.Core
                 return default;
 
             return request.PatchIsLatest
-                ? ResolveLatestMatching(request.Major, request.Minor)
+                ? ResolveLatestMatching(request.Major, request.Minor, request.PatchMin)
                 : new MetaConfigVersion(request.Major, request.Minor, request.PatchMin);
         }
 

@@ -163,6 +163,47 @@ public class EntityScopeAdvancedTests
     }
 
     // ═════════════════════════════════════════════════════════════════════════════
+    //  T1c: a config served under one session's pin must not outlive the pin.
+    //
+    //  Session 1: A ("1.0.0") pins 1.0.0; B ("1.0.5") joins and calls, running under A's pin.
+    //  Both leave (pin cleared, activation stays). Session 2: B subscribes first and pins 1.0.5.
+    //  B's call must run under 1.0.5 — the per-grain config cache once keyed the instance by
+    //  B's client version and kept serving session 1's 1.0.0 while stamping 1.0.5 as executed.
+    // ═════════════════════════════════════════════════════════════════════════════
+    [Fact(Timeout = 60_000)]
+    public async Task Shared_ConfigServedUnderPreviousPin_IsNotReusedAfterRePin()
+    {
+        var entityId = UniqueId("scope-share-repin-");
+        var aId = UniqueId("a-");
+        var bId = UniqueId("b-");
+        var server = CreateServer();
+
+        {
+            await using var clientA = new TestClientSetup(server, aId, clientAppVersion: "1.0.0");
+            await clientA.ConnectAsync();
+            await clientA.CreateResolver().GetServiceAsync<SharedScopeServiceApiClient>(entityId);
+
+            await using var clientB = new TestClientSetup(server, bId, clientAppVersion: "1.0.5");
+            await clientB.ConnectAsync();
+            var bApi = await clientB.CreateResolver().GetServiceAsync<SharedScopeServiceApiClient>(entityId);
+            await bApi.RecordConfigAsync();
+
+            var qapi = new SharedScopeServiceQueryApi(clientB.Connection, clientB.Serializer).EntityApi(entityId);
+            Assert.Equal(0, (await qapi.GetLastConfigAsync()).Patch);   // A's pin
+        }
+
+        {
+            await using var clientB = new TestClientSetup(server, bId, clientAppVersion: "1.0.5");
+            await clientB.ConnectAsync();
+            var bApi = await clientB.CreateResolver().GetServiceAsync<SharedScopeServiceApiClient>(entityId);
+            await bApi.RecordConfigAsync();
+
+            var qapi = new SharedScopeServiceQueryApi(clientB.Connection, clientB.Serializer).EntityApi(entityId);
+            Assert.Equal(5, (await qapi.GetLastConfigAsync()).Patch);   // B's own pin now
+        }
+    }
+
+    // ═════════════════════════════════════════════════════════════════════════════
     //  T2: Multi-config [MetaStateVersion] AND-gate.
     //
     //  MultiConfigState declares schema 2 = (MultiConfigA ≥ 2.0) AND (MultiConfigB ≥ 2.0).
@@ -200,42 +241,71 @@ public class EntityScopeAdvancedTests
     }
 
     // ═════════════════════════════════════════════════════════════════════════════
-    //  T3: ForceMigrateToFloorAsync poверх активного pin.
+    //  T3: ForceMigrateToFloorAsync on an entity with a live, pinned subscriber.
     //
-    //  Flow: A subscribes Shared entity at "1.0.0" → pin 1.0, schema 1. Admin calls
-    //  ForceMigrateToFloorAsync("3.0.0") — schema advances to 3 even though A is still
-    //  pinned at 1.0. The pin itself is NOT overwritten (still 1.0.0); only state.Version
-    //  changes. New subscribers at 3.0.0 would now be required to pass the schema-3
-    //  compat gate (Major.Minor matching the pinned 1.0.0 — they wouldn't be admitted
-    //  to the Shared session because the schema requires 3.0 but the SESSION pin is 1.0,
-    //  i.e., a mismatch that the gate rejects). Test asserts state advancement; subsequent
-    //  use of the entity is project-side cleanup (typically followed by force-unsubscribe).
+    //  The owner subscribes at "1.0.0" → pin 1.x, schema 1. A plain force-migrate leaves the
+    //  entity alone (its subscriber holds the branch being retired). With evenWithSubscribers
+    //  the schema advances to 3, the [MetaInit] steps run under the floor's config (3.x) — not
+    //  under the owner's 1.x pin — and the owner's subscription is revoked: it re-subscribes
+    //  and gets the migrated state.
     // ═════════════════════════════════════════════════════════════════════════════
     [Fact(Timeout = 60_000)]
-    public async Task ForceMigrate_OverActivePin_AdvancesSchemaWithoutOverwritingPin()
+    public async Task ForceMigrate_WithLiveSubscriber_SkipsUnlessForced_ThenTheSubscriberReloads()
     {
-        // Use Private MigrationTestState — it has the right [MetaStateVersion] thresholds (1.0/2.0/3.0)
-        // and is owned by a single subscriber, so reading post-force state through the same client is
-        // straightforward. Pin behaviour on Shared mirrors Private at the pin-level (both establish on
-        // first subscribe + survive grain activation).
         var ownerId = UniqueId("force-pinned-");
         var server = CreateServer();
         await using var ownerClient = new TestClientSetup(server, ownerId, clientAppVersion: "1.0.0");
         await ownerClient.ConnectAsync();
-        await ownerClient.CreateResolver().GetServiceAsync<MigrationTestServiceApiClient>(ownerId);
+        var resolver = ownerClient.CreateResolver();
+        await resolver.GetServiceAsync<MigrationTestServiceApiClient>(ownerId);
 
         var qapi = new MigrationTestServiceQueryApi(ownerClient.Connection, ownerClient.Serializer).EntityApi(ownerId);
         Assert.Equal(1, await qapi.GetValueAsync());
 
-        // Admin force-migrate — owner is still subscribed; entity grain has active pin at 1.0.
         var entityGrain = _fixture.GrainFactory.GetGrain<IEntityGrain<MigrationTestState>>(ownerId);
-        var migrated = await entityGrain.ForceMigrateToFloorAsync("3.0.0");
-        Assert.True(migrated, "force-migrate should advance schema even with an active pin");
+        Assert.Equal(ForceMigrateOutcome.SkippedActiveSubscribers, await entityGrain.ForceMigrateToFloorAsync("3.0.0"));
+        Assert.Equal(1, await qapi.GetValueAsync());
 
-        // State schema advanced to 3 (each [MetaInit] step ran under its transition config); pin
-        // remains at 1.0 (admin force-migrate doesn't touch ActiveConfigPins). Owner can still
-        // query — pin keeps their config dispatch at 1.0; state.Value reflects the advanced schema.
+        Assert.Equal(ForceMigrateOutcome.Migrated, await entityGrain.ForceMigrateToFloorAsync("3.0.0", evenWithSubscribers: true));
         Assert.Equal(3, await qapi.GetValueAsync());
+
+        await WaitUntilAsync(() => resolver.GetState<MigrationTestState>(ownerId).Value == 3);
+        var local = resolver.GetState<MigrationTestState>(ownerId);
+        Assert.Equal(3, local.InitLog[^1].Major);   // floor config, not the 1.x pin
+    }
+
+    private static async Task WaitUntilAsync(Func<bool> condition)
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        while (!condition())
+        {
+            if (DateTime.UtcNow > deadline) throw new TimeoutException("Condition not reached.");
+            await Task.Delay(10);
+        }
+    }
+
+    // ═════════════════════════════════════════════════════════════════════════════
+    //  T3b: a newer client joining a live, pinned session does not migrate it.
+    //
+    //  A ("1.0.0") opens the Shared match at schema 1 under pin 1.0. B ("2.0.0") joins: the
+    //  schema must stay 1 (A would never hear of a migration) until the session ends.
+    // ═════════════════════════════════════════════════════════════════════════════
+    [Fact(Timeout = 60_000)]
+    public async Task Shared_NewerJoiner_DoesNotMigrateLiveSession()
+    {
+        var entityId = UniqueId("scope-share-nomig-");
+        var server = CreateServer();
+
+        await using var clientA = new TestClientSetup(server, UniqueId("a-"), clientAppVersion: "1.0.0");
+        await clientA.ConnectAsync();
+        await clientA.CreateResolver().GetServiceAsync<SharedMigrationServiceApiClient>(entityId);
+
+        await using var clientB = new TestClientSetup(server, UniqueId("b-"), clientAppVersion: "2.0.0");
+        await clientB.ConnectAsync();
+        await clientB.CreateResolver().GetServiceAsync<SharedMigrationServiceApiClient>(entityId);
+
+        var qapi = new SharedMigrationServiceQueryApi(clientB.Connection, clientB.Serializer).EntityApi(entityId);
+        Assert.Equal(1, await qapi.GetValueAsync());
     }
 
     // ═════════════════════════════════════════════════════════════════════════════

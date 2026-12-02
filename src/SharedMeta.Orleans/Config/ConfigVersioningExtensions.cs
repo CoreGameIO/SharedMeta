@@ -1,5 +1,6 @@
 using System.Threading.Tasks;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using SharedMeta.Server.Core;
 using SharedMeta.Server.Core.Config;
 
@@ -18,12 +19,12 @@ namespace SharedMeta.Orleans.Config
     /// });
     /// </code>
     ///
-    /// <para>Initialization (subscribe to the directory grain, seed the cache) is opt-in via
-    /// <see cref="WarmUpConfigProvidersAsync"/> at startup — until that runs, the provider
-    /// is alive but has not yet established its observer subscription and known-versions
-    /// list is empty. Either call WarmUp explicitly or rely on lazy initialization
-    /// (BroadcastingConfigProvider.GetConfigAsync will hit the registry on first call;
-    /// observer subscription happens at WarmUp time or when first manually triggered).</para>
+    /// <para>Initialization (subscribe to the directory grain, load the published versions) is
+    /// required and is not done lazily: the bootstrap hosted service registered by
+    /// <c>ConfigureConfigs</c> runs it, or
+    /// call <see cref="WarmUpConfigProvidersAsync"/> at startup. Until then the provider knows no
+    /// published versions — <c>GetConfigAsync</c> still reads the registry for an exact version,
+    /// but every "latest patch" resolution fails and publishes are not observed.</para>
     /// </summary>
     public static class ConfigVersioningExtensions
     {
@@ -34,7 +35,7 @@ namespace SharedMeta.Orleans.Config
         /// </summary>
         public static IServiceCollection AddSharedMetaConfigVersioning(this IServiceCollection services)
         {
-            services.AddSingleton<IConfigRegistry, GrainConfigRegistry>();
+            services.TryAddSingleton<IConfigRegistry, GrainConfigRegistry>();
             return services;
         }
 
@@ -63,7 +64,8 @@ namespace SharedMeta.Orleans.Config
         /// directory grain and pull the initial known-versions snapshot. Call once during
         /// silo startup — for example from <c>IHostedService.StartAsync</c> or an
         /// <c>ISiloLifecycleParticipant</c> hook — before the silo begins serving traffic.
-        /// Without this call, providers initialize lazily on first <c>GetConfigAsync</c>.
+        /// Not needed with <c>ConfigureConfigs</c>, whose bootstrap hosted service warms every
+        /// catalogued provider.
         /// </summary>
         public static async Task WarmUpConfigProvidersAsync(this System.IServiceProvider serviceProvider, params System.Type[] configTypes)
         {

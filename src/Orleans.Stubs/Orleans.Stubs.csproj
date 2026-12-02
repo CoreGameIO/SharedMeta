@@ -6,6 +6,10 @@
     <LangVersion>latest</LangVersion>
     <IsPackable>false</IsPackable>
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <!-- The MessagePack stubs are for Unity (UPM source) only. This DLL ships inside the Core
+         NuGet package, where stub types would collide (CS0433) with a consumer's real
+         MessagePack; Core's netstandard2.1 build takes them from MessagePack.Annotations. -->
+    <DefineConstants>$(DefineConstants);HAS_MESSAGEPACK</DefineConstants>
   </PropertyGroup>
 
   <!-- Source files live in the UPM package directory -->

@@ -20,6 +20,9 @@ public class DeepDesyncActivationTests
 {
     private readonly TestClusterFixture _fixture;
 
+    // The debug API is closed unless the host opts in.
+    private static readonly SharedMeta.Server.Core.Transport.MetaTransportOptions DebugApi = new() { AllowDebugApi = true };
+
     public DeepDesyncActivationTests(TestClusterFixture fixture)
     {
         _fixture = fixture;
@@ -35,7 +38,7 @@ public class DeepDesyncActivationTests
     public async Task AnalysisOff_DivergingCall_ReportsNothing()
     {
         var diagnostics = new DesyncCollector();
-        var server = new InProcessServer(_fixture.CreateHandlerFactory(deepDesyncMode: DeepDesyncMode.Off));
+        var server = new InProcessServer(_fixture.CreateHandlerFactory(DebugApi, deepDesyncMode: DeepDesyncMode.Off));
 
         await using var client = new TestClientSetup(server, NewPlayerId("dd-off"), diagnostics: diagnostics);
         await client.ConnectAsync();
@@ -56,7 +59,7 @@ public class DeepDesyncActivationTests
     public async Task PerPlayer_PlayerNotFlagged_ReportsNothing()
     {
         var diagnostics = new DesyncCollector();
-        var server = new InProcessServer(_fixture.CreateHandlerFactory(deepDesyncMode: DeepDesyncMode.PerPlayer));
+        var server = new InProcessServer(_fixture.CreateHandlerFactory(DebugApi, deepDesyncMode: DeepDesyncMode.PerPlayer));
 
         await using var client = new TestClientSetup(server, NewPlayerId("dd-unflagged"), diagnostics: diagnostics);
         await client.ConnectAsync();
@@ -80,7 +83,7 @@ public class DeepDesyncActivationTests
         await _fixture.GrainFactory.GetGrain<IDesyncReportGrain>(playerId).SetAnalysisEnabledAsync(true);
 
         var diagnostics = new DesyncCollector();
-        var server = new InProcessServer(_fixture.CreateHandlerFactory(deepDesyncMode: DeepDesyncMode.PerPlayer));
+        var server = new InProcessServer(_fixture.CreateHandlerFactory(DebugApi, deepDesyncMode: DeepDesyncMode.PerPlayer));
 
         await using var client = new TestClientSetup(server, playerId, diagnostics: diagnostics);
         await client.ConnectAsync();
@@ -100,7 +103,7 @@ public class DeepDesyncActivationTests
     [Fact(Timeout = 60_000)]
     public async Task AnalysisOff_ClientRequest_IsRefused()
     {
-        var server = new InProcessServer(_fixture.CreateHandlerFactory(deepDesyncMode: DeepDesyncMode.Off));
+        var server = new InProcessServer(_fixture.CreateHandlerFactory(DebugApi, deepDesyncMode: DeepDesyncMode.Off));
 
         await using var client = new TestClientSetup(server, NewPlayerId("dd-refused"));
         await client.ConnectAsync();
@@ -118,7 +121,7 @@ public class DeepDesyncActivationTests
     public async Task PerPlayer_EnabledMidSession_ReportsFromThatPointOn()
     {
         var diagnostics = new DesyncCollector();
-        var server = new InProcessServer(_fixture.CreateHandlerFactory(deepDesyncMode: DeepDesyncMode.PerPlayer));
+        var server = new InProcessServer(_fixture.CreateHandlerFactory(DebugApi, deepDesyncMode: DeepDesyncMode.PerPlayer));
 
         await using var client = new TestClientSetup(server, NewPlayerId("dd-mid"), diagnostics: diagnostics);
         await client.ConnectAsync();
@@ -144,7 +147,7 @@ public class DeepDesyncActivationTests
     public async Task PerPlayer_ClientRequest_IsPersistedForTheNextSession()
     {
         var playerId = NewPlayerId("dd-persist");
-        var server = new InProcessServer(_fixture.CreateHandlerFactory(deepDesyncMode: DeepDesyncMode.PerPlayer));
+        var server = new InProcessServer(_fixture.CreateHandlerFactory(DebugApi, deepDesyncMode: DeepDesyncMode.PerPlayer));
 
         await using (var client = new TestClientSetup(server, playerId))
         {
@@ -164,7 +167,7 @@ public class DeepDesyncActivationTests
     public async Task PerPlayer_EnabledThenReconnected_ComesBackOn()
     {
         var playerId = NewPlayerId("dd-reconnect");
-        var server = new InProcessServer(_fixture.CreateHandlerFactory(deepDesyncMode: DeepDesyncMode.PerPlayer));
+        var server = new InProcessServer(_fixture.CreateHandlerFactory(DebugApi, deepDesyncMode: DeepDesyncMode.PerPlayer));
 
         await using (var first = new TestClientSetup(server, playerId))
         {
@@ -190,7 +193,7 @@ public class DeepDesyncActivationTests
     [Fact(Timeout = 60_000)]
     public async Task Forced_ClientAsksToOptOut_IsRefused()
     {
-        var server = new InProcessServer(_fixture.CreateHandlerFactory(deepDesyncMode: DeepDesyncMode.Forced));
+        var server = new InProcessServer(_fixture.CreateHandlerFactory(DebugApi, deepDesyncMode: DeepDesyncMode.Forced));
 
         await using var client = new TestClientSetup(server, NewPlayerId("dd-optout"));
         await client.ConnectAsync();

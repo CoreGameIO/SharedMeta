@@ -26,8 +26,9 @@ namespace SharedMeta.Core
     }
 
     /// <summary>
-    /// Attribute to mark a class as a shared state entity.
-    /// The generator will produce a partial class with serialization support.
+    /// Optional readability marker for a shared state class. Has no effect on code generation
+    /// or runtime: the framework recognizes state classes by <see cref="ISharedState"/>, and
+    /// serialization comes from the class's own MemoryPack / MessagePack / Orleans attributes.
     /// </summary>
     [AttributeUsage(AttributeTargets.Class)]
     public class SharedStateAttribute : Attribute
@@ -78,14 +79,19 @@ namespace SharedMeta.Core
         /// <summary>
         /// Global / shared-world entity — e.g. a clan, a leaderboard, a global PvP arena.
         /// No per-session pin; the entity always operates under the versions resolved from
-        /// <c>IConfigVersionResolver.CurrentClientVersion</c>. Subscribers must support those
-        /// versions or are rejected. Admin-driven config rollouts cause a push notification
-        /// to active subscribers, who fetch the new configs to keep replaying broadcasts.
+        /// <c>IConfigVersionResolver.CurrentClientVersion</c>; a subscriber is rejected only when
+        /// a <c>Breaking</c> schema step needs a config branch it cannot resolve. After a rollout,
+        /// subscribers learn the new versions from the <c>ExecutedConfigVersions</c> of the
+        /// broadcasts and fetch them on demand — there is no push.
         ///
         /// <see cref="ExecutionMode.Optimistic"/> and <see cref="ExecutionMode.CrossOptimistic"/>
-        /// are not admissible on Global entities — the framework emits a compile-time error
-        /// (<c>SHMETA_OPT_GLOBAL</c>) because the client cannot guarantee its local config
-        /// matches the version under which the server will execute.
+        /// are unsafe on Global entities: the client cannot guarantee its local config matches
+        /// the version under which the server will execute, so a method that reads config
+        /// desyncs when the two differ. When the service declares a config, the generator
+        /// fails the build on such a method (<c>SHMETA_OPT_GLOBAL</c>; <c>Optimistic</c> is the
+        /// <see cref="MetaMethodAttribute"/> default) — use <c>Server</c> / <c>ServerPatch</c> /
+        /// <c>ServerReplace</c>, or <see cref="MetaMethodAttribute.AllowOptimisticOnGlobal"/>
+        /// for a body that does not read config.
         /// </summary>
         Global = 2,
     }
@@ -153,18 +159,12 @@ namespace SharedMeta.Core
     /// <summary>
     /// Marks a class as static game configuration data.
     /// Config is provided by IMetaConfigProvider on the server and sent to clients on subscribe.
-    /// Access via Context.Config in service methods and [MetaInit].
+    /// A service binds it with <see cref="ServiceConfigAttribute"/> and reads it through the
+    /// generated named accessor in service methods and [MetaInit].
     /// </summary>
     [AttributeUsage(AttributeTargets.Class)]
     public class MetaConfigAttribute : Attribute
     {
-        /// <summary>
-        /// If true, this config type is the default config.
-        /// Services with DefaultConfig = true on [MetaService] will use this config type
-        /// without needing an explicit ConfigType reference.
-        /// Only one config class should be marked as default per assembly.
-        /// </summary>
-        public bool Default { get; set; }
     }
 
     /// <summary>
@@ -220,21 +220,6 @@ namespace SharedMeta.Core
         /// Required for DI registration code generation.
         /// </summary>
         public Type? StateType { get; set; }
-
-        /// <summary>
-        /// Explicit config type for this service.
-        /// The config is provided by IMetaConfigProvider and available via Context.Config.
-        /// Takes priority over DefaultConfig.
-        /// </summary>
-        [Obsolete("Use [ServiceConfig(typeof(TConfig), \"Name\")] on the interface instead — repeatable, symmetric (no privileged \"primary\" config), and supports zero, one, or many configs per service. ConfigType/DefaultConfig still work unchanged.")]
-        public Type? ConfigType { get; set; }
-
-        /// <summary>
-        /// If true, use the config class marked with [MetaConfig(Default = true)].
-        /// No explicit ConfigType reference needed.
-        /// </summary>
-        [Obsolete("Use [ServiceConfig(typeof(TConfig), \"Name\")] on the interface instead — repeatable, symmetric (no privileged \"primary\" config), and supports zero, one, or many configs per service. ConfigType/DefaultConfig still work unchanged.")]
-        public bool DefaultConfig { get; set; }
 
         /// <summary>
         /// Access policy for entities of this service's state type.
@@ -297,24 +282,24 @@ namespace SharedMeta.Core
     /// <summary>
     /// Declares an independently-versioned config type on a <c>[MetaService]</c> interface.
     /// Repeatable — a service can declare zero, one, or many. All declared configs are
-    /// symmetric/equal (no privileged "primary" config); this is the sole config-declaration
-    /// mechanism going forward, replacing <see cref="MetaServiceAttribute.ConfigType"/> /
-    /// <see cref="MetaServiceAttribute.DefaultConfig"/> (obsolete but still functional for
-    /// existing services). Each declared config gets its own
+    /// symmetric/equal (no privileged "primary" config) and this is the only way a service
+    /// binds a config. Each declared config gets its own
     /// <c>IMetaConfigProvider&lt;TConfig&gt;</c> (server) /
     /// <c>IClientMetaConfigProvider&lt;TConfig&gt;</c> (client), resolved and published on its
     /// own <see cref="MetaConfigVersion"/> — never merged with any other declared config's branch.
     /// <para>
     /// Resolved synchronously in every execution mode (Optimistic / Server / CrossOptimistic /
-    /// ServerPatch / ServerReplace) — same per-call resolve-and-cache mechanism as the legacy
-    /// primary <c>Context.Config</c>, just one cache per declared type.
+    /// ServerPatch / ServerReplace), one per-call cache per declared type. Its
+    /// <c>[MetaConfigStructureBoundary]</c> entries, version pins and migration gates apply per
+    /// type.
     /// </para>
     /// <para>
     /// Generator emits a named typed accessor on the service's Context partial (e.g.
-    /// <c>protected BalanceConfig Balance =&gt; (BalanceConfig)Context.Configs![0]!;</c>).
-    /// Storage is positional (declaration order = wire/storage index) — same contract as
-    /// <see cref="NamedRandomAttribute"/>: reordering or inserting attributes reseeds/remaps the
-    /// affected slots, a deliberate code change.
+    /// <c>protected BalanceConfig Balance</c>, resolved via
+    /// <c>Context.GetServiceConfig&lt;BalanceConfig&gt;()</c>). Lookup is by config type, not by
+    /// position: <c>Context.Configs</c> is the union across every service on the state, so one
+    /// service's declaration order says nothing about that list's order, and reordering the
+    /// attributes is safe.
     /// </para>
     /// </summary>
     /// <example>
@@ -396,9 +381,9 @@ namespace SharedMeta.Core
         /// <summary>
         /// Read-only request/response method. Must return a value (void not allowed),
         /// callable without subscribing to the entity, and does not participate in state sync,
-        /// broadcasts, replay, random state, or persistence. Client may generate a
-        /// synchronous local-execution path (post-subscribe) or an async pre-subscribe proxy
-        /// (see generated <c>{Service}QueryApi</c>). Cannot be overridden at runtime via
+        /// broadcasts, replay, random state, or persistence. Called through the generated
+        /// <c>{Service}QueryApi</c>; it has no member on <c>{Service}ApiClient</c> — reads over a
+        /// subscribed replica are <see cref="LocalQuery"/>. Cannot be overridden at runtime via
         /// <see cref="SharedMeta.Core.Network.IExecutionModeProvider"/> — this is a structural
         /// trait of the method, not a routing strategy.
         /// </summary>
@@ -476,11 +461,12 @@ namespace SharedMeta.Core
     /// 0.26.6+ Per-method opt-in for deep state comparison between client and server.
     /// Used via <c>[MetaMethod(DeepStateCheck = SnapshotTiming.X)]</c>.
     /// <para>
-    /// Mechanism: when set on a method, the client serializes the entity state at the
-    /// chosen moment(s), computes an FNV-1a CRC, and stamps it on
-    /// <c>RpcCallRequest.PreStateCrc</c>. The server (real Orleans <c>MetaProviderBase</c>
-    /// or local <c>LocalConnection</c>) re-serializes its own state at the same moments,
-    /// compares CRCs, and on mismatch ships its own full serialized state back via
+    /// Mechanism: when set on a method, the client computes the generated
+    /// <c>{State}CanonicalHash</c> of the entity state at the chosen moment(s) and stamps it on
+    /// <c>RpcCallRequest.PreStateCrc</c>. The hash covers content, not dictionary / hash set
+    /// iteration order, which legitimately differs between client and server copies. The server
+    /// (real Orleans <c>MetaProviderBase</c> or local <c>LocalConnection</c>) hashes its own state
+    /// at the same moments, compares, and on mismatch ships its own full serialized state back via
     /// <c>MetaOperation.DesyncStateBytes</c>. The client's generated <c>*ApiClient</c>
     /// fires <c>IDesyncDiagnostics.OnDeepStateDesync</c> with both binaries so a user
     /// callback can deserialize and diff (e.g. via JSON conversion).
@@ -491,11 +477,11 @@ namespace SharedMeta.Core
     /// annotated methods.
     /// </para>
     /// <para>
-    /// Only meaningful for <see cref="ExecutionMode.Optimistic"/> and
-    /// <see cref="ExecutionMode.CrossOptimistic"/> — modes where both client and server
-    /// actually execute the method. Server-only modes (Server / ServerPatch / ServerReplace)
-    /// don't run the method on the client, so a "diff" before reaching the server is
-    /// expected, not a desync.
+    /// Supported on <see cref="ExecutionMode.Optimistic"/> only — the client takes the snapshot on
+    /// its optimistic pass, the server on its own execution of the same call. Any other mode fails
+    /// the build with <c>SHMETA_DSC_MODE</c>: server-first modes have no client pre-call pass to
+    /// compare, and <see cref="ExecutionMode.CrossOptimistic"/> would need one consistent snapshot
+    /// across several entities.
     /// </para>
     /// </summary>
     public enum SnapshotTiming : byte
@@ -526,12 +512,8 @@ namespace SharedMeta.Core
     /// <remarks>
     /// Opt-in per method because the events cost a delegate field each: a fifty-method service
     /// that emitted both unconditionally would carry a hundred, nearly all of them never
-    /// subscribed. Declare only what the UI actually listens to.
-    /// <para>
-    /// For an untyped alternative that needs no annotation, see
-    /// <c>IMetaServiceResolver.OnMethodReplayed(entityId, methodId, handler)</c> — it hands back
-    /// raw argument bytes instead of typed arguments.
-    /// </para>
+    /// subscribed. Declare only what the UI actually listens to — it is the only way to observe a
+    /// method's replay.
     /// </remarks>
     [Flags]
     public enum ReplayEvents
@@ -616,6 +598,17 @@ namespace SharedMeta.Core
         public ExecutionMode Mode { get; set; } = ExecutionMode.Optimistic;
 
         /// <summary>
+        /// Allows <see cref="ExecutionMode.Optimistic"/> / <see cref="ExecutionMode.CrossOptimistic"/>
+        /// on a service over an <see cref="EntityScope.Global"/> state that declares a config —
+        /// otherwise a build error (<c>SHMETA_OPT_GLOBAL</c>). Global entities run every call under
+        /// the server's current config version, so a client on another version replays a
+        /// config-reading body differently and desyncs. Set it only when the body does not read
+        /// config, or reads only values identical across every live config version.
+        /// Generator-only: not part of any signature hash, no runtime effect.
+        /// </summary>
+        public bool AllowOptimisticOnGlobal { get; set; }
+
+        /// <summary>
         /// If true: when local execution returns false/default, skip server call.
         /// Use for validation methods that can fail locally.
         /// </summary>
@@ -672,16 +665,16 @@ namespace SharedMeta.Core
         /// <summary>
         /// 0.26.6+ Per-method opt-in for deep state comparison between client and server. When
         /// set to anything other than <see cref="SnapshotTiming.None"/>, the generator emits
-        /// snapshot + FNV-1a CRC logic on the client *ApiClient for THIS method only — other
-        /// methods are unaffected. The client stamps the resulting CRC on
+        /// state-hash logic (<c>{State}CanonicalHash</c>, independent of dictionary / hash set
+        /// iteration order) on the client *ApiClient for THIS method only — other
+        /// methods are unaffected. The client stamps the resulting hash on
         /// <c>RpcCallRequest.PreStateCrc</c>; the server (real or local) re-computes its own
-        /// CRC at the matching moment and ships full serialized state back via
+        /// hash at the matching moment and ships full serialized state back via
         /// <c>MetaOperation.DesyncStateBytes</c> on mismatch. Client fires
         /// <c>IDesyncDiagnostics.OnDeepStateDesync</c> with both binaries.
         /// <para>
-        /// Only meaningful for <see cref="ExecutionMode.Optimistic"/> /
-        /// <see cref="ExecutionMode.CrossOptimistic"/> — modes where both sides execute the
-        /// method body.
+        /// <see cref="ExecutionMode.Optimistic"/> only; any other mode fails the build with
+        /// <c>SHMETA_DSC_MODE</c>.
         /// </para>
         /// </summary>
         public SnapshotTiming DeepStateCheck { get; set; } = SnapshotTiming.None;
@@ -742,9 +735,9 @@ namespace SharedMeta.Core
     /// receiver hasn't asked for. The method body is responsible for being schema-tolerant.
     /// </para>
     /// <para>
-    /// While this method runs, <c>Context.Config</c> is pinned to the config branch that matches
-    /// the entity's current state schema (per the inverse of <see cref="MetaStateVersionAttribute"/>
-    /// thresholds), not the latest provider version.
+    /// While this method runs, each config named by a <see cref="MetaStateVersionAttribute"/>
+    /// gate is pinned to the branch that matches the entity's current state schema (per the
+    /// inverse of the gate thresholds), not the latest provider version.
     /// </para>
     /// </summary>
     [AttributeUsage(AttributeTargets.Method, AllowMultiple = false, Inherited = false)]
@@ -921,6 +914,7 @@ namespace SharedMeta.Core
         /// The transformer needs DI. Such a transformer is never applied: generated call sites
         /// use one shared parameterless instance, and the client has no container to resolve from.
         /// </summary>
+        [Obsolete("A transformer with UseResolver = true is never applied: generated call sites use one shared parameterless instance. Remove the flag and drop the DI dependency.")]
         public bool UseResolver { get; set; } = false;
 
         /// <summary>
@@ -953,56 +947,6 @@ namespace SharedMeta.Core
     }
 
     /// <summary>
-    /// Ordering mode for client-side operation execution.
-    /// Controls how operations are applied relative to broadcasts from other clients.
-    /// </summary>
-    public enum OrderingMode
-    {
-        /// <summary>
-        /// Operations are queued and applied in entity sequence order.
-        /// Ensures all clients see the same order of operations.
-        /// Use for state-mutating operations where order matters.
-        /// </summary>
-        Ordered,
-
-        /// <summary>
-        /// Operations are applied immediately without waiting for sequence ordering.
-        /// Use for read-only operations or when ordering doesn't matter.
-        /// </summary>
-        Immediate
-    }
-
-    /// <summary>
-    /// Specifies the ordering mode for a service or method.
-    /// When applied to an interface, sets the default for all methods.
-    /// When applied to a method, overrides the service-level default.
-    /// Default behavior (no attribute): Ordered.
-    /// </summary>
-    /// <example>
-    /// // Service-level: all methods are immediate by default
-    /// [OrderedExecution(OrderingMode.Immediate)]
-    /// public interface IReadOnlyService { ... }
-    ///
-    /// // Method-level: override service default
-    /// [MetaMethod]
-    /// [OrderedExecution(OrderingMode.Immediate)]
-    /// void GetStatus();
-    /// </example>
-    [AttributeUsage(AttributeTargets.Interface | AttributeTargets.Method)]
-    public class OrderedExecutionAttribute : Attribute
-    {
-        /// <summary>
-        /// The ordering mode for this service or method.
-        /// </summary>
-        public OrderingMode Mode { get; }
-
-        public OrderedExecutionAttribute(OrderingMode mode)
-        {
-            Mode = mode;
-        }
-    }
-
-    /// <summary>
     /// Serializer type for code generation.
     /// Controls how the generator produces serialization code.
     /// </summary>
@@ -1025,6 +969,57 @@ namespace SharedMeta.Core
         /// Works with any serializer implementing IMetaSerializer.
         /// </summary>
         Generic = 2
+    }
+
+    /// <summary>
+    /// First method id of this assembly's <c>GameMethodIds</c>. Needed only when one process (a
+    /// server, a client, or a shared assembly referencing another) loads more than one assembly
+    /// with <c>[MetaService]</c> interfaces: their ids are compile-time constants, so each
+    /// assembly must number its methods in its own range. Without it the range starts at 0.
+    /// </summary>
+    /// <remarks>
+    /// Ranges may move between releases: client and server ids are matched by
+    /// (service, alias, version) at the handshake, never by number. A build that sees two
+    /// overlapping ranges fails with <c>SHMETA_ID_RANGE</c>.
+    /// </remarks>
+    /// <example>
+    /// [assembly: SharedMeta.Core.MetaMethodIdRange(1000)]
+    /// </example>
+    [AttributeUsage(AttributeTargets.Assembly)]
+    public sealed class MetaMethodIdRangeAttribute : Attribute
+    {
+        public ushort Start { get; }
+        public MetaMethodIdRangeAttribute(ushort start) => Start = start;
+    }
+
+    /// <summary>
+    /// Emitted by the generator on every assembly with <c>[MetaService]</c> interfaces — do not
+    /// apply by hand. Lets an assembly that references it check method-id ranges and namespace
+    /// clashes, and find its <c>GameServiceDiscoveryBase</c>.
+    /// </summary>
+    [AttributeUsage(AttributeTargets.Assembly)]
+    public sealed class MetaServiceAssemblyAttribute : Attribute
+    {
+        /// <summary>First method id the assembly uses.</summary>
+        public ushort FirstMethodId { get; }
+        /// <summary>Number of method ids, contiguous from <see cref="FirstMethodId"/>.</summary>
+        public ushort MethodCount { get; }
+        /// <summary>Namespace of the assembly's <c>GameServiceDiscoveryBase</c>.</summary>
+        public string DiscoveryNamespace { get; }
+        /// <summary>
+        /// Namespaces of the assembly's <c>[MetaService]</c> interfaces — where its per-assembly
+        /// generated types (<c>GameMethodIds</c>, discovery, client aggregates) live.
+        /// </summary>
+        public string[] ServiceNamespaces { get; }
+
+        public MetaServiceAssemblyAttribute(ushort firstMethodId, ushort methodCount, string discoveryNamespace,
+            params string[] serviceNamespaces)
+        {
+            FirstMethodId = firstMethodId;
+            MethodCount = methodCount;
+            DiscoveryNamespace = discoveryNamespace;
+            ServiceNamespaces = serviceNamespaces ?? Array.Empty<string>();
+        }
     }
 
     /// <summary>
@@ -1254,10 +1249,11 @@ namespace SharedMeta.Core
         public string MinConfigVersion { get; }
 
         /// <summary>
-        /// Which config type this threshold applies to.
-        /// <c>null</c> means the state's single primary config.
+        /// The <c>[MetaConfig]</c> type whose resolved version this threshold reads. A
+        /// <see cref="ServiceConfigAttribute"/> of some service on the state, or a config served
+        /// to the entity's providers through this declaration alone.
         /// </summary>
-        public Type? ConfigType { get; }
+        public Type ConfigType { get; }
 
         /// <summary>
         /// When <c>true</c> (0.22.0+), this schema step represents a STRUCTURAL change to
@@ -1276,7 +1272,7 @@ namespace SharedMeta.Core
         /// </summary>
         public bool Breaking { get; set; }
 
-        public MetaStateVersionAttribute(int stateVersion, string minConfigVersion, Type? configType = null)
+        public MetaStateVersionAttribute(int stateVersion, string minConfigVersion, Type configType)
         {
             StateVersion = stateVersion;
             MinConfigVersion = minConfigVersion;

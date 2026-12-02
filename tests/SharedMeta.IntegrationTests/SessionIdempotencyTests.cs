@@ -56,6 +56,27 @@ public class SessionIdempotencyTests
         Assert.Equal(3, ResultOf(third, 3));
     }
 
+    [Fact(Timeout = 30_000)]
+    public async Task ResendCarryingAnAckOfItsOwnResponse_StillGetsTheCachedResponse()
+    {
+        var (session, sessionId, entityId, stateType) = await ConnectAsync();
+
+        // The response arrived just as the client's retry timer fired: the resend carries an ack
+        // that already covers it. The cache is read before the ack cleans it.
+        var first = await session.SendToEntityAsync(entityId, stateType, 1, Bump(1), 0, sessionId);
+        var resent = await session.SendToEntityAsync(entityId, stateType, 1, Bump(1), first.SequenceNumber, sessionId);
+
+        Assert.Equal(first.SequenceNumber, resent.SequenceNumber);
+        Assert.Equal(1, ResultOf(resent, 1));
+    }
+
+    [Fact(Timeout = 30_000)]
+    public async Task RequestIdZero_IsRefused()
+    {
+        var (session, sessionId, entityId, stateType) = await ConnectAsync();
+        Assert.True((await session.SendToEntityAsync(entityId, stateType, 0, Bump(1), 0, sessionId)).HasError);
+    }
+
     private async Task<(ISessionManager Session, Guid SessionId, string EntityId, string StateType)> ConnectAsync()
     {
         var entityId = $"idem_{Guid.NewGuid():N}";
@@ -63,7 +84,7 @@ public class SessionIdempotencyTests
         var session = _fixture.GrainFactory.GetGrain<ISessionManager>($"idem-{Guid.NewGuid():N}");
         var sessionId = Guid.NewGuid();
         Assert.True((await session.ConnectAsync(sessionId, 0, SessionConnectMode.StartNew, 0, null, "1.0.0", 0UL)).Success);
-        Assert.True((await session.SubscribeToEntityAsync(entityId, stateType, "1.0.0")).Success);
+        Assert.True((await session.SubscribeToEntityAsync(sessionId, entityId, stateType, "1.0.0")).Success);
         return (session, sessionId, entityId, stateType);
     }
 

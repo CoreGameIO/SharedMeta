@@ -26,6 +26,7 @@ jobs:
         uses: actions/setup-dotnet@v5
         with:
           dotnet-version: |
+            8.0.x
             10.0.x
             11.0.x
           dotnet-quality: 'preview'
@@ -48,8 +49,10 @@ jobs:
           echo "version=$VERSION" >> $GITHUB_OUTPUT
           echo "Version: $VERSION"
 
+      # --no-incremental matches pack-nugets.sh: pack runs with --no-build, so a generator pass
+      # skipped on some TFM would ship DLLs without generated code under a green build.
       - name: Build
-        run: dotnet build SharedMeta.slnx -c Release /p:Version=${{ steps.version.outputs.version }} --nologo
+        run: dotnet build SharedMeta.slnx -c Release /p:Version=${{ steps.version.outputs.version }} --no-incremental --nologo
 
       - name: Run tests
         timeout-minutes: 10

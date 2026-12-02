@@ -219,12 +219,11 @@ namespace SharedMeta.Core.Transport
         [Id(1), Key(1)] public byte[] StateBytes { get; set; } = Array.Empty<byte>();
         [Id(2), Key(2)] public long EntitySequenceNumber { get; set; }
         [Id(3), Key(3)] public byte[]? OptimisticRandomBytes { get; set; }
-        // 0.33.0+ Id/Key 4/5/7 (ConfigMajor/Minor/PatchVersion ints) retired — see ConfigVersions
-        // below. Never reuse ids 4/5/7.
+        // Ids 4/5/7 (config version ints) and 8 (positional version list) are retired — never reuse.
         [Id(6), Key(6)] public byte[]? NamedRandomsBytes { get; set; }
 
-        /// <summary>Resolved config version(s) — index 0 legacy primary when declared, remaining <see cref="SharedMeta.Core.ServiceConfigAttribute"/> entries.</summary>
-        [Id(8), Key(8)] public List<MetaConfigVersion>? ConfigVersions { get; set; }
+        /// <summary>Resolved config versions, keyed by <see cref="SharedMeta.Core.ConfigTypeKey"/>.</summary>
+        [Id(9), Key(9)] public List<ConfigVersionEntry>? ConfigVersions { get; set; }
     }
 
     /// <summary>
@@ -269,12 +268,11 @@ namespace SharedMeta.Core.Transport
         [Id(3), Key(3)] public byte[]? StateBytes { get; set; }
         [Id(4), Key(4)] public byte[]? OptimisticRandomBytes { get; set; }
         [Id(5), Key(5)] public byte[]? NamedRandomsBytes { get; set; }
-        // 0.33.0+ Id/Key 6/7/8 (ConfigMajor/Minor/PatchVersion ints) retired — see ConfigVersions
-        // below. Never reuse ids 6/7/8.
+        // Ids 6/7/8 (config version ints) and 10 (positional version list) are retired — never reuse.
         [Id(9), Key(9)] public string? FailureReason { get; set; }
 
-        /// <summary>Resolved config version(s) — index 0 legacy primary when declared, remaining <see cref="SharedMeta.Core.ServiceConfigAttribute"/> entries.</summary>
-        [Id(10), Key(10)] public List<MetaConfigVersion>? ConfigVersions { get; set; }
+        /// <summary>Resolved config versions, keyed by <see cref="SharedMeta.Core.ConfigTypeKey"/>.</summary>
+        [Id(13), Key(13)] public List<ConfigVersionEntry>? ConfigVersions { get; set; }
 
         /// <summary>
         /// Server state-type id of the verdict's entity; the client translates it through
@@ -288,5 +286,12 @@ namespace SharedMeta.Core.Transport
         /// dispatcher after translating <see cref="StateTypeId"/>. Never on the wire.
         /// </summary>
         [Id(12), IgnoreMember, MemoryPackIgnore] public string StateTypeName { get; set; } = "";
+
+        /// <summary>
+        /// Per-entity capability overlay for this client, as on a subscribe. A resumed client
+        /// replaces the overlay it held, so an entity that now force-patches or rejects one of its
+        /// services takes effect without a resubscribe. Null when nothing applies.
+        /// </summary>
+        [Id(14), Key(14)] public EntityAugmentedCapabilities? AugmentedCapabilities { get; set; }
     }
 }

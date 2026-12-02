@@ -79,5 +79,10 @@ namespace SharedMeta.Core.Transport
         SessionNotConnected = 2,
         /// <summary>A newer connection took over this player's session; this one is over.</summary>
         SessionSuperseded = 3,
+        /// <summary>
+        /// The server could not reach the session (silo moving, call timed out). The client keeps
+        /// the call and resends it: a resend of a call that did run returns the cached result.
+        /// </summary>
+        Retryable = 4,
     }
 }

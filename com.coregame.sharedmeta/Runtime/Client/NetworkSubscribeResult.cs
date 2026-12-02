@@ -16,10 +16,8 @@ namespace SharedMeta.Client
         public byte[]? NamedRandomsBytes { get; init; }
 
         /// <summary>
-        /// Resolved config version(s) — index 0 is the entity's legacy primary config when
-        /// declared, remaining indices are <see cref="ServiceConfigAttribute"/> entries in
-        /// declaration order. 0.33.0+ (was a single scalar <c>ConfigVersion</c> pre-0.33).
+        /// Resolved config versions, one keyed entry per config type of the entity's state.
         /// </summary>
-        public List<MetaConfigVersion>? ConfigVersions { get; init; }
+        public List<ConfigVersionEntry>? ConfigVersions { get; init; }
     }
 }

@@ -20,6 +20,12 @@ namespace SharedMeta.Core.Network
         public byte[] ReplayContext { get; set; } = Array.Empty<byte>();
 
         /// <summary>
+        /// The call is already part of a state snapshot installed since it was sent (a Resume
+        /// Refreshed it while the reply was in flight): the caller must not apply it again.
+        /// </summary>
+        public bool ContainedInSnapshot { get; set; }
+
+        /// <summary>
         /// Triggered operations executed after the main call (if any).
         /// </summary>
         public List<MetaOperation>? TriggerOperations { get; set; }
@@ -48,16 +54,12 @@ namespace SharedMeta.Core.Network
         public long[]? NamedRandomScrollDeltas { get; set; }
 
         /// <summary>
-        /// The <see cref="MetaConfigVersion"/>s the server actually executed under — index 0 is
-        /// the legacy primary config when declared, remaining indices are
-        /// <see cref="SharedMeta.Core.ServiceConfigAttribute"/> entries in declaration order. Used
-        /// by the client's optimistic / cross-optimistic replay path to pin
-        /// <c>Context.Config</c>/<c>Context.Configs</c> to the same branch(es) the server saw,
-        /// regardless of the client's own session-resolved versions. Null/empty means "no config
-        /// system" — the client falls back to its session-resolved version(s). 0.33.0+ (was a
-        /// single scalar <c>ExecutedConfigVersion</c> pre-0.33).
+        /// The config versions the server actually executed under, one keyed entry per config type of
+        /// the entity's state. The client replays the call under configs at these versions, regardless
+        /// of its own session-resolved ones. Null/empty means "no config system" — the client uses its
+        /// session versions.
         /// </summary>
-        public List<MetaConfigVersion>? ExecutedConfigVersions { get; set; }
+        public List<ConfigVersionEntry>? ExecutedConfigVersions { get; set; }
 
         /// <summary>0.26.6+ Server-stamped <see cref="PayloadDebug"/> from <c>MetaOperation.Debug</c>.
         /// Carries entity-seq info, and (when a method is annotated
@@ -78,6 +80,12 @@ namespace SharedMeta.Core.Network
         public byte[] ReplayContext { get; set; } = Array.Empty<byte>();
 
         /// <summary>
+        /// The call is already part of a state snapshot installed since it was sent (a Resume
+        /// Refreshed it while the reply was in flight): the caller must not apply it again.
+        /// </summary>
+        public bool ContainedInSnapshot { get; set; }
+
+        /// <summary>
         /// Triggered operations executed after the main call (if any).
         /// </summary>
         public List<MetaOperation>? TriggerOperations { get; set; }
@@ -106,16 +114,12 @@ namespace SharedMeta.Core.Network
         public long[]? NamedRandomScrollDeltas { get; set; }
 
         /// <summary>
-        /// The <see cref="MetaConfigVersion"/>s the server actually executed under — index 0 is
-        /// the legacy primary config when declared, remaining indices are
-        /// <see cref="SharedMeta.Core.ServiceConfigAttribute"/> entries in declaration order. Used
-        /// by the client's optimistic / cross-optimistic replay path to pin
-        /// <c>Context.Config</c>/<c>Context.Configs</c> to the same branch(es) the server saw,
-        /// regardless of the client's own session-resolved versions. Null/empty means "no config
-        /// system" — the client falls back to its session-resolved version(s). 0.33.0+ (was a
-        /// single scalar <c>ExecutedConfigVersion</c> pre-0.33).
+        /// The config versions the server actually executed under, one keyed entry per config type of
+        /// the entity's state. The client replays the call under configs at these versions, regardless
+        /// of its own session-resolved ones. Null/empty means "no config system" — the client uses its
+        /// session versions.
         /// </summary>
-        public List<MetaConfigVersion>? ExecutedConfigVersions { get; set; }
+        public List<ConfigVersionEntry>? ExecutedConfigVersions { get; set; }
 
         /// <summary>0.26.6+ Server-stamped <see cref="PayloadDebug"/> from <c>MetaOperation.Debug</c>.
         /// Carries entity-seq info, and (when a method is annotated
@@ -141,6 +145,12 @@ namespace SharedMeta.Core.Network
         public byte[] ReplayContext { get; set; } = Array.Empty<byte>();
 
         /// <summary>
+        /// The call is already part of a state snapshot installed since it was sent (a Resume
+        /// Refreshed it while the reply was in flight): the caller must not apply it again.
+        /// </summary>
+        public bool ContainedInSnapshot { get; set; }
+
+        /// <summary>
         /// Triggered operations executed after the main call (if any).
         /// </summary>
         public List<MetaOperation>? TriggerOperations { get; set; }
@@ -169,16 +179,12 @@ namespace SharedMeta.Core.Network
         public long[]? NamedRandomScrollDeltas { get; set; }
 
         /// <summary>
-        /// The <see cref="MetaConfigVersion"/>s the server actually executed under — index 0 is
-        /// the legacy primary config when declared, remaining indices are
-        /// <see cref="SharedMeta.Core.ServiceConfigAttribute"/> entries in declaration order. Used
-        /// by the client's optimistic / cross-optimistic replay path to pin
-        /// <c>Context.Config</c>/<c>Context.Configs</c> to the same branch(es) the server saw,
-        /// regardless of the client's own session-resolved versions. Null/empty means "no config
-        /// system" — the client falls back to its session-resolved version(s). 0.33.0+ (was a
-        /// single scalar <c>ExecutedConfigVersion</c> pre-0.33).
+        /// The config versions the server actually executed under, one keyed entry per config type of
+        /// the entity's state. The client replays the call under configs at these versions, regardless
+        /// of its own session-resolved ones. Null/empty means "no config system" — the client uses its
+        /// session versions.
         /// </summary>
-        public List<MetaConfigVersion>? ExecutedConfigVersions { get; set; }
+        public List<ConfigVersionEntry>? ExecutedConfigVersions { get; set; }
 
         /// <summary>
         /// 0.26.6+ Server-stamped <see cref="PayloadDebug"/> from <c>MetaOperation.Debug</c>.

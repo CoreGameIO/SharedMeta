@@ -90,6 +90,15 @@ public class TestClientSetup : IAsyncDisposable
                 Patch = v.Patch,
             }));
         _client.Resolver.RegisterConfigProvider(
+            new VersionEchoConfigProvider<SharedMeta.Test.Meta1.SharedMigrationConfig>(v => new SharedMeta.Test.Meta1.SharedMigrationConfig { Major = v.Major }));
+        _client.Resolver.RegisterConfigProvider(
+            new VersionEchoConfigProvider<SharedMeta.Test.Meta1.BoundaryConfig>(v => new SharedMeta.Test.Meta1.BoundaryConfig { Step = v.Major * 10 }));
+        // Delayed like a download, so a version first named by the server is not here at once.
+        _client.Resolver.RegisterConfigProvider(
+            new VersionEchoConfigProvider<SharedMeta.Test.Meta1.ExecutedReplayConfig>(
+                v => new SharedMeta.Test.Meta1.ExecutedReplayConfig { Step = (v.Minor + 1) * 10 },
+                delay: TimeSpan.FromMilliseconds(50)));
+        _client.Resolver.RegisterConfigProvider(
             new VersionEchoConfigProvider<SharedMeta.Test.Meta1.GlobalScopeConfig>(v => new SharedMeta.Test.Meta1.GlobalScopeConfig
             {
                 Major = v.Major,
@@ -99,6 +108,10 @@ public class TestClientSetup : IAsyncDisposable
         // never observed by test assertions (server-authoritative) — a fixed instance is fine.
         _client.Resolver.RegisterConfigProvider(
             new SharedMeta.Client.StaticConfigProvider<SharedMeta.Test.Meta1.MigrationConfig>(new SharedMeta.Test.Meta1.MigrationConfig()));
+        // The AND-gate fixture only asserts through Query (server-authoritative), so a fixed
+        // client instance is enough.
+        _client.Resolver.RegisterConfigProvider(
+            new SharedMeta.Client.StaticConfigProvider<SharedMeta.Test.Meta1.MultiConfigA>(new SharedMeta.Test.Meta1.MultiConfigA()));
 
         // In-process tests run single-threaded — process broadcasts immediately
         _client.Dispatcher.ImmediateMode = true;
@@ -164,6 +177,17 @@ public class TestClientSetup : IAsyncDisposable
 public sealed class VersionEchoConfigProvider<T> : IClientMetaConfigProvider<T> where T : class
 {
     private readonly Func<MetaConfigVersion, T> _factory;
-    public VersionEchoConfigProvider(Func<MetaConfigVersion, T> factory) => _factory = factory;
-    public Task<T> GetConfigAsync(MetaConfigVersion version) => Task.FromResult(_factory(version));
+    private readonly TimeSpan _delay;
+
+    public VersionEchoConfigProvider(Func<MetaConfigVersion, T> factory, TimeSpan delay = default)
+    {
+        _factory = factory;
+        _delay = delay;
+    }
+
+    public async Task<T> GetConfigAsync(MetaConfigVersion version)
+    {
+        if (_delay > TimeSpan.Zero) await Task.Delay(_delay);
+        return _factory(version);
+    }
 }

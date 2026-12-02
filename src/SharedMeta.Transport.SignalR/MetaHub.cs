@@ -237,7 +237,7 @@ namespace SharedMeta.Transport.SignalR
 
         public Task<DebugOptionsResponse> SetDebugOptions(DebugOptionsRequest request)
         {
-            if (_transportOptions != null && !_transportOptions.AllowDebugApi)
+            if (_transportOptions?.AllowDebugApi != true)
             {
                 _logger.LogWarning("[MetaHub] SetDebugOptions rejected: AllowDebugApi=false. Run server with debug API enabled.");
                 return Task.FromResult(new DebugOptionsResponse { Success = false, Error = "Debug API disabled" });

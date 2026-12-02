@@ -124,7 +124,7 @@ namespace SharedMeta.Client
             var url = await _urlResolver(typeof(TConfig).FullName ?? "", version).ConfigureAwait(false);
             if (string.IsNullOrEmpty(url))
                 throw new InvalidOperationException(
-                    $"DownloadingConfigProvider<{typeof(TConfig).Name}>: URL resolver returned no URL for version {version.Major}.{version.Minor}.");
+                    $"DownloadingConfigProvider<{typeof(TConfig).Name}>: URL resolver returned no URL for version {version}.");
 
             var bytes = await _downloader(url!).ConfigureAwait(false);
             var config = _serializer.Unpack<TConfig>(bytes);

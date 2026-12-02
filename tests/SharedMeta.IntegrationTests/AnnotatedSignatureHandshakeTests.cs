@@ -49,10 +49,9 @@ public class AnnotatedSignatureHandshakeTests
         // Statuses length matches the client's known-method count (dense generator emit).
         Assert.Equal(sig.KnownMethods.Count, annotated.Statuses.Length);
 
-        // ServerToClient length matches the server's method count (Test.Meta1 client and
-        // server share the same shared assembly so the counts are equal here).
-        var serverSig = SharedMeta.Test.Meta1.GameServiceDiscoveryBase.ServerSignature;
-        Assert.Equal(serverSig.Methods.Count, annotated.ServerToClient.Length);
+        // ServerToClient is indexed by server method id: sized by the highest id, which here
+        // belongs to the silo's second service assembly (ids from 1000).
+        Assert.Equal(TestClusterFixture.ServerSignature.MethodIdCapacity, annotated.ServerToClient.Length);
     }
 
     [Fact(Timeout = 60_000)]
@@ -74,8 +73,9 @@ public class AnnotatedSignatureHandshakeTests
     [Fact(Timeout = 60_000)]
     public async Task SessionConnect_ServerToClient_IdentityMappingWhenSidesMatch()
     {
-        // Same-source case: server's GlobalIndex == client's GlobalIndex for every shared
-        // method, so ServerToClient[i] == i across the board.
+        // Same-source case: server's GlobalIndex == client's GlobalIndex for every Test.Meta1
+        // method, so ServerToClient[id] == id. The silo's second service assembly is unknown to
+        // this client (it sends the Test.Meta1 signature only), and every other id is a gap.
         var server = new InProcessServer(_fixture.CreateHandlerFactory());
         await using var client = new TestClientSetup(server);
         await client.ConnectAsync();
@@ -83,8 +83,9 @@ public class AnnotatedSignatureHandshakeTests
         var annotated = client.MetaClient.Dispatcher.Annotated;
         Assert.NotNull(annotated);
         var map = annotated!.ServerToClient;
+        var meta1Ids = new HashSet<ushort>(SharedMeta.Test.Meta1.GameServiceDiscoveryBase.ServerSignature.Methods.Select(m => m.GlobalIndex));
         for (ushort i = 0; i < map.Length; i++)
-            Assert.Equal(i, map[i]);
+            Assert.Equal(meta1Ids.Contains(i) ? i : ClientSignatureAnnotated.UnknownClientMethodId, map[i]);
     }
 
     [Fact(Timeout = 60_000)]

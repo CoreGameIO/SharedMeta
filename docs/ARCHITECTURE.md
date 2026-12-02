@@ -3,8 +3,8 @@
 > Single source of truth for architectural decisions, chosen technologies, and their rationale.
 > Maintained alongside the codebase. Check this document when evaluating consistency of new changes.
 
-**Current version:** 0.20.1  
-**Last updated:** 2026-05-09
+**Current version:** 0.50.0  
+**Last updated:** 2026-12-02 (version history: 0.50.0; sections on 0.42–0.50 changes not yet written up)
 
 ---
 
@@ -119,7 +119,7 @@ SharedMeta is a framework for **shared game meta-logic** between Client and Serv
 | | SignalR (WebSocket) | HTTP Long-Polling |
 |---|---|---|
 | Latency | Low (persistent connection) | Higher (poll interval) |
-| Ordering | FIFO guaranteed (single connection) | Not guaranteed (needs `EnforceRpcOrder`) |
+| Ordering | FIFO guaranteed (single connection) | Not guaranteed on the wire (restored by the session) |
 | Compatibility | Requires WebSocket support | Works everywhere (HTTP only) |
 | Reconnection | Built-in with exponential backoff | Client-side with connectionId |
 | Server | ASP.NET Core Hub | ASP.NET Core Minimal API endpoints |
@@ -179,7 +179,7 @@ SharedMeta is a framework for **shared game meta-logic** between Client and Serv
 - Fast: 4 x uint32 state, minimal operations per sample
 - Statistically strong: passes BigCrush, no observable bias
 - Small state: serializable for persistence and wire transfer
-- Unbiased integer sampling via rejection method (no modulo bias)
+- Integer sampling via multiply-shift (`(raw * max) >> 32`), no rejection loop: bias is at most `max / 2^32` — negligible for game-sized ranges. Kept deliberately: a rejection loop would change sequences and break `ScrollId == call count`, desyncing older clients and recorded replays
 
 **Three random stream families:**
 - `Context.Random` — optimistic random. Same seed on client and server, same algorithm → identical sequences. `ScrollId` tracks call count for desync detection
@@ -215,11 +215,13 @@ SharedMeta is a framework for **shared game meta-logic** between Client and Serv
 
 | Project group | Targets | Rationale |
 |---|---|---|
-| Core/Client (shared) | `netstandard2.1; net8.0; net10.0` | Unity requires netstandard2.1; modern .NET for server and .NET clients |
-| Server projects | `net8.0; net10.0` | LTS + latest .NET for Orleans and ASP.NET Core |
+| Core/Client (shared) | `netstandard2.1; net8.0; net10.0; net11.0` | Unity requires netstandard2.1; modern .NET for server and .NET clients |
+| Server projects | `net8.0; net10.0; net11.0` | LTS + latest .NET for Orleans and ASP.NET Core |
 | Orleans.Stubs | `netstandard2.1` | Stub attributes so Unity compiles without real Orleans/MessagePack NuGet packages |
 | Source Generator | `netstandard2.0` | Roslyn analyzer requirement |
 | Unity projects | Unity 6000.0 (net4.7.1 legacy) | Unity's scripting runtime |
+
+Every `net11.0` build compiles with `runtime-async=on` (`Directory.Build.props`): the JIT generates async state machines, fewer allocations per await.
 
 ### 3.8 Observability
 
@@ -241,12 +243,15 @@ SharedMeta is a framework for **shared game meta-logic** between Client and Serv
 |---|---|---|---|
 | **Optimistic** | Execute immediately, replay server result | Execute authoritatively, record non-deterministic values | UI-responsive actions (move, buy, play card) |
 | **Server** | Wait for server response, then replay | Execute, record ServerRandom values | Hidden state (loot, matchmaking) |
-| **Local** | Execute locally, no RPC | — | UI state, previews, client-only filtering |
-| **CrossOptimistic** | Execute on cached cross-entity state | Execute with real cross-entity calls | Cross-entity interactions (trade, attack) |
+| **LocalQuery** (0.29.0) | Read-only over local `State`, no RPC; never mutates | — (body never runs on server) | Derived reads for UI over a subscribed entity |
+| **CrossOptimistic** | Execute on cached cross-entity state | Execute with real cross-entity calls | Split profile: several entities owned by the same player (not shared entities — other writers break its invariants) |
 | **ServerPatch** | Apply state diff patch | Execute, generate PatchNode diff | Hotfixes, bypassing client logic bugs |
 | **ServerReplace** | Replace full state from bytes | Execute, serialize full state | Map generation, full state reset |
 | **Query** (0.12.0) | Receive response, no state sync | Read-only, no persistence/broadcast | Get player info, check entity state |
 | **Signal** (0.12.0) | Fire-and-forget, no response | Execute void method, no replay/broadcast/persistence | Telemetry pings, low-priority hints |
+| **Notification** (0.22.0) | — (entity → entity) | Source sends one-way and continues; target executes normally and broadcasts to its own subscribers | Fire-and-forget cross-entity events |
+
+Pre-0.29.0 `Local` (client-only writes) was removed: the server never confirmed it, so clients diverged permanently.
 
 ### 4.2 Deterministic Replay Flow
 
@@ -275,13 +280,9 @@ Client                              Server
 
 **Problem:** HTTP polling and threadpool scheduling can deliver RPCs to grains out of submission order. Out-of-order execution causes phantom desyncs even when client logic is correct.
 
-**Solution:** `SessionManagerGrain` optionally enforces monotonic `RequestId` ordering via `RpcOrderingBuffer<T>` — an allocation-free ring buffer that parks out-of-order calls and drains them when predecessors arrive.
+**Solution:** `SessionManagerGrain` always enforces monotonic `RequestId` ordering via `RpcOrderingBuffer<T>` — an allocation-free ring buffer that parks out-of-order calls and drains them when predecessors arrive. Every id takes its turn (refused and failed calls become error ops), and the same baseline keeps a resend from running twice.
 
-- Enabled via `SessionManagerOptions.EnforceRpcOrder` (default `false`)
-- SignalR over single WebSocket connection has native FIFO — doesn't need this
-- HTTP polling and custom transports should enable it
-
-**Session health:** Stall diagnostics are lazy — pushed on the next incoming request when a gap exists, and logged on grain deactivation. No periodic grain timers. Client-side auto-retry (`ConnectionHealthOptions.RetryIntervalMs`) is the primary recovery mechanism for lost packets.
+**Session health:** a grain timer runs while a gap is open: `Stalled` / `TimeoutPending` / `Recovered` notices, and the session ends after `MaxStallDuration`. Client-side auto-retry (`ConnectionHealthOptions.RetryIntervalMs`) is the primary recovery mechanism for lost packets.
 
 ### 4.4 Client-Side Connection Health
 
@@ -298,7 +299,7 @@ Client                              Server
 **Design decisions:**
 - Separate interface from `ISessionHealthListener` — different trigger source (client-side timeout vs server-side stall), different data shape (elapsed ms + pending count vs stall info)
 - Transition-only callbacks — listener is notified once per status change, not every frame
-- Runs first in `ProcessPendingBroadcasts()` — before broadcast suppression check, so health monitoring and auto-retry work even while optimistic RPCs await replay
+- Runs first in `ProcessPendingBroadcasts()` — before delivery, which may be held for a call's local replay, so health monitoring and auto-retry work even then
 - Wired via `MetaClientOptions.ConnectionHealth` + `MetaClientOptions.ConnectionHealthOptions`
 
 **Auto-retry:** When pending requests exceed `SoftTimeoutMs`, the client automatically resends all pending requests every `RetryIntervalMs` (default 2s). This is the primary packet loss recovery mechanism — fully client-side, independent of server stall notifications or transport type.
@@ -440,7 +441,7 @@ Fields marked with `[Tracked]` get generated property setters that record mutati
 - `IConfigVersionResolver` — A/B testing, gradual rollouts
 - Config version pinned per entity on first activation
 - Sent to client on subscribe, materialized by `IClientMetaConfigProvider<TConfig>` registered on the resolver (built-ins: `StaticConfigProvider`, `DownloadingConfigProvider`, `CompositeConfigProvider`; optional `IClientMetaConfigCache<TConfig>` for disk caching)
-- Available in `Context.Config` during all execution modes including `[MetaInit]`
+- Bound per service with `[ServiceConfig(typeof(T), "Name")]`; read through the generated `Name` accessor during all execution modes including `[MetaInit]`
 
 ### 7.1 Per-Client Config Branches via `[MetaConfigVersion]` (0.19.0)
 
@@ -454,7 +455,7 @@ public partial class ExpeditionConfig { ... }
 ```
 
 Each connecting client's app version (sent via `IConnection.ClientVersion` /
-`MetaTransportOptions.ClientVersion`) resolves to a `MetaConfigVersion` through the rules. The server's `IMetaConfigProvider<T>.GetConfigAsync(version)` returns the matching branch. Same entity grain serves multiple clients each with their own pinned branch — `MetaContext.Config` swaps per call so `[MetaInit]` and method bodies see the right branch.
+`MetaTransportOptions.ClientVersion`) resolves to a `MetaConfigVersion` through the rules. The server's `IMetaConfigProvider<T>.GetConfigAsync(version)` returns the matching branch. Same entity grain serves multiple clients each with their own pinned branch — `MetaContext.Configs` swaps per call so `[MetaInit]` and method bodies see the right branch of every config.
 
 ### 7.2 State Schema Migration via `[MetaStateVersion]` (0.19.0)
 
@@ -469,7 +470,7 @@ public partial class ProfileState { ... }
 Generator emits a `RunInitAsync` walker: a fresh entity gets one `[MetaInit]` call targeting the capped schema; a persisted one gets one call per remaining step in ascending order. Configs are bound once by `MetaProviderBase.InitializeStateAsync` for the client driving init — steps never fetch threshold versions. Two caps stack:
 
 - **Per-client cap:** the connecting client's resolved branch limits how far migration runs (a 1.x client doesn't trigger 2.0 migration on a fresh entity).
-- **Per-method cap:** `[MinStateVersion(N)]` on a `[MetaMethod]` caps lazy migration to schema N. `[NoMigrate]` skips migration entirely and pins `Context.Config` to the schema-floor branch (used for cross-entity "administrative" calls like gift sending — the recipient isn't force-upgraded).
+- **Per-method cap:** `[MinStateVersion(N)]` on a `[MetaMethod]` caps lazy migration to schema N. `[NoMigrate]` skips migration entirely and pins each gated config to its schema-floor branch (used for cross-entity "administrative" calls like gift sending — the recipient isn't force-upgraded).
 
 Migration is lazy: `MetaProviderBase.HandleCallAsync` runs `CheckAndRunLazyMigrationAsync` before dispatch when the persisted schema is below the call's effective cap.
 
@@ -596,6 +597,7 @@ The same business code runs on Orleans server and local backend without modifica
 
 | Version | Architectural change |
 |---|---|
+| 0.50.0 | **Audit release, lockstep deploy.** **One config model:** `[ServiceConfig]` only. Versions travel as `ConfigVersionEntry` keyed by type. Each grain keeps two caches per config type — the version per client version, and the instance per version — and pins take precedence. The client keeps one config pool per entity and waits for an executed version it lacks before delivering the response. **Sessions:** RPC ordering is always on; session-bound `ISessionManager` calls; verified SHA-256 client signatures; an entity can revoke a subscription (`NotifySubscriptionRevokedAsync`). **Client dispatch:** real frame mode, a replay hold per reply, a single drainer, snapshot-first Resume. **ServerPatch:** dictionary entries by key, set items and array elements, lazy nodes, own wire format `PatchCodec`. Project-level support covers what wrappers cannot: `[PatchAdapter]`, helper copies, whole-object fallback with SMPATCH002. **Iteration order is not part of the contract:** canonical patch order, `{State}CanonicalHash`, SMORDER analyzer. **Several service assemblies per process** (`[MetaMethodIdRange]`, signature merge) |
 | 0.49.0 | **Inspector call tap (preview module)** — a server project referencing an assembly with `[assembly: MetaCallTapProvider]` gets `IMetaCallTap` wrappers around the provider's non-async `DispatchCall` / `DispatchSignal` / init (async tail only on a real suspend) and `GeneratedMetaMethodDescriptors` with wire-type codecs; without the marker the generated code is unchanged. `MetaCallContext.ParentSpanId` rebuilds call trees; `IMetaCallObservationGate` keeps an idle observer from costing a `MetaCallInfo` per call. Capture is copied raw in the grain turn and encoded to JSON on a background worker; multi-silo goes through a broker contract (`IMetaEventSource` / `IMetaEventHistory` / `IInspectorControlChannel`), first implementation NATS JetStream + KV |
 | 0.48.0 | **Init under the triggering client's configs** — `MetaProviderBase.InitializeStateAsync` binds `Config` / `Configs` for the driving client before `[MetaInit]` (all init paths). Fresh entities get one call at the client's capped schema; persisted ones climb steps. `[MetaStateVersion]` thresholds gate reachability only — no historical config fetches. **Behaviour-breaking** |
 | 0.47.0 | **Call identity and opt-in observability** — W3C trace id per call (client `MetaCallScope` → `TraceParent` on requests and `RpcCall`), `ILogger` scope on every server hop, `MetaTelemetryOptions` (per-method series, hub/endpoint metrics, log scopes, analytics log), `IMetaServerObserver` / `IMetaClientCallObserver`. The trace travels inside `RpcCall`, not Orleans `RequestContext` (too costly on the hot path). **Breaking** |

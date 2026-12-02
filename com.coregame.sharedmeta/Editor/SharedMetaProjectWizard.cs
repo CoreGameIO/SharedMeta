@@ -1358,7 +1358,7 @@ namespace SharedMeta.Editor
         }
 
         /// <summary>
-        /// Emit a minimal <c>[MetaConfig(Default = true)]</c> POCO with a single
+        /// Emit a minimal <c>[MetaConfig]</c> POCO with a single
         /// <paramref name="fieldType"/> <paramref name="fieldName"/> = <paramref name="defaultValue"/>
         /// field. Services reference it via <c>[ServiceConfig(typeof(GameConfig), "Config")]</c>.
         ///
@@ -1388,7 +1388,7 @@ namespace SharedMeta.Editor
             sb.AppendLine("    /// isn't in the registry yet — or upload a new version at runtime via");
             sb.AppendLine("    /// <c>IConfigAdminGrain.UploadAsync</c>.");
             sb.AppendLine("    /// </remarks>");
-            sb.AppendLine("    [MetaConfig(Default = true)]");
+            sb.AppendLine("    [MetaConfig]");
             // [MetaConfigVersion] maps client app version → config version branch. Wildcard
             // "0.1.*" → "0.1.*" means any 0.1.x client picks the latest 0.1.x config the
             // registry holds (default-instance bootstrapper publishes 0.1.0; admin can publish
@@ -3154,20 +3154,18 @@ public interface IProfileService : IMetaService, ILobbyListener { }
 [MetaServiceImpl(typeof(IProfileService), typeof(ProfileState))]
 public partial class ProfileService : IProfileService
 {
-    [MetaMethod(Alias = ""OnMatchFound"", Mode = ExecutionMode.Server, GenerateClientApi = false)]
+    [MetaMethod(Alias = ""OnMatchFound"", Mode = ExecutionMode.Server, GenerateClientApi = false, ReplayEvents = ReplayEvents.After)]
     public void OnMatchFound(MatchFoundEvent e) => State.CurrentGameId = e.MatchId;
 }
 ```
 The attribute goes on the implementation because the declarations live in the framework
 assembly. GenerateClientApi = false makes them server-originated only; Server rather than
-Notification so the caller can await delivery.
+Notification so the caller can await delivery. ReplayEvents = After generates the client event.
 
 ### Client-side subscriptions:
 ```csharp
-var sub = resolver.OnMethodReplayed<MatchFoundEvent>(
-    entityId, GameMethodIds.IProfileService_OnMatchFound_v0,
-    e => Console.WriteLine($""Match found: {e.MatchId}""));
-sub.Dispose(); // when done
+var profile = await client.GetProfileServiceAsync();
+profile.OnMatchFound_Replayed += e => Console.WriteLine($""Match found: {e.MatchId}"");
 ```
 
 ---
@@ -3200,12 +3198,13 @@ Usage: `[Transform(typeof(Vector3Transformer))]` or `[SkipTransform]` on paramet
 ## Matchmaking (Lobby)
 
 ```csharp
-// In IProfileService implementation:
-public async Task RequestMatch(int playerCount)
+// Server: services.AddSharedMetaLobby();
+[MetaServiceImpl(typeof(IProfileService), typeof(ProfileState), typeof(ILobbyRequester))]
+public partial class ProfileService : IProfileService
 {
-    var lobbyRequester = Context.ResolveService<ILobbyRequester>();
-    await lobbyRequester.RequestMatchAsync(
-        Context.EntityId, Context.CallerId!, playerCount);
+    public async Task RequestMatch(int playerCount)
+        => State.Searching = await LobbyRequester.RequestMatchAsync(
+            new MatchRequest { GameMode = ""duel"", PlayerCount = playerCount, MaxWaitSeconds = 60 });
 }
 ```
 

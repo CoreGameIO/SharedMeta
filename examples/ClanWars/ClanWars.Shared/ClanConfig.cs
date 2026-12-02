@@ -19,7 +19,7 @@ namespace ClanWars.Shared
     //  v1 fields stay forever; the v2 fields are simply unused on v1 clients' method paths.
     // ════════════════════════════════════════════════════════════════════════════
 
-    [MetaConfig(Default = true)]
+    [MetaConfig]
     [MetaConfigVersion(Client = "1.0.0", Config = "1.0.0")]
     [MetaConfigVersion(Client = "2.0.0", Config = "2.0.0")]
     [MetaConfigStructureBoundary("2.0", Reason = "Friendship + officer mechanics added; v1 method bodies cannot reason about these fields.")]

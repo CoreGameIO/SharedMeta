@@ -59,8 +59,8 @@ namespace SharedMeta.Core
         /// <summary>
         /// Caller's client app version (e.g. "1.4.3"). Populated by the transport handler on
         /// the server from the connection's stored client version. Used by the entity grain
-        /// to resolve the per-caller config branch via <c>[MetaConfigVersion]</c> rules and
-        /// set <see cref="ServerMetaContext{TState}.Config"/> for the duration of the call,
+        /// to resolve the per-caller branch of each config via <c>[MetaConfigVersion]</c> rules
+        /// and bind those configs for the duration of the call,
         /// keeping client-side optimistic execution and server-side computation in sync.
         /// </summary>
         [Id(8), Key(8)] public string? CallerClientVersion { get; set; }
@@ -89,5 +89,14 @@ namespace SharedMeta.Core
         /// handler and by cross-entity dispatch; null for calls with no trace (the receiver starts one).
         /// </summary>
         [Id(10), Key(10)] public string? TraceParent { get; set; }
+
+        /// <summary>
+        /// Entities whose calls are waiting on this one, outermost first, each as
+        /// <c>"{state type full name}|{entity id}"</c>. Server-set on cross-entity hops. An entity
+        /// grain handles one call at a time, so calling back into any of them would wait for its
+        /// own caller: the sender refuses the call instead of blocking both until the timeout.
+        /// Null for calls from a client or from server code outside an entity call.
+        /// </summary>
+        [Id(11), Key(11)] public string[]? CallChain { get; set; }
     }
 }

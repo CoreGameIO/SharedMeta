@@ -109,7 +109,7 @@ namespace SharedMeta.Core.Patch
             if (node.Children != null)
             {
                 for (int i = 0; i < node.Children.Count; i++)
-                    if (node.Children[i].Kind == PatchChildKind.ElementByIndex)
+                    if (node.Children[i].Kind != PatchChildKind.Field)
                         return true;
             }
             return false;
@@ -119,6 +119,43 @@ namespace SharedMeta.Core.Patch
         {
             sb.Append('{');
             bool firstSection = true;
+
+            // Whole value the entries below are applied on top of (a dictionary assigned, then edited).
+            if (node.Value != null)
+            {
+                NewLine(sb, indent + 1);
+                AppendString(sb, "value");
+                sb.Append(':');
+                if (indent >= 0) sb.Append(' ');
+                AppendValue(sb, SafeDecode(schema, node.FieldId, node.Value, serializer), indent + 1);
+                firstSection = false;
+            }
+
+            var entries = FilterChildren(node.Children, PatchChildKind.EntryByKey, PatchChildKind.EntryRemoved);
+            if (entries != null)
+            {
+                if (!firstSection) sb.Append(',');
+                NewLine(sb, indent + 1);
+                AppendString(sb, "entries");
+                sb.Append(':');
+                if (indent >= 0) sb.Append(' ');
+                sb.Append('{');
+                var entrySchema = schema as IPatchEntrySchema;
+                var valueSchema = schema.GetNestedSchema(node.FieldId);
+                for (int i = 0; i < entries.Count; i++)
+                {
+                    var entry = entries[i];
+                    if (i > 0) sb.Append(',');
+                    NewLine(sb, indent + 2);
+                    AppendString(sb, EntryKeyText(entrySchema, node.FieldId, entry.Key, serializer));
+                    sb.Append(':');
+                    if (indent >= 0) sb.Append(' ');
+                    WriteEntry(sb, entry, node.FieldId, entrySchema, valueSchema, serializer, indent + 2);
+                }
+                NewLine(sb, indent + 1);
+                sb.Append('}');
+                firstSection = false;
+            }
 
             // Structural ops section
             if (node.StructuralOps is { Count: > 0 })
@@ -159,7 +196,10 @@ namespace SharedMeta.Core.Patch
                     AppendString(sb, "[" + elem.FieldId.ToString(CultureInfo.InvariantCulture) + "]");
                     sb.Append(':');
                     if (indent >= 0) sb.Append(' ');
-                    if (elementSchema != null)
+                    // An array element assigned whole carries its value; an element changed in place, its fields.
+                    if (elem.Value != null)
+                        WriteEntry(sb, elem, node.FieldId, schema as IPatchEntrySchema, elementSchema, serializer, indent + 2);
+                    else if (elementSchema != null)
                         WriteNode(sb, elem, elementSchema, serializer, indent + 2);
                     else
                         sb.Append("\"<element, no nested schema>\"");
@@ -171,6 +211,49 @@ namespace SharedMeta.Core.Patch
 
             if (!firstSection) NewLine(sb, indent);
             sb.Append('}');
+        }
+
+        private static void WriteEntry(StringBuilder sb, PatchNode entry, long fieldId, IPatchEntrySchema? entrySchema,
+            IPatchSchema? valueSchema, IMetaSerializer serializer, int indent)
+        {
+            if (entry.Kind == PatchChildKind.EntryRemoved)
+            {
+                AppendString(sb, "<removed>");
+                return;
+            }
+            // A hash set item: the key is the item, nothing else travels.
+            if (entry.Value == null && entry.Children == null)
+            {
+                AppendString(sb, "<added>");
+                return;
+            }
+            if (entry.Value != null)
+            {
+                object? decoded;
+                try { decoded = entrySchema != null ? entrySchema.DecodeEntryValue(fieldId, entry.Value, serializer) : entry.Value; }
+                catch (Exception ex) { decoded = $"<decode error: {ex.GetType().Name}: {ex.Message}>"; }
+                AppendValue(sb, decoded, indent);
+                return;
+            }
+            if (valueSchema != null) WriteNode(sb, entry, valueSchema, serializer, indent);
+            else sb.Append("\"<entry, no nested schema>\"");
+        }
+
+        private static string EntryKeyText(IPatchEntrySchema? entrySchema, long fieldId, byte[]? key, IMetaSerializer serializer)
+        {
+            if (key == null) return "<no key>";
+            if (entrySchema != null)
+            {
+                try
+                {
+                    var decoded = entrySchema.DecodeEntryKey(fieldId, key, serializer);
+                    if (decoded != null) return Convert.ToString(decoded, CultureInfo.InvariantCulture) ?? "null";
+                }
+                catch (Exception) { /* fall back to the bytes */ }
+            }
+            var sb = new StringBuilder("0x", 2 + key.Length * 2);
+            foreach (var b in key) sb.Append(b.ToString("x2", CultureInfo.InvariantCulture));
+            return sb.ToString();
         }
 
         private static void WriteListOp(StringBuilder sb, PatchListOp op)
@@ -346,12 +429,15 @@ namespace SharedMeta.Core.Patch
         }
 
         private static List<PatchNode>? FilterElementChildren(List<PatchNode>? children)
+            => FilterChildren(children, PatchChildKind.ElementByIndex, PatchChildKind.ElementByIndex);
+
+        private static List<PatchNode>? FilterChildren(List<PatchNode>? children, PatchChildKind kind, PatchChildKind orKind)
         {
             if (children == null) return null;
             List<PatchNode>? result = null;
             for (int i = 0; i < children.Count; i++)
             {
-                if (children[i].Kind == PatchChildKind.ElementByIndex)
+                if (children[i].Kind == kind || children[i].Kind == orKind)
                     (result ??= new List<PatchNode>()).Add(children[i]);
             }
             return result;

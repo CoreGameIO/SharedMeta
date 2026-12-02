@@ -90,7 +90,7 @@ public class ForcePatchTriggerTests
         var writer = _fixture.GrainFactory.GetGrain<ISessionManager>(writerId);
         var writerSession = Guid.NewGuid();
         Assert.True((await writer.ConnectAsync(writerSession, 0, SessionConnectMode.StartNew, 0, null, "1.0.0", 0UL)).Success);
-        Assert.True((await writer.SubscribeToEntityAsync(entityId, stateType, "1.0.0")).Success);
+        Assert.True((await writer.SubscribeToEntityAsync(writerSession, entityId, stateType, "1.0.0")).Success);
         Assert.False((await writer.SendToEntityAsync(entityId, stateType, 1, BuildBumpCall(1), 0, writerSession)).HasError);
 
         return (Unpack(await legacyObserver.WaitForOpAsync(TimeSpan.FromSeconds(5))),
@@ -100,10 +100,11 @@ public class ForcePatchTriggerTests
     private async Task<CapturingObserver> ConnectObserverAsync(string entityId, string stateType, ulong signatureHash)
     {
         var session = _fixture.GrainFactory.GetGrain<ISessionManager>($"fp-trigger-obs-{Guid.NewGuid():N}");
-        Assert.True((await session.ConnectAsync(Guid.NewGuid(), 0, SessionConnectMode.StartNew, 0, null, "1.0.0", signatureHash)).Success);
+        var sessionId = Guid.NewGuid();
+        Assert.True((await session.ConnectAsync(sessionId, 0, SessionConnectMode.StartNew, 0, null, "1.0.0", signatureHash)).Success);
         var observer = new CapturingObserver();
-        await session.SetObserverAsync(_fixture.GrainFactory.CreateObjectReference<ISessionObserver>(observer));
-        var sub = await session.SubscribeToEntityAsync(entityId, stateType, "1.0.0", signatureHash);
+        await session.SetObserverAsync(sessionId, _fixture.GrainFactory.CreateObjectReference<ISessionObserver>(observer));
+        var sub = await session.SubscribeToEntityAsync(sessionId, entityId, stateType, "1.0.0", signatureHash);
         Assert.True(sub.Success, sub.Error);
         return observer;
     }
@@ -124,7 +125,7 @@ public class ForcePatchTriggerTests
             GlobalIndex = m.GlobalIndex,
         }).ToList();
 
-        var hash = (ulong)Random.Shared.NextInt64(1, long.MaxValue);
+        var hash = MetaClientSignature.ComputeHash(methods, current.KnownStateTypes);
         var registry = new ClientSignatureRegistry(_fixture.GrainFactory, GameServiceDiscoveryBase.ServerSignature);
         var annotated = await registry.RegisterAsync(new MetaClientSignature
         {

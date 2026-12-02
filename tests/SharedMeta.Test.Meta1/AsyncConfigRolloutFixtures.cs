@@ -29,9 +29,8 @@ namespace SharedMeta.Test.Meta1
         [MemoryPackOrder(0)] public int Last { get; set; }
     }
 
-#pragma warning disable CS0618 // ConfigType is Obsolete — the legacy primary has its own cache path and must be covered too.
-    [MetaService(StateType = typeof(AsyncRolloutState), ConfigType = typeof(AsyncRolloutPrimaryConfig))]
-#pragma warning restore CS0618
+    [MetaService(StateType = typeof(AsyncRolloutState))]
+    [ServiceConfig(typeof(AsyncRolloutPrimaryConfig), "Config")]
     [ServiceConfig(typeof(AsyncRolloutExtraConfig), "Extra")]
     public interface IAsyncRolloutService : IMetaService
     {
@@ -45,6 +44,59 @@ namespace SharedMeta.Test.Meta1
         /// <summary>Same read through the query path.</summary>
         [MetaMethod(Mode = ExecutionMode.Query)]
         int Peek();
+    }
+
+    // [NoMigrate] against an async-backed provider: the floor branch is one no client resolved, so
+    // the sync accessor can only read it if the framework fetched it asynchronously first.
+
+    [MetaConfigVersion(Client = "1.x.*", Config = "1.x.*")]
+    [MetaConfigVersion(Client = "2.x.*", Config = "2.x.*")]
+    public class AsyncFloorConfig
+    {
+        public int Major { get; set; }
+        public int Minor { get; set; }
+    }
+
+    [MemoryPackable]
+    [MetaStateVersion(1, "1.0", typeof(AsyncFloorConfig))]
+    [MetaStateVersion(2, "2.0", typeof(AsyncFloorConfig))]
+    public partial class AsyncFloorState : ISharedState
+    {
+        [MemoryPackOrder(0)] public int Value { get; set; }
+    }
+
+    [MemoryPackable]
+    public partial class AsyncFloorView
+    {
+        [MemoryPackOrder(0)] public int Major { get; set; }
+        [MemoryPackOrder(1)] public int Minor { get; set; }
+        [MemoryPackOrder(2)] public int Value { get; set; }
+    }
+
+    [MetaService(StateType = typeof(AsyncFloorState))]
+    [ServiceConfig(typeof(AsyncFloorConfig), "Config")]
+    public interface IAsyncFloorService : IMetaService
+    {
+        [MetaMethod(Alias = "GetValue", Mode = ExecutionMode.Query)]
+        int GetValue();
+
+        [MetaMethod(Alias = "GetFloor", Mode = ExecutionMode.Query), NoMigrate]
+        AsyncFloorView GetFloor();
+    }
+
+    [MetaServiceImpl(typeof(IAsyncFloorService), typeof(AsyncFloorState))]
+    public partial class AsyncFloorService : IAsyncFloorService
+    {
+        public int GetValue() => State.Value;
+
+        public AsyncFloorView GetFloor() => new AsyncFloorView { Major = Config.Major, Minor = Config.Minor, Value = State.Value };
+
+        [MetaInit]
+        public Task<int> Init(int version, int target)
+        {
+            State.Value = target;
+            return Task.FromResult(target);
+        }
     }
 
     [MetaServiceImpl(typeof(IAsyncRolloutService), typeof(AsyncRolloutState))]

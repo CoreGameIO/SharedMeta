@@ -11,7 +11,10 @@ namespace SharedMeta.Generator.Utilities
     /// </summary>
     public sealed class ParameterTransform
     {
-        /// <summary>Parameter identifier, exactly as the declaration writes it.</summary>
+        /// <summary>
+        /// Parameter name without a verbatim '@' (<c>event</c> for <c>@event</c>). Escape it with
+        /// <c>Identifiers.Escape</c> wherever it is emitted as an identifier.
+        /// </summary>
         public string Name { get; set; } = "";
 
         /// <summary>Parameter type as the declaration writes it — the type the method body sees.</summary>
@@ -28,6 +31,12 @@ namespace SharedMeta.Generator.Utilities
 
         /// <summary>Fully-qualified <c>[ServiceConfig]</c> type for config-aware transformers, else null.</summary>
         public string? ConfigType { get; set; }
+
+        /// <summary>
+        /// Why an explicit <c>[Transform(typeof(...))]</c> cannot apply, or null. The parameter is then
+        /// left untransformed and the service reports this as an <c>#error</c>.
+        /// </summary>
+        public string? Error { get; set; }
 
         public bool Transformed => TransformerType != null;
 
@@ -58,7 +67,17 @@ namespace SharedMeta.Generator.Utilities
         /// <summary>Generated ApiClient: its own entity's state and resolved service configs.</summary>
         public static TransformScope ApiClient { get; } = new(
             _ => "_state",
-            t => $"(global::SharedMeta.Core.ServiceConfigLookup.Find<{t.ConfigType}>(_serviceConfigs)"
+            t => $"(_configs?.Get<{t.ConfigType}>()"
+                 + MissingConfig(t, "is not resolved for this entity (is its client config provider registered?)"));
+
+        /// <summary>
+        /// Generated ApiClient handling a broadcast: its entity's state, and the configs the call
+        /// executed under on the server — not this session's, which a rollout or a mixed-version
+        /// caller makes different.
+        /// </summary>
+        public static TransformScope Executed(string executedVersionsExpr) => new(
+            _ => "_state",
+            t => $"(global::SharedMeta.Core.ServiceConfigLookup.Find<{t.ConfigType}>(_configs?.ForExecuted({executedVersionsExpr}))"
                  + MissingConfig(t, "is not resolved for this entity (is its client config provider registered?)"));
 
         /// <summary>Code running with a <c>MetaContext</c> in scope (dispatchers).</summary>
@@ -133,31 +152,34 @@ namespace SharedMeta.Generator.Utilities
             {
                 var entry = new ParameterTransform
                 {
-                    Name = param.Identifier.Text,
+                    Name = param.Identifier.ValueText,
                     DeclaredType = param.Type?.ToString() ?? "object",
                 };
                 result.Add(entry);
 
                 if (compilation == null) continue;
 
+                var model = compilation.GetSemanticModel(param.SyntaxTree);
                 var attrs = param.AttributeLists.SelectMany(a => a.Attributes).ToList();
-                if (attrs.Any(a => a.Name.ToString().Contains("SkipTransform")))
+                // By symbol, not by name: any attribute whose name merely contains "Transform"
+                // used to count.
+                string? AttributeOf(AttributeSyntax a) => model.GetSymbolInfo(a).Symbol?.ContainingType?.ToDisplayString();
+                if (attrs.Any(a => AttributeOf(a) == SkipTransformAttr))
                     continue;
 
-                var model = compilation.GetSemanticModel(param.SyntaxTree);
+                var paramSymbol = param.Type == null ? null : model.GetSymbolInfo(param.Type).Symbol as ITypeSymbol;
 
-                var explicitAttr = attrs.FirstOrDefault(a =>
-                    a.Name.ToString().Contains("Transform") && !a.Name.ToString().Contains("SkipTransform"));
-                if (explicitAttr?.ArgumentList?.Arguments.Count > 0
-                    && explicitAttr.ArgumentList.Arguments[0].Expression is TypeOfExpressionSyntax typeOf)
+                var explicitAttr = attrs.FirstOrDefault(a => AttributeOf(a) == TransformAttr);
+                if (explicitAttr != null)
                 {
-                    var transformerSymbol = model.GetSymbolInfo(typeOf.Type).Symbol as INamedTypeSymbol;
-                    Apply(entry, Describe(transformerSymbol));
+                    var transformerSymbol = explicitAttr.ArgumentList?.Arguments.Count > 0
+                        && explicitAttr.ArgumentList.Arguments[0].Expression is TypeOfExpressionSyntax typeOf
+                            ? model.GetSymbolInfo(typeOf.Type).Symbol as INamedTypeSymbol
+                            : null;
+                    ApplyExplicit(entry, transformerSymbol, paramSymbol);
                     continue;
                 }
 
-                if (param.Type == null) continue;
-                var paramSymbol = model.GetSymbolInfo(param.Type).Symbol as ITypeSymbol;
                 if (paramSymbol == null) continue;
                 Apply(entry, Lookup(compilation, Fqn(paramSymbol)));
             }
@@ -189,10 +211,12 @@ namespace SharedMeta.Generator.Utilities
                     continue;
 
                 var explicitAttr = attrs.FirstOrDefault(a => a.AttributeClass?.ToDisplayString() == TransformAttr);
-                if (explicitAttr != null && explicitAttr.ConstructorArguments.Length > 0
-                    && explicitAttr.ConstructorArguments[0].Value is INamedTypeSymbol named)
+                if (explicitAttr != null)
                 {
-                    Apply(entry, Describe(named));
+                    var named = explicitAttr.ConstructorArguments.Length > 0
+                        ? explicitAttr.ConstructorArguments[0].Value as INamedTypeSymbol
+                        : null;
+                    ApplyExplicit(entry, named, param.Type);
                     continue;
                 }
 
@@ -222,16 +246,17 @@ namespace SharedMeta.Generator.Utilities
         }
 
         /// <summary>
-        /// One <c>#error</c> line per parameter of <paramref name="service"/> whose config-aware
-        /// transformer needs a config the service does not declare with <c>[ServiceConfig]</c>.
+        /// One <c>#error</c> line per parameter of <paramref name="service"/> whose transformer
+        /// cannot work: an unusable or mismatched explicit <c>[Transform]</c>, a state-aware
+        /// transformer for another state, or a config-aware one needing a config the service does
+        /// not declare with <c>[ServiceConfig]</c>.
         /// </summary>
         /// <remarks>
-        /// Configs are looked up by type in the entity's resolved <c>[ServiceConfig]</c> list at
-        /// runtime; an undeclared type is never resolved, so without this check the call would
-        /// build and then throw on its first use. The legacy <c>ConfigType</c> is not a source —
-        /// it lives outside that list and is on its way out.
+        /// Each of these builds and then fails at runtime (or silently sends the value
+        /// untransformed). Configs are looked up by type in the entity's resolved
+        /// <c>[ServiceConfig]</c> list, so an undeclared type is never resolved.
         /// </remarks>
-        public static List<string> ConfigDeclarationErrors(INamedTypeSymbol service, Compilation compilation)
+        public static List<string> DeclarationErrors(INamedTypeSymbol service, Compilation compilation)
         {
             var errors = new List<string>();
 
@@ -245,10 +270,29 @@ namespace SharedMeta.Generator.Utilities
                 .Where(m => m.MethodKind == MethodKind.Ordinary)
                 .Concat(ImplDeclaredMethods.SymbolsForService(service, compilation));
 
+            var serviceState = service.GetAttributes()
+                .FirstOrDefault(a => a.AttributeClass?.ToDisplayString() == "SharedMeta.Core.MetaServiceAttribute")
+                ?.NamedArguments.FirstOrDefault(a => a.Key == "StateType").Value.Value as ITypeSymbol;
+
             foreach (var method in methods)
             {
                 foreach (var t in Analyze(method.Parameters, compilation))
                 {
+                    if (t.Error != null)
+                    {
+                        errors.Add($"#error SharedMeta: {service.Name}.{method.Name}: {t.Error}");
+                        continue;
+                    }
+                    // The dispatcher hands a state-aware transformer the entity's state with a
+                    // direct cast — another state type compiles and fails on every call.
+                    if (t.StateType != null && serviceState != null && t.StateType != Fqn(serviceState))
+                    {
+                        errors.Add($"#error SharedMeta: {service.Name}.{method.Name} parameter '{t.Name}' uses transformer "
+                                   + $"{TransformScope.Display(t.TransformerType)}, which works on {TransformScope.Display(t.StateType)}, "
+                                   + $"but {service.Name} is bound to {serviceState.ToDisplayString()}. Use a transformer for that state, "
+                                   + "or [SkipTransform] to send the value as is.");
+                        continue;
+                    }
                     if (t.ConfigType == null || declared.Contains(t.ConfigType)) continue;
                     var config = TransformScope.Display(t.ConfigType);
                     errors.Add($"#error SharedMeta: {service.Name}.{method.Name} parameter '{t.Name}' uses transformer "
@@ -258,6 +302,28 @@ namespace SharedMeta.Generator.Utilities
             }
 
             return errors;
+        }
+
+        // An explicit [Transform] names exactly one transformer: one the framework cannot use, or one
+        // for another type, is a declaration error — never a silent fallback to sending the value as is.
+        private static void ApplyExplicit(ParameterTransform entry, INamedTypeSymbol? transformer, ITypeSymbol? paramType)
+        {
+            var display = transformer?.ToDisplayString() ?? "?";
+            var described = Describe(transformer);
+            if (described == null)
+            {
+                entry.Error = $"[Transform(typeof({display}))] on '{entry.Name}' names no usable transformer: it must be a non-abstract, "
+                              + "non-generic class with a public parameterless constructor implementing one of the argument transformer interfaces.";
+                return;
+            }
+            var complex = ComplexTypeOf(transformer!);
+            if (paramType != null && complex != Fqn(paramType))
+            {
+                entry.Error = $"[Transform(typeof({display}))] on '{entry.Name}' transforms {TransformScope.Display(complex)}, "
+                              + $"but the parameter is {paramType.ToDisplayString()}.";
+                return;
+            }
+            Apply(entry, described);
         }
 
         private static void Apply(ParameterTransform entry, CatalogEntry? found)
@@ -272,15 +338,10 @@ namespace SharedMeta.Generator.Utilities
         private static CatalogEntry? Lookup(Compilation compilation, string complexTypeFqn)
             => GetCatalog(compilation).TryGetValue(complexTypeFqn, out var entry) ? entry : null;
 
+        // GetValue is atomic: a check-then-Add pair throws on the second Add when two callers
+        // miss on the same compilation (IDE / compiler server run generators concurrently).
         private static Dictionary<string, CatalogEntry> GetCatalog(Compilation compilation)
-        {
-            if (_catalogs.TryGetValue(compilation, out var cached))
-                return cached;
-
-            var catalog = BuildCatalog(compilation);
-            _catalogs.Add(compilation, catalog);
-            return catalog;
-        }
+            => _catalogs.GetValue(compilation, BuildCatalog);
 
         private static Dictionary<string, CatalogEntry> BuildCatalog(Compilation compilation)
         {

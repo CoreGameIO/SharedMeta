@@ -13,6 +13,7 @@ namespace SharedMeta.Orleans.Grains
     {
         [Id(0)] public bool Success { get; set; }
         [Id(1)] public string? Error { get; set; }
+        /// <summary>1-based position while waiting; 0 when the request completed a match at once.</summary>
         [Id(2)] public int QueuePosition { get; set; }
         [Id(3)] public int EstimatedWaitSeconds { get; set; }
     }
@@ -27,6 +28,10 @@ namespace SharedMeta.Orleans.Grains
         [Id(1)] public string PlayerId { get; set; } = "";
         [Id(2)] public int PlayerCount { get; set; }
         [Id(3)] public string GameMode { get; set; } = "";
+        [Id(4)] public int? SkillRating { get; set; }
+        /// <summary>0 = wait without limit.</summary>
+        [Id(5)] public int MaxWaitSeconds { get; set; }
+        [Id(6)] public long EnqueuedAtUtcTicks { get; set; }
     }
 
     /// <summary>
@@ -40,9 +45,9 @@ namespace SharedMeta.Orleans.Grains
         /// </summary>
         /// <param name="profileEntityId">The profile entity ID of the requesting player.</param>
         /// <param name="playerId">The player's display ID.</param>
-        /// <param name="playerCount">Number of players needed for the match.</param>
+        /// <param name="request">Players per match, optional skill rating, wait limit.</param>
         /// <returns>Result with queue position and estimated wait time.</returns>
-        Task<LobbyMatchRequestResult> RequestMatchAsync(string profileEntityId, string playerId, int playerCount);
+        Task<LobbyMatchRequestResult> RequestMatchAsync(string profileEntityId, string playerId, MatchRequest request);
 
         /// <summary>
         /// Cancel a pending match request.

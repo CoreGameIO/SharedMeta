@@ -100,10 +100,11 @@ namespace SharedMeta.Generator.Generators
 
             methods.AddRange(ImplDeclaredMethods.SymbolsForService(symbol, compilation));
 
-            // Query and LocalQuery run through their own entry points and never produce a
-            // broadcast; routing them through the cross-entity path would misreport them as
-            // state-advancing operations.
-            return methods.Where(m => !IsMode(m, "Query") && !IsMode(m, "LocalQuery")).ToList();
+            // Query, LocalQuery and Signal run through their own entry points and never produce a
+            // broadcast. Query would be misreported as a state-advancing operation; Signal has no
+            // case in the provider's DispatchCall at all (it lives in DispatchSignal), so a server
+            // api for it could only ever fail with "unknown method id".
+            return methods.Where(m => !IsMode(m, "Query") && !IsMode(m, "LocalQuery") && !IsMode(m, "Signal")).ToList();
         }
 
         private static void EmitApiClass(
@@ -120,6 +121,7 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine($"    public sealed class {baseName}ServerApi");
             sb.AppendLine("    {");
             sb.AppendLine("        private readonly IEntityGrainBase _grain;");
+            sb.AppendLine("        private readonly string _entityId;");
             sb.AppendLine("        private readonly string? _callerClientVersion;");
             if (serializer != DetectedSerializer.MemoryPack)
                 sb.AppendLine("        private readonly IMetaSerializer _serializer;");
@@ -135,20 +137,21 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine(", string? callerClientVersion = null)");
             sb.AppendLine("        {");
             sb.AppendLine($"            _grain = grainFactory.GetGrain<IEntityGrain<{stateFqn}>>(entityId);");
+            sb.AppendLine("            _entityId = entityId;");
             sb.AppendLine("            _callerClientVersion = callerClientVersion;");
             if (serializer != DetectedSerializer.MemoryPack)
                 sb.AppendLine("            _serializer = serializer;");
             sb.AppendLine("        }");
 
             foreach (var method in methods)
-                EmitMethod(sb, method, symbol, interfaceName, namespaceName, serializer, compilation);
+                EmitMethod(sb, method, symbol, stateFqn, interfaceName, namespaceName, serializer, compilation);
 
             sb.AppendLine("    }");
             sb.AppendLine();
         }
 
         private static void EmitMethod(
-            StringBuilder sb, IMethodSymbol method, INamedTypeSymbol symbol,
+            StringBuilder sb, IMethodSymbol method, INamedTypeSymbol symbol, string stateFqn,
             string interfaceName, string namespaceName, DetectedSerializer serializer, Compilation compilation)
         {
             var (alias, version) = ReadAliasAndVersion(method);
@@ -167,6 +170,12 @@ namespace SharedMeta.Generator.Generators
 
             sb.AppendLine();
             sb.AppendLine($"        [global::SharedMeta.Core.GeneratedFromMetaMethod(typeof(global::{symbol.ToDisplayString()}), \"{method.Name}\")]");
+            // The ambient state is the calling entity's (or none, from a timer or admin code), never
+            // the target's: a state-aware transformer would box against the wrong data. A compile
+            // error where it is called.
+            var stateful = transforms.FirstOrDefault(t => t.StateType != null);
+            if (stateful != null)
+                sb.AppendLine($"        [System.Obsolete(\"{method.Name}: parameter '{stateful.Name}' uses state-aware transformer {TransformScope.Display(stateful.TransformerType)}, which cannot box against the target entity's state from server code. Pass a plain value or use [SkipTransform].\", true)]");
 
             // Notification is fire-and-forget by declaration: the [OneWay] grain entry suppresses
             // the reply envelope, so the returned Task completes on dispatch, not on completion.
@@ -174,7 +183,7 @@ namespace SharedMeta.Generator.Generators
             {
                 sb.AppendLine($"        public Task {methodName}({parameters})");
                 sb.AppendLine("        {");
-                EmitArgumentPacking(sb, paramNames, transforms, serializer);
+                EmitArgumentPacking(sb, paramNames, transforms, serializer, detach: true);
                 sb.AppendLine($"            return _grain.HandleCallFromEntityOneWayAsync(new RpcCall");
                 sb.AppendLine("            {");
                 sb.AppendLine($"                MethodId = {methodIdConst},");
@@ -192,12 +201,18 @@ namespace SharedMeta.Generator.Generators
             EmitArgumentPacking(sb, paramNames, transforms, serializer);
             // Locals are __-prefixed: user parameter names share this scope, and a service method
             // taking a parameter called "result" or "buffer" must not collide with generated code.
+            // Called from inside an entity call (a [ServerMetaService] awaited by a meta method),
+            // the target must not be waiting on this flow, and its own calls are checked against
+            // the same chain. Outside one the chain is null and nothing is checked.
+            sb.AppendLine("            var __callChain = global::SharedMeta.Server.Core.Grains.CrossEntityCallScope.ChainFor(");
+            sb.AppendLine($"                typeof({stateFqn}).FullName ?? typeof({stateFqn}).Name, _entityId);");
             sb.AppendLine("            var __call = await _grain.HandleCallFromEntityAsync(new RpcCall");
             sb.AppendLine("            {");
             sb.AppendLine($"                MethodId = {methodIdConst},");
             sb.AppendLine("                Payload = __argsBytes,");
             sb.AppendLine("                ServerTimeTicks = DateTime.UtcNow.Ticks,");
             sb.AppendLine("                CallerClientVersion = _callerClientVersion,");
+            sb.AppendLine("                CallChain = __callChain,");
             sb.AppendLine("            });");
             sb.AppendLine();
             // Surface the failure rather than returning a default: a server-originated call has no
@@ -222,7 +237,7 @@ namespace SharedMeta.Generator.Generators
         /// not the per-RPC hot path the recorder's cached writers exist for.
         /// </summary>
         private static void EmitArgumentPacking(StringBuilder sb, List<string> paramNames,
-            List<ParameterTransform> transforms, DetectedSerializer serializer)
+            List<ParameterTransform> transforms, DetectedSerializer serializer, bool detach = false)
         {
             // Box first: the dispatcher on the other side reads the boxed shape, and it cannot
             // tell a server-originated call from a client one.
@@ -254,7 +269,11 @@ namespace SharedMeta.Generator.Generators
                 sb.AppendLine("            using var __writer = _serializer.CreateWriter();");
                 foreach (var paramName in paramNames)
                     sb.AppendLine($"            __writer.Write({paramName});");
-                sb.AppendLine("            System.ReadOnlyMemory<byte> __argsBytes = __writer.Complete();");
+                // A one-way call returns before the receiver reads the arguments, and the writer's
+                // pooled buffer goes back to the pool on return: those bytes must be a copy.
+                sb.AppendLine(detach
+                    ? "            System.ReadOnlyMemory<byte> __argsBytes = __writer.Complete().ToArray();"
+                    : "            System.ReadOnlyMemory<byte> __argsBytes = __writer.Complete();");
             }
         }
 
@@ -315,23 +334,12 @@ namespace SharedMeta.Generator.Generators
             return (alias, version);
         }
 
+        /// <summary>Declared mode check; the obsolete <c>Query</c> / <c>Signal</c> flags count.</summary>
         internal static bool IsMode(IMethodSymbol method, string modeName)
         {
             var attr = method.GetAttributes().FirstOrDefault(a =>
                 a.AttributeClass?.ToDisplayString() == "SharedMeta.Core.MetaMethodAttribute");
-            if (attr == null) return false;
-
-            foreach (var named in attr.NamedArguments)
-            {
-                if (named.Key != "Mode" || named.Value.IsNull) continue;
-                if (named.Value.Value is not int value) continue;
-                foreach (var field in named.Value.Type?.GetMembers().OfType<IFieldSymbol>() ?? Enumerable.Empty<IFieldSymbol>())
-                {
-                    if (field.HasConstantValue && field.ConstantValue is int fv && fv == value)
-                        return field.Name == modeName;
-                }
-            }
-            return false;
+            return MetaMethodFacts.DeclaredModeName(attr) == modeName;
         }
 
         /// <summary>

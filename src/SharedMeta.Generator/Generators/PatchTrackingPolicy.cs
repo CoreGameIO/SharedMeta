@@ -51,18 +51,19 @@ namespace SharedMeta.Generator.Generators
         /// </summary>
         public static bool InterfaceIsForcePatchable(INamedTypeSymbol serviceInterface)
         {
-            bool configHasBoundary = false;
-            var msAttr = serviceInterface.GetAttributes()
-                .FirstOrDefault(a => a.AttributeClass?.ToDisplayString() == MetaServiceAttr);
-            if (msAttr != null)
-            {
-                var cfgArg = msAttr.NamedArguments.FirstOrDefault(a => a.Key == "ConfigType");
-                if (cfgArg.Value.Value is INamedTypeSymbol cfg &&
-                    cfg.GetAttributes().Any(a => a.AttributeClass?.ToDisplayString() == ConfigBoundaryAttr))
-                    configHasBoundary = true;
-            }
+            // Any bound config with a structure boundary can force-patch the service.
+            bool configHasBoundary = serviceInterface.GetAttributes()
+                .Where(a => a.AttributeClass?.ToDisplayString() == "SharedMeta.Core.ServiceConfigAttribute")
+                .Select(a => a.ConstructorArguments.Length > 0 ? a.ConstructorArguments[0].Value as INamedTypeSymbol : null)
+                .Any(cfg => cfg != null
+                    && cfg.GetAttributes().Any(a => a.AttributeClass?.ToDisplayString() == ConfigBoundaryAttr));
 
-            foreach (var m in serviceInterface.GetMembers().OfType<IMethodSymbol>())
+            // The service surface: its own methods plus those of an inherited contract whose
+            // [MetaMethod] sits on the impl — the same surface the server signature lists, so a
+            // boundary never force-patches a method this check did not count.
+            var surface = serviceInterface.GetMembers().OfType<IMethodSymbol>()
+                .Concat(Utilities.ImplDeclaredMethods.SymbolsInDeclaringAssembly(serviceInterface));
+            foreach (var m in surface)
             {
                 if (m.MethodKind != MethodKind.Ordinary) continue;
                 var mm = m.GetAttributes()

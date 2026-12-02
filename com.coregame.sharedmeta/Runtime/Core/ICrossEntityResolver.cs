@@ -10,9 +10,38 @@ namespace SharedMeta.Core
     public class CrossEntityLocalResult
     {
         public string EntityId { get; set; } = "";
+        /// <summary>Full name of the target's state type — with <see cref="EntityId"/>, the connection whose state the call changed.</summary>
+        public string StateTypeName { get; set; } = "";
+        /// <summary>Client method id — the server's op ids are translated to the client's before pairing.</summary>
+        public ushort MethodId { get; set; }
         public string ServiceName { get; set; } = "";
         public string MethodName { get; set; } = "";
+        /// <summary>
+        /// Declared result type; null for a void method. The server packs results by declared type,
+        /// so a null result of a non-void method still has bytes to compare.
+        /// </summary>
+        public System.Type? ResultType { get; set; }
         public object? Result { get; set; }
+
+        /// <summary>
+        /// Appends a locally run cross-entity call to the outer call's list
+        /// (<see cref="MetaContext.CrossEntityResults"/>). Called by the generated LocalEntityCaller
+        /// once the target method returned; no-op outside a CrossOptimistic call.
+        /// </summary>
+        public static void Record(MetaContext? outer, string entityId, string stateTypeName, ushort methodId,
+            string serviceName, string methodName, System.Type? resultType, object? result)
+        {
+            outer?.CrossEntityResults?.Add(new CrossEntityLocalResult
+            {
+                EntityId = entityId,
+                StateTypeName = stateTypeName,
+                MethodId = methodId,
+                ServiceName = serviceName,
+                MethodName = methodName,
+                ResultType = resultType,
+                Result = result,
+            });
+        }
     }
 
     /// <summary>
@@ -62,39 +91,27 @@ namespace SharedMeta.Core
         void UpdateCachedState(string entityId, string stateTypeName, object newState);
 
         /// <summary>
-        /// Get the config object for a subscribed entity. Returns null if no config.
-        /// Used by generated LocalEntityCaller to propagate Config to cross-entity context.
+        /// Gives a context for running a call locally on a subscribed target entity what the
+        /// target's grain would use on the server: its configs, optimistic and named randoms (which
+        /// the call advances, as the server advances the grain's) and sibling resolution. Called by
+        /// the generated LocalEntityCaller; no-op if the entity is not subscribed.
         /// </summary>
         /// <param name="entityId">Entity ID.</param>
         /// <param name="stateTypeName">Full name of the target state type — see <see cref="IsSubscribed"/>.</param>
-        object? GetEntityConfig(string entityId, string stateTypeName);
+        /// <param name="context">The target's context, before the call runs.</param>
+        void PrepareTargetContext(string entityId, string stateTypeName, MetaContext context);
 
         /// <summary>
-        /// 0.33.0+ Get every <c>[ServiceConfig]</c> entry for a subscribed entity, positional
-        /// (declaration order). Returns null/empty if the entity has none. Used by generated
-        /// LocalEntityCaller to propagate Configs to cross-entity context — the
-        /// <see cref="GetEntityConfig"/> counterpart for the symmetric [ServiceConfig] list.
+        /// Tells the state containers of the entities a CrossOptimistic call ran on locally that
+        /// their state changed. The server leaves the caller out of those entities' broadcasts,
+        /// so nothing else would. Called once the whole local execution has finished.
         /// </summary>
-        /// <param name="entityId">Entity ID.</param>
-        /// <param name="stateTypeName">Full name of the target state type — see <see cref="IsSubscribed"/>.</param>
-        IReadOnlyList<object>? GetEntityConfigs(string entityId, string stateTypeName);
+        void NotifyEntitiesMutated(IReadOnlyList<CrossEntityLocalResult> calls);
 
         /// <summary>
         /// Serializer for creating client MetaContext.
         /// </summary>
         IMetaSerializer Serializer { get; }
-
-        /// <summary>
-        /// Record a cross-entity call result for desync comparison.
-        /// Called by generated LocalEntityCaller after executing a method.
-        /// </summary>
-        void RecordCrossEntityResult(string entityId, string serviceName, string methodName, object? result);
-
-        /// <summary>
-        /// Take all recorded results (clears the internal list).
-        /// Called by generated CrossOptimistic method after local execution.
-        /// </summary>
-        List<CrossEntityLocalResult> TakeRecordedResults();
 
         /// <summary>
         /// 0.20.0 client-side sibling resolution. Asks the registered <see cref="MetaServiceConfig.ClientSiblingFactory"/>

@@ -34,7 +34,7 @@ namespace SharedMeta.Orleans.Framework
             var gameMode = request.GameMode ?? "default";
             var lobbyGrain = _grainFactory.GetGrain<ILobbyGrain>(gameMode);
 
-            var result = await lobbyGrain.RequestMatchAsync(entityId, playerId, request.PlayerCount);
+            var result = await lobbyGrain.RequestMatchAsync(entityId, playerId, request);
 
             return result.Success;
         }

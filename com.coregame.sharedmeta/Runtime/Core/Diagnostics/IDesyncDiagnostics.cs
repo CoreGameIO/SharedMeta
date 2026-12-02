@@ -21,6 +21,14 @@ namespace SharedMeta.Core.Diagnostics
         void OnCrossEntityResult(string entityId, ushort methodId, byte[]? resultBytes);
 
         /// <summary>
+        /// Called when a nested cross-entity call returned a different value in the client's
+        /// CrossOptimistic pass than on the server. The outer method then ran on a divergent input
+        /// locally, so its state is suspect even if its own result matched.
+        /// </summary>
+        void OnCrossEntityResultMismatch(string serviceName, string methodName, string targetEntityId,
+            ushort serverMethodId, byte[] serverResultBytes, byte[] localResultBytes) { }
+
+        /// <summary>
         /// Called when the optimistic random scroll delta doesn't match between server and client.
         /// </summary>
         void OnRandomDesync(string serviceName, string methodName, long serverDelta, long localDelta);
@@ -42,8 +50,9 @@ namespace SharedMeta.Core.Diagnostics
 
         /// <summary>
         /// 0.26.6+ Called when a method annotated with
-        /// <c>[MetaMethod(DeepStateCheck = SnapshotTiming.X)]</c> detected a CRC mismatch
-        /// between client- and server-side serialized state. The state type is a generic
+        /// <c>[MetaMethod(DeepStateCheck = SnapshotTiming.X)]</c> found different client- and
+        /// server-side state content (canonical hash: dictionary / hash set iteration order is
+        /// not compared, so the two byte arrays may differ in order alone). The state type is a generic
         /// parameter — callers know the type at compile-time (the generator emits an
         /// explicit type argument), so user diagnostic code can deserialize without a
         /// runtime <c>switch (stateType)</c>:

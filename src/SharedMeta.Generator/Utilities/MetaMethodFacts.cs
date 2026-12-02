@@ -21,10 +21,104 @@ namespace SharedMeta.Generator.Utilities
         private const string MetaMethodAttributeFullName = "SharedMeta.Core.MetaMethodAttribute";
 
         /// <summary>
-        /// True when clients must not be able to originate this method: explicit
+        /// The <c>[MetaMethod]</c> of a syntax-declared method as bound by the compiler, or null when
+        /// it cannot be bound (no compilation, foreign tree, no attribute). Reading arguments from
+        /// here instead of from syntax is what makes <c>using static SharedMeta.Core.ExecutionMode;</c>
+        /// (<c>Mode = Signal</c>) and named constants (<c>GenerateClientApi = Flags.ServerOnly</c>)
+        /// mean the same thing to every generator.
+        /// </summary>
+        public static AttributeData? MetaMethodData(MethodDeclarationSyntax method, Compilation? compilation)
+        {
+            if (compilation == null || !compilation.ContainsSyntaxTree(method.SyntaxTree)) return null;
+            var symbol = compilation.GetSemanticModel(method.SyntaxTree).GetDeclaredSymbol(method);
+            return symbol?.GetAttributes()
+                .FirstOrDefault(a => a.AttributeClass?.ToDisplayString() == MetaMethodAttributeFullName);
+        }
+
+        /// <summary>
+        /// <see cref="DeclaredModeName(AttributeData?)"/> for a syntax-declared method; falls back to
+        /// reading the attribute syntax when the method cannot be bound.
+        /// </summary>
+        public static string? DeclaredModeName(MethodDeclarationSyntax method, Compilation? compilation)
+        {
+            var data = MetaMethodData(method, compilation);
+            if (data != null) return DeclaredModeName(data);
+
+            var metaMethod = method.AttributeLists.SelectMany(a => a.Attributes)
+                .FirstOrDefault(a => a.Name.ToString().Contains(MetaMethodAttributeName));
+            if (metaMethod?.ArgumentList == null) return null;
+            string? legacy = null;
+            foreach (var arg in metaMethod.ArgumentList.Arguments)
+            {
+                var name = arg.NameEquals?.Name.Identifier.Text;
+                if (name == "Mode")
+                {
+                    if (arg.Expression is MemberAccessExpressionSyntax access) return access.Name.Identifier.Text;
+                    if (arg.Expression is IdentifierNameSyntax ident) return ident.Identifier.Text;
+                }
+                if ((name == "Query" || name == "Signal") && arg.Expression is LiteralExpressionSyntax lit && lit.Token.Text == "true")
+                    legacy ??= name;
+            }
+            return legacy;
+        }
+
+        /// <summary>Mode the method runs in: declared, or the attribute default Optimistic.</summary>
+        public static string EffectiveModeName(MethodDeclarationSyntax method, Compilation? compilation)
+            => DeclaredModeName(method, compilation) ?? "Optimistic";
+
+        /// <summary>Enum-valued named argument by member name (resolved through the enum type), or null.</summary>
+        public static string? NamedEnumMember(AttributeData attribute, string name)
+        {
+            foreach (var named in attribute.NamedArguments)
+            {
+                if (named.Key == name && !named.Value.IsNull && named.Value.Value is int value)
+                    return EnumMemberName(named.Value.Type, value);
+            }
+            return null;
+        }
+
+        /// <summary>
+        /// Integral named argument as int, or null. Enum arguments arrive as their underlying type —
+        /// <c>SnapshotTiming</c> is a byte enum, so an <c>is int</c> test never matches it.
+        /// </summary>
+        public static int? NamedInt(AttributeData attribute, string name)
+            => NamedValue(attribute, name) switch
+            {
+                int i => i,
+                byte b => b,
+                sbyte sb => sb,
+                short s => s,
+                ushort us => us,
+                _ => null,
+            };
+
+        /// <summary>Raw value of a named argument (constants already folded by the compiler), or null.</summary>
+        public static object? NamedValue(AttributeData attribute, string name)
+        {
+            foreach (var named in attribute.NamedArguments)
+            {
+                if (named.Key == name && !named.Value.IsNull) return named.Value.Value;
+            }
+            return null;
+        }
+
+        /// <summary>
+        /// <see cref="IsClientApiSuppressed(IMethodSymbol)"/> for a syntax-declared method, so the
+        /// dispatcher gate and the server signature read the same compiler-folded value.
+        /// </summary>
+        public static bool IsClientApiSuppressed(MethodDeclarationSyntax method, Compilation? compilation)
+        {
+            if (compilation != null && compilation.ContainsSyntaxTree(method.SyntaxTree)
+                && compilation.GetSemanticModel(method.SyntaxTree).GetDeclaredSymbol(method) is IMethodSymbol symbol)
+                return IsClientApiSuppressed(symbol);
+            return IsClientApiSuppressedSyntax(method);
+        }
+
+        /// <summary>
+        /// Syntax-only reading, the fallback when the method cannot be bound: explicit
         /// <c>GenerateClientApi = false</c>, or a mode that is structurally server-only.
         /// </summary>
-        public static bool IsClientApiSuppressed(MethodDeclarationSyntax method)
+        private static bool IsClientApiSuppressedSyntax(MethodDeclarationSyntax method)
         {
             var metaMethod = method.AttributeLists.SelectMany(a => a.Attributes)
                 .FirstOrDefault(a => a.Name.ToString().Contains(MetaMethodAttributeName));
@@ -50,7 +144,8 @@ namespace SharedMeta.Generator.Utilities
             return false;
         }
 
-        /// <summary>Symbol-side counterpart of <see cref="IsClientApiSuppressed(MethodDeclarationSyntax)"/>.</summary>
+        /// <summary>True when clients must not be able to originate this method: explicit
+        /// <c>GenerateClientApi = false</c>, or a mode that is structurally server-only.</summary>
         public static bool IsClientApiSuppressed(IMethodSymbol method)
         {
             var attr = method.GetAttributes()
@@ -87,6 +182,32 @@ namespace SharedMeta.Generator.Utilities
             }
             return null;
         }
+
+        /// <summary>
+        /// Declared execution mode: the <c>Mode</c> argument, else the obsolete <c>Query = true</c> /
+        /// <c>Signal = true</c> flags, else null (nothing declared).
+        /// </summary>
+        public static string? DeclaredModeName(AttributeData? metaMethodAttribute)
+        {
+            if (metaMethodAttribute == null) return null;
+            var mode = ModeName(metaMethodAttribute);
+            if (mode != null) return mode;
+
+            foreach (var named in metaMethodAttribute.NamedArguments)
+            {
+                if (named.Value.IsNull || named.Value.Value is not true) continue;
+                if (named.Key == "Query") return "Query";
+                if (named.Key == "Signal") return "Signal";
+            }
+            return null;
+        }
+
+        /// <summary>
+        /// Mode the method actually runs in: <see cref="DeclaredModeName"/>, or the attribute's
+        /// default <c>Optimistic</c> when nothing is declared.
+        /// </summary>
+        public static string EffectiveModeName(AttributeData? metaMethodAttribute)
+            => DeclaredModeName(metaMethodAttribute) ?? "Optimistic";
 
         /// <summary>
         /// Execution modes clients can never originate. <c>Notification</c> is entity → entity

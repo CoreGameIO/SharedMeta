@@ -4,7 +4,7 @@ using SharedMeta.Core;
 
 namespace Expedition.Shared
 {
-    [MetaConfig(Default = true)]
+    [MetaConfig]
     [MemoryPackable, MessagePackObject]
     // Per-client config delivery: client app 1.x → 1.x.* config (lean economy);
     //                            client app 2.x → 2.x.* config (boosted economy).

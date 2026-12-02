@@ -32,16 +32,21 @@ namespace SharedMeta.Server.Core.Session
         ///   <see cref="MetaServerSignature.ConfigBoundaries"/>).</param>
         /// <param name="methods">All known server methods (from <see cref="MetaServerSignature.Methods"/>).
         ///   Used to map triggered config types back to affected service names.</param>
-        /// <param name="pinned">The entity's pinned/effective config version (what the server
-        ///   executes under).</param>
-        /// <param name="clientCode">The client's natural config version (resolved purely from
-        ///   their ClientVersion via <c>[MetaConfigVersion]</c> rules, unclamped by the
-        ///   entity's pin).</param>
+        /// <param name="pinned">Per config type full name: the entity's pinned/effective version
+        ///   (what the server executes under).</param>
+        /// <param name="clientCode">Per config type full name: the client's natural version
+        ///   (resolved purely from its ClientVersion via <c>[MetaConfigVersion]</c> rules, unclamped
+        ///   by the entity's pin).</param>
+        /// <param name="triggeredRequirements">When given, receives one
+        ///   <c>"{ConfigType} &gt;= {MinConfigVersion}"</c> per triggered boundary.</param>
+        /// <remarks>A boundary on a config type missing from either map does not apply — the
+        /// entity does not bind that config.</remarks>
         public static List<string> ComputeAffectedServices(
             IReadOnlyList<ConfigBoundaryEntry> boundaries,
             IReadOnlyList<ServerMethodEntry> methods,
-            MetaConfigVersion pinned,
-            MetaConfigVersion clientCode)
+            IReadOnlyDictionary<string, MetaConfigVersion> pinned,
+            IReadOnlyDictionary<string, MetaConfigVersion> clientCode,
+            List<string>? triggeredRequirements = null)
         {
             var result = new List<string>();
             if (boundaries == null || boundaries.Count == 0) return result;
@@ -49,6 +54,10 @@ namespace SharedMeta.Server.Core.Session
             HashSet<string>? triggeredConfigs = null;
             foreach (var b in boundaries)
             {
+                if (!pinned.TryGetValue(b.ConfigTypeFullName, out var pinnedVersion)
+                    || !clientCode.TryGetValue(b.ConfigTypeFullName, out var clientVersion))
+                    continue;
+
                 var parts = b.MinConfigVersion.Split('.');
                 if (parts.Length < 2) continue;
                 if (!int.TryParse(parts[0], out var bMajor) || !int.TryParse(parts[1], out var bMinor)) continue;
@@ -57,23 +66,35 @@ namespace SharedMeta.Server.Core.Session
                 //   - Client below the boundary (its code doesn't know the new fields).
                 //   - Entity at or above the boundary (bytes contain post-boundary content).
                 bool clientBelowBoundary =
-                    clientCode.Major < bMajor
-                    || (clientCode.Major == bMajor && clientCode.Minor < bMinor);
+                    clientVersion.Major < bMajor
+                    || (clientVersion.Major == bMajor && clientVersion.Minor < bMinor);
                 bool pinnedAtOrAboveBoundary =
-                    pinned.Major > bMajor
-                    || (pinned.Major == bMajor && pinned.Minor >= bMinor);
+                    pinnedVersion.Major > bMajor
+                    || (pinnedVersion.Major == bMajor && pinnedVersion.Minor >= bMinor);
                 if (!(clientBelowBoundary && pinnedAtOrAboveBoundary)) continue;
 
                 triggeredConfigs ??= new HashSet<string>(System.StringComparer.Ordinal);
                 triggeredConfigs.Add(b.ConfigTypeFullName);
+                triggeredRequirements?.Add($"{b.ConfigTypeFullName} >= {b.MinConfigVersion}");
             }
             if (triggeredConfigs == null) return result;
 
-            // Map triggered config types back to services on this surface.
+            // Map triggered config types back to the services binding them — only through methods
+            // the generator's PatchTrackingPolicy counts as force-patchable: client-callable, with a
+            // body the client runs. A service of only Query / ServerReplace / Signal / LocalQuery
+            // methods never executes against the new config shape on the client, needs no
+            // force-patch, and has no patch-tracked copy to give one — it must not be mistaken for a
+            // service that opted out of patch tracking and be rejected.
             var seen = new HashSet<string>(System.StringComparer.Ordinal);
             foreach (var m in methods)
             {
-                if (!triggeredConfigs.Contains(m.ConfigTypeFullName)) continue;
+                if (!m.GenerateClientApi
+                    || m.Mode is not (ExecutionMode.Optimistic or ExecutionMode.Server or ExecutionMode.CrossOptimistic))
+                    continue;
+                bool binds = false;
+                foreach (var t in m.ConfigTypeFullNames)
+                    if (triggeredConfigs.Contains(t)) { binds = true; break; }
+                if (!binds) continue;
                 if (seen.Add(m.ServiceName)) result.Add(m.ServiceName);
             }
             return result;

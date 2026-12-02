@@ -2,6 +2,7 @@ using SharedMeta.Client;
 using SharedMeta.Core;
 using SharedMeta.Debug.InProcess;
 using SharedMeta.IntegrationTests.Infrastructure;
+using SharedMeta.Server.Core.Grains;
 using SharedMeta.Test.Meta1;
 using SharedMeta.Test.Meta1.Client;
 using Xunit;
@@ -103,6 +104,62 @@ public class ServiceConfigMigrationTests
     }
 
     /// <summary>
+    /// [NoMigrate] from a client newer than the entity's schema: its own branch would require
+    /// migrating, so the call runs under the newest published version below the entity's next
+    /// threshold (the provider publishes 0.5, 1.0, 1.3, 2.0) — and the schema stays put.
+    /// </summary>
+    [Theory(Timeout = 60_000)]
+    [InlineData("1.0.0", 1, 1, 3)]   // schema 1, next threshold 2.0 → 1.3
+    [InlineData("0.5.0", 0, 0, 5)]   // schema 0, next threshold 1.0 → 0.5
+    public async Task NoMigrate_NewerCaller_RunsUnderHighestBranchBelowNextThreshold(
+        string primerVersion, int schema, int major, int minor)
+    {
+        var server = CreateServer();
+        var playerId = UniqueId("scm-floor-");
+
+        await using (var primer = new TestClientSetup(server, playerId, clientAppVersion: primerVersion))
+        {
+            RegisterClientProvider(primer);
+            await primer.ConnectAsync();
+            Assert.Equal(schema, await GetQueryApi(primer, playerId).GetValueAsync());
+        }
+
+        await using var newer = new TestClientSetup(server, playerId, clientAppVersion: "2.0.0");
+        RegisterClientProvider(newer);
+        await newer.ConnectAsync();
+        var view = await GetQueryApi(newer, playerId).GetFloorViewAsync();
+
+        Assert.Equal(major, view.Major);
+        Assert.Equal(minor, view.Minor);
+        Assert.Equal(schema, view.Value);
+    }
+
+    /// <summary>
+    /// [NoMigrate] on an async-backed provider (sync reads only what was fetched): the floor branch
+    /// 1.0 is one no client resolved — the entity was created by 1.2 — so the call can read it only
+    /// because the framework fetched it asynchronously first. The provider does not list its
+    /// versions, so the floor is the latest patch of schema 1's threshold branch.
+    /// </summary>
+    [Fact(Timeout = 60_000)]
+    public async Task NoMigrate_AsyncProvider_FetchesTheFloorBranchBeforeTheCall()
+    {
+        var server = CreateServer();
+        var playerId = UniqueId("scm-asyncfloor-");
+
+        await using (var primer = new TestClientSetup(server, playerId, clientAppVersion: "1.2.0"))
+        {
+            await primer.ConnectAsync();
+            Assert.Equal(1, await new AsyncFloorServiceQueryApi(primer.Connection, primer.Serializer).EntityApi(playerId).GetValueAsync());
+        }
+
+        await using var newer = new TestClientSetup(server, playerId, clientAppVersion: "2.0.0");
+        await newer.ConnectAsync();
+        var view = await new AsyncFloorServiceQueryApi(newer.Connection, newer.Serializer).EntityApi(playerId).GetFloorAsync();
+
+        Assert.Equal((1, 0, 1), (view.Major, view.Minor, view.Value));
+    }
+
+    /// <summary>
     /// Schema 2 is declared Breaking=true. Once an entity has migrated to schema 2 (via a
     /// 2.x subscriber), a legacy 1.x client's subscribe must be rejected with
     /// IncompatibleFeatureException — same behavior GlobalScopeState's Breaking gate already
@@ -128,6 +185,52 @@ public class ServiceConfigMigrationTests
             await legacy.CreateResolver().GetServiceAsync<ServiceConfigMigrationServiceApiClient>(entityId));
         Assert.Equal("State", ex.Requirement.FeatureKind);
         Assert.Contains(nameof(ServiceConfigMigrationState), ex.Requirement.Identifier);
+    }
+
+    /// <summary>
+    /// An administrator force-migrates past a Breaking step while a 1.x client is subscribed. Its
+    /// subscription is revoked and its re-subscribe refused, so its calls fail — rather than run
+    /// on schema 2 under the 1.x pin it was admitted with.
+    /// </summary>
+    [Fact(Timeout = 60_000)]
+    public async Task ForceMigrate_PastABreakingStep_RevokesTheOldSubscriber()
+    {
+        var entityId = UniqueId("scm-force-breaking-");
+        var server = CreateServer();
+
+        await using var legacy = new TestClientSetup(server, UniqueId("legacy-"), clientAppVersion: "1.0.0");
+        RegisterClientProvider(legacy);
+        await legacy.ConnectAsync();
+        var svc = await legacy.CreateResolver().GetServiceAsync<ServiceConfigMigrationServiceApiClient>(entityId);
+        Assert.Equal(1, await svc.GetFloorConfigMajorAsync());
+
+        var grain = _fixture.GrainFactory.GetGrain<IEntityGrain<ServiceConfigMigrationState>>(entityId);
+        Assert.Equal(ForceMigrateOutcome.Migrated, await grain.ForceMigrateToFloorAsync("2.0.0", evenWithSubscribers: true));
+
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        while (true)
+        {
+            try
+            {
+                await svc.GetFloorConfigMajorAsync();
+            }
+            catch (InvalidOperationException ex)
+            {
+                // Revoked, and the re-subscribe was refused by the Breaking gate.
+                Assert.Contains("Not subscribed", ex.Message);
+                break;
+            }
+            if (DateTime.UtcNow > deadline) throw new TimeoutException("The legacy client kept calling the migrated entity.");
+            await Task.Delay(20);
+        }
+
+        // The refused subscription is no longer claimed — a later Resume of the session's other
+        // entities must not fail on it.
+        while (legacy.MetaClient.Dispatcher.IsSubscribed(entityId))
+        {
+            if (DateTime.UtcNow > deadline) throw new TimeoutException("The refused subscription is still tracked.");
+            await Task.Delay(20);
+        }
     }
 
     private sealed class VersionEchoConfigProvider<T> : IClientMetaConfigProvider<T> where T : class

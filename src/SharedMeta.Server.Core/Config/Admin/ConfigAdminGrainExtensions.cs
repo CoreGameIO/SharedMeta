@@ -27,7 +27,7 @@ namespace SharedMeta.Server.Core.Config.Admin
 
         public static Task<ConfigOverview> UploadAsync<TConfig>(
             this IConfigAdminGrain grain,
-            string version, byte[] bytes, string origin, string publishedBy, string? notes = null, bool failOnDrift = false)
+            string version, byte[] bytes, string origin, string publishedBy, string? notes = null, bool failOnDrift = true)
             where TConfig : class
             => grain.UploadAsync(typeof(TConfig).FullName!, version, bytes, origin, publishedBy, notes, failOnDrift);
 

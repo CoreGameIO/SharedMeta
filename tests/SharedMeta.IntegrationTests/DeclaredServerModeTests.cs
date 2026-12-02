@@ -66,15 +66,16 @@ public class DeclaredServerModeTests
         var stateType = typeof(ForcePatchFixtureState).FullName!;
 
         var observerSession = _fixture.GrainFactory.GetGrain<ISessionManager>($"declared-obs-{Guid.NewGuid():N}");
-        Assert.True((await observerSession.ConnectAsync(Guid.NewGuid(), 0, SessionConnectMode.StartNew, 0, null, "1.0.0", 0UL)).Success);
+        var observerSessionId = Guid.NewGuid();
+        Assert.True((await observerSession.ConnectAsync(observerSessionId, 0, SessionConnectMode.StartNew, 0, null, "1.0.0", 0UL)).Success);
         var observer = new CapturingObserver();
-        await observerSession.SetObserverAsync(_fixture.GrainFactory.CreateObjectReference<ISessionObserver>(observer));
-        Assert.True((await observerSession.SubscribeToEntityAsync(entityId, stateType, "1.0.0")).Success);
+        await observerSession.SetObserverAsync(observerSessionId, _fixture.GrainFactory.CreateObjectReference<ISessionObserver>(observer));
+        Assert.True((await observerSession.SubscribeToEntityAsync(observerSessionId, entityId, stateType, "1.0.0")).Success);
 
         var writer = _fixture.GrainFactory.GetGrain<ISessionManager>($"declared-writer-{Guid.NewGuid():N}");
         var writerSession = Guid.NewGuid();
         Assert.True((await writer.ConnectAsync(writerSession, 0, SessionConnectMode.StartNew, 0, null, "1.0.0", 0UL)).Success);
-        Assert.True((await writer.SubscribeToEntityAsync(entityId, stateType, "1.0.0")).Success);
+        Assert.True((await writer.SubscribeToEntityAsync(writerSession, entityId, stateType, "1.0.0")).Success);
 
         var buffer = new System.Buffers.ArrayBufferWriter<byte>();
         global::MemoryPack.MemoryPackSerializer.Serialize(buffer, arg);

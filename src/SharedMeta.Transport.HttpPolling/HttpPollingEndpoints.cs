@@ -225,7 +225,7 @@ namespace SharedMeta.Transport.HttpPolling
             HttpPollingConnectionManager mgr,
             MetaTransportOptions? transportOptions = null)
         {
-            if (transportOptions != null && !transportOptions.AllowDebugApi)
+            if (transportOptions?.AllowDebugApi != true)
                 return Results.Json(
                     new DebugOptionsResponse { Success = false, Error = "Debug API disabled" },
                     MetaJsonContext.Default.DebugOptionsResponse);
@@ -389,6 +389,13 @@ namespace SharedMeta.Transport.HttpPolling
             var connectionId = GetConnectionId(ctx);
             if (connectionId == null)
                 return Results.BadRequest("Missing X-Connection-Id header");
+
+            // Same owner check as every other endpoint: a leaked connection id must not let
+            // someone else close the session. An already expired connection has nothing to close.
+            var state = mgr.GetConnection(connectionId);
+            if (state == null) return Results.Ok();
+            if (!state.MatchesOwner(GetSubject(ctx)))
+                return ConnectionOwnedByAnotherSubject();
 
             await mgr.RemoveConnectionAsync(connectionId);
             return Results.Ok();

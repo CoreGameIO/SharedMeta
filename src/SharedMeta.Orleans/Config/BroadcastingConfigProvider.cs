@@ -118,30 +118,80 @@ namespace SharedMeta.Orleans.Config
         public async Task InitializeAsync(CancellationToken cancellationToken = default)
         {
             if (Interlocked.CompareExchange(ref _initialized, 1, 0) != 0) return;
-            _observerReference = _grains.CreateObjectReference<IConfigUpdateObserver>(this);
-            var directory = _grains.GetGrain<IConfigDirectoryGrain>(typeof(TConfig).FullName!);
-            var snapshot = await directory.SubscribeAsync(_observerReference);
-
-            // Seed known versions atomically. Snapshot is small (single-digit element count
-            // in typical product use), so we build the new state inline.
-            Mutate(known =>
+            try
             {
-                foreach (var v in snapshot) known = known.Add(v);
-                return known;
-            });
+                _observerReference ??= _grains.CreateObjectReference<IConfigUpdateObserver>(this);
+                var snapshot = await Directory.SubscribeAsync(_observerReference);
 
-            _logger.LogInformation(
-                "[BroadcastingConfigProvider:{Type}] initialized with {Count} known version(s)",
-                typeof(TConfig).Name, snapshot.Length);
+                // Seed known versions atomically. Snapshot is small (single-digit element count
+                // in typical product use), so we build the new state inline.
+                Mutate(known =>
+                {
+                    foreach (var v in snapshot) known = known.Add(v);
+                    return known;
+                });
+
+                _logger.LogInformation(
+                    "[BroadcastingConfigProvider:{Type}] initialized with {Count} known version(s)",
+                    typeof(TConfig).Name, snapshot.Length);
+            }
+            catch
+            {
+                // A transient failure at startup must leave the provider initializable again.
+                Volatile.Write(ref _initialized, 0);
+                throw;
+            }
+
+            _renewTimer ??= new Timer(_ => _ = RenewSubscriptionAsync(), null, RenewInterval, RenewInterval);
+        }
+
+        /// <summary>How often the subscription to the directory grain is re-confirmed.</summary>
+        public static readonly TimeSpan RenewInterval = TimeSpan.FromMinutes(1);
+
+        private Timer? _renewTimer;
+        private int _renewing;
+
+        private IConfigDirectoryGrain Directory => _grains.GetGrain<IConfigDirectoryGrain>(typeof(TConfig).FullName!);
+
+        /// <summary>
+        /// The directory grain keeps observers in memory only: reads are served from this silo's
+        /// cache, so the grain idles, deactivates and forgets every subscriber — after which no
+        /// publish reaches this silo. Re-subscribing (idempotent) brings it back; diffing the
+        /// version list catches publishes and unpublishes missed in between. A republish of an
+        /// existing version during the gap is not visible in the list and is picked up on the next
+        /// publish or cache miss.
+        /// </summary>
+        private async Task RenewSubscriptionAsync()
+        {
+            if (_observerReference == null || Interlocked.Exchange(ref _renewing, 1) == 1) return;
+            try
+            {
+                var snapshot = await Directory.SubscribeAsync(_observerReference);
+                var known = Volatile.Read(ref _knownVersions);
+                foreach (var v in snapshot)
+                    if (!known.Contains(v)) await OnConfigPublished(v);
+                var current = new HashSet<MetaConfigVersion>(snapshot);
+                foreach (var v in known)
+                    if (!current.Contains(v)) await OnConfigUnpublished(v);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "[BroadcastingConfigProvider:{Type}] subscription renewal failed — retrying next interval", typeof(TConfig).Name);
+            }
+            finally
+            {
+                Volatile.Write(ref _renewing, 0);
+            }
         }
 
         public async ValueTask DisposeAsync()
         {
+            _renewTimer?.Dispose();
+            _renewTimer = null;
             if (_observerReference == null) return;
             try
             {
-                var directory = _grains.GetGrain<IConfigDirectoryGrain>(typeof(TConfig).FullName!);
-                await directory.UnsubscribeAsync(_observerReference);
+                await Directory.UnsubscribeAsync(_observerReference);
             }
             catch (Exception ex)
             {
@@ -149,6 +199,8 @@ namespace SharedMeta.Orleans.Config
                 // refs lazily anyway.
                 _logger.LogDebug(ex, "[BroadcastingConfigProvider:{Type}] unsubscribe failed on dispose", typeof(TConfig).Name);
             }
+            try { _grains.DeleteObjectReference<IConfigUpdateObserver>(_observerReference); }
+            catch { /* runtime already gone */ }
             _observerReference = null;
         }
 
@@ -163,17 +215,21 @@ namespace SharedMeta.Orleans.Config
             // is [OneWay], so the directory grain's fan-out never waits on this fetch.
             var seq = Interlocked.Increment(ref _refreshSeq);
             _latestRefresh[version] = seq;
+            bool published = true;
             try
             {
                 var bytes = await _registry.GetAsync(typeof(TConfig), version);
                 if (bytes == null)
+                {
                     _cache.TryRemove(version, out _);
+                    published = false;   // gone again by the time we looked
+                }
                 else
                 {
                     var config = _serializer.Unpack<TConfig>(bytes);
                     // Overlapping republishes of one version: only the newest refresh may write,
                     // otherwise a slow older fetch would pin stale bytes until the next publish.
-                    if (_latestRefresh.TryGetValue(version, out var latest) && latest == seq)
+                    if (IsLatest(version, seq))
                         _cache[version] = config;
                 }
             }
@@ -185,12 +241,20 @@ namespace SharedMeta.Orleans.Config
                     "[BroadcastingConfigProvider:{Type}] refresh of v{Version} on publish failed — entry invalidated",
                     typeof(TConfig).Name, version);
             }
-            Mutate(known => known.Add(version));
+            // An unpublish that overtook this refresh is newer: the version stays unknown.
+            if (published && IsLatest(version, seq))
+                Mutate(known => known.Add(version));
             Interlocked.Increment(ref _publishGeneration);
         }
 
+        private bool IsLatest(MetaConfigVersion version, long seq)
+            => _latestRefresh.TryGetValue(version, out var latest) && latest == seq;
+
         public Task OnConfigUnpublished(MetaConfigVersion version)
         {
+            // Supersedes any in-flight publish refresh of this version: its write would otherwise
+            // put the unpublished bytes back.
+            _latestRefresh[version] = Interlocked.Increment(ref _refreshSeq);
             _cache.TryRemove(version, out _);
             Mutate(known => known.Remove(version));
             Interlocked.Increment(ref _publishGeneration);
@@ -244,20 +308,34 @@ namespace SharedMeta.Orleans.Config
         /// route only versions they know are supported.
         /// </summary>
         public MetaConfigVersion ResolveLatestMatching(int major, int minor)
+            => ResolveLatestMatching(major, minor, minPatch: 0);
+
+        public MetaConfigVersion ResolveLatestMatching(int major, int minor, int minPatch)
         {
             var known = Volatile.Read(ref _knownVersions);
             MetaConfigVersion best = default;
             bool found = false;
             foreach (var v in known)
             {
-                if (v.Major != major || v.Minor != minor) continue;
+                if (v.Major != major || v.Minor != minor || v.Patch < minPatch) continue;
                 if (!found || v.Patch > best.Patch) { best = v; found = true; }
             }
             if (!found)
                 throw new InvalidOperationException(
-                    $"[BroadcastingConfigProvider:{typeof(TConfig).Name}] no published version in branch {major}.{minor}. " +
+                    $"[BroadcastingConfigProvider:{typeof(TConfig).Name}] no published version in branch {major}.{minor}" +
+                    (minPatch > 0 ? $" at patch {minPatch} or later" : "") + ". " +
                     $"Available versions: {AvailableVersionsForDiagnostics()}");
             return best;
+        }
+
+        public bool TryResolveLatestBelow(MetaConfigVersion bound, out MetaConfigVersion version)
+        {
+            foreach (var v in Volatile.Read(ref _knownVersions).Reverse())
+            {
+                if (v < bound) { version = v; return true; }
+            }
+            version = default;
+            return false;
         }
 
         public MetaConfigVersion ResolveForClient(string? clientAppVersion, MetaConfigVersionResolver? resolver)
@@ -281,7 +359,7 @@ namespace SharedMeta.Orleans.Config
                 return default;
 
             return request.PatchIsLatest
-                ? ResolveLatestMatching(request.Major, request.Minor)
+                ? ResolveLatestMatching(request.Major, request.Minor, request.PatchMin)
                 : new MetaConfigVersion(request.Major, request.Minor, request.PatchMin);
         }
 
@@ -307,7 +385,11 @@ namespace SharedMeta.Orleans.Config
         private string AvailableVersionsForDiagnostics()
         {
             var known = Volatile.Read(ref _knownVersions);
-            if (known.Count == 0) return "(none)";
+            if (known.Count == 0)
+                return Volatile.Read(ref _initialized) == 0
+                    ? "(none — this provider was never initialized: register the config bootstrap " +
+                      "(services.ConfigureConfigs(...)) or call IServiceProvider.WarmUpConfigProvidersAsync at startup)"
+                    : "(none)";
             return string.Join(", ", known.Select(v => $"{v.Major}.{v.Minor}.{v.Patch}"));
         }
 

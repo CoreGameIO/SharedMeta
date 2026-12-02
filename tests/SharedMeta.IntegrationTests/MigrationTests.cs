@@ -177,8 +177,7 @@ public class MigrationTests
         // advances 1 → 2 → 3, persisted. Use the test-cluster's GrainFactory directly.
         {
             var entityGrain = _fixture.GrainFactory.GetGrain<IEntityGrain<MigrationTestState>>(playerId);
-            var migrated = await entityGrain.ForceMigrateToFloorAsync("3.0.0");
-            Assert.True(migrated, "force-migrate should report state advancement");
+            Assert.Equal(ForceMigrateOutcome.Migrated, await entityGrain.ForceMigrateToFloorAsync("3.0.0"));
         }
 
         // Phase 3: read state with a fresh client at 3.0.0 to assert post-force state.

@@ -39,7 +39,7 @@ namespace SharedMeta.Test.Meta1
     [MemoryPackable]
     public partial class SharedScopeState : ISharedState
     {
-        /// <summary>(Major, Minor, Patch) of <c>Context.Config</c> seen at each RecordConfig call.</summary>
+        /// <summary>(Major, Minor, Patch) of the bound config seen at each RecordConfig call.</summary>
         [MemoryPackOrder(0)] public List<(int Major, int Minor, int Patch)> ConfigsSeen { get; set; } = new();
     }
 
@@ -54,6 +54,10 @@ namespace SharedMeta.Test.Meta1
         /// <summary>Query the last (Major, Minor, Patch) recorded.</summary>
         [MetaMethod(Mode = ExecutionMode.Query)]
         ConfigSnapshot GetLastConfig();
+
+        /// <summary>Client-side: the Major of the config this client currently holds for the entity.</summary>
+        [MetaMethod(Mode = ExecutionMode.LocalQuery)]
+        int LocalConfigMajor();
     }
 
     /// <summary>
@@ -85,6 +89,50 @@ namespace SharedMeta.Test.Meta1
             var last = S.ConfigsSeen[S.ConfigsSeen.Count - 1];
             return new ConfigSnapshot { Major = last.Major, Minor = last.Minor, Patch = last.Patch };
         }
+
+        public int LocalConfigMajor() => Config.Major;
+    }
+
+    // ── Shared scope with schema steps ──────────────────────────────────────────
+
+    [MetaConfigVersion(Client = "1.x.*", Config = "1.x.*")]
+    [MetaConfigVersion(Client = "2.x.*", Config = "2.x.*")]
+    public class SharedMigrationConfig
+    {
+        public int Major { get; set; }
+    }
+
+    /// <summary>A Shared match whose schema a newer joiner could otherwise advance mid-session.</summary>
+    [SharedState]
+    [EntityScope(EntityScope.Shared)]
+    [MetaStateVersion(1, "1.0", typeof(SharedMigrationConfig))]
+    [MetaStateVersion(2, "2.0", typeof(SharedMigrationConfig))]
+    [MemoryPackable]
+    public partial class SharedMigrationState : ISharedState
+    {
+        [MemoryPackOrder(0)] public int Value { get; set; }
+    }
+
+    [MetaService(StateType = typeof(SharedMigrationState))]
+    [ServiceConfig(typeof(SharedMigrationConfig), "Config")]
+    public interface ISharedMigrationService : IMetaService
+    {
+        [MetaMethod(Mode = ExecutionMode.Query)]
+        int GetValue();
+    }
+
+    [MetaServiceImpl(typeof(ISharedMigrationService), typeof(SharedMigrationState))]
+    public partial class SharedMigrationService : ISharedMigrationService
+    {
+        public int GetValue() => State.Value;
+
+        [MetaInit]
+        public Task<int> Init(int version)
+        {
+            if (version < 1) { State.Value = 1; return Task.FromResult(1); }
+            if (version < 2) { State.Value = 2; return Task.FromResult(2); }
+            return Task.FromResult(version);
+        }
     }
 
     // ── Global scope ────────────────────────────────────────────────────────────
@@ -113,7 +161,7 @@ namespace SharedMeta.Test.Meta1
     {
         /// <summary>Marker: 1 = schema-1 base init ran, 2 = schema-2 migration ran.</summary>
         [MemoryPackOrder(0)] public int Value { get; set; }
-        /// <summary>(Major, Minor) of <c>Context.Config</c> at the last <c>[MetaInit]</c> step.</summary>
+        /// <summary>(Major, Minor) of the bound config at the last <c>[MetaInit]</c> step.</summary>
         [MemoryPackOrder(1)] public int InitConfigMajor { get; set; }
         [MemoryPackOrder(2)] public int InitConfigMinor { get; set; }
     }

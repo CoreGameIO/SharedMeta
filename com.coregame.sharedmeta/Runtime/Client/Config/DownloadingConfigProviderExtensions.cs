@@ -18,12 +18,11 @@ namespace SharedMeta.Client
         /// <summary>
         /// Register a <see cref="DownloadingConfigProvider{TConfig}"/> on this client's resolver
         /// for the given <typeparamref name="TConfig"/>. URL resolver delegates to
-        /// <c>IConnection.GetConfigDownloadUrlAsync(stateTypeName, configTypeName, version)</c>;
+        /// <c>IConnection.GetConfigDownloadUrlAsync(configTypeName, version)</c>;
         /// downloader defaults to <see cref="UnityConfigDownloader.DownloadAsync"/>.
         /// <para>
-        /// Call before <see cref="IMetaServiceResolver.RegisterAllServices"/> (so it clobbers the
-        /// auto-registered <c>StaticConfigProvider&lt;TConfig&gt;</c>), or after — the resolver
-        /// supports overwrite either way.
+        /// Call before subscribing to an entity that needs the config; no provider is registered
+        /// by default. A later registration for the same type replaces this one.
         /// </para>
         /// </summary>
         /// <param name="client">MetaClient hosting the connection used for URL resolution.</param>

@@ -92,10 +92,11 @@ namespace SharedMeta.Server.Core.Config
         /// 0.26.4+: Publish only if the bytes actually differ from what's already stored for
         /// the same (configType, version). Returns an outcome enum so the caller can
         /// distinguish "first-time publish", "no-op same content", and "overwrote drifted
-        /// content". When <paramref name="failOnDrift"/> is true, throws
-        /// <see cref="ConfigContentDriftException"/> on drift instead of overwriting — use this
-        /// in production / CI to enforce "content changes require a version bump"; leave
-        /// false in dev for the convenience of editing YAML and restarting without bumping.
+        /// content". By default (<paramref name="failOnDrift"/> true) different bytes under an
+        /// already-published version throw <see cref="ConfigContentDriftException"/>: a published
+        /// version is served with <c>Cache-Control: immutable</c>, so CDNs and clients would keep
+        /// the old bytes while the server runs the new ones. Pass false only where overwriting is
+        /// the point — dev loops that edit a config and restart without bumping.
         /// <para>
         /// Diagnostic helper for startup-time bootstrap (manifest → registry republish): the
         /// raw <see cref="IConfigRegistry.PublishAsync"/> always overwrites silently, which
@@ -107,7 +108,7 @@ namespace SharedMeta.Server.Core.Config
             Type configType,
             MetaConfigVersion version,
             byte[] configBytes,
-            bool failOnDrift = false)
+            bool failOnDrift = true)
         {
             if (registry is null) throw new ArgumentNullException(nameof(registry));
             if (configType is null) throw new ArgumentNullException(nameof(configType));
@@ -159,7 +160,7 @@ namespace SharedMeta.Server.Core.Config
             this IConfigRegistry registry,
             MetaConfigVersion version,
             byte[] configBytes,
-            bool failOnDrift = false)
+            bool failOnDrift = true)
             where TConfig : class
             => PublishIfChangedAsync(registry, typeof(TConfig), version, configBytes, failOnDrift);
     }
@@ -184,12 +185,22 @@ namespace SharedMeta.Server.Core.Config
     /// was edited without bumping the version, which would silently change the published
     /// snapshot under an already-distributed version label.
     /// </summary>
+    /// <remarks>
+    /// Thrown through <c>IConfigAdminGrain.UploadAsync</c> to an external cluster client, so it is
+    /// Orleans-serializable: the config type travels as its name; <see cref="ConfigType"/> is set
+    /// only where the exception was raised.
+    /// </remarks>
+    [Orleans.GenerateSerializer]
     public sealed class ConfigContentDriftException : Exception
     {
-        public Type ConfigType { get; }
-        public MetaConfigVersion Version { get; }
-        public int ExistingBytesLength { get; }
-        public int NewBytesLength { get; }
+        [NonSerialized] private readonly Type? _configType;
+
+        /// <summary>The config type — on the side that raised the exception only; null once it crossed a grain boundary.</summary>
+        public Type? ConfigType => _configType;
+        [Orleans.Id(0)] public string ConfigTypeName { get; private set; } = "";
+        [Orleans.Id(1)] public MetaConfigVersion Version { get; private set; }
+        [Orleans.Id(2)] public int ExistingBytesLength { get; private set; }
+        [Orleans.Id(3)] public int NewBytesLength { get; private set; }
 
         public ConfigContentDriftException(
             Type configType, MetaConfigVersion version, int existingBytesLength, int newBytesLength)
@@ -197,10 +208,14 @@ namespace SharedMeta.Server.Core.Config
                    $"published is {existingBytesLength} bytes, new is {newBytesLength} bytes. " +
                    "Bump the config version (Major/Minor/Patch) instead of mutating the content for an already-published version.")
         {
-            ConfigType = configType;
+            _configType = configType;
+            ConfigTypeName = configType.FullName ?? configType.Name;
             Version = version;
             ExistingBytesLength = existingBytesLength;
             NewBytesLength = newBytesLength;
         }
+
+        /// <summary>For deserialization.</summary>
+        public ConfigContentDriftException() { }
     }
 }

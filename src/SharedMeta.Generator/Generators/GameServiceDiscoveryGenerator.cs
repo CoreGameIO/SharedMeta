@@ -68,11 +68,11 @@ namespace SharedMeta.Generator.Generators
         /// which is per-fully-qualified-method (includes service + method names).</summary>
         public ulong ArgHash { get; set; }
 
-        /// <summary>0.22.0+ Fully-qualified config class this method's service is bound to.
-        /// Mirrors <see cref="DiscoveredServiceInfo.ConfigTypeFullName"/>. Used by
+        /// <summary>Fully-qualified <c>[ServiceConfig]</c> classes this method's service binds.
+        /// Mirrors <see cref="DiscoveredServiceInfo.ConfigTypeFullNames"/>. Used by
         /// <c>EntityGrain</c>'s per-entity boundary compute to find services affected by a
         /// <c>[MetaConfigStructureBoundary]</c> trigger.</summary>
-        public string ConfigTypeFullName { get; set; } = "";
+        public List<string> ConfigTypeFullNames { get; set; } = new();
 
         /// <summary>0.24.2+ Service-level: the server can produce a patch for this method under
         /// force-patch (the <c>{Impl}_PatchTracked</c> copy exists). Projected from
@@ -104,16 +104,15 @@ namespace SharedMeta.Generator.Generators
         public string Namespace { get; set; } = "";
         public List<MethodSignatureInfo> MethodSignatures { get; set; } = new();
 
-        /// <summary>0.22.0+ Fully-qualified config class bound to this service via
-        /// <c>[MetaService(ConfigType = X)]</c>. Empty if no config (or default-config
-        /// resolution not implemented yet at this point in the pipeline). Used by
-        /// <c>ServerMethodEntry.ConfigTypeFullName</c> emit so EntityGrain can map
-        /// config-boundary triggers back to affected services.</summary>
-        public string ConfigTypeFullName { get; set; } = "";
+        /// <summary>Fully-qualified config classes bound to this service via
+        /// <c>[ServiceConfig]</c>, in declaration order. Emitted onto
+        /// <c>ServerMethodEntry.ConfigTypeFullNames</c> so EntityGrain can map config-boundary
+        /// triggers back to affected services.</summary>
+        public List<string> ConfigTypeFullNames { get; set; } = new();
 
-        /// <summary>0.22.0+ <c>[MetaConfigStructureBoundary]</c> declarations harvested from
-        /// the service's bound config class (when one is resolvable from <c>[MetaService]</c>
-        /// attribute args). Each entry contributes a row to <c>MetaServerSignature.ConfigBoundaries</c>.</summary>
+        /// <summary><c>[MetaConfigStructureBoundary]</c> declarations harvested from every config
+        /// class the service binds. Each entry contributes a row to
+        /// <c>MetaServerSignature.ConfigBoundaries</c>.</summary>
         public List<ConfigBoundaryInfo> ConfigBoundaries { get; set; } = new();
 
         /// <summary>0.24.2+ Service is force-patch-able and did not opt out of patch tracking, so
@@ -122,7 +121,7 @@ namespace SharedMeta.Generator.Generators
     }
 
     /// <summary>
-    /// 0.22.0+ generator-side mirror of <c>SharedMeta.Server.Core.Session.ConfigBoundaryEntry</c>.
+    /// generator-side mirror of <c>SharedMeta.Server.Core.Session.ConfigBoundaryEntry</c>.
     /// Lives in the generator project to avoid coupling generator code to the server runtime;
     /// projected into the emitted code via the standard <c>global::</c> path.
     /// </summary>
@@ -166,13 +165,20 @@ namespace SharedMeta.Generator.Generators
                 info.StateTypeFullName = stateType.ToDisplayString();
             }
 
-            // 0.22.0+: harvest [MetaConfigStructureBoundary] from the service's bound config
-            // class. Used for force-ServerPatch decisions when a client's resolved config
+            // Harvest [MetaConfigStructureBoundary] from every config class the service binds.
+            // Used for force-ServerPatch decisions when a client's resolved version of that config
             // sits below the declared structural break.
-            var configTypeArg = attr.NamedArguments.FirstOrDefault(a => a.Key == "ConfigType");
-            if (configTypeArg.Value.Value is INamedTypeSymbol configType)
+            foreach (var scAttr in symbol.GetAttributes()
+                .Where(a => a.AttributeClass?.ToDisplayString() == "SharedMeta.Core.ServiceConfigAttribute"))
             {
-                info.ConfigTypeFullName = configType.ToDisplayString();
+                if (scAttr.ConstructorArguments.Length == 0
+                    || scAttr.ConstructorArguments[0].Value is not INamedTypeSymbol configType)
+                    continue;
+                // The runtime compares these with Type.FullName (pins, ByConfigType), where a nested
+                // config is "Outer+Inner" — the display string's "Outer.Inner" would never match.
+                var configTypeName = RuntimeFullName(configType);
+                if (info.ConfigTypeFullNames.Contains(configTypeName)) continue;
+                info.ConfigTypeFullNames.Add(configTypeName);
                 foreach (var boundary in configType.GetAttributes()
                     .Where(a => a.AttributeClass?.ToDisplayString() == "SharedMeta.Core.MetaConfigStructureBoundaryAttribute"))
                 {
@@ -183,14 +189,14 @@ namespace SharedMeta.Generator.Generators
                     var reason = !reasonArg.Value.IsNull && reasonArg.Value.Value is string r ? r : "";
                     info.ConfigBoundaries.Add(new ConfigBoundaryInfo
                     {
-                        ConfigTypeFullName = configType.ToDisplayString(),
+                        ConfigTypeFullName = configTypeName,
                         MinConfigVersion = minVer,
                         Reason = reason,
                     });
                 }
             }
 
-            // 0.24.2+ Force-patch-able services get a {Impl}_PatchTracked copy (unless opted out)
+            // Force-patch-able services get a {Impl}_PatchTracked copy (unless opted out)
             // so the server can emit a real diff under force-patch. The same flag tells negotiation
             // whether a ForceServerPatch verdict is serveable or must degrade to Reject.
             info.PatchTrackingAvailable = PatchTrackingPolicy.PatchTrackingAvailable(symbol);
@@ -236,32 +242,21 @@ namespace SharedMeta.Generator.Generators
                     // client-callability the dispatcher gate enforces — including modes that are
                     // server-only without an explicit flag.
                     generateClientApi = !MetaMethodFacts.IsClientApiSuppressed(member);
-                    // 0.26.6+: SnapshotTiming enum value comes through as int from attribute args.
-                    var deepCheckArg = metaMethodAttr.NamedArguments.FirstOrDefault(a => a.Key == "DeepStateCheck");
-                    if (!deepCheckArg.Value.IsNull && deepCheckArg.Value.Value is int dsc) deepStateCheck = dsc;
+                    // SnapshotTiming enum value comes through as int from attribute args.
+                    deepStateCheck = MetaMethodFacts.NamedInt(metaMethodAttr, "DeepStateCheck") ?? 0;
                     var metricsArg = metaMethodAttr.NamedArguments.FirstOrDefault(a => a.Key == "Metrics");
                     if (!metricsArg.Value.IsNull && metricsArg.Value.Value is int mm && mm != 0) metrics = mm;
 
-                    declaredMode = MetaMethodFacts.ModeName(metaMethodAttr);
-                    if (declaredMode == null)
-                    {
-                        // Legacy bool forms of Query / Signal.
-                        var queryArg = metaMethodAttr.NamedArguments.FirstOrDefault(a => a.Key == "Query");
-                        var signalArg = metaMethodAttr.NamedArguments.FirstOrDefault(a => a.Key == "Signal");
-                        if (!queryArg.Value.IsNull && queryArg.Value.Value is true) declaredMode = "Query";
-                        else if (!signalArg.Value.IsNull && signalArg.Value.Value is true) declaredMode = "Signal";
-                    }
+                    declaredMode = MetaMethodFacts.DeclaredModeName(metaMethodAttr);
                 }
 
                 var signatureString = SignatureHashGenerator.BuildSignatureString(info.InterfaceName, methodAlias, member);
                 var signatureHash = SignatureHashGenerator.ComputeFnv1aHash(signatureString);
 
-                // ArgHash — purely the parameter+return shape, no service/method name. Used by
-                // Stage 6 compute to detect Case 4 (signature drift) even when alias matches.
-                var argShape = string.Join(",", member.Parameters.Select(p =>
-                    SignatureHashGenerator.GetCanonicalTypeName(p.Type)))
-                    + "->" + SignatureHashGenerator.GetCanonicalTypeName(member.ReturnType);
-                var argHash = SignatureHashGenerator.ComputeFnv1aHash(argShape);
+                // ArgHash — the wire shape of parameters + return, no service/method name. Detects
+                // signature drift even when (Alias, Version) match.
+                var argHash = SignatureHashGenerator.ComputeFnv1aHash(
+                    SignatureHashGenerator.BuildArgShape(member, compilation));
 
                 info.MethodSignatures.Add(new MethodSignatureInfo
                 {
@@ -273,7 +268,7 @@ namespace SharedMeta.Generator.Generators
                     MinCompatibleVersion = minCompatibleVersion,
                     ArgHash = argHash,
                     GenerateClientApi = generateClientApi,
-                    ConfigTypeFullName = info.ConfigTypeFullName,
+                    ConfigTypeFullNames = info.ConfigTypeFullNames,
                     PatchTrackingAvailable = info.PatchTrackingAvailable,
                     DeepStateCheck = deepStateCheck,
                     RequiredPermissions = MetaMethodFacts.ReadRequiredPermissions(member, symbol).Names,
@@ -288,10 +283,14 @@ namespace SharedMeta.Generator.Generators
         /// <summary>
         /// Generate the GameServiceDiscovery abstract class and concrete implementations.
         /// </summary>
-        public static string Generate(string rootNamespace, IEnumerable<DiscoveredServiceInfo> services)
+        public static string Generate(string rootNamespace, IEnumerable<DiscoveredServiceInfo> services, ushort idStart = 0)
         {
             var serviceList = services.Where(s => s.StateTypeFullName != null).ToList();
             if (serviceList.Count == 0) return "";
+            var methodCount = serviceList.SelectMany(s => s.MethodSignatures).Count();
+            // Ids would wrap past 0xFFFF. SHMETA_ID_OVERFLOW already fails the build; number from 0
+            // so it stays the only error instead of a cascade of duplicate ids.
+            if (idStart + methodCount - 1 >= 0xFFFF) idStart = 0;
 
             var sb = new StringBuilder();
             sb.AppendLine("// <auto-generated/>");
@@ -313,6 +312,12 @@ namespace SharedMeta.Generator.Generators
                     sb.AppendLine($"using {ns};");
                 }
             }
+
+            // Read by assemblies that reference this one: id-range and namespace checks, and where
+            // the discovery class lives.
+            var markerNamespaces = string.Join(", ", serviceList.Select(s => s.Namespace).Distinct()
+                .OrderBy(n => n, System.StringComparer.Ordinal).Select(n => $"\"{n}\""));
+            sb.AppendLine($"[assembly: global::SharedMeta.Core.MetaServiceAssembly({idStart}, {methodCount}, \"{rootNamespace}\", {markerNamespaces})]");
 
             sb.AppendLine();
             sb.AppendLine($"namespace {rootNamespace}");
@@ -413,10 +418,10 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("        }");
             sb.AppendLine();
 
-            // 0.24.0+ Emit the per-service signatures consumed by the 0.22+ negotiation flow.
+            // Emit the per-service signatures consumed by the 0.22+ negotiation flow.
             // Legacy "MethodSignatures dictionary + GetMethodSignatures()" emit was removed —
             // SessionConnectRequest no longer carries that field; the validator path was dead.
-            EmitClientSignature(sb, serviceList.SelectMany(s => s.MethodSignatures).ToList(), serviceList, rootNamespace);
+            EmitClientSignature(sb, serviceList.SelectMany(s => s.MethodSignatures).ToList(), serviceList, rootNamespace, idStart);
             sb.AppendLine("    }");
 
             sb.AppendLine("}");
@@ -425,13 +430,13 @@ namespace SharedMeta.Generator.Generators
         }
 
         /// <summary>
-        /// 0.22.0: Emits a <c>public static readonly MetaClientSignature ClientSignature</c>
+        /// Emits a <c>public static readonly MetaClientSignature ClientSignature</c>
         /// on <c>GameServiceDiscoveryBase</c>. The constant is what the client transmits in
         /// <c>SessionConnectRequest.ClientSignatureHash</c> (phase-1) and inside
         /// <c>RegisterClientSignatureRequest.Signature</c> (phase-2). Identical bits across
         /// every client build that ships the same set of <c>[MetaMethod]</c> declarations.
         /// </summary>
-        private static void EmitClientSignature(StringBuilder sb, List<MethodSignatureInfo> allSignatures, List<DiscoveredServiceInfo> services, string rootNamespace)
+        private static void EmitClientSignature(StringBuilder sb, List<MethodSignatureInfo> allSignatures, List<DiscoveredServiceInfo> services, string rootNamespace, ushort idStart)
         {
             // Sort by (ServiceName, Alias, Version) for canonical form. Signal/query methods are
             // included — they're still part of the client's protocol surface and the server may
@@ -442,16 +447,15 @@ namespace SharedMeta.Generator.Generators
                 .ThenBy(s => s.Version)
                 .ToList();
 
-            // Compute the aggregate signature hash from the sorted canonical string. The string
-            // includes service.alias@version#argHash for each method, joined by '|'. FNV-1a over
-            // the whole thing keeps the hash deterministic but tiny (8 bytes on the wire).
+            // Must produce exactly MetaClientSignature.ComputeHash: the server recomputes it from
+            // the registered content and refuses a mismatch.
             var canonicalSb = new StringBuilder();
             foreach (var s in sorted)
             {
                 if (canonicalSb.Length > 0) canonicalSb.Append('|');
                 canonicalSb.Append(s.ServiceName).Append('.').Append(s.MethodAlias)
-                    .Append('@').Append(s.Version)
-                    .Append('#').Append(s.ArgHash.ToString("X16"));
+                    .Append('@').Append(s.Version.ToString(System.Globalization.CultureInfo.InvariantCulture))
+                    .Append('#').Append(s.ArgHash.ToString("X16", System.Globalization.CultureInfo.InvariantCulture));
             }
             // State types: the index is the wire id, so a different list must be a different
             // signature — otherwise the server would serve an annotation built for another mapping.
@@ -459,10 +463,21 @@ namespace SharedMeta.Generator.Generators
             canonicalSb.Append("||states=");
             foreach (var st in stateTypes)
                 canonicalSb.Append(st).Append(';');
-            var signatureHash = SignatureHashGenerator.ComputeFnv1aHash(canonicalSb.ToString());
+            // Ids are part of the cached annotation (id translation tables): ids other than 0..N-1
+            // are listed, so a moved range is a new signature and the default range keeps its hash.
+            if (idStart != 0 && sorted.Count > 0)   // no methods: no ids to differ, as at runtime
+            {
+                canonicalSb.Append("||ids=");
+                for (int i = 0; i < sorted.Count; i++)
+                {
+                    if (i > 0) canonicalSb.Append(',');
+                    canonicalSb.Append((idStart + i).ToString(System.Globalization.CultureInfo.InvariantCulture));
+                }
+            }
+            var signatureHash = SignatureHashGenerator.ComputeContentHash(canonicalSb.ToString());
 
             sb.AppendLine("        /// <summary>");
-            sb.AppendLine("        /// 0.22.0+: Compile-time client signature. Stable across builds that ship the");
+            sb.AppendLine("        /// Compile-time client signature. Stable across builds that ship the");
             sb.AppendLine("        /// same set of <c>[MetaMethod]</c> declarations under identical (Alias, Version)");
             sb.AppendLine("        /// tuples and parameter shapes. The hash drives the SessionConnect compatibility");
             sb.AppendLine("        /// handshake — see <c>SessionConnectRequest.ClientSignatureHash</c>.");
@@ -476,7 +491,7 @@ namespace SharedMeta.Generator.Generators
             // Client-side global index — stable per client build, canonical sort order.
             // Used as wire identifier in RpcCall.MethodId; server translates to its own
             // server-side index via the per-signature clientToServer map.
-            ushort cIdx = 0;
+            ushort cIdx = idStart;
             foreach (var s in sorted)
             {
                 sb.AppendLine("                    new global::SharedMeta.Core.Transport.KnownMethodEntry");
@@ -494,7 +509,7 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("            };");
             sb.AppendLine();
 
-            // 0.24.0+ Emit flat constants in {rootNamespace}.Generated.GameMethodIds. The
+            // Emit flat constants in {rootNamespace}.Generated.GameMethodIds. The
             // per-assembly namespace is required because each assembly that runs this generator
             // produces its own table (ids assigned in canonical sort order over THAT assembly's
             // [MetaMethod] declarations) — a shared SharedMeta.Generated namespace would clash
@@ -542,7 +557,7 @@ namespace SharedMeta.Generator.Generators
                 sb.AppendLine("    /// </summary>");
                 sb.AppendLine("    public static class GameMethodIds");
                 sb.AppendLine("    {");
-                ushort kIdx = 0;
+                ushort kIdx = idStart;
                 foreach (var s in sorted)
                 {
                     var safeName = SignatureHashGenerator.MakeMethodIdConstName(s.ServiceName, s.MethodAlias, s.Version);
@@ -554,7 +569,7 @@ namespace SharedMeta.Generator.Generators
                 sb.AppendLine();
             }
 
-            // 0.24.0+ Auto-publish ClientSignature into MetaClientSignature.Default so consumers
+            // Auto-publish ClientSignature into MetaClientSignature.Default so consumers
             // don't have to wire MetaClientOptions.ClientSignature by hand (0.24 dispatch requires
             // a negotiated signature). On net5+ a ModuleInitializer publishes it at module load.
             // Unity (netstandard, no built-in ModuleInitializerAttribute, and shared asmdefs may
@@ -562,7 +577,7 @@ namespace SharedMeta.Generator.Generators
             // RegisterAllServices instead — called before ConnectAsync, and the dispatcher resolves
             // the default at connect time. Layer-neutral (SharedMeta.Core), so it also compiles into
             // the server assembly where it just sets an unused static. Explicit option still wins;
-            // last writer wins across multiple signature-bearing assemblies.
+            // several service assemblies each add theirs and the default is their merge.
             sb.AppendLine("#if NET5_0_OR_GREATER");
             sb.AppendLine($"namespace {rootNamespace}.Generated");
             sb.AppendLine("{");
@@ -570,7 +585,7 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("    {");
             sb.AppendLine("        [global::System.Runtime.CompilerServices.ModuleInitializer]");
             sb.AppendLine("        internal static void Register()");
-            sb.AppendLine($"            => global::SharedMeta.Core.Transport.ClientSignatureDefault.Value = global::{rootNamespace}.GameServiceDiscoveryBase.ClientSignature;");
+            sb.AppendLine($"            => global::SharedMeta.Core.Transport.ClientSignatureDefault.Add(global::{rootNamespace}.GameServiceDiscoveryBase.ClientSignature);");
             sb.AppendLine("    }");
             sb.AppendLine("}");
             sb.AppendLine("#endif");
@@ -587,13 +602,13 @@ namespace SharedMeta.Generator.Generators
             // Lives in SharedMeta.Core.Transport (shared namespace) so the same generated
             // code compiles on client, server, and Unity — no preprocessor gating needed.
             sb.AppendLine("        /// <summary>");
-            sb.AppendLine("        /// 0.22.0+: Server-side mirror of the same protocol surface, enriched with");
+            sb.AppendLine("        /// Server-side mirror of the same protocol surface, enriched with");
             sb.AppendLine("        /// <c>MinCompatibleVersion</c> and <c>GenerateClientApi</c> per method, plus");
             sb.AppendLine("        /// <c>[MetaConfigStructureBoundary]</c> declarations harvested from every bound");
             sb.AppendLine("        /// config class. Consumed by the Stage 6 capabilities compute pipeline.");
             sb.AppendLine("        /// </summary>");
-            // 0.24.0+ Server signature hash: canonical string includes per-method server-only
-            // fields (MinCompatibleVersion, GenerateClientApi, ConfigTypeFullName) plus the
+            // Server signature hash: canonical string includes per-method server-only
+            // fields (MinCompatibleVersion, GenerateClientApi, ConfigTypeFullNames) plus the
             // config-boundary tuples. Any of these changing across server builds invalidates the
             // client-side ClientSignatureAnnotated cache via SessionConnectResponse.ServerSignatureHash.
             var serverCanonicalSb = new StringBuilder();
@@ -605,7 +620,7 @@ namespace SharedMeta.Generator.Generators
                     .Append('#').Append(s.ArgHash.ToString("X16"))
                     .Append('!').Append(s.MinCompatibleVersion)
                     .Append('?').Append(s.GenerateClientApi ? '1' : '0')
-                    .Append('~').Append(s.ConfigTypeFullName ?? "")
+                    .Append('~').Append(string.Join(",", s.ConfigTypeFullNames))
                     .Append('^').Append(s.PatchTrackingAvailable ? '1' : '0');
             }
             // Boundary tuples folded in after method list, sorted same as we emit them below.
@@ -623,6 +638,7 @@ namespace SharedMeta.Generator.Generators
             serverCanonicalSb.Append("||states=");
             foreach (var st in stateTypes)
                 serverCanonicalSb.Append(st).Append(';');
+            if (idStart != 0) serverCanonicalSb.Append("||idstart=").Append(idStart);
             var serverSignatureHash = SignatureHashGenerator.ComputeFnv1aHash(serverCanonicalSb.ToString());
 
             sb.AppendLine("        public static readonly global::SharedMeta.Core.Transport.MetaServerSignature ServerSignature =");
@@ -644,7 +660,7 @@ namespace SharedMeta.Generator.Generators
             // Global index assigned in canonical sort order — stable per server build.
             // Used as the server-side dispatch key (jump table on ushort) and as the
             // wire identifier after capability negotiation translates client local ids.
-            ushort gIdx = 0;
+            ushort gIdx = idStart;
             foreach (var s in sorted)
             {
                 sb.AppendLine("                    new global::SharedMeta.Core.Transport.ServerMethodEntry");
@@ -656,7 +672,8 @@ namespace SharedMeta.Generator.Generators
                 sb.AppendLine($"                        MinCompatibleVersion = {s.MinCompatibleVersion},");
                 sb.AppendLine($"                        ArgHash = {SignatureHashGenerator.FormatHashLiteral(s.ArgHash)},");
                 sb.AppendLine($"                        GenerateClientApi = {(s.GenerateClientApi ? "true" : "false")},");
-                sb.AppendLine($"                        ConfigTypeFullName = \"{s.ConfigTypeFullName}\",");
+                if (s.ConfigTypeFullNames.Count > 0)
+                    sb.AppendLine($"                        ConfigTypeFullNames = new string[] {{ {string.Join(", ", s.ConfigTypeFullNames.Select(t => "\"" + t + "\""))} }},");
                 sb.AppendLine($"                        PatchTrackingAvailable = {(s.PatchTrackingAvailable ? "true" : "false")},");
                 sb.AppendLine($"                        DeepStateCheck = (global::SharedMeta.Core.SnapshotTiming){s.DeepStateCheck},");
                 // Mode and Metrics are telemetry-only: deliberately absent from serverCanonicalSb.
@@ -722,6 +739,16 @@ namespace SharedMeta.Generator.Generators
         }
 
         /// <summary>Escape a string for safe embedding as a C# string literal.</summary>
+        /// <summary>The name <c>Type.FullName</c> reports for a non-generic type: nested types joined by '+'.</summary>
+        internal static string RuntimeFullName(INamedTypeSymbol type)
+        {
+            var name = type.MetadataName;
+            for (var outer = type.ContainingType; outer != null; outer = outer.ContainingType)
+                name = outer.MetadataName + "+" + name;
+            var ns = type.ContainingNamespace;
+            return ns == null || ns.IsGlobalNamespace ? name : ns.ToDisplayString() + "." + name;
+        }
+
         private static string EscapeLiteral(string s)
         {
             if (s == null) return "\"\"";

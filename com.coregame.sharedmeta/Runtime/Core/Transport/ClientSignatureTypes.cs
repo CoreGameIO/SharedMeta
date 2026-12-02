@@ -41,21 +41,42 @@ namespace SharedMeta.Core.Transport
     /// <c>GameServiceDiscoveryBase.ClientSignature</c> here from <c>RegisterAllServices()</c> and,
     /// on net5+, a module initializer — so consumers don't have to wire
     /// <c>MetaClientOptions.ClientSignature</c> by hand. The client dispatcher falls back to this
-    /// at connect time when the option is left null. Last writer wins if more than one
-    /// signature-bearing assembly is loaded; set the option explicitly to pin a specific one.
+    /// at connect time when the option is left null. Each loaded service assembly adds its own
+    /// signature through <see cref="Add"/> and <see cref="Value"/> is their merge, whatever the
+    /// load order; set the option explicitly to pin a specific one.
     /// </summary>
     public static class ClientSignatureDefault
     {
-        public static MetaClientSignature? Value { get; set; }
+        private static readonly object _lock = new object();
+        private static readonly List<MetaClientSignature> _parts = new List<MetaClientSignature>();
+
+        /// <summary>Merge of every added signature. Read-only: pin a specific signature with
+        /// <c>MetaClientOptions.ClientSignature</c>, which takes precedence.</summary>
+        public static MetaClientSignature? Value { get; private set; }
+
+        /// <summary>
+        /// Adds one assembly's compile-time signature; adding the same instance again is a no-op.
+        /// </summary>
+        public static void Add(MetaClientSignature signature)
+        {
+            if (signature == null) return;
+            lock (_lock)
+            {
+                foreach (var p in _parts)
+                    if (ReferenceEquals(p, signature)) return;
+                _parts.Add(signature);
+                Value = MetaClientSignature.Merge(_parts.ToArray());
+            }
+        }
     }
 
     [MemoryPackable, MessagePackObject, GenerateSerializer]
     public partial class MetaClientSignature
     {
         /// <summary>
-        /// FNV-1a hash over the canonical KnownMethods list (sorted, including
-        /// ArgHash + Version). Stable across builds with the same protocol surface.
-        /// Acts as the registry key on the server.
+        /// <see cref="ComputeHash()"/> of this signature's content. Stable across builds with the
+        /// same protocol surface. The registry key on the server, which recomputes it on
+        /// registration and refuses a mismatch.
         /// </summary>
         [Id(0), Key(0), MemoryPackOrder(0)] public ulong SignatureHash { get; set; }
 
@@ -78,6 +99,119 @@ namespace SharedMeta.Core.Transport
         /// translates method ids.
         /// </summary>
         [Id(3), Key(3), MemoryPackOrder(3)] public List<string> KnownStateTypes { get; set; } = new();
+
+        /// <summary>
+        /// One signature over several service assemblies: methods keep the ids their assembly
+        /// assigned (ranges must not overlap), state types are unioned by name. Order-independent;
+        /// a single part is returned as is.
+        /// </summary>
+        public static MetaClientSignature Merge(params MetaClientSignature[] parts)
+        {
+            if (parts == null || parts.Length == 0) return new MetaClientSignature();
+            if (parts.Length == 1) return parts[0];
+
+            var methods = new List<KnownMethodEntry>();
+            var byId = new Dictionary<ushort, KnownMethodEntry>();
+            var byKey = new HashSet<(string, string, int)>();
+            var states = new SortedSet<string>(StringComparer.Ordinal);
+            string? clientVersion = null;
+            foreach (var part in parts)
+            {
+                foreach (var m in part.KnownMethods)
+                {
+                    if (byId.TryGetValue(m.GlobalIndex, out var other))
+                        throw new InvalidOperationException(
+                            $"Method id {m.GlobalIndex} is used by both {other.ServiceName}.{other.Alias} and {m.ServiceName}.{m.Alias}: " +
+                            "give each service assembly its own [assembly: MetaMethodIdRange(start)].");
+                    if (!byKey.Add((m.ServiceName, m.Alias, m.Version)))
+                        throw new InvalidOperationException(
+                            $"{m.ServiceName}.{m.Alias}@{m.Version} is declared by more than one service assembly.");
+                    byId[m.GlobalIndex] = m;
+                    methods.Add(m);
+                }
+                foreach (var s in part.KnownStateTypes) states.Add(s);
+                if (!string.IsNullOrEmpty(part.ClientVersion))
+                {
+                    if (clientVersion != null && clientVersion != part.ClientVersion)
+                        throw new InvalidOperationException(
+                            $"Client signatures to merge carry different ClientVersion values ('{clientVersion}' and '{part.ClientVersion}').");
+                    clientVersion = part.ClientVersion;
+                }
+            }
+            methods.Sort(CompareCanonical);
+            var stateList = new List<string>(states);
+
+            return new MetaClientSignature
+            {
+                SignatureHash = ComputeHash(methods, stateList),
+                ClientVersion = clientVersion,
+                KnownMethods = methods,
+                KnownStateTypes = stateList,
+            };
+        }
+
+        /// <summary>
+        /// The signature hash, computed from its content alone so the server can verify what a
+        /// client registers: the registry is keyed by hash and cluster-wide, so a hash that did not
+        /// follow from the content would let one client pin a wrong method table for every client
+        /// of that build. SHA-256 (first 8 bytes, little-endian) rather than FNV — a keyed store
+        /// needs a hash nobody can steer to someone else's value.
+        /// <para>
+        /// Canonical form: methods sorted by (service, alias, version) as
+        /// <c>Service.Alias@Version#ARGHASH</c> joined by <c>|</c>, then <c>||states=</c> and each
+        /// state type followed by <c>;</c> in list order (the index is the wire id). When the ids
+        /// are not 0..N-1 in that order (several service assemblies, a
+        /// <c>[MetaMethodIdRange]</c>), <c>||ids=</c> and the ids in sorted order follow — the ids
+        /// are part of the id translation tables cached under the hash. The generator emits the
+        /// same string for its compile-time signature.
+        /// </para>
+        /// </summary>
+        public static ulong ComputeHash(IReadOnlyList<KnownMethodEntry> methods, IReadOnlyList<string> stateTypes)
+        {
+            var sorted = new List<KnownMethodEntry>(methods);
+            sorted.Sort(CompareCanonical);
+
+            var sb = new System.Text.StringBuilder();
+            bool dense = true;
+            for (int i = 0; i < sorted.Count; i++)
+            {
+                var m = sorted[i];
+                if (i > 0) sb.Append('|');
+                sb.Append(m.ServiceName).Append('.').Append(m.Alias)
+                    .Append('@').Append(m.Version.ToString(System.Globalization.CultureInfo.InvariantCulture))
+                    .Append('#').Append(m.ArgHash.ToString("X16", System.Globalization.CultureInfo.InvariantCulture));
+                if (m.GlobalIndex != i) dense = false;
+            }
+            sb.Append("||states=");
+            foreach (var st in stateTypes) sb.Append(st).Append(';');
+            if (!dense)
+            {
+                sb.Append("||ids=");
+                for (int i = 0; i < sorted.Count; i++)
+                {
+                    if (i > 0) sb.Append(',');
+                    sb.Append(sorted[i].GlobalIndex.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                }
+            }
+
+            byte[] digest;
+            using (var sha = System.Security.Cryptography.SHA256.Create())
+                digest = sha.ComputeHash(System.Text.Encoding.UTF8.GetBytes(sb.ToString()));
+            ulong hash = 0;
+            for (int i = 7; i >= 0; i--) hash = (hash << 8) | digest[i];
+            return hash;
+        }
+
+        /// <summary><see cref="ComputeHash"/> over this signature's own content.</summary>
+        public ulong ComputeHash() => ComputeHash(KnownMethods, KnownStateTypes);
+
+        private static int CompareCanonical(KnownMethodEntry a, KnownMethodEntry b)
+        {
+            var c = string.CompareOrdinal(a.ServiceName, b.ServiceName);
+            if (c != 0) return c;
+            c = string.CompareOrdinal(a.Alias, b.Alias);
+            return c != 0 ? c : a.Version.CompareTo(b.Version);
+        }
     }
 
     /// <summary>
@@ -185,10 +319,9 @@ namespace SharedMeta.Core.Transport
     }
 
     // ════════════════════════════════════════════════════════════════════════════
-    //  0.24.0 annotated signature. Server computes
-    //  once per (clientHash, serverHash) pair; ships verdict + id mapping as flat
-    //  arrays. Client caches by clientHash; invalidates on serverHash mismatch.
-    //  See docs/adr/0.24.0-server-signature-handshake.md.
+    //  Annotated signature. Server computes once per (clientHash, serverHash) pair;
+    //  ships verdict + id mapping as flat arrays. Client caches by clientHash;
+    //  invalidates on serverHash mismatch.
     // ════════════════════════════════════════════════════════════════════════════
 
     /// <summary>
@@ -234,7 +367,7 @@ namespace SharedMeta.Core.Transport
         /// <summary>
         /// server method id → client method id translation. Indexed by
         /// <c>serverMethodId</c> (= server's <c>GlobalIndex</c>); length =
-        /// server's method count. Value <see cref="UnknownClientMethodId"/>
+        /// server's highest method id + 1. Value <see cref="UnknownClientMethodId"/>
         /// (0xFFFF) means "client doesn't know this method" — used for
         /// server-only methods or methods the client retired. Client uses this on
         /// inbound broadcasts to translate the server's id into its own dispatch
@@ -244,7 +377,7 @@ namespace SharedMeta.Core.Transport
 
         /// <summary>
         /// Per-method verdict indexed by client method id (= client's
-        /// <c>GlobalIndex</c>); length = client's method count. Consulted by
+        /// <c>GlobalIndex</c>); length = client's highest method id + 1. Consulted by
         /// <c>CapabilitiesGate</c> at every RPC: O(1) array index replaces the old
         /// <c>HashSet&lt;MethodIdentity&gt;</c> lookup over four parallel lists.
         /// <c>ForceServerPatchServices</c> (service-level) is folded in here per

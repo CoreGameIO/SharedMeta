@@ -41,28 +41,34 @@ namespace SharedMeta.Generator.Generators
         }
 
         /// <summary>
+        /// Parameter + return shape as it travels on the wire, for <c>ArgHash</c>. A transformed
+        /// parameter contributes its boxed type and its transformer: a different transformer, or
+        /// adding / removing <c>[Transform]</c> / <c>[SkipTransform]</c>, changes the encoding even
+        /// when the declared C# type stays the same, and both sides must then agree it is a new shape.
+        /// </summary>
+        public static string BuildArgShape(IMethodSymbol method, Compilation? compilation)
+        {
+            var transforms = Utilities.TransformerAnalysis.Analyze(method.Parameters, compilation);
+            var parts = method.Parameters.Select((p, i) =>
+                transforms[i].Transformed
+                    ? $"{transforms[i].SimpleType}~{transforms[i].TransformerType}"
+                    : GetCanonicalTypeName(p.Type));
+            return string.Join(",", parts) + "->" + GetCanonicalTypeName(method.ReturnType);
+        }
+
+        /// <summary>
         /// Get canonical type name for hashing.
         /// Simplifies generic types and uses short names for common types.
         /// </summary>
         public static string GetCanonicalTypeName(ITypeSymbol type)
         {
-            // Handle Task<T> -> extract inner type with "Task<>" wrapper
+            // Awaitable shells: Task and ValueTask carry the same wire shape, so both hash as Task —
+            // switching between them is a source refactor, not a protocol change.
+            if (Utilities.Awaitables.TryUnwrap(type, out var awaited, out _))
+                return awaited == null ? "Task" : $"Task<{GetCanonicalTypeName(awaited)}>";
+
             if (type is INamedTypeSymbol namedType)
             {
-                var fullName = namedType.ToDisplayString();
-
-                // Handle Task<T>
-                if (fullName.StartsWith("System.Threading.Tasks.Task<") && namedType.TypeArguments.Length == 1)
-                {
-                    var innerType = GetCanonicalTypeName(namedType.TypeArguments[0]);
-                    return $"Task<{innerType}>";
-                }
-
-                // Handle Task (non-generic)
-                if (fullName == "System.Threading.Tasks.Task")
-                {
-                    return "Task";
-                }
 
                 // A nullable reference annotation is not on the wire: hash the type without it, or
                 // annotating a parameter reads as signature drift. Nullable<T> is a distinct wire
@@ -85,13 +91,6 @@ namespace SharedMeta.Generator.Generators
 
                     var args = namedType.TypeArguments.Select(GetCanonicalTypeName);
                     return $"{baseName}<{string.Join(",", args)}>";
-                }
-
-                // Handle arrays
-                if (namedType.TypeKind == TypeKind.Array)
-                {
-                    var arrayType = (IArrayTypeSymbol)type;
-                    return GetCanonicalTypeName(arrayType.ElementType) + "[]";
                 }
             }
 
@@ -144,6 +143,20 @@ namespace SharedMeta.Generator.Generators
                 hash ^= c;
                 hash *= FnvPrime;
             }
+            return hash;
+        }
+
+        /// <summary>
+        /// First 8 bytes (little-endian) of SHA-256 over the UTF-8 string — the client signature
+        /// hash, identical to <c>MetaClientSignature.ComputeHash</c> at runtime.
+        /// </summary>
+        public static ulong ComputeContentHash(string input)
+        {
+            byte[] digest;
+            using (var sha = System.Security.Cryptography.SHA256.Create())
+                digest = sha.ComputeHash(System.Text.Encoding.UTF8.GetBytes(input));
+            ulong hash = 0;
+            for (int i = 7; i >= 0; i--) hash = (hash << 8) | digest[i];
             return hash;
         }
 

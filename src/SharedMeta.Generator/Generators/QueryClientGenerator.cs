@@ -28,7 +28,10 @@ namespace SharedMeta.Generator.Generators
 
             // Collect query methods
             var queryMethods = new List<QueryMethodInfo>();
-            foreach (var member in symbol.GetMembers().OfType<IMethodSymbol>())
+            // Interface members plus contract methods declared on the impl (same surface discovery uses).
+            var surface = symbol.GetMembers().OfType<IMethodSymbol>()
+                .Concat(ImplDeclaredMethods.SymbolsForService(symbol, compilation));
+            foreach (var member in surface)
             {
                 if (member.MethodKind != MethodKind.Ordinary) continue;
 
@@ -47,7 +50,7 @@ namespace SharedMeta.Generator.Generators
                     ? alias
                     : member.Name;
 
-                // 0.22.0: [MetaMethod(Version = N)] stamped onto QueryCallRequest.MethodVersion
+                // [MetaMethod(Version = N)] stamped onto QueryCallRequest.MethodVersion
                 // for (MethodName, Version) dispatch on the server query dispatcher.
                 var versionArg = metaMethodAttr.NamedArguments.FirstOrDefault(a => a.Key == "Version");
                 int methodVersion = (!versionArg.Value.IsNull && versionArg.Value.Value is int vv) ? vv : 0;
@@ -146,24 +149,26 @@ namespace SharedMeta.Generator.Generators
         private static void GenerateQueryMethod(StringBuilder sb, QueryMethodInfo method,
             string namespaceName, string interfaceName, DetectedSerializer serializer, Compilation compilation)
         {
-            // Extract inner type from Task<T>
-            var returnTypeStr = method.ReturnType.ToDisplayString();
-            bool isVoidReturn = returnTypeStr == "System.Threading.Tasks.Task" || returnTypeStr == "void";
-            string innerType;
-            if (returnTypeStr.StartsWith("System.Threading.Tasks.Task<"))
-                innerType = returnTypeStr.Substring("System.Threading.Tasks.Task<".Length, returnTypeStr.Length - "System.Threading.Tasks.Task<".Length - 1);
-            else if (returnTypeStr.StartsWith("Task<"))
-                innerType = returnTypeStr.Substring("Task<".Length, returnTypeStr.Length - "Task<".Length - 1);
-            else
-                innerType = returnTypeStr;
+            // The wire carries the awaited value; the proxy is async whatever shell the method uses.
+            bool isAwaitable = Awaitables.TryUnwrap(method.ReturnType, out var awaited, out _);
+            bool isVoidReturn = isAwaitable ? awaited == null : method.ReturnType.SpecialType == SpecialType.System_Void;
+            string innerType = isAwaitable ? awaited?.ToDisplayString() ?? "" : method.ReturnType.ToDisplayString();
 
             var asyncReturnType = isVoidReturn ? "Task" : $"Task<{innerType}>";
 
             // Build parameter list (original method params)
             var paramList = string.Join(", ", method.Parameters.Select(p =>
-                $"{p.Type.ToDisplayString()} {p.Name}"));
+                $"{p.Type.ToDisplayString()} {Identifiers.Escape(p.Name)}"));
+
+            var transforms = TransformerAnalysis.Analyze(method.Parameters, compilation);
 
             sb.AppendLine($"        [global::SharedMeta.Core.GeneratedFromMetaMethod(typeof(global::{namespaceName}.{interfaceName}), \"{method.Name}\")]");
+            // This proxy holds neither the entity's state nor its configs, so a transformer that
+            // needs either cannot box here. A compile error where it is called, not a throw on
+            // every call; the subscribed ApiClient sends the same query and has both.
+            var contextual = transforms.FirstOrDefault(t => t.StateType != null || t.ConfigType != null);
+            if (contextual != null)
+                sb.AppendLine($"        [System.Obsolete(\"{method.Name}: parameter '{contextual.Name}' uses transformer {TransformScope.Display(contextual.TransformerType)}, which needs the entity's state or config — this query proxy has neither. Call it through the subscribed ApiClient.\", true)]");
             sb.AppendLine($"        public async {asyncReturnType} {method.Name}Async({paramList})");
             sb.AppendLine("        {");
             sb.AppendLine($"            using var __call = global::SharedMeta.Core.Diagnostics.MetaCallScope.Begin(ServiceName, \"{method.Alias}\", global::SharedMeta.Core.Diagnostics.MetaCallOps.Query, _entityId);");
@@ -172,10 +177,9 @@ namespace SharedMeta.Generator.Generators
             // framed the way that dispatcher reads them — which is serializer-dependent. Under
             // MemoryPack it deserializes positionally from raw bytes; the length-prefixed writer
             // would leave it reading a length header out of member data.
-            var transforms = TransformerAnalysis.Analyze(method.Parameters, compilation);
             foreach (var t in transforms.Where(t => t.Transformed))
-                sb.AppendLine($"            var {t.WireLocal} = {TransformerAnalysis.BoxExpr(t, t.Name, TransformScope.Ambient)};");
-            string Arg(ParameterTransform t) => t.Transformed ? t.WireLocal : t.Name;
+                sb.AppendLine($"            var {t.WireLocal} = {TransformerAnalysis.BoxExpr(t, Identifiers.Escape(t.Name), TransformScope.Ambient)};");
+            string Arg(ParameterTransform t) => t.Transformed ? t.WireLocal : Identifiers.Escape(t.Name);
 
             if (method.Parameters.Length == 0)
             {
@@ -197,12 +201,10 @@ namespace SharedMeta.Generator.Generators
             }
             else
             {
-                // Pooled writer: container-owned, no `using`. Reset() before write, the ROM
-                // returned from Complete() stays valid until the next Reset on this writer
-                // — long enough for the awaited QueryCallAsync to complete and the codec
-                // to send the bytes on the wire.
-                sb.AppendLine("            var payloadWriter = _serializer.CreateWriter();");
-                sb.AppendLine("            payloadWriter.Reset();");
+                // CreateWriter() returns a fresh writer the caller owns. Method-scoped `using`: the
+                // ROM from Complete() points into the writer's buffer and must stay valid until the
+                // awaited QueryCallAsync below has put the bytes on the wire.
+                sb.AppendLine("            using var payloadWriter = _serializer.CreateWriter();");
                 foreach (var t in transforms)
                     sb.AppendLine($"            payloadWriter.Write({Arg(t)});");
                 sb.AppendLine("            System.ReadOnlyMemory<byte> argsBytes = payloadWriter.Complete();");

@@ -138,11 +138,11 @@ public class ConfigSeedStrategyTests
     {
         var svc = new ConfigBootstrapHostedService(
             new NullServiceProvider(),
-            bootstrapper,
             new SingleTypeCatalog<TConfig>(),
             registry,
             _fixture.GrainFactory,
-            Options.Create(new ConfigsOptions { Strategy = ConfigSeedStrategy.LoadIfHashDiff }));
+            Options.Create(new ConfigsOptions { Strategy = ConfigSeedStrategy.LoadIfHashDiff }),
+            bootstrapper: bootstrapper);
         await svc.StartAsync(CancellationToken.None);
         await svc.StopAsync(CancellationToken.None);
     }

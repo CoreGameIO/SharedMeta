@@ -54,6 +54,24 @@ namespace SharedMeta.Test.Meta1
         int AddClamped(int value);
 
         /// <summary>
+        /// CrossOptimistic call whose target draws from its own random and reads its own entity id.
+        /// </summary>
+        [MetaMethod(Alias = "RollCrossEntity", Mode = ExecutionMode.CrossOptimistic)]
+        Task<int> RollCrossEntity(string targetEntityId);
+
+        /// <summary>CrossOptimistic call whose target reaches its own sibling service.</summary>
+        [MetaMethod(Alias = "SiblingAddCrossEntity", Mode = ExecutionMode.CrossOptimistic)]
+        Task<int> SiblingAddCrossEntity(string targetEntityId, int value);
+
+        /// <summary>Target of SiblingAddCrossEntity: adds through Context.SiblingServiceResolver.</summary>
+        [MetaMethod(Alias = "AddViaSiblingResolver", Mode = ExecutionMode.Server, GenerateClientApi = false)]
+        int AddViaSiblingResolver(int value);
+
+        /// <summary>Target of RollCrossEntity: adds a random draw plus the entity id's length.</summary>
+        [MetaMethod(Alias = "RollHere", Mode = ExecutionMode.Server, GenerateClientApi = false)]
+        int RollHere();
+
+        /// <summary>
         /// Admin-shaped method: server-only, single complex argument carrying a collection.
         /// Returns the number of dictionary entries it actually received, so a test can tell an
         /// argument that arrived intact from one that arrived default-constructed.
@@ -110,6 +128,10 @@ namespace SharedMeta.Test.Meta1
         /// </summary>
         [MetaMethod(Alias = "AddOtherSumViaQuery", Mode = ExecutionMode.Server)]
         Task<long> AddOtherSumViaQuery(string otherEntityId);
+
+        /// <summary>A query that reads another counter through Context.GetState — no replay is recorded.</summary>
+        [MetaMethod(Alias = "PeekOtherSum", Mode = ExecutionMode.Query)]
+        Task<long> PeekOtherSum(string otherEntityId);
 
         /// <summary>
         /// Draw a random value from one of the named random streams.

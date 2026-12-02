@@ -133,9 +133,8 @@ public class UnownedMethodBroadcastTests
     private static MetaClientSignature LegacySignature(ushort legacyMethodId)
     {
         var current = GameServiceDiscoveryBase.ClientSignature;
-        return new MetaClientSignature
+        var signature = new MetaClientSignature
         {
-            SignatureHash = (ulong)Random.Shared.NextInt64(1, long.MaxValue),
             ClientVersion = current.ClientVersion,
             KnownMethods = current.KnownMethods.Select(m => new KnownMethodEntry
             {
@@ -147,6 +146,8 @@ public class UnownedMethodBroadcastTests
             }).ToList(),
             KnownStateTypes = current.KnownStateTypes,
         };
+        signature.SignatureHash = signature.ComputeHash();
+        return signature;
     }
 
     private static async Task WaitUntilAsync(Func<bool> condition)

@@ -28,6 +28,8 @@ namespace SharedMeta.Server.Core.Config.Admin
         /// is a no-op, drift overwrites silently. Typical dev: content-derived versions (YAML
         /// mtime → patch) mean every YAML edit creates a fresh version; this strategy
         /// guarantees the registry always reflects the on-disk content without manual bumps.
+        /// The only strategy that overwrites a published version: published bytes are served as
+        /// immutable, so keep it off servers behind a CDN or with real clients.
         /// </summary>
         LoadAlways,
 

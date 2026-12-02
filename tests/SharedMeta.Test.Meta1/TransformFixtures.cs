@@ -62,6 +62,19 @@ namespace SharedMeta.Test.Meta1
         }
     }
 
+    /// <summary>
+    /// Boxes a token as its position in <see cref="TransformState.Tokens"/> — a box that depends on
+    /// the state, so it must run before a method that removes the token does.
+    /// </summary>
+    [Transformer(NoAutoRegister = true)]
+    public class TokenIndexTransformer : IStateArgumentTransformer<Token, int, TransformState>
+    {
+        public int Box(Token value, TransformState state) => state.Tokens.FindIndex(t => t.Id == value.Id);
+
+        public Token Unbox(int value, TransformState state)
+            => value >= 0 && value < state.Tokens.Count ? state.Tokens[value] : new Token { Id = -1, Label = "missing" };
+    }
+
     /// <summary>State for <see cref="ITransformService"/>. Records the last argument as observed
     /// by the service body, so a test can inspect what the dispatcher actually handed over.</summary>
     [MemoryPackable]

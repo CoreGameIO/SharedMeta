@@ -87,9 +87,8 @@ namespace ClanWars.Shared
 
         public List<ClanSummary> GetRecommendedClans(int limit)
         {
-            // Query mode body. The local sync wrapper on ApiClient returns empty client-side
-            // (server-only DI is unreachable); meaningful callers MUST use the generated
-            // ProfileServiceQueryApi RPC variant to hit the server's container snapshot.
+            // Query mode body: reached through ProfileServiceQueryApi, which runs it on the
+            // server against the container snapshot. Off-server the DI service is unreachable.
             if (!Context.IsServer) return new List<ClanSummary>();
             return Context.ResolveService<IClanContainerService>().GetRecommended(limit);
         }

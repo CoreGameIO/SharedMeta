@@ -65,6 +65,73 @@ namespace SharedMeta.Core.Transport
         public ServerMethodEntry? GetMethodEntry(ushort methodId)
             => methodId < _idToEntry.Length ? _idToEntry[methodId] : null;
 
+        /// <summary>
+        /// Highest method id + 1 — the length of any table indexed by method id. Not
+        /// <c>Methods.Count</c>: with several service assemblies the ids are sparse.
+        /// </summary>
+        public int MethodIdCapacity => _idToEntry.Length;
+
+        /// <summary>
+        /// One signature over several service assemblies. Method ids are kept as each assembly
+        /// assigned them (their ranges must not overlap — the build checks it); state types are
+        /// unioned by name. The result does not depend on the order of <paramref name="parts"/>.
+        /// A single part is returned as is.
+        /// </summary>
+        public static MetaServerSignature Merge(params MetaServerSignature[] parts)
+        {
+            if (parts == null || parts.Length == 0) return new MetaServerSignature();
+            if (parts.Length == 1) return parts[0];
+
+            var methods = new List<ServerMethodEntry>();
+            var byId = new Dictionary<ushort, ServerMethodEntry>();
+            var byKey = new HashSet<(string, string, int)>();
+            foreach (var part in parts)
+                foreach (var m in part.Methods)
+                {
+                    if (byId.TryGetValue(m.GlobalIndex, out var other))
+                        throw new System.InvalidOperationException(
+                            $"Method id {m.GlobalIndex} is used by both {other.ServiceName}.{other.Alias} and {m.ServiceName}.{m.Alias}: " +
+                            "give each service assembly its own [assembly: MetaMethodIdRange(start)].");
+                    if (!byKey.Add((m.ServiceName, m.Alias, m.Version)))
+                        throw new System.InvalidOperationException(
+                            $"{m.ServiceName}.{m.Alias}@{m.Version} is declared by more than one service assembly.");
+                    byId[m.GlobalIndex] = m;
+                    methods.Add(m);
+                }
+            methods.Sort((a, b) =>
+            {
+                var c = string.CompareOrdinal(a.ServiceName, b.ServiceName);
+                if (c != 0) return c;
+                c = string.CompareOrdinal(a.Alias, b.Alias);
+                return c != 0 ? c : a.Version.CompareTo(b.Version);
+            });
+
+            var states = new SortedSet<string>(System.StringComparer.Ordinal);
+            var boundaries = new List<ConfigBoundaryEntry>();
+            var seenBoundaries = new HashSet<(string, string)>();
+            var hashes = new List<ulong>();
+            foreach (var part in parts)
+            {
+                foreach (var s in part.StateTypes) states.Add(s);
+                foreach (var b in part.ConfigBoundaries)
+                    if (seenBoundaries.Add((b.ConfigTypeFullName, b.MinConfigVersion))) boundaries.Add(b);
+                hashes.Add(part.SignatureHash);
+            }
+            boundaries.Sort((a, b) =>
+            {
+                var c = string.CompareOrdinal(a.ConfigTypeFullName, b.ConfigTypeFullName);
+                return c != 0 ? c : string.CompareOrdinal(a.MinConfigVersion, b.MinConfigVersion);
+            });
+
+            return new MetaServerSignature
+            {
+                Methods = methods,
+                StateTypes = new List<string>(states),
+                ConfigBoundaries = boundaries,
+                SignatureHash = SignatureHashes.Combine(hashes),
+            };
+        }
+
         private readonly IReadOnlyList<string> _stateTypes = System.Array.Empty<string>();
         private readonly Dictionary<string, ushort> _stateTypeIds = new();
 
@@ -115,7 +182,7 @@ namespace SharedMeta.Core.Transport
         /// signature hash because it folds in server-only fields that influence the verdict
         /// (<see cref="ServerMethodEntry.MinCompatibleVersion"/>,
         /// <see cref="ServerMethodEntry.GenerateClientApi"/>,
-        /// <see cref="ServerMethodEntry.ConfigTypeFullName"/>,
+        /// <see cref="ServerMethodEntry.ConfigTypeFullNames"/>,
         /// <see cref="ServerMethodEntry.PatchTrackingAvailable"/>, plus
         /// <see cref="ConfigBoundaries"/>). Any server-side change that should invalidate
         /// previously-shipped <c>ClientSignatureAnnotated</c> entries MUST contribute to this
@@ -124,6 +191,23 @@ namespace SharedMeta.Core.Transport
         /// (the hash field is only load-bearing in the wire/cache flow).
         /// </summary>
         public ulong SignatureHash { get; init; }
+    }
+
+    /// <summary>Order-independent combination of per-assembly signature hashes.</summary>
+    internal static class SignatureHashes
+    {
+        public static ulong Combine(List<ulong> hashes)
+        {
+            hashes.Sort();
+            ulong h = 14695981039346656037UL;
+            foreach (var part in hashes)
+                for (int i = 0; i < 8; i++)
+                {
+                    h ^= (byte)(part >> (i * 8));
+                    h *= 1099511628211UL;
+                }
+            return h;
+        }
     }
 
     /// <summary>
@@ -192,9 +276,10 @@ namespace SharedMeta.Core.Transport
         public bool GenerateClientApi { get; init; } = true;
 
         /// <summary>
-        /// FQN of the config class this service is bound to. Empty when no config bound.
+        /// FQNs of the <c>[ServiceConfig]</c> classes this method's service binds. Empty when
+        /// none.
         /// </summary>
-        public string ConfigTypeFullName { get; init; } = "";
+        public IReadOnlyList<string> ConfigTypeFullNames { get; init; } = System.Array.Empty<string>();
 
         /// <summary>
         /// True when the server can produce a state diff for this method under force-patch — i.e.

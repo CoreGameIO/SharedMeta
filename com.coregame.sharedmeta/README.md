@@ -7,11 +7,11 @@ Framework for shared game meta-logic between Client and Server with deterministi
 - **Shared business logic** — write game services once, run on both client and server
 - **Deterministic replay** — optimistic execution on client, server-authoritative confirmation
 - **Code generation** — compile-time dispatchers, typed API clients, context injection
-- **Multiple execution modes** — Optimistic, Server, Local, CrossOptimistic, ServerPatch
+- **Multiple execution modes** — Optimistic, Server, CrossOptimistic, ServerPatch, ServerReplace, LocalQuery, Query, Signal, Notification
 - **Deterministic random** — `Context.Random` (optimistic) and `Context.ServerRandom` (server-only with replay)
 - **Push-based change tracking** — `[Tracked]` fields for reactive UI binding (client-only, zero server overhead)
 - **Cross-entity calls** — call methods on other entities from server-side logic
-- **State patching** — ServerPatch mode for efficient partial state updates
+- **State patching** — ServerPatch mode ships only what changed: list ops, dictionary entries, set items, array elements
 - **Resilient sync** — subscriptions survive entity deactivation, reconnect and session loss re-install server state, and a method failing on the server resyncs every client instead of stalling them
 - **Pluggable transport** — SignalR, HTTP polling, in-process (testing)
 - **Pluggable serialization** — MemoryPack, MessagePack
@@ -22,10 +22,10 @@ Framework for shared game meta-logic between Client and Server with deterministi
 
 ### Unity (UPM)
 
-Add via Package Manager using a local path or git URL:
+Add via **Window > Package Manager > Add package from git URL**:
 
 ```
-https://github.com/CoreGameIO/SharedMeta.git?path=com.coregame.sharedmeta
+https://github.com/CoreGameIO/SharedMeta.git#upm
 ```
 
 ### .NET (NuGet)
@@ -41,7 +41,7 @@ dotnet add package CoreGame.SharedMeta.Serialization.MemoryPack
 ### 1. Define state and service
 
 ```csharp
-[MemoryPackable]
+[MemoryPackable(GenerateType.VersionTolerant)]
 public partial class PlayerState : ISharedState
 {
     [MemoryPackOrder(0)] public string Name { get; set; } = "";
@@ -52,20 +52,19 @@ public partial class PlayerState : ISharedState
 public interface IPlayerService : IMetaService
 {
     [MetaMethod(Mode = ExecutionMode.Optimistic)]
-    Task SetName(string name);
+    void SetName(string name);
 }
 ```
 
 ### 2. Implement service
 
 ```csharp
-[MetaServiceImpl(typeof(IPlayerService))]
+[MetaServiceImpl(typeof(IPlayerService), typeof(PlayerState))]
 public partial class PlayerService : IPlayerService
 {
-    public Task SetName(string name)
+    public void SetName(string name)
     {
         State.Name = name;
-        return Task.CompletedTask;
     }
 }
 ```
@@ -73,12 +72,12 @@ public partial class PlayerService : IPlayerService
 ### 3. Use on client
 
 ```csharp
-var client = new MetaClient(connection, serializer, options);
+var client = new MetaClient(connection, serializer);
+client.Resolver.RegisterAllServices(); // Generated — before ConnectAsync
 await client.ConnectAsync();
-client.Resolver.RegisterAllServices();
 
-var api = await client.GetServiceAsync<PlayerServiceApiClient>("player-1");
-await api.SetName("Alice");
+var api = await client.GetPlayerServiceAsync(); // Generated UserOwned helper
+await api.SetNameAsync("Alice");                // Runs locally immediately, confirmed on server
 ```
 
 ## Requirements

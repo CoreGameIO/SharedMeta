@@ -191,6 +191,18 @@ namespace SharedMeta.Server
         }
 
         /// <summary>
+        /// Adds cross-entity calls made outside the current operation's own recording — a nested
+        /// self-call, a trigger — to the current list. Each entry tells the caller's session the
+        /// target's new sequence number; one dropped leaves that entity's broadcasts held forever.
+        /// </summary>
+        public void AppendCrossEntityCalls(List<CrossEntityOperationInfo>? calls)
+        {
+            if (calls == null || calls.Count == 0) return;
+            _crossEntityCalls ??= new List<CrossEntityOperationInfo>(calls.Count);
+            _crossEntityCalls.AddRange(calls);
+        }
+
+        /// <summary>
         /// Get current debug info and reset.
         /// </summary>
         public PayloadDebug? GetAndClearDebug()
@@ -214,7 +226,8 @@ namespace SharedMeta.Server
                     "The MetaProvider must set EntityStateHandler to enable cross-entity state reading.");
             }
 
-            var stateBytes = await EntityStateHandler(entityId, typeof(TEntityState).Name);
+            // Full name: two state types may share a short name across namespaces.
+            var stateBytes = await EntityStateHandler(entityId, typeof(TEntityState).FullName ?? typeof(TEntityState).Name);
 
             // Record for client replay (nullable byte array)
             Writer.Write(stateBytes);
@@ -318,8 +331,8 @@ namespace SharedMeta.Server
             var info = await EntityQueryHandler(targetEntityId, methodId, argsBytes, ServerTimeTicks);
 
             // Listed alongside full calls even though the target's sequence did not move
-            // (EntitySequenceNumber = 0): CrossOptimistic clients pair server cross-entity
-            // results with their local ones by position, and every local call records one.
+            // (EntitySequenceNumber = 0): CrossOptimistic clients pair every local call with a
+            // server entry by order and (entity, method), and report a local call with none.
             _crossEntityCalls ??= new();
             _crossEntityCalls.Add(info);
 

@@ -68,9 +68,18 @@ namespace SharedMeta.Orleans.Config.Admin
             return found ? single.Result : null;
         }
 
+        /// <summary>
+        /// An admin typo must not publish, unpublish or hold 0.0.0: the lenient parse turns any
+        /// unreadable string into it.
+        /// </summary>
+        private static MetaConfigVersion StrictVersion(string? version)
+            => MetaConfigVersion.TryParse(version, out var v)
+                ? v
+                : throw new ArgumentException($"'{version}' is not a version (expected Major.Minor or Major.Minor.Patch).", nameof(version));
+
         public async Task<byte[]> DownloadAsync(string name, string version)
         {
-            var v = MetaConfigVersion.Parse(version);
+            var v = StrictVersion(version);
             var op = new DownloadHandler(_registry, v);
             var found = await _catalog.TryDispatchAsync(name, op, CancellationToken.None);
             if (!found)
@@ -81,10 +90,10 @@ namespace SharedMeta.Orleans.Config.Admin
         }
 
         public async Task<ConfigOverview> UploadAsync(
-            string name, string version, byte[] bytes, string origin, string publishedBy, string? notes = null, bool failOnDrift = false)
+            string name, string version, byte[] bytes, string origin, string publishedBy, string? notes = null, bool failOnDrift = true)
         {
             if (bytes is null) throw new ArgumentNullException(nameof(bytes));
-            var v = MetaConfigVersion.Parse(version);
+            var v = StrictVersion(version);
             var canonical = v.ToString();
             var op = new UploadHandler(_registry, GrainFactory, v, bytes, origin ?? "", publishedBy ?? "", notes, failOnDrift, _logger);
             var found = await _catalog.TryDispatchAsync(name, op, CancellationToken.None);
@@ -95,7 +104,7 @@ namespace SharedMeta.Orleans.Config.Admin
 
         public async Task<bool> UnpublishAsync(string name, string version, string deletedBy)
         {
-            var v = MetaConfigVersion.Parse(version);
+            var v = StrictVersion(version);
             var op = new UnpublishHandler(_registry, GrainFactory, v, deletedBy ?? "", _logger);
             var found = await _catalog.TryDispatchAsync(name, op, CancellationToken.None);
             return found;
@@ -114,7 +123,7 @@ namespace SharedMeta.Orleans.Config.Admin
                 string.Equals(e.DisplayName, name, StringComparison.Ordinal));
             if (entry == null) return null;
 
-            var branchKey = MetaConfigVersion.Parse(branch).GetBranchKey();
+            var branchKey = StrictVersion(branch).GetBranchKey();
             await MetadataGrain(entry.FullName).SetBranchHoldAsync(branchKey, held);
             _logger.LogInformation(
                 "ConfigAdmin: {Name} branch {Branch} hold → {Held} by {By}",
@@ -241,9 +250,10 @@ namespace SharedMeta.Orleans.Config.Admin
             public async Task HandleAsync<TConfig>(string fullName, string displayName, CancellationToken ct) where TConfig : class
             {
                 var outcome = await _registry.PublishIfChangedAsync<TConfig>(_version, _bytes, _failOnDrift);
-                await _grains.GetGrain<IConfigMetadataGrain>(fullName)
-                    .RecordPublishAsync(_version.ToString(), _bytes.Length, _origin, _publishedBy, _notes)
-                    ;
+                // Nothing was written: the audit row keeps who published these bytes and when.
+                if (outcome != ConfigPublishOutcome.Unchanged)
+                    await _grains.GetGrain<IConfigMetadataGrain>(fullName)
+                        .RecordPublishAsync(_version.ToString(), _bytes.Length, _origin, _publishedBy, _notes);
                 _logger.LogInformation(
                     "ConfigAdmin: upload {Name} v{Version} ({Bytes} B, origin={Origin}, by={By}) → {Outcome}",
                     fullName, _version, _bytes.Length, _origin, _publishedBy, outcome);

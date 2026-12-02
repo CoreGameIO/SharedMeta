@@ -26,6 +26,13 @@ namespace SharedMeta.Test.Meta1
         int AuxAdd(int value);
 
         /// <summary>
+        /// Adds through the ICounterService sibling, plus the entity id's length — a foreign-service
+        /// replay needs both the sibling resolver and the entity id to land on the server's state.
+        /// </summary>
+        [MetaMethod(Alias = "AuxViaSibling", Mode = ExecutionMode.Server)]
+        int AuxViaSibling(int value);
+
+        /// <summary>
         /// Optimistic-mode mutation — used to verify local-execution bumps go through
         /// the shared <c>EntityStateContainer</c> too (not just broadcasts).
         /// </summary>

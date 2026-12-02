@@ -173,10 +173,10 @@ public class EntityScopeTests
     //  4) Global: subscriber whose resolved config covers the current schema floor
     //     subscribes successfully; calls dispatch under CurrentClientVersion.
     //
-    //  Setup: GlobalScopeState declares [MetaStateVersion(2, "2.0")] — schema 2 requires
+    //  Setup: GlobalScopeState declares [MetaStateVersion(2, "2.0", typeof(GlobalScopeConfig))] — schema 2 requires
     //  GlobalScopeConfig >= 2.0. Set the test resolver's CurrentClientVersion to "2.0.0";
-    //  on first subscribe the server migrates state to schema 2 (state.Value=2) and pins
-    //  Context.Config to 2.0 for dispatch. Client subscribes with "2.0.0" → compat gate
+    //  on first subscribe the server migrates state to schema 2 (state.Value=2) and binds
+    //  GlobalScopeConfig 2.0 for dispatch. Client subscribes with "2.0.0" → compat gate
     //  passes (joiner's resolved 2.0 ≥ schema-2 floor's 2.0). [MetaInit] recorded config
     //  Major=2 during the schema 2 step.
     // ═════════════════════════════════════════════════════════════════════════════
@@ -243,6 +243,9 @@ public class EntityScopeTests
                 await legacy.CreateResolver().GetServiceAsync<GlobalScopeServiceApiClient>(entityId));
             Assert.Equal("State", ex.Requirement.FeatureKind);
             Assert.Contains(nameof(GlobalScopeState), ex.Requirement.Identifier);
+            // Names the unmet condition — the config type and the version it needs — not the
+            // client's own resolved version.
+            Assert.Equal($"{typeof(GlobalScopeConfig).FullName} >= 2.0", ex.Requirement.MinRequiredVersion);
             Assert.Contains("update", ex.Message, StringComparison.OrdinalIgnoreCase);
         }
         finally { TestServerConfiguration.ConfigVersionResolver.CurrentClientVersion = prevResolverVersion; }

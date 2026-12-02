@@ -138,7 +138,7 @@ public class ChangeTrackingTests
     [Fact]
     public void ChangeNode_IsLeaf_WhenChildCountZero()
     {
-        var node = new ChangeNode { ChildCount = 0, ChildStartIndex = -1 };
+        var node = new ChangeNode { ChildCount = 0, FirstChildIndex = -1 };
         Assert.True(node.IsLeaf);
         Assert.False(node.IsBranch);
     }
@@ -146,7 +146,7 @@ public class ChangeTrackingTests
     [Fact]
     public void ChangeNode_IsBranch_WhenChildCountPositive()
     {
-        var node = new ChangeNode { ChildCount = 3, ChildStartIndex = 5 };
+        var node = new ChangeNode { ChildCount = 3, FirstChildIndex = 5 };
         Assert.False(node.IsLeaf);
         Assert.True(node.IsBranch);
     }
@@ -733,7 +733,7 @@ public class ChangeTrackingTests
             var rootNode = args.Nodes[args.RootNodeIndex];
             if (rootNode.ChildCount > 0)
             {
-                var branchNode = args.Nodes[rootNode.ChildStartIndex];
+                var branchNode = args.Nodes[rootNode.FirstChildIndex];
                 receivedCollectionIndex = branchNode.CollectionIndex;
             }
         }
@@ -886,5 +886,109 @@ public class ChangeTrackingTests
         Assert.Same(state, capturedRoot);
 
         ChangeTracker.Unsubscribe(CounterState.TrackedTypeId, Handler);
+    }
+
+    // ─── Tree links, coalescing, subscriber isolation ───
+
+    [Fact]
+    public void ChangeTracker_InterleavedRoots_EachRootSeesOnlyItsOwnFields()
+    {
+        var seen = new Dictionary<int, (bool A1, bool A2, bool B1)>();
+        void Handler(ChangeTreeArgs args) =>
+            seen[args.RootTypeId] = (args.HasChange(1), args.HasChange(2), args.HasChange(11));
+
+        ChangeTracker.Subscribe(201, Handler);
+        ChangeTracker.Subscribe(202, Handler);
+        try
+        {
+            var tracker = ChangeTracker.Activate();
+            var a = new object();
+            var b = new object();
+            tracker.RecordFieldChange(a, 201, 1, ChangeValue.From(0), ChangeValue.From(1));
+            tracker.RecordFieldChange(b, 202, 11, ChangeValue.From(0), ChangeValue.From(1));
+            tracker.RecordFieldChange(a, 201, 2, ChangeValue.From(0), ChangeValue.From(1));
+            tracker.FlushAndNotify();
+        }
+        finally
+        {
+            ChangeTracker.Unsubscribe(201, Handler);
+            ChangeTracker.Unsubscribe(202, Handler);
+        }
+
+        Assert.Equal((true, true, false), seen[201]);
+        Assert.Equal((false, false, true), seen[202]);
+    }
+
+    [Fact]
+    public void ChangeTracker_NestedBranch_LeafAfterTheBranchIsVisited()
+    {
+        bool found = false;
+        void Handler(ChangeTreeArgs args) => found = args.FindLeaf(30) != null;
+
+        ChangeTracker.Subscribe(203, Handler);
+        try
+        {
+            var tracker = ChangeTracker.Activate();
+            var root = tracker.RecordRoot(new object(), 203);
+            tracker.RecordLeaf(root, 10, ChangeValue.From(0), ChangeValue.From(1));
+            var branch = tracker.RecordBranch(root, 20);
+            var inner = tracker.RecordBranch(branch, 21);
+            tracker.RecordLeaf(inner, 22, ChangeValue.From(0), ChangeValue.From(1));
+            tracker.RecordLeaf(root, 30, ChangeValue.From(0), ChangeValue.From(1));
+            tracker.FlushAndNotify();
+        }
+        finally { ChangeTracker.Unsubscribe(203, Handler); }
+
+        Assert.True(found);
+    }
+
+    [Fact]
+    public void ChangeTracker_FieldWrittenTwice_LeafHoldsFirstOldAndLastNew()
+    {
+        ChangeNode? leaf = null;
+        void Handler(ChangeTreeArgs args) => leaf = args.FindLeaf(5);
+
+        ChangeTracker.Subscribe(204, Handler);
+        try
+        {
+            var tracker = ChangeTracker.Activate();
+            var state = new object();
+            tracker.RecordFieldChange(state, 204, 5, ChangeValue.From(100), ChangeValue.From(50));
+            tracker.RecordFieldChange(state, 204, 5, ChangeValue.From(50), ChangeValue.From(60));
+            tracker.FlushAndNotify();
+        }
+        finally { ChangeTracker.Unsubscribe(204, Handler); }
+
+        Assert.NotNull(leaf);
+        Assert.Equal(100, leaf!.Value.OldValue.IntValue);
+        Assert.Equal(60, leaf.Value.NewValue.IntValue);
+    }
+
+    [Fact]
+    public void ChangeTracker_ThrowingSubscriber_DoesNotStopOthers_AndDetachesTheTracker()
+    {
+        bool secondRan = false;
+        void Throwing(ChangeTreeArgs _) => throw new InvalidOperationException("ui bug");
+        void Second(ChangeTreeArgs _) => secondRan = true;
+
+        ChangeTracker.Subscribe(205, Throwing);
+        ChangeTracker.Subscribe(205, Second);
+        try
+        {
+            var outer = ChangeTracker.Activate();
+            var inner = ChangeTracker.Activate();
+            inner.RecordFieldChange(new object(), 205, 1, ChangeValue.From(0), ChangeValue.From(1));
+            inner.FlushAndNotify();
+
+            Assert.True(secondRan);
+            Assert.Same(outer, ChangeTracker.Current);
+            outer.Discard();
+            Assert.Null(ChangeTracker.Current);
+        }
+        finally
+        {
+            ChangeTracker.Unsubscribe(205, Throwing);
+            ChangeTracker.Unsubscribe(205, Second);
+        }
     }
 }

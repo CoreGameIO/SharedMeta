@@ -96,7 +96,7 @@ builder.Host.UseOrleans(silo =>
 });
 builder.Services.AddSignalR();
 var app = builder.Build();
-app.MapMetaHub("/meta");
+app.MapHub<MetaHub>("/meta");
 app.Run();
 ```
 
@@ -193,9 +193,6 @@ public interface ICardGameService : IMetaService
 
     [MetaMethod(Mode = ExecutionMode.LocalQuery)]
     int CardsInHand();   // client-side read over State, no RPC
-
-    [MetaMethod(Mode = ExecutionMode.CrossOptimistic)]
-    Task<bool> TradeWith(string targetEntityId, Item item);
 }
 ```
 
@@ -231,10 +228,7 @@ public partial class CardGameServiceImpl : ICardGameService
         }
     }
 
-    public void SelectCardInHand(int index)
-    {
-        State.SelectedCardIndex = index; // Local only, no server call
-    }
+    public int CardsInHand() => State.CurrentPlayer.Hand.Count; // LocalQuery — client only
 }
 ```
 
@@ -295,7 +289,7 @@ If init returns less than `target` (e.g. the one-arg ladder style `if (version <
 - `Context.Random` and `Context.ServerRandom` — available for deterministic initialization (e.g., map generation)
 - `Config` / `[ServiceConfig]` accessors — resolved for the client that triggered init (subscriber, caller, or entity owner / `IConfigVersionResolver.CurrentClientVersion` for server-originated calls), exactly as a method dispatched by that client would see them. Never a historical transition branch.
 - `Context.Version` — current schema version (the source version of this step).
-- `Context.ConfigVersion` / `Context.ConfigVersions` — the versions matching those configs.
+- `Context.ConfigVersions` — the versions matching those configs.
 - `State` — the entity state to initialize/migrate
 
 **Note:** `[MetaInit]` is a server-only step. Random values used during init are not replayed on the client — the client receives the already-initialized state snapshot.
@@ -328,14 +322,14 @@ public partial class ProfileState : ISharedState, IStateLoadedHook
 
 ## 3. Static Game Configuration
 
-Static game configuration allows defining balance parameters, level data, and other read-only data separately from entity state. Config is provided by the server and available in service methods via `Config` / `Context.Config`.
+Static game configuration allows defining balance parameters, level data, and other read-only data separately from entity state. Config is provided by the server and available in service methods through the accessor named by the service's `[ServiceConfig]` declaration.
 
 ### Defining a Config Type
 
 Mark a class with `[MetaConfig]`:
 
 ```csharp
-[MetaConfig(Default = true)]
+[MetaConfig]
 [MemoryPackable, MessagePackObject]
 public partial class GameConfig
 {
@@ -344,8 +338,6 @@ public partial class GameConfig
     [Key(2), MemoryPackOrder(2)] public int StarterGold { get; set; } = 500;
 }
 ```
-
-- `Default = true` — marks the assembly's default config (read by the obsolete `DefaultConfig = true`); only one per assembly
 
 ### Linking Config to a Service
 
@@ -357,7 +349,7 @@ Declare it on the interface with `[ServiceConfig]`; the name becomes the generat
 public interface IGameService : IMetaService { ... }
 ```
 
-`[MetaService(DefaultConfig = true)]` / `[MetaService(ConfigType = typeof(...))]` are `[Obsolete]` — still functional, not for new code. A service can declare several configs — see [Multiple Configs](#multiple-configs-serviceconfig--0330).
+`[ServiceConfig]` is the only way to bind a config (the former `[MetaService(ConfigType = …)]`, `DefaultConfig`, `[MetaConfig(Default = true)]` and `Context.Config` were removed in 0.50.0). A service can declare several configs — see [Multiple Configs](#multiple-configs-serviceconfig).
 
 ### Accessing Config in Service Code
 
@@ -400,18 +392,18 @@ Config uses a three-part version: `Major.Minor.Patch` (extended from `Major.Mino
 
 - **Major** = schema version. Changes when config structure changes (requires client update).
 - **Minor** = data version. Changes when config values change (same schema).
-- **Patch** = hotfix version. Used by `IMetaConfigProvider.ResolveLatestMatching(major, minor)` to pick the latest patch within a (major, minor) range.
+- **Patch** = hotfix version. A `[MetaConfigVersion]` rule whose config patch is `*` or `N+` resolves to the latest published patch of the branch (`IMetaConfigProvider.ResolveLatestMatching`).
 
 ```csharp
-public readonly struct MetaConfigVersion
+public partial struct MetaConfigVersion : IComparable<MetaConfigVersion>, IEquatable<MetaConfigVersion>
 {
-    public int Major { get; }
-    public int Minor { get; }
-    public int Patch { get; }
+    public int Major { get; set; }
+    public int Minor { get; set; }
+    public int Patch { get; set; }
 }
 ```
 
-Parses string forms via `MetaConfigVersion.Parse("1.2.3")`. Comparison operators (`<`, `<=`, `>`, `>=`, `==`) compare component-wise. `default(MetaConfigVersion) == (0, 0, 0)`.
+`MetaConfigVersion.Parse("1.2.3")` is lenient (an unreadable patch reads as 0, failure returns `default`) — right for client app versions; `TryParse` is strict (`M.m` or `M.m.p` of digits) — right for versions to publish or fetch. Comparison operators (`<`, `<=`, `>`, `>=`, `==`) compare component-wise. `default(MetaConfigVersion) == (0, 0, 0)`.
 
 ### Server-Side Config Provider
 
@@ -453,54 +445,59 @@ services.ConfigureMeta(svc =>
 
 ### Per-Call Config Resolution
 
-> **Changed in 0.19.0**: removed per-entity config pinning. Config is now resolved **per RPC call** based on the caller's client version, so each subscriber sees the config branch appropriate for their app version. This makes optimistic execution consistent between client and server for any given call, and removes the "two services on one entity want different configs" deadlock.
+Every call resolves each `[ServiceConfig]` version before dispatch; which version depends on the entity's [`EntityScope`](#entity-scope-entityscope):
 
-Flow on each RPC:
+- **Private / Shared with a live session** — the version **pinned** by the first subscriber (runtime-only, dropped when the last subscriber leaves). Every call runs under it, whoever makes it.
+- **Global** — `IConfigVersionResolver.CurrentClientVersion`'s branch, for everyone.
+- **Otherwise** (no pin yet: a cold call, a cross-entity call before the owner subscribed) — the caller's own version (`RpcCall.CallerClientVersion`, set by the connection handler), or, for a server-originated call, the entity owner's, else `CurrentClientVersion`.
 
-1. Client sends RPC with its `clientVersion` (carried in `RpcCall.CallerClientVersion`, populated by the connection handler from session state — clients don't set it explicitly).
-2. Generated provider looks up `clientVersion → resolved MetaConfigVersion` via `[MetaConfigVersion]` rules on the config class. **Cached per-grain** by `clientVersion`.
-3. Materializes `resolved version → TConfig instance` through `IMetaConfigProvider<TConfig>.GetConfigAsync(version)` before dispatch (RPCs and queries, client- and server-originated). **Cached per-grain**; the method body then reads it synchronously.
-4. `MetaContext.Config` is set to that instance for the duration of the call.
-5. The per-grain caches invalidate when the provider's `PublishGeneration` moves (runtime publish / unpublish); the next call re-materializes via step 3, so an active entity picks up a publish without failing a call.
+Flow on each call:
+
+1. The version is resolved as above; a client version maps to a config version through the `[MetaConfigVersion]` rules on the config class (and the per-entity A/B hook, below). **Cached per grain** by client version — pin-free, so a pin set or cleared later never leaves a stale entry.
+2. `resolved version → TConfig instance` is materialized through `IMetaConfigProvider<TConfig>.GetConfigAsync(version)` before dispatch (RPCs and queries, client- and server-originated). **Cached per grain by version**; the method body then reads it synchronously.
+3. `MetaContext.Configs` holds that instance (and every other config of the state) for the duration of the call, and the response / broadcast carries the versions as `ExecutedConfigVersions`.
+4. The per-grain caches invalidate when the provider's `PublishGeneration` moves (runtime publish / unpublish); the next call re-materializes via step 2, so an active entity picks up a publish without failing a call.
 
 An async-backed provider (registry, DB, blob storage) only needs `GetConfigAsync` to fetch; its sync `GetConfig` may serve already-materialized versions and throw on a miss. `BroadcastingConfigProvider` replaces a republished version's cached instance before announcing it, so its sync reads (`[NoMigrate]` floor configs, migration steps, the HTTP config endpoint) never miss either.
 
-`EntityGrainState.ConfigVersion` was **removed in 0.19.0** — `Id(6)` is reserved as a tombstone in the serialization contract so existing persisted data deserializes cleanly. Config is no longer pinned per-entity; it's resolved per-call from the connecting client's version, so a single grain serves multiple branches without re-activation.
+`EntityGrainState.ConfigVersion` was **removed in 0.19.0** — `Id(6)` is reserved as a tombstone in the serialization contract so existing persisted data deserializes cleanly. Pins are runtime-only; nothing about the config version is persisted with the entity.
 
 ### Config-Dependent Mutations on Shared Entities
 
-Per-call resolution makes **the caller** consistent with the server, but broadcast-replay-based modes (`Optimistic`, `CrossOptimistic`, `Server`) **replay the method on other subscribers** with their own config. If a method mutates state using `Config.X` and `X` differs across config branches, replays diverge.
+Broadcast-replay-based modes (`Optimistic`, `CrossOptimistic`, `Server`) **replay the method on other subscribers**, under the configs the call executed under on the server (`ExecutedConfigVersions`, fetched through the client's config provider). Two things to know:
 
-**Rules of thumb:**
+- When a response names a version the subscriber has not materialized, its delivery and everything sequenced after it wait until the config downloads. Only a version whose download fails replays under the session's configs, with an error logged. A config provider must therefore not fetch through the same session.
+- The subscriber's **code** must be able to run the body against that config. A client whose code predates a structural change is force-patched through `[MetaConfigStructureBoundary]` (see [Per-Client Config Branches](#per-client-config-branches--state-migration)).
+
+**Rules of thumb** for a method that mutates state using `Config.X`:
 
 - **Owned entities (`UserOwned`, `OwnerOnly`)** — single subscriber = caller. No broadcast divergence possible. `Optimistic` with `Config.X` is safe and idiomatic.
 
 - **Shared entities (`Open`, `Authorized` with multiple subscribers)** — choose one of:
   1. **`ExecutionMode.ServerPatch` / `ServerReplace`** — server computes, broadcasts state diff (or full snapshot) instead of replay payload. Other subscribers apply the diff bytewise; their config is irrelevant. **Recommended for any shared mutation that uses `Config.X` in a formula.**
-  2. **`[MetaStateVersion]` schema gate** — declare that schema N requires config ≥ X. After any client connects with config X+, the entity migrates to schema N and `IsClientConfigCompatible` rejects subscribers on lower configs. All remaining subscribers are on the same branch, replay is consistent.
+  2. **`[MetaStateVersion(..., Breaking = true)]` schema gate** — declare that schema N requires config ≥ X. Once the entity is at schema N, `IsClientConfigCompatible` rejects subscribers on lower configs (only for `Breaking = true` steps; a non-breaking step lets them in). All remaining subscribers are on the same branch, replay is consistent.
   3. **Config-stable formulas** — if the method's mutation doesn't depend on `Config` (e.g. `Move` just changes coordinates), no special mode is needed.
 
 Methods that read `Config.X` but don't mutate state (queries, cosmetic reactions) are always safe across branches — different subscribers just get different views, no divergence.
 
 ### Config Version Resolver (A/B Tests, Gradual Rollouts)
 
-`IConfigVersionResolver` is the per-server policy point for config-version selection. It owns two decisions: (a) the default *client app version* used by server-internal callers and `[EntityScope(Global)]` entities, and (b) the config version a fresh entity adopts on first activation. Required when the project uses any `IMetaConfigProvider<>` or declares any `[EntityScope(EntityScope.Global)]` state.
+`IConfigVersionResolver` is the per-server policy point for config-version selection. It owns two decisions: (a) the default *client app version* used by server-internal callers and `[EntityScope(Global)]` entities, and (b) which version of each config an entity adopts. Required when the project uses any `IMetaConfigProvider<>` or declares any `[EntityScope(EntityScope.Global)]` state.
 
 ```csharp
 public class AbTestConfigResolver : IConfigVersionResolver
 {
-    // 0.21.0+: required. The framework substitutes this for the calling client
-    // version on server-internal calls (timers, background jobs, server-only
-    // services) and on [EntityScope(Global)] entities. Typically wired to the
-    // host's latest deployed client build via the release pipeline.
+    // The framework substitutes this for the calling client version on server-internal
+    // calls (timers, background jobs, server-only services) and on [EntityScope(Global)]
+    // entities. Typically wired to the host's latest deployed client build.
     public string CurrentClientVersion => "2.0.0";
 
     public MetaConfigVersion ResolveVersion(
-        string stateTypeName, string entityId, MetaConfigVersion defaultVersion)
+        string configTypeName, string stateTypeName, string entityId, MetaConfigVersion defaultVersion)
     {
-        // `defaultVersion` is derived by the framework by resolving CurrentClientVersion
-        // through the config class's [MetaConfigVersion] rules. Override to A/B-test:
-        if (entityId.GetHashCode() % 10 == 0)
+        // `defaultVersion` is the client's branch per the config class's [MetaConfigVersion]
+        // rules. Must be deterministic per entity — the result is cached per client version.
+        if (configTypeName == typeof(BalanceConfig).FullName && StableHash(entityId) % 10 == 0)
             return new MetaConfigVersion(defaultVersion.Major, defaultVersion.Minor + 1);
 
         return defaultVersion;
@@ -510,7 +507,9 @@ public class AbTestConfigResolver : IConfigVersionResolver
 services.AddSingleton<IConfigVersionResolver>(new AbTestConfigResolver());
 ```
 
-### Multiple Configs (`[ServiceConfig]`) — 0.33.0+
+`ResolveVersion` runs for `Private` / `Shared` entities whenever a config resolves without a pin: the first subscriber's pin, and calls made while no pin is held. It is never called for `[EntityScope(Global)]` entities — every observer of a Global entity must see the same branch. The client follows: it materializes each config at the version the server shipped on subscribe.
+
+### Multiple Configs (`[ServiceConfig]`)
 
 A service can declare N configs, each independently versioned/published (own
 `IMetaConfigProvider<TConfig>` / `IClientMetaConfigProvider<TConfig>`, own `[MetaConfigVersion]`
@@ -539,88 +538,85 @@ public partial class ShopServiceImpl : IShopService
 ```
 
 A service can declare zero, one, or many `[ServiceConfig]` entries — there's no minimum, and no
-entry is treated as "the" config. Positional: declaration order = wire/storage index — same
-deliberate-reseed-on-reorder contract `[NamedRandom]` already has. Generator emits one named
-typed accessor per entry: `protected {TConfig} {Name} => ({TConfig})Context.Configs![i]!;`.
+entry is treated as "the" config. The generator emits one named typed accessor per entry,
+resolved **by type** (`Context.GetServiceConfig<TConfig>()`), so reordering the attributes is safe.
 
-**Legacy `[MetaService(ConfigType=...)]` / `Context.Config`:** `[Obsolete]` (compiler warning)
-but fully functional — existing services keep working unchanged. When a service declares both
-the legacy `ConfigType` and one or more `[ServiceConfig]` entries (a migration-in-progress mix),
-the legacy config occupies wire index 0 and `[ServiceConfig]` entries follow at the remaining
-indices; `Context.Config`/`Context.Configs` are independent lists (a service reads whichever it
-declared). New services should use `[ServiceConfig]` exclusively.
+**One pool per entity.** The configs of an entity are the union of the `[ServiceConfig]` types of
+every service on its state. On the server, `Context.Configs` holds all of them; on the client,
+the subscribe materializes all of them once per entity, shared by every API client on it. A
+client holding only `IShopService`'s API still replays a broadcast of a sibling service under that
+sibling's own config. A config type with no registered client provider is skipped with a
+warning; resolving a service that declares it then fails with the registration recipe.
 
-**Wire shape:** config versions travel as a **list**, not a scalar — every per-op / subscribe
-DTO (`MetaOperation.ExecutedConfigVersions`, `CallResponse<T>` family,
-`SubscribeResponse`/`SessionConnectResponse`'s `ConfigVersions`) is `List<MetaConfigVersion>`
-(index 0 = legacy config when declared). This replaced the pre-0.33 single-scalar
-`ExecutedConfigVersion` / `ConfigMajor/Minor/PatchVersion` triple outright — a wire-breaking
-change, not additive.
+**Wire shape:** config versions travel as `List<ConfigVersionEntry>` — `(TypeKey, Version)`, where
+`TypeKey` is FNV-1a 64 over the config type's runtime `FullName` (`ConfigTypeKey.Of`). Receivers
+look versions up by key; list order carries no meaning, and a type the receiver does not know is
+ignored. This covers `MetaOperation.ExecutedConfigVersions`, the `CallResponse<T>` family, and
+`SubscribeResponse` / `SessionConnectResponse`'s `ConfigVersions`.
 
-**Full parity with the legacy primary** — `[ServiceConfig]` entries get the same mechanics the
-legacy `ConfigType` path has, not a reduced subset:
-- **Pin support** — `Private`/`Shared`-scope entities pin each declared entry on first subscribe
-  (`EstablishConfigPinsFromClientVersion`), same as the legacy primary; a later joiner sees the
-  pinned branch, not their own resolved version.
-- **`[EntityScope(Global)]` substitution** — every declared entry resolves under
+**Per config type, uniformly:**
+- **Pins** — `Private`/`Shared`-scope entities pin each config on first subscribe
+  (`EstablishConfigPinsFromClientVersion`); a later joiner sees the pinned branch, not their own
+  resolved version. The pins are runtime-only, keyed by `typeof(TConfig).FullName`.
+- **`[EntityScope(Global)]` substitution** — every config resolves under
   `IConfigVersionResolver.CurrentClientVersion` on a Global entity, so all observers see the
   same branch regardless of who's calling.
-- **`[MetaStateVersion(N, "M.m", typeof(TConfig))]` schema-floor migration** — a
-  `[ServiceConfig]`-declared type can gate a migration step exactly like the legacy primary can;
-  `[NoMigrate]` pins that entry to the schema-floor branch, and the Breaking-schema compat gate
-  rejects old clients the same way.
+- **`[MetaStateVersion(N, "M.m", typeof(TConfig))]`** — the type is required. It may be a config
+  no service binds (a gate-only config); `ConfigureMeta()` still registers and catalogues its
+  provider. `[NoMigrate]` runs each gated config at the highest branch not requiring migration
+  past the entity's schema (fetched asynchronously before the call), and the Breaking-schema compat
+  gate rejects old clients with
+  `FeatureRequirement.MinRequiredVersion = "{ConfigType} >= {M.m}"`.
+- **`[MetaConfigStructureBoundary]`** — evaluated against the pinned and client-natural versions
+  of the config that declares it; force-patches only the services binding that config.
+- **Replay under the executed versions** — the server ships the versions a call ran under; the
+  client replays (`Server` responses, `ServerPatch`/`ServerReplace` fallbacks, broadcasts and
+  trigger ops) under configs at those versions. Delivery of a response that names a version not
+  materialized yet waits for its download; a failed download replays under the session config.
+- **Refreshed subscriptions** — a resumed subscription that comes back at other versions
+  re-materializes the pool before its snapshot is installed and before the missed packets replay
+  (delivery is held meanwhile).
 - **Cross-entity / `CrossOptimistic` propagation** — `GetICounterService(otherEntityId)`-style
-  calls propagate every declared entry into the target entity's context
-  (`ICrossEntityResolver.GetEntityConfigs`), not just the legacy primary.
-- **Multi-config sibling resolution** — `Get{Iface}SiblingAsync()` resolves each sibling's own
-  `[ServiceConfig]` entries independently and pins them to that sibling instance's settable
-  property, without touching the caller's shared `Context`.
-
-**Known limitation:** when multiple services share one state and declare *different*
-`[ServiceConfig]` sets, they're aggregated into one list on the shared `Context.Configs`
-(state-wide collapsing) — same simplification the legacy `ConfigType` already uses for
-multi-service states sharing one entity.
+  calls give the target entity's context its configs (`ICrossEntityResolver.PrepareTargetContext`).
+- **Sibling configs** — `Get{Iface}SiblingAsync()` hands back the sibling bound to the caller's
+  `Context`; `Context.Configs` holds every `[ServiceConfig]` of the state, already resolved for the
+  call, so the sibling reads its own configs under the same pin / Global / `[NoMigrate]` rules.
 
 ### Per-Client Config Branches & State Migration
 
 > **Added in 0.19.0**: a complete system for routing connecting clients to the correct config branch and migrating entity state schema as the live config advances — without locking older clients out of fresh entities.
 
-The problem this solves: you ship config 2.0 with a new feature, your live ops promote `_configProvider.CurrentVersion = (2, 0)`, but a chunk of your players are still on the 1.x build. Without per-client branching, they either see broken state (the new feature's fields are zeroed) or get migrated to a schema they can't reason about. With per-client branches, 1.x clients keep getting `Config@1.x` and `state.Version=1`, while 2.x clients see `Config@2.0` and `state.Version=2` — same entity grain, different views per call.
+The problem this solves: you ship config 2.0 with a new feature and publish it, but a chunk of your players are still on the 1.x build. Without per-client branching, they either see broken state (the new feature's fields are zeroed) or get migrated to a schema they can't reason about. With per-client branches, 1.x clients keep getting `Config@1.x` and `state.Version=1`, while 2.x clients see `Config@2.0` and `state.Version=2` — same entity grain, different views per call.
 
 #### `[MetaConfigVersion]` — client → config routing
 
-Declare on the config class which client app version maps to which config version. Two grammars are supported on the same attribute, picked by which constructor / properties you use:
+Declare on the config class which client app version maps to which config version (`[MetaConfigVersion("1.x.*", "1.x.*")]` and the named-property form are equivalent):
 
 ```csharp
-[MetaConfig(Default = true)]
+[MetaConfig]
 [MemoryPackable, MessagePackObject]
 [MetaConfigVersion(Client = "1.x.*", Config = "1.x.*")]   // 1.x clients → 1.x configs (latest patch)
 [MetaConfigVersion(Client = "2.x.*", Config = "2.x.*")]   // 2.x clients → 2.x configs
 public partial class GameConfig { … }
 ```
 
-**Pattern grammar** — three components matched independently:
+**Pattern grammar** — up to three components, `Major.Minor.Patch`:
 
-| Form | Example | Meaning |
+| Component | `Client` pattern | `Config` pattern |
 |---|---|---|
-| **Literal** | `2.0.5` | Matches exactly. |
-| **Capture** | `x` | Matches any value AND propagates: `Client="1.x.*", Config="1.x.*"` routes 1.5.0 → 1.5.* and 1.6.2 → 1.6.* with one rule. |
-| **Range** | `2.2+` | Matches 2.2 or higher within the same major. |
-| **Wildcard** | `*` | Matches any value (terminal — no propagation). |
+| `N` | exactly N | exactly N |
+| `N+` | N or higher | patch only: the latest published patch, at least N |
+| `x` | any value | the client's value in that position (`Client="1.x.*", Config="1.x.*"` routes 1.5.0 → 1.5 and 1.6.2 → 1.6 with one rule) |
+| `*` | any value | patch only: the latest published patch |
+| omitted | any value (`"1.2"` = `"1.2.*"`) | 0 (`"1.2"` = `"1.2.0"`) |
 
-Resolution picks the most-specific rule (literal > capture > range > wildcard, then by component depth). Multiple `[MetaConfigVersion]` attributes are allowed; first-match-after-sort wins.
+When several rules match, the most specific `Client` pattern wins, compared position by position from Major: a literal beats a range, a range beats "any", and of two ranges the higher minimum wins. Declaration order does not matter. Two rules with the same `Client` pattern, or a malformed component, are errors — reported at build time (`SMCFG001` / `SMCFG002`) and thrown when the rules are first read.
 
-The framework calls `IMetaConfigProvider<T>.ResolveLatestMatching(major, minor)` on captures to materialize the actual `Patch` value (e.g. `1.6.x` → `1.6.17` if that's the latest published 1.6 patch).
+"Latest published patch" goes through `IMetaConfigProvider<T>.ResolveLatestMatching(major, minor, minPatch)` (e.g. `1.6.*` → `1.6.17` if that's the latest published 1.6 patch).
 
 #### Per-call resolution flow
 
-On every RPC the generated `MetaProvider` runs:
-
-1. `clientVersion → resolved MetaConfigVersion` via the `[MetaConfigVersion]` resolver. Cached per grain.
-2. `resolved version → TConfig instance` via `IMetaConfigProvider.GetConfig(version)`. Cached per grain.
-3. `MetaContext.Config` and `MetaContext.ConfigVersion` are set for the duration of the call.
-
-Both caches invalidate when `_configProvider.CurrentVersion` advances (runtime patch deploy via your live-ops dashboard).
+See [Per-Call Config Resolution](#per-call-config-resolution): the pin (or Global's server version) first, else the caller's `[MetaConfigVersion]` branch; both per-grain caches invalidate when a provider's `PublishGeneration` moves (runtime publish via your live-ops dashboard).
 
 `RpcCall.CallerClientVersion` carries the version through the wire. `MetaContext.CallerClientVersion` mirrors it for the duration of dispatch — cross-entity calls read it and propagate it forward, so a 1.x session whose Profile cross-calls a fresh Expedition entity sees the same `clientVersion` on both ends.
 
@@ -647,23 +643,23 @@ A fresh entity gets one `[MetaInit]` call targeting the highest schema its clien
 
 #### Client-aware migration cap
 
-Migration is **never** driven by `_configProvider.CurrentVersion` alone. Each entry point caps the migration target to the connecting client's resolved branch:
+Migration is driven by the version the call's configs resolve under, never by the newest published config. Each entry point caps the migration target to that branch:
 
 | Entry point | Cap source |
 |---|---|
-| `EntityGrain.SubscribeAsync` | `ComputeSchemaCapForClient(clientVersion)` |
-| `MetaProviderBase.HandleCallAsync` | `min(method's [MinStateVersion], ComputeSchemaCapForClient(call.CallerClientVersion))` |
+| `EntityGrain.SubscribeAsync` | `ComputeSchemaCapForClient(clientVersion)` — skipped while a non-Global pin is active |
+| `MetaProviderBase.HandleCallAsync` | `min(method's [MinStateVersion], ComputeSchemaCapForClient(caller's version))` — a server-originated call uses the entity owner's version, else `CurrentClientVersion` |
 | `MetaProviderBase.HandleQueryAsync` | same as HandleCallAsync |
 
-So a 1.x client subscribing to a fresh entity gets schema 1 (base init only), even when the server's current is 2.0. A 2.x client subscribing later triggers lazy migration to schema 2.
+So a 1.x client subscribing to a fresh entity gets schema 1 (base init only), even when 2.0 is published. A 2.x client subscribing later triggers lazy migration to schema 2 — unless a live session holds a pin: a newer joiner never migrates the state underneath the subscribers already there; the migration happens on the next session.
 
 #### `IsClientConfigCompatible` — per-entity gate
 
 The framework also generates a per-entity gate on Subscribe:
 
-> If the entity is already at schema N, reject any client whose resolved config branch can't satisfy schema N's threshold.
+> If the entity is already at schema N and schema N was declared `Breaking = true`, reject any client whose resolved config branch can't satisfy schema N's threshold.
 
-Example: a 2.x client connected first and migrated the profile to schema 2; a 1.x client trying to subscribe to *that* profile is rejected with a clear error (`"Your app version is too old for this entity's current state…"`). The check uses the same threshold table as `[MetaStateVersion]`.
+Example: a 2.x client connected first and migrated the profile to a breaking schema 2; a 1.x client trying to subscribe to *that* profile is rejected with `IncompatibleFeatureException` (`FeatureRequirement.MinRequiredVersion = "{ConfigType} >= {M.m}"`). A non-breaking step lets old clients in — version-tolerant deserialization skips the fields they don't know. The check uses the same threshold table as `[MetaStateVersion]`.
 
 #### `[NoMigrate]` and `[MinStateVersion(N)]` — per-method controls
 
@@ -679,25 +675,27 @@ void DepositGift(GiftItem item);
 void UseSeasonalAbility(int abilityId);
 ```
 
-- **`[NoMigrate]`** — the method skips lazy migration entirely and pins `Context.Config` to the **schema-floor branch** (the highest config branch that does not require migration past the entity's current persisted schema). Use for cross-entity "administrative" calls (inbox/gift sending) — sending a gift to a profile shouldn't force-upgrade that profile if its owner is still on an older client. The method body is responsible for being schema-tolerant.
+- **`[NoMigrate]`** — the method skips lazy migration entirely and pins each config named by a `[MetaStateVersion]` gate to its **schema-floor branch** (the highest config branch that does not require migration past the entity's current persisted schema). Use for cross-entity "administrative" calls (inbox/gift sending) — sending a gift to a profile shouldn't force-upgrade that profile if its owner is still on an older client. The method body is responsible for being schema-tolerant.
 - **`[MinStateVersion(N)]`** — caps migration at schema N. If the entity is below N, migrate up to N (no further); if at or above, no migration runs.
 
 #### Server-side responsibilities
 
-Your `IMetaConfigProvider<TConfig>` must implement the full surface that 0.19.0 expects:
+An `IMetaConfigProvider<TConfig>` (or the ready-made `BroadcastingConfigProvider<TConfig>`) serves:
 
 ```csharp
 public class GameConfigProvider : IMetaConfigProvider<GameConfig>
 {
-    public MetaConfigVersion CurrentVersion => new(2, 0, 0);
-
-    // Fetch a SPECIFIC historical version. Used at runtime AND for download URLs.
-    // Cache or memoize — migration steps repeatedly request the same transition versions.
+    // A specific version. Every call, migration step and download resolves to one.
+    // Cache or memoize — the same version is asked for repeatedly.
     public GameConfig GetConfig(MetaConfigVersion version) => …;
 
-    // Resolve a Major.Minor capture to its latest patch. Called by the [MetaConfigVersion]
-    // resolver when the rule has an `x` capture in the Patch slot.
+    // Optional: the latest published patch of a branch (at least minPatch) — for `*` / `N+`
+    // in a rule's config patch. The default treats every branch as a single .0 patch.
     public MetaConfigVersion ResolveLatestMatching(int major, int minor) => …;
+
+    // Optional: the newest published version below a bound, for [NoMigrate] floor configs.
+    // The default returns false; the floor then falls back to the threshold branch.
+    public bool TryResolveLatestBelow(MetaConfigVersion bound, out MetaConfigVersion version) { … }
 
     // Optional. Used by DownloadingConfigProvider on the client (Unity) to fetch the
     // version-specific config bytes from your CDN.
@@ -743,15 +741,24 @@ public partial class Clan : ISharedState { … }
 
 | Scope | Subscribers | Config-version pin | Per-call config | Optimistic / CrossOptimistic |
 |---|---|---|---|---|
-| `Private` | Owner only (others may cross-entity-call without subscribing — e.g. send a gift). | Established on owner's first connect; survives grain's active lifetime; dropped on Orleans idle-deactivation. | From pin — every caller (owner, cross-entity gift, server-internal) sees the same config. | Safe. |
-| `Shared` | First subscriber establishes pin; subsequent joiners are validated against it (patch differences tolerated — joiner downgrades to pinned patch; `Major.Minor` mismatch rejects with `EntityAccessDeniedException`). | First subscriber's resolved versions. | From pin. | Safe with caveat: see Known limitations below for cross-version observer scenarios. |
-| `Global` | Open subscribe gated on `IsClientConfigCompatible`. | **Never pinned** — every call resolves freshly from `IConfigVersionResolver.CurrentClientVersion`. The provider throws if the resolver isn't configured. | Always under `CurrentClientVersion`-resolved version, regardless of the caller's own version. | **Not safe today** — see Known limitations. |
+| `Private` | Owner only (others may cross-entity-call without subscribing — e.g. send a gift). | Established on owner's first connect; dropped when the last subscriber leaves or the grain deactivates. | From pin — every caller (owner, cross-entity gift, server-internal) sees the same config. | Safe. |
+| `Shared` | First subscriber establishes the pin; later joiners run under it whatever their own branch (a newer joiner does not migrate the live session). A joiner whose code is below a `[MetaConfigStructureBoundary]` the pin is past gets the bound services force-patched. | First subscriber's resolved versions. | From pin. | Safe with caveat: observers on other branches replay under the executed configs — see [Config-Dependent Mutations on Shared Entities](#config-dependent-mutations-on-shared-entities). |
+| `Global` | Open subscribe gated on `IsClientConfigCompatible`. | **Never pinned** — every call resolves freshly from `IConfigVersionResolver.CurrentClientVersion`. The provider throws if the resolver isn't configured. | Always under `CurrentClientVersion`-resolved version, regardless of the caller's own version. | **Unsafe for config-reading bodies** — build error `SHMETA_OPT_GLOBAL` when the service declares a config (see below). |
 
-The pin is *runtime grain state*, not persisted on `EntityGrainState`. It dies with Orleans idle-deactivation — the next first-subscriber re-establishes it from scratch, naturally picking up newer configs and migrating state forward via `[MetaStateVersion]` thresholds.
+The pin is *runtime grain state*, not persisted on `EntityGrainState`. It is dropped when the last subscriber leaves (and with the activation) — the next first-subscriber re-establishes it from scratch, naturally picking up newer configs and migrating state forward via `[MetaStateVersion]` thresholds.
 
-**Cold calls into a deactivated Private entity** (no active subscriber, no pin) fall back to project policy via `IConfigVersionResolver`. If the resolver isn't registered the framework returns `default(MetaConfigVersion)` (0.21.0 transitional behaviour); strict-throw lands in a follow-up.
+**Cold calls into a Private entity** (no active subscriber, no pin) resolve under the caller's version; a server-originated one under the entity owner's, else `IConfigVersionResolver.CurrentClientVersion`. With none of these available the call fails with an error naming the missing resolver.
 
-**Why `[EntityScope(Global)]` rejects `Optimistic`:** the server normalizes to `CurrentClientVersion` for dispatch, so the client's local-first optimistic execution runs under a different config branch than the server's — a guaranteed desync. Use `Server` / `ServerPatch` / `ServerReplace` / `Query` / `Signal` / `Local` on Global entities. (Compile-time `SHMETA_OPT_GLOBAL` diagnostic ships in a follow-up; today the mismatch is observable only at runtime via desync diagnostics.)
+**Why `Optimistic` is unsafe on `[EntityScope(Global)]`:** the server normalizes to `CurrentClientVersion` for dispatch, so a client on a different config version runs its local-first optimistic pass under a different config branch than the server — a method that reads config desyncs. Use `Server` / `ServerPatch` / `ServerReplace` / `Query` / `Signal` / `LocalQuery` on Global entities.
+
+When the service declares a config (`[ServiceConfig]`), the generator fails the build on every `Optimistic` / `CrossOptimistic` method of it with **`SHMETA_OPT_GLOBAL`** — including methods with no `Mode`, since `Optimistic` is the `[MetaMethod]` default. A body that does not read config (or reads only values identical across every live config version) can opt out explicitly:
+
+```csharp
+[MetaMethod(AllowOptimisticOnGlobal = true)]   // body never reads Config
+void Wave();
+```
+
+`#pragma warning disable SHMETA_OPT_GLOBAL` around the declaration works too. Services without a declared config are not checked — a body reaching another service's config through `Context.GetServiceConfig<T>()` is outside what the generator sees.
 
 ### Server-Side Config Download Endpoint (0.26.2+)
 
@@ -781,28 +788,22 @@ app.MapMetaConfigDownload<BalanceConfig>("/meta/config/balance");
 
 The generic form binds one TConfig per route. Use the non-generic overload (default) for the typical case where one endpoint covers everything.
 
-> **Critical DI boundary.** Both helpers register on **ASP.NET DI** (`builder.Services`), not on the silo's `services.ConfigureMeta(...)`. `MetaHub` resolves `IConfigDownloadUrlResolver` from ASP.NET DI; the minimal endpoint resolves `IMetaConfigProvider<TConfig>` and `IMetaSerializer` from there too. Registrations placed inside `siloBuilder.ConfigureServices(...)` go into the **Orleans silo's** independent container and are invisible to ASP.NET-side resolution. The two containers don't share singletons.
->
-> If you need the provider on both sides (Orleans grain DI for server-side meta logic, ASP.NET DI for the download endpoint), register the same instance / call the same `AddSharedMetaConfigProvider<T>()` extension in both places.
+> **DI.** Both helpers resolve from the host's service provider (`MetaHub` needs `IConfigDownloadUrlResolver`; the minimal endpoint needs `IMetaConfigProvider<TConfig>` and `IMetaSerializer`). With `builder.Host.UseOrleans(...)` (Orleans 7+) the silo and ASP.NET share one `IServiceCollection`, so a registration made in `siloBuilder.ConfigureServices(...)` or `ConfigureMeta(...)` is visible to the endpoints too — register each provider once. Only a silo hosted in a separate process/host needs its own registrations.
 
 Prior to 0.26.2 the framework registered the generated `GeneratedConfigDownloadUrlResolver` with `AddSingleton` — it won over any host registration unless you used `RemoveAll<IConfigDownloadUrlResolver>` first. As of 0.26.2 it uses `TryAddSingleton`; a host-side `AddSingleton<IConfigDownloadUrlResolver>(...)` (whether via `AddMetaConfigPublicUrl` or a custom class) wins automatically.
 
 ### Client-Side Config Flow (0.15.0+)
 
-1. Client subscribes to entity → server includes `ConfigVersion` in the response.
-2. Resolver looks up the `IClientMetaConfigProvider<TConfig>` registered for the service's `ConfigType`.
-3. The provider materializes the config for that version — caching, downloading, fallback are all internal to the provider.
-4. The resolved instance is cached on the entity's `EntityConnection` and surfaced to all API clients on the entity (`Context.Config`, `client.GetEntityConfig<TConfig>(entityId)`).
+1. Client subscribes to entity → server includes `ConfigVersions` (one keyed entry per config type of the state) in the response.
+2. Resolver looks up the `IClientMetaConfigProvider<TConfig>` registered for each `[ServiceConfig]` type of every service on the state.
+3. Each provider materializes its config at the version the server shipped — caching, downloading, fallback are all internal to the provider.
+4. The instances form the entity's config pool, shared by every API client on the entity (the generated `{Name}` accessors, `client.GetEntityConfig<TConfig>(entityId)`).
 
 #### Registering a provider (required for every `[ServiceConfig]` type)
 
-The generator never auto-registers a provider for `[ServiceConfig]` types — register one per config type before subscribing, or the first subscribe throws `InvalidOperationException`. Unity shortcut for (B): `client.UnityRegisterDownloadingConfigProvider<GameConfig>()`; .NET: `client.RegisterDownloadingConfigProvider<GameConfig>(downloader)`.
+The generator never auto-registers a client provider — register one per config type before subscribing. A subscribe through a service that declares an unregistered type throws `InvalidOperationException` with the recipe; a type only a sibling service declares is skipped with a warning, and resolving that sibling throws. Unity shortcut for (B): `client.UnityRegisterDownloadingConfigProvider<GameConfig>()`; .NET: `client.RegisterDownloadingConfigProvider<GameConfig>(downloader)`.
 
-> **Breaking in 0.17.0** — services that declare `ConfigType = typeof(X)` without `DefaultConfig = true` MUST register a provider before subscribing. The previous "auto-emit `StaticConfigProvider<T>(new T())` for everyone" behavior silently substituted an empty config and is gone. A missing provider now throws `InvalidOperationException` with the actionable recipe at first subscribe.
->
-> Services with `[MetaService(..., DefaultConfig = true)]` retain the auto-default — that flag is now the explicit "an empty `new TConfig()` is acceptable as a fallback" contract.
-
-`RegisterConfigProvider<T>` (without "Try") clobbers any auto-emitted default, so order relative to `RegisterAllServices()` doesn't matter — the explicit call always wins.
+Order relative to `RegisterAllServices()` doesn't matter — providers are looked up at subscribe time.
 
 > **Pick by who owns the config values, not by what looks simplest.** The choice fixes how live-ops updates reach the client — not just bootstrap convenience.
 >
@@ -845,7 +846,7 @@ In Unity, replace `http.GetByteArrayAsync` with `UnityConfigDownloader.DownloadA
 
 #### When `StaticConfigProvider<T>(new T())` is appropriate
 
-Only when `new TConfig()` is genuinely a usable fallback — e.g. configs whose default-constructed values match the gameplay defaults the design assumes when nothing is loaded. For most game configs (item registries, balance numbers, level data), the default ctor produces zeroed nonsense — use a downloading or composite provider. (The obsolete `DefaultConfig = true` registered exactly this fallback automatically.)
+Only when `new TConfig()` is genuinely a usable fallback — e.g. configs whose default-constructed values match the gameplay defaults the design assumes when nothing is loaded. For most game configs (item registries, balance numbers, level data), the default ctor produces zeroed nonsense — use a downloading or composite provider.
 
 ### Accessing Config from Client Code
 
@@ -872,7 +873,7 @@ services.ConfigureConfigs(o =>
 |---|---|
 | `LoadIfEmpty` | The registry has no version for the type yet (seed once, then admin owns it). |
 | `LoadIfNew` (default) | The loader's exact version isn't already in the registry. |
-| `LoadAlways` | Every start — `PublishIfChanged` makes same-content a no-op, drift overwrites. |
+| `LoadAlways` | Every start — `PublishIfChanged` makes same-content a no-op, drift overwrites. Dev only: it is the one path that changes a published version's bytes, and published versions are served `Cache-Control: immutable`. Every other path (admin `UploadAsync`, the other strategies) refuses drift with `ConfigContentDriftException` unless `failOnDrift: false` is passed. |
 | `LoadIfHashDiff` | Content changed. The loader reports a stable `Major.Minor` branch (reported patch ignored; `null` → the latest branch in the registry); if the bytes differ from that branch's **latest patch**, they publish as `Major.Minor.(latestPatch+1)`. Identical content is a no-op. Structural `Major`/`Minor` bumps stay explicit. |
 
 Use `LoadIfHashDiff` when config content is baked/derived and you want a content edit to auto-produce a new patch on the same branch without a manual bump — e.g. an image-baked or generated config where the `Major.Minor` line is stable across a release.
@@ -1169,12 +1170,12 @@ A service is force-patch-able when it declares a client-callable `Optimistic` / 
 
 - **Per-state, including siblings.** The copy is emitted for *every* service on a force-patch-able state, because a force-patched call fans out across sibling services on the same state (e.g. `ProfileService.BuyEnergy` → `EnergyService.AddPurchasedEnergy` via `GetIEnergyServiceSiblingAsync`). `ResolveSiblingByType` hands out the sibling's copy under patch tracking, so the sibling's mutations to the shared state land in the diff instead of bypassing the wrapper.
 - **Opt out** with `[MetaService(PatchTracking = false)]` when a body can't be expressed in the copy-compatible style (see the wrapper-typed-helper rule under *Deep Desync*). Opting out generates no copy and **rejects** force-patch clients at negotiation (method-level → `Rejected`; config-boundary → subscribe rejected with a `FeatureRequirement`) rather than shipping an empty patch. Opt-out does not suppress the copy when a *sibling* on the same state forces tracking — the copy is still needed to track that service; opt-out only governs the per-method negotiation verdict.
-- **Body must be copy-compatible:** mutate via `State` (or a `State` alias), avoid leaking wrapper collections into raw `List<>` fields, and type helper returns as `{State}PatchWrapper.{Dto}PatchWrapper` (see *Deep Desync → compile-time tracking guard*). Incompatible bodies fail to compile on the generated `_PatchTracked.g.cs` — a visible error, never a silent empty patch.
+- **What the copy cannot follow travels whole, with a warning.** Mutate via `State` (or a `State` alias). A wrapper handed to code that takes the raw type — a helper in a non-`partial` class, a method of another assembly, a raw field — converts back to the raw object: that object goes into the patch whole (correct, larger), and **SMPATCH002** marks the line with the fix (see *Deep Desync → helpers and raw objects*).
 
 **Property types:**
 - **Value types** (int, bool, enum, string): get/set with automatic tracking
 - **Nested state objects** (types with `[Id]` properties): sub-wrappers with recursive tracking. Both get and set are supported — `state.Profile = new Profile { ... }` assigns via the implicit operator; assign-then-mutate in the same call works (`state.Profile = new Profile { Level = 1 }; state.Profile.Level += 5`)
-- **Collections**: `PatchableList<T>`, `PatchableDictionary<K,V>`, `PatchableHashSet<T>`, `PatchableArray<T>` — auto-mark dirty on any mutation (Add, Remove, Clear, indexed set, etc.)
+- **Collections**: `PatchableList<T>`, `PatchableDictionary<K,V>`, `PatchableHashSet<T>`, `PatchableArray<T>` — record each mutation at the finest grain they support (list ops, dictionary entries, set items, array elements; see *Collections* below)
 - **`SetDirty()`**: Available on all wrappers for explicit marking (e.g., after mutating via `Raw`)
 
 #### Patch Tree Structure
@@ -1191,31 +1192,24 @@ PatchNode (root, FieldId=-1)
 
 Terminal nodes contain the serialized value. Non-terminal nodes have children representing partial changes. After execution, the tree is pruned to remove unchanged branches.
 
-#### Client Manifest
-
-Clients can load execution mode overrides from a JSON manifest:
-
-```csharp
-var modeProvider = client.ModeProvider as ExecutionModeProvider;
-modeProvider.LoadManifest(@"{
-    ""overrides"": {
-        ""ICardGameService.Attack"": ""ServerPatch"",
-        ""IProfileService.*"": ""ServerPatch""
-    }
-}");
-```
-
 #### Deployment Workflow
 
-1. Write methods with `PatchState` in advance for risky operations
-2. When a bug is found: fix server code, configure `IExecutionModeProvider` to return `ServerPatch` for affected methods
-3. Push manifest to clients so they know to expect patches instead of replays
-4. After client update is deployed: remove the override, return to normal execution
+1. Write methods with `PatchState` in advance for risky operations (or rely on the generated `_PatchTracked` copy, below).
+2. When a bug is found: fix server code; the server force-patches the affected methods for clients still running the old body (`MethodStatus` in the signature annotation — version bump past `MinCompatibleVersion`, or a `[MetaConfigStructureBoundary]`), so those clients receive patches instead of replaying.
+3. After the client update is deployed, the force-patch stops applying to it on its own.
 
-#### Limitations (v1)
+#### Collections
 
-- Collection mutations are auto-tracked, but the entire collection is serialized as a terminal node (full replacement). Fine-grained collection diff (individual insert/remove) is planned for v2+.
-- PatchNode uses only MemoryPack serialization (not Orleans `[GenerateSerializer]`).
+- `List<T>`: granular — insert / remove / set / clear travel as structural ops; with an element type that has its own wrapper, writes into an element travel as that element's subtree.
+- `Dictionary<K, V>`: per entry — see "Dictionaries travel per entry" below. When `V` has its own wrapper (a class with `[Id]` / `[Key]` / `[MemoryPackOrder]` members), the indexer, `TryGetValue`, `Values` and enumeration hand out wrappers, so `PatchState.ById[id].Hp -= 10` ships `{id}.Hp`; a method that only reads elements leaves it out.
+- `HashSet<T>`: per item — `Add` / `Remove` ship that item (as an entry key), `Clear` a clear op; bulk operations (`UnionWith`, `RemoveWhere`…) ship the whole set.
+- `T[]`: per element — `arr[i] = x` ships element `i`; with a wrapped element type, a write into an element ships the written fields under its index.
+- Nodes are created by writes, not reads: iterating `State.Npcs.Values` and reading fields adds nothing to the patch.
+- `Inner` gives the raw collection — writes through it, or through a raw element reference kept from it, are not tracked.
+- A wrapper obtained before its field was assigned a new value (`var d = State.Dict; State.Dict = new(); d[k] = v;`) writes into the old object; those writes stay out of the patch.
+- Members inherited from a base class are tracked like the type's own.
+- In-place changes the wrappers cannot see are reported for patched states: SMPATCH001 (opaque type — add `[PatchAdapter]`), SMPATCH003 (a collection of collections, abstract / interface elements, a struct holding a mutable reference — assign a new value instead).
+- The patch tree travels in its own compact format (`PatchCodec`), the same for MemoryPack and MessagePack projects; values and keys inside it are packed by the project's serializer.
 
 ### ServerReplace Mode
 
@@ -1615,6 +1609,10 @@ public partial class ProfileService : IProfileService
 
 This fixes the "gift-to-self deadlock": pre-0.20.0, calling `GetIInventoryService(self).GrantItem(...)` deadlocked because Orleans grain RPC into a non-reentrant grain stalls awaiting itself.
 
+A call back into an entity further up the chain (A → B → A) cannot run either: A is waiting for B. Each cross-entity call carries its chain (`RpcCall.CallChain`), and such a call throws `CrossEntityCycleException` at once instead of blocking both entities until the grain call timeout. Restructure so the inner entity returns data instead of calling back, or use `Notification` for the callback.
+
+The chain also survives server code: a `[ServerMetaService]` awaited by a meta method that calls an entity through a generated `ServerApi` passes the running call's chain on (`CrossEntityCallScope`), so A → server code → B → A, and server code calling back into its own entity, fail the same way. Outside an entity call — admin tools, framework grains, background jobs — `ServerApi` carries no chain. Work a call starts without awaiting no longer counts as waiting once that call has ended.
+
 #### Explicit — `Get{Iface}SiblingAsync()`
 
 For each entity-service dep whose `[MetaService(StateType=...)]` matches this impl's `TState`, the generator emits an async sibling accessor returning the **original** interface:
@@ -1628,37 +1626,37 @@ public async Task ApplyDailyBonus()
 }
 ```
 
-The `await` resolves the callee's typed `Config` through its own `IMetaConfigProvider<TConfig>.GetConfigAsync` (server). Multi-config siblings (different `[MetaConfig]` types on the same state) each see their own typed config branch independently of the calling service's primary config.
+The `await` resolves the callee's `[ServiceConfig]` entries through their own `IMetaConfigProvider<TConfig>.GetConfigAsync` (server). Multi-config siblings (different `[MetaConfig]` types on the same state) each see their own typed config branch independently of the calling service's configs.
 
 Use the implicit `GetI{Iface}(entityId)` accessor when the target id is dynamic (potentially self); use `Get{Iface}SiblingAsync()` when the intent is "this entity's own sibling".
 
 #### Multi-config siblings — different `[MetaConfig]` types on one entity
 
-Until 0.20.0, all services on a single `TState` typically shared one config type — either all declared `DefaultConfig = true` (resolving to the project's default `[MetaConfig(Default = true)]` class) or all set the same explicit `ConfigType`. Reading any service's `Config` always cast `Context.Config` to that single shared type.
-
-0.20.0 lets each service on the same state declare its **own** config type. The framework resolves each service's `Config` through its own `IMetaConfigProvider<TConfig>` and sets it on the sibling impl when invoked through `Get{Iface}SiblingAsync()`. This is useful when one entity has multiple independent config domains that release on different schedules — say, an inventory balance config maintained by economy designers vs. a quest text config owned by writers.
+Each service on the same state declares its **own** config types. This is useful when one entity has multiple independent config domains that release on different schedules — say, an inventory balance config maintained by economy designers vs. a quest text config owned by writers. Every config of the state is in the entity's pool, so a service's accessors resolve whether it is dispatched directly or through `Get{Iface}SiblingAsync()`.
 
 ```csharp
 // Two separate config classes — different release cadence, different owners
-[MetaConfig(Default = true)]
-public class ProfileConfig          // primary config for the state (DefaultConfig=true)
+[MetaConfig]
+public class ProfileConfig
 {
     public int StartingEnergy { get; set; } = 100;
 }
 
-[MetaConfig]                         // not Default — explicitly typed
+[MetaConfig]
 public class InventoryBalanceConfig
 {
     public Dictionary<string, int> ItemPrices { get; set; } = new();
     public int MaxStackSize { get; set; } = 99;
 }
 
-// Service #1 — uses ProfileConfig via DefaultConfig
-[MetaService(StateType = typeof(ProfileState), DefaultConfig = true)]
+// Service #1 — uses ProfileConfig
+[MetaService(StateType = typeof(ProfileState))]
+[ServiceConfig(typeof(ProfileConfig), "Config")]
 public interface IProfileService : IMetaService { ... }
 
-// Service #2 — same state, but explicitly typed to InventoryBalanceConfig
-[MetaService(StateType = typeof(ProfileState), ConfigType = typeof(InventoryBalanceConfig))]
+// Service #2 — same state, its own config
+[MetaService(StateType = typeof(ProfileState))]
+[ServiceConfig(typeof(InventoryBalanceConfig), "Config")]
 public interface IInventoryService : IMetaService
 {
     [MetaMethod(Mode = ExecutionMode.Server)]
@@ -1685,7 +1683,7 @@ public partial class ProfileService : IProfileService
 {
     public async Task<int> BuyDailyBundle()
     {
-        var inv = await GetIInventoryServiceSiblingAsync();   // ← async resolves InventoryBalanceConfig
+        var inv = await GetIInventoryServiceSiblingAsync();   // ← reads InventoryBalanceConfig from the call's pool
         var spent = inv.Buy("daily_bundle", 1);                // ← uses InventoryBalanceConfig.ItemPrices
         State.LastDailyBundleUtc = Context.ServerTimeTicks;    // ← reads ProfileConfig.StartingEnergy elsewhere
         return State.Coins;
@@ -1695,10 +1693,7 @@ public partial class ProfileService : IProfileService
 
 Both `IMetaConfigProvider<ProfileConfig>` and `IMetaConfigProvider<InventoryBalanceConfig>` must be registered with DI on the server. Each can have its own `[MetaConfigVersion]` rules, version stream, and download URL — they evolve independently.
 
-**Limitations**:
-
-- The primary config's `_configProvider` field is auto-emitted on the generated `MetaProvider`; secondary-config providers (anything other than the first service's config type) are wired only when referenced by `[MetaStateVersion]` migration conditions or by an explicit sibling-async call. **Direct dispatch** of a secondary-config service (i.e. a top-level RPC into `IInventoryService.Buy(...)` from the client) currently sets `Context.Config` to the primary type and would fail the cast in the secondary impl's `Config` getter. Workaround: route through the primary service via `Get{Iface}SiblingAsync()`. This is a documented 0.20.0 limitation; lifting it requires the generator to emit per-service `Config`-set in `Get{Name}()` plus per-method config dispatch in `HandleCallAsync` — planned for 0.20.x / 0.21.0.
-- On the client, multi-config siblings work through server-only outer modes (`Server` / `ServerReplace` / `ServerPatch`) — the sibling-async getter's async config resolution depends on `IMetaConfigProvider<TConfig>` from `SharedMeta.Server.Core`, which isn't referenceable from shared client-side assemblies. The `#if SHAREDMETA_SERVER` guard in the generated body skips that resolution on client; for `Optimistic` / `CrossOptimistic` outer modes the client would need a parallel `IClientMetaConfigProvider<TConfig>` lookup wired into the sibling resolver — also future work.
+On both sides the sibling reads its accessors from the shared `Context.Configs`, which holds every config of the state, resolved for the call (pin, Global, `[NoMigrate]` floor alike) — so `Optimistic` / `CrossOptimistic` outer modes work as long as a client provider is registered for each type.
 
 #### What's preserved across the boundary
 
@@ -1713,8 +1708,6 @@ Sibling-bypass is a **typed in-process call** — semantically equivalent to inv
 
 - **`[Transformer]` Box/Unbox** — transformers run on serialization boundaries (the generated argument packing and unpacking). Sibling-bypass skips both, so transformers don't fire. If your method depends on a transformer, the dep can't be a sibling — has to be a real cross-entity dep (different `TState`).
 - **Implicit rollback on exception** — sibling-bypass shares the outer's mutation pipeline. If a sibling throws after a partial mutation, the partial state IS observable to the outer. User code that needs rollback should snapshot state before the sibling call and restore on catch.
-- **Per-service `Config` on direct-dispatch of secondary-config services** — only via the explicit `Get{Iface}SiblingAsync()` path. Direct dispatch of a service whose `ConfigType` differs from the state's primary config falls back to `Context.Config` (the primary's type) and crashes on the cast — so secondary-config services should always be invoked via the sibling-async accessor on the primary service.
-
 #### Runtime safety-net
 
 For dynamic paths that bypass the typed accessor (e.g. raw `Context.CallEntityAsync(...)` with a self-id), `EntityGrain.EntityCallHandler` also checks self-targeting and routes through `MetaProviderBase.HandleNestedCallAsync(...)` — runs `DispatchCall` as a sub-operation under the outer `MetaContext`. New `ServerMetaContext.PushNestedOperation` / `PopNestedOperation` helpers swap the inner replay-buffer and `CrossEntityCalls` list so the outer's recording state survives.
@@ -1725,7 +1718,7 @@ Every entity-service dep declared in `[MetaServiceImpl(typeof(I), typeof(TState)
 
 ### Client-Side Cross-Entity (CrossOptimistic)
 
-Client uses `CrossOptimisticMetaContext<TState>` for local execution on cached target state. Results are recorded and compared against server results for desync detection.
+Client uses `CrossOptimisticMetaContext<TState>` for local execution on cached target state. The target's context matches what its grain uses on the server: its own `EntityId`, the caller's `CallerId` and time, the target's configs, optimistic and named randoms (advanced locally exactly as the grain advances them) and sibling resolution. Results are recorded per call (`MetaContext.CrossEntityResults`) and compared against server results for desync detection. Once the local execution finishes, each target's state container raises `OnMutated` — the server leaves the caller out of the targets' broadcasts.
 
 ### Broadcast Suppression
 
@@ -1771,8 +1764,8 @@ if (neighborState != null)
 **How it works:**
 - **Server:** Calls target grain via `[AlwaysInterleave]` method (read-only, no sequence increment, no broadcasts). Records state bytes to replay payload.
 - **Client (replay):** Reads pre-recorded bytes from replay payload — deterministic, no network call.
-- **`[AlwaysInterleave]`:** Prevents deadlocks when two entities read each other's state simultaneously.
-- **Result is nullable:** Returns `null` if the target entity type is unknown. Note: if the entity exists but has never been used, Orleans activates it with default state (not null).
+- **`[AlwaysInterleave]`:** Prevents deadlocks when two entities read each other's state simultaneously, and lets A → B → `GetState(A)` answer while A waits (the reader sees A's state at that await). Reading your own entity needs no grain hop.
+- **Result is nullable:** Returns `null` when the target entity type is unknown or nobody created the entity (no stored record, no changes) — not a default-constructed state.
 
 **Use cases:**
 - Map generation split into shards where each shard reads neighbors
@@ -2010,10 +2003,11 @@ public partial class ShopServiceImpl : IShopService
 }
 ```
 
-**Server-only** — same constraint as multi-config sibling resolution (`Get{Iface}SiblingAsync()`,
-section 6): config materialization is async DI-backed and cannot run during client-side
+**Server-only** — config materialization is async DI-backed and cannot run during client-side
 synchronous replay. Only callable from methods running `Mode = Server` / `ServerReplace` /
-`ServerPatch`; calling it from `Optimistic`/`CrossOptimistic` throws `NotSupportedException`.
+`ServerPatch`; calling it from `Optimistic`/`CrossOptimistic` throws `NotSupportedException`. The
+config version follows the caller's client version; a server-originated call, or any call on an
+`[EntityScope(Global)]` entity, uses `IConfigVersionResolver.CurrentClientVersion`.
 
 ### Path 2 — resolve directly from `MetaClient`, no entity subscribe
 
@@ -2146,16 +2140,11 @@ both sides can see, inherit it on a `[MetaService]`, and the mirror plus the bin
 
 ### Client Method Subscriptions
 
-Subscribe to specific methods being replayed from broadcasts:
+Subscribe to specific methods being replayed from broadcasts through the generated API client's
+events; the method declares `[MetaMethod(ReplayEvents = ReplayEvents.After)]` (see Replay Events):
 
 ```csharp
-var sub = resolver.OnMethodReplayed<MatchFoundEvent>(
-    entityId, GameMethodIds.IProfileService_OnMatchFound_v0,
-    e => Console.WriteLine($"Match found: {e.MatchId}")
-);
-
-// Later:
-sub.Dispose();
+profileApi.OnMatchFound_Replayed += e => Console.WriteLine($"Match found: {e.MatchId}");
 ```
 
 ---
@@ -2476,13 +2465,19 @@ the config (e.g. an owned instance from state joined with its definition from co
 
 - Every service whose meta method takes the transformed type must declare the config with
   `[ServiceConfig(typeof(ItemCatalog), "...")]`; otherwise the build fails with an error naming the
-  method and the config. The legacy `[MetaService(ConfigType = ...)]` is not a source.
+  method and the config.
 - The client uses the entity's resolved configs (its config provider must be registered), the
   server uses the call's resolved configs.
-- Server-originated calls (`GetServerApi`, cross-entity hops) and query proxies box with the
-  config of the meta call they run in. A cross-entity hop works when the calling service declares
-  the config too; `GetServerApi` from code outside a meta call throws, naming the transformer and
-  the config.
+- Server-originated calls (`GetServerApi`, cross-entity hops) box with the config of the meta call
+  they run in. A cross-entity hop works when the calling service declares the config too;
+  `GetServerApi` from code outside a meta call throws, naming the transformer and the config.
+- Paths that cannot have what a transformer needs fail to **compile where they are called**
+  (`[Obsolete(error)]` on the generated method): the client query proxy (`…QueryApi`) for a
+  parameter needing state or config — call the query through the subscribed ApiClient — and a
+  cross-entity call or a `GetServerApi` call for a parameter with a state-aware transformer, which
+  would box against another entity's state (or none).
+- A state-aware transformer must belong to the service's own state; a transformer for another
+  state, an unusable class named in `[Transform]`, or one for another parameter type is a build error.
 - Each side resolves its own config, so keep the wire value stable across config versions (an id,
   not a list index).
 
@@ -2495,7 +2490,8 @@ both ends of every wire agree by construction.
 
 For a transformer to be discovered it must be visible to the assembly declaring the `[MetaService]`
 interface, be a non-generic class with a public parameterless constructor, and not carry
-`[Transformer(NoAutoRegister = true)]` or `[Transformer(UseResolver = true)]`. If two discoverable
+`[Transformer(NoAutoRegister = true)]` or the obsolete `[Transformer(UseResolver = true)]` (such a
+transformer is never applied). If two discoverable
 transformers claim the same complex type, the first by ordinal type name wins — name the one you
 mean with `[Transform]` instead of relying on that.
 
@@ -2517,11 +2513,17 @@ void RawMove([SkipTransform] Vector3 position); // No transformation
 A transformed argument travels as its boxed type and occupies exactly one wire member, same as any
 other argument — the framing is unchanged, so transformers cost nothing in the MemoryPack fast path.
 
-Before the client runs the method locally, it replaces each transformed argument with
-`Unbox(Box(arg))`. The server only ever receives the boxed form, so this is what makes both sides
-execute against the same value; a transformer that is not a perfect identity would otherwise desync
-on its first call. Consequence: your method body sees the *unboxed* object, not the instance the
-caller passed. For a state-aware transformer that means the object resolved out of local state.
+Each argument is boxed **once**, before anything runs, against the state as it is at that moment —
+the state the server unboxes it against. The client then runs the method on `Unbox` of that same
+value and sends the boxed value, so both sides execute against the same object even if the body
+removes what the argument refers to; a transformer that is not a perfect identity would otherwise
+desync on its first call. Consequence: your method body sees the *unboxed* object, not the instance
+the caller passed. For a state-aware transformer that means the object resolved out of local state.
+
+Replays unbox under the configs the call executed under (`ExecutedConfigVersions`). A broadcast
+that ships the result (ServerPatch / ServerReplace) unboxes only for the `On…_Replayed` event; if
+that fails — an old client that does not know an id the new config introduced — the event is
+skipped, the state is still applied.
 
 `LocalQuery` and sibling-bypass calls never serialize, so transformers do not run on them.
 
@@ -2891,6 +2893,8 @@ The client tracks its own subscription set (entity id + state type + last known 
 
 **Truth source for Continued is `EntitySequenceNumber` alone.** If the server's `state.Subscribers` lost the player's entry (e.g. silo crash without graceful deactivate) but the sequence number still matches, the cheap path repairs the entry in place — it does **not** force-push a Refreshed snapshot. Without this guarantee, a client that applied offline RPCs during a server outage would have its locally-applied state overwritten by the pre-outage snapshot on reconnect.
 
+**Client apply order on Resume:** verdicts first (each `Refreshed` snapshot installed), then the missed packets, then the resent RPCs. A broadcast whose entity sequence is at or below the last snapshot installed for its grain (subscribe, `Refreshed`, re-subscribe) is already inside that snapshot and is dropped; later ones land on top of it.
+
 **Client-side cross-entity tracking.** `_lastKnownEntitySeq` advances on every `CrossEntityOperations[i].TargetEntityId` in the response, not just the outer entity. Without this, a cross-entity call from entity A into entity B leaves B's client-side seq stale; the next Reclaim of B would report a gap and the server would force-push a Refreshed snapshot.
 
 ### `IMetaSessionRecoveryHandler` — Game-Level Recovery Callback (0.24.0+)
@@ -2900,17 +2904,19 @@ When the server reports `SessionUnknown` (Resume against a session the grain no 
 ```csharp
 public interface IMetaSessionRecoveryHandler
 {
-    Task<SessionRecoveryAction> OnSessionLost(SessionLostContext ctx, CancellationToken ct);
+    Task<SessionRecoveryAction> OnSessionLostAsync(SessionLostInfo info); // OldSessionId, KnownEntityIds, Reason
 }
 
 public enum SessionRecoveryAction { Reconnect, Restart, Disconnect }
 ```
 
+Before the handler runs, every pending RPC of the lost session fails with `SessionLostException` (an `InvalidOperationException`).
+
 | Action | Behavior |
 |---|---|
-| `Reconnect` (default) | Dispatcher runs a fresh `StartNew` and re-subscribes to known entities. Pending RPCs from the lost session fail with `SessionLostException`. |
-| `Restart` | Full client restart — typical when the game wants to drop and reload local UI state. |
-| `Disconnect` | No automatic recovery — the game decides (e.g. show a logout prompt). |
+| `Reconnect` (default) | Dispatcher runs a fresh `StartNew` and re-subscribes to known entities, installing each snapshot. |
+| `Restart` | Full restart, as `MetaClient.RestartSessionAsync()` after a transport re-dial: all subscriptions and API clients are dropped, a new session starts, nothing is re-subscribed. The game re-acquires its services (a `MetaRef<T>` re-resolves on next use) on `OnConnectionStatusChanged(Connected, "Session restarted")`. |
+| `Disconnect` | No automatic recovery — the transport is closed and the game decides (e.g. show a logout prompt). |
 
 Wire it through `MetaClientOptions`:
 
@@ -2955,16 +2961,15 @@ This ensures the client replays operations in the exact order they were applied 
 
 Every `RpcCallRequest` includes `LastAcknowledgedSequence`, avoiding a separate ack roundtrip. The server prunes `_pendingPackets` for acknowledged sequences.
 
-### Server-Side RPC Reordering (0.8.0+)
+### Server-Side RPC Ordering
 
-Some transports do not preserve the order in which the client invoked RPCs by the time those calls reach the entity grain on the server. SignalR over a single hub connection is fine — it serializes calls at the wire level. **HTTP polling, custom UDP, anything with intermediate `Task.Run`** does not. Concurrent Optimistic calls then race on the threadpool and cause phantom patch desyncs ("the local Add(10) and Add(20) succeeded in order locally, but the server processed them as Add(20)→Add(10)").
+RPC calls of a session always reach entity grains in `RequestId` order — the order the client already ran them in optimistically. Some transports reorder calls on the way (**HTTP polling, parallel resends after a reconnect, custom UDP, anything with intermediate `Task.Run`**); without ordering, `Add(10)` then `Add(20)` could run on the server as `Add(20)` → `Add(10)` and desync. The ordering baseline also refuses to run a request twice (a resend whose cached response is gone gets an error op, not a second execution).
 
-`SessionManagerOptions.EnforceRpcOrder = true` opts in to a per-session reordering gate inside `SessionManagerGrain`. The gate uses a fixed-capacity ring buffer (`RpcOrderingBuffer<T>`) keyed by monotonic `RequestId` (already supplied by `ClientDispatcher`):
+`SessionManagerGrain` keeps a fixed-capacity ring buffer (`RpcOrderingBuffer<T>`) keyed by the monotonic `RequestId` `ClientDispatcher` assigns. Options:
 
 ```csharp
 services.Configure<SessionManagerOptions>(o =>
 {
-    o.EnforceRpcOrder = true;            // default: false
     o.StashCapacity = 256;               // bounded buffer
     o.SoftStallNotifyTimeout = TimeSpan.FromMilliseconds(500);
     o.HardStallNotifyTimeout = TimeSpan.FromSeconds(10);
@@ -2979,8 +2984,9 @@ Flow:
 2. Out-of-order calls return an empty ack response immediately — TCS on the client stays pending.
 3. When the missing predecessor arrives, the gate processes it inline, then drains every consecutive stash entry in the same grain method invocation.
 4. All results — the in-line call + drained stash — are bundled into **one** `SessionResponse` with one sequence number. The client's existing `RequestId` matching dispatches them to the right pending TCS.
+5. Every id takes its turn whatever its outcome: a refused call (unknown method, rejected by the signature — refused by the transport handler via `ISessionManager.RejectRequestAsync`), a call to an entity the session does not follow, or a failed entity call becomes an error op for that id and the following ids still run. When the handler cannot reach the session at all, the response carries `SessionErrorKind.Retryable` and the client keeps the call for its auto-retry.
 
-Client side requires no changes. The grain stays single-threaded; ordering is restored before any state mutation runs.
+The grain stays single-threaded; ordering is restored before any state mutation runs. Queries and signals do not take part — they go from the transport handler straight to the entity grain.
 
 ### Stall Notifications and `ISessionHealthListener` (0.8.0+)
 
@@ -2991,6 +2997,8 @@ When an ordering gap stays open beyond `SoftStallNotifyTimeout`, the server push
 | `StallStage.Stalled` | gap open ≥ `SoftStallNotifyTimeout` (default 500 ms) | low-key "syncing…" indicator |
 | `StallStage.TimeoutPending` | gap open ≥ `HardStallNotifyTimeout` (default 10 s) | "Connection issue. Wait or reconnect?" prompt |
 | `StallStage.Recovered` | gap closed | hide stall UI |
+
+A timer (`StallTickInterval`) drives the stages, so a client that stopped sending is still told. Each stage is sent once per gap; a drain that closes one gap while a later id is still missing starts a new one. A gap open for `MaxStallDuration` (default 5 min) ends the session (`MetaSessionEndReason.Stall`) — the client reconnects with a fresh session.
 
 Client wires it through `MetaClientOptions.SessionHealth`:
 
@@ -3007,11 +3015,9 @@ new MetaClient(connection, serializer, new MetaClientOptions
 });
 ```
 
-`ClientDispatcher.ProcessServerResponse` short-circuits stall-only batches directly to the listener — they don't touch the broadcast buffer or pending requests.
+Stall notifications arrive as a `SessionNotice` (`IConnection.OnNotice`), outside the ordered response stream — they never touch the broadcast buffer or pending requests.
 
-After `MaxStallDuration` (default 5 minutes) the server **terminates the session** via `ISessionObserver.OnSessionTerminated` with a `"RPC ordering stall exceeded …"` reason. Stash overflow (more than `StashCapacity` simultaneously parked requests) terminates immediately. In both cases the client must reconnect — the assumption is that the missing predecessor was lost permanently and continuing risks state desync.
-
-> **Note (0.10.0+):** Server-side stall notifications are now **lazy** — pushed on the next incoming request rather than via periodic grain timers. This eliminates timer overhead for HTTP polling games where brief out-of-order arrival is normal. Client-side auto-retry is the primary recovery mechanism.
+After `MaxStallDuration` (default 5 minutes) the server **terminates the session** via `ISessionObserver.OnSessionTerminated` with a `"RPC ordering stall exceeded …"` reason. Stash overflow (more than `StashCapacity` simultaneously parked requests) terminates immediately. In both cases the client must reconnect — the assumption is that the missing predecessor was lost permanently and continuing risks state desync. Client-side auto-retry (below) is the primary recovery mechanism; the notices only drive UI.
 
 ### Client-Side Connection Health Monitoring (0.10.0+)
 
@@ -3093,11 +3099,11 @@ if (client.Dispatcher is ClientDispatcher cd)
 
 Output format:
 ```
-[HH:mm:ss.fff] SEND reqId=5 IExpeditionService.Move entity=expedition-xxx
+[HH:mm:ss.fff] SEND reqId=5 methodId=12 entity=expedition-xxx
 [HH:mm:ss.fff] TRANSPORT_ERROR reqId=5 HttpRequestException: ... (kept pending)
 [HH:mm:ss.fff] AUTO_RETRY 3 pending, oldest=2005ms, ids=[5,6,7]
 [HH:mm:ss.fff] RESEND_ALL count=3 ids=[5,6,7]
-[HH:mm:ss.fff] CONFIRMED reqId=5 IExpeditionService.Move
+[HH:mm:ss.fff] CONFIRMED reqId=5 methodId=12
 ```
 
 ---
@@ -3566,30 +3572,20 @@ public bool IsAuthorized(string playerId)
 
 ### FileGrainStorage
 
-File-based Orleans grain persistence. Uses `IMetaSerializer` for serialization.
+File-based Orleans grain persistence for development and small deployments. Serializes with the Orleans serializer by default (`UseOrleansSerializer = true`, state needs `[GenerateSerializer]`); `UseOrleansSerializer = false` uses `IMetaSerializer` (MemoryPack / MessagePack attributes).
 
 ```csharp
 siloBuilder.AddFileGrainStorage("Default", o => o.RootDirectory = "./data");
 ```
 
-File layout: `{RootDirectory}/{stateName}/{sanitizedGrainId}.bin`
+File layout: `{RootDirectory}/s-{encoded stateName}/g-{encoded grainId}.bin`. Names keep `[a-z0-9_-]` and turn everything else — upper case included — into `%XX`, so grain ids differing only in case stay separate on Windows / macOS; overlong names end in a hash (`FileGrainStorage.EncodeName`).
 
 Features:
 - Atomic writes (temp file + move)
-- ETag concurrency (file last-write-time)
-- Per-file semaphore locking
+- ETag in a file header (random per write): a write over a record never read, over a changed record, or after a delete fails with `InconsistentStateException`; clear checks it too
+- Fixed set of striped locks
 
-### MemoryPack for Storage
-
-`SharedMeta.Server.Core` uses MemoryPack by default for `FileGrainStorage`. Opt-out:
-
-```xml
-<PropertyGroup>
-  <DefineConstants>$(DefineConstants);DisableMemoryPack</DefineConstants>
-</PropertyGroup>
-```
-
-When disabled, `MemoryPackableAttribute` is replaced with a stub (no-op).
+**Migrating from before 0.50.0.** The layout and file format changed; old files are not read (the provider logs one warning naming the first old file it meets). For development data delete the `RootDirectory`. To keep records, run the old and new provider side by side once: read each grain's state through the old build's provider, write it through the new one (the new path is `s-EncodeName(stateName)/g-EncodeName(grainId.ToString()).bin`).
 
 ### Persistence Policy
 
@@ -3819,12 +3815,9 @@ builder.Host.UseOrleans(siloBuilder =>
 // Transport: SignalR
 builder.Services.AddSignalR().AddMetaMessagePackProtocol();
 
-// Connection handler factory
-builder.Services.AddSingleton<IMetaConnectionHandlerFactory>(sp =>
-    new MetaConnectionHandlerFactory(
-        sp.GetRequiredService<IGrainFactory>(),
-        sp.GetRequiredService<IEntityGrainResolver>(),
-        sp.GetRequiredService<ILoggerFactory>()));
+// The connection handler factory is registered by the generated ConfigureMeta() with the server
+// signature and signature registry wired in — don't register your own; one without them refuses
+// every RPC and subscribe.
 
 var app = builder.Build();
 
@@ -3866,14 +3859,14 @@ builder.Host.UseSerilog((ctx, config) => config
 
 ```xml
 <ItemGroup>
-  <PackageReference Include="CoreGame.SharedMeta.Core" Version="0.12.3" />
-  <PackageReference Include="CoreGame.SharedMeta.Client" Version="0.12.3" />
-  <PackageReference Include="CoreGame.SharedMeta.Serialization.MemoryPack" Version="0.12.3" />
-  <PackageReference Include="CoreGame.SharedMeta.Transport.SignalR.Client" Version="0.12.3" />
-  <PackageReference Include="CoreGame.SharedMeta.Generator" Version="0.12.3"
+  <PackageReference Include="CoreGame.SharedMeta.Core" Version="0.49.0" />
+  <PackageReference Include="CoreGame.SharedMeta.Client" Version="0.49.0" />
+  <PackageReference Include="CoreGame.SharedMeta.Serialization.MemoryPack" Version="0.49.0" />
+  <PackageReference Include="CoreGame.SharedMeta.Transport.SignalR.Client" Version="0.49.0" />
+  <PackageReference Include="CoreGame.SharedMeta.Generator" Version="0.49.0"
                     PrivateAssets="all" OutputItemType="analyzer" />
   <!-- Optional: MessagePack protocol for SignalR (better performance) -->
-  <!-- <PackageReference Include="CoreGame.SharedMeta.Transport.SignalR.MessagePack" Version="0.12.3" /> -->
+  <!-- <PackageReference Include="CoreGame.SharedMeta.Transport.SignalR.MessagePack" Version="0.49.0" /> -->
 </ItemGroup>
 ```
 
@@ -3977,10 +3970,8 @@ var gameState = client.GetState<GameState>("game-entity-1");
 // Call methods
 bool success = await gameApi.PlayCardAsync(selectedCard);
 
-// Subscribe to specific method broadcasts
-var sub = client.Resolver.OnMethodReplayed("game-entity-1",
-    "ICardGameService", "PlayCard",
-    ctx => Console.WriteLine("Another player played a card"));
+// React to another player's call (PlayCard declares ReplayEvents = ReplayEvents.After)
+gameApi.OnPlayCard_Replayed += card => Console.WriteLine("Another player played a card");
 ```
 
 ### Replay Events — Typed UI Hooks (0.41.0+)
@@ -4028,9 +4019,8 @@ The signature follows the parameters — `Action` for none, `Action<T>` for one,
   cause a desync. A throwing `_Replaying` handler is logged, not propagated, so a
   broken UI handler does not abort broadcast delivery.
 
-For an untyped alternative that needs no annotation, use
-`client.Resolver.OnMethodReplayed(...)` above — it hands back raw argument bytes
-instead of typed arguments.
+These events are the only replay subscription — the untyped `Resolver.OnMethodReplayed`
+was removed.
 
 > **Migration from `[Subscribe]` / implicit `_Replayed`:** `[Subscribe]` is deleted (it
 > never had a consumer) and `On{Method}_Replayed` used to be generated for every method.
@@ -4052,20 +4042,38 @@ void Update()
 // .NET game loop:
 while (running)
 {
-    client.Dispatcher.ProcessPendingBroadcasts();
-    Render();
+    if (client.Dispatcher.ProcessPendingBroadcasts() > 0)
+        Render(); // the return value is the number of server responses applied
 }
 ```
 
-For console apps or tests where threading is not a concern:
+For console apps, bots or tests without a game loop:
 ```csharp
-dispatcher.ImmediateMode = true; // Process as they arrive
+new MetaClientOptions { ImmediateMode = true } // or dispatcher.ImmediateMode = true
 ```
+
+What waits for the frame and what does not:
+
+| | Frame mode (default) | `ImmediateMode = true` |
+|---|---|---|
+| Broadcast from another client | next `ProcessPendingBroadcasts()` | on arrival |
+| Reply to this client's call | on arrival, with every broadcast sequenced before it | on arrival |
+| Anything sequenced after a Server / ServerPatch / ServerReplace reply | after the caller has replayed that reply | same |
+
+Awaiting a call therefore never depends on the game loop. The last row keeps server order
+when the caller's replay runs later than the reply arrives — e.g. its continuation is posted
+to Unity's main thread while another thread delivered the reply.
 
 **Why**: Broadcast handlers execute service methods that modify state.
 If processed from a transport thread, this races with the game thread
 calling API methods on the same state. Always process on the same thread
 that calls API methods.
+
+**Handlers must not block.** `On{Method}_Replayed`, `OnStateMutated` and `Tracked*.OnChanged`
+are synchronous events raised while the dispatcher delivers; a handler that waits on an RPC
+(`.Wait()`, `.Result`, `.GetAwaiter().GetResult()`) waits for a reply only that same delivery
+can hand over, and hangs. Start the follow-up call and continue with `await`
+(`_ = FollowUpAsync();`). A delivery stuck for more than 5 s is logged as an error.
 
 ---
 
@@ -4076,36 +4084,45 @@ that calls API methods.
 `LobbyGrain` is a singleton grain (per game mode) that manages matchmaking queues.
 
 ```csharp
-// In IProfileService implementation:
-public async Task RequestMatch(int playerCount)
+// Server: services.AddSharedMetaLobby();   (inside ConfigureMeta's service registration)
+
+// Declare the dependency; the generator injects it as LobbyRequester.
+[MetaServiceImpl(typeof(IProfileService), typeof(ProfileState), typeof(ILobbyRequester))]
+public partial class ProfileService : IProfileService
 {
-    var lobbyRequester = Context.ResolveService<ILobbyRequester>();
-    await lobbyRequester.RequestMatchAsync(
-        Context.EntityId, Context.CallerId!, playerCount);
+    public async Task RequestMatch(int playerCount)
+    {
+        var accepted = await LobbyRequester.RequestMatchAsync(new MatchRequest
+        {
+            GameMode = "duel",
+            PlayerCount = playerCount,   // 2..LobbyGrain.MaxPlayersPerMatch
+            SkillRating = State.Rating,  // optional
+            MaxWaitSeconds = 60,         // 0 = no limit
+        });
+        State.Searching = accepted;
+    }
 }
 ```
 
-### LobbyGrain Flow
+### LobbyGrain Flow (reference implementation)
 
-1. Player calls `RequestMatch` → their profile entity calls `LobbyGrain.RequestMatchAsync()`
-2. `LobbyGrain` adds player to queue, periodically checks for enough players
-3. When match forms: awaits `_players.OnMatchFoundAsync(entityId, evt)` per player
-4. That dispatches `OnMatchFound` on the player's profile entity, updating state with match info
-5. All subscribers of each entity receive the match notification as a broadcast
+1. Player calls `RequestMatch` → their profile entity calls `LobbyGrain.RequestMatchAsync()`.
+2. The lobby queues the player in arrival order, grouped by player count; a group that reaches its count forms a match at once (with ratings: the oldest waiting player plus the closest-rated others).
+3. After the request returns, every matched player gets `OnMatchFound`; players still waiting in the group get `OnMatchmakingUpdate`. Callbacks never run inside the request — the requesting entity is waiting on the lobby.
+4. `MaxWaitSeconds` elapsed → removed with `OnMatchCancelled(Timeout)`. `CancelMatchAsync` answers the caller directly (no callback into it).
+5. Each callback is a server-mode call on the player's entity, so its subscribers receive it as a broadcast.
+
+The queue is in memory; the grain stays active while anyone waits, so only a silo failure loses it (the game re-requests). Write your own lobby grain if the queue must survive that.
 
 ### Client-Side Match Notification
 
 ```csharp
-// Subscribe to match found event
-client.Resolver.OnMethodReplayed<MatchFoundEvent>(
-    profileEntityId,
-    GameMethodIds.IProfileService_OnMatchFound_v0,
-    e =>
-    {
-        Console.WriteLine($"Match found! ID: {e.MatchId}");
-        // Join the match entity
-    }
-);
+// Subscribe to match found event (OnMatchFound declares ReplayEvents = ReplayEvents.After)
+profileApi.OnMatchFound_Replayed += e =>
+{
+    Console.WriteLine($"Match found! ID: {e.MatchId}");
+    // Join the match entity
+};
 
 // Request match via profile service
 await profileApi.RequestMatchAsync(2);
@@ -4216,19 +4233,23 @@ public interface IDesyncDiagnostics
     // Patch-level desync (deep desync, 0.7.0+)
     void OnPatchDesync(string serviceName, string methodName,
         uint serverCrc, uint localCrc);
-    void OnCrossEntityResult(string entityId, string serviceName,
-        string methodName, byte[]? resultBytes);
+    // Every nested cross-entity result the server recorded (CrossOptimistic), for logging
+    void OnCrossEntityResult(string entityId, ushort methodId, byte[]? resultBytes);
+    // A nested cross-entity call returned a different value locally than on the server
+    void OnCrossEntityResultMismatch(string serviceName, string methodName, string targetEntityId,
+        ushort serverMethodId, byte[] serverResultBytes, byte[] localResultBytes) { }
     Task<StateComparisonResult> CompareFullStateAsync(string entityId);
 }
 ```
 
-There are three independent desync detection layers, each fires its own callback:
+There are four independent desync detection layers, each fires its own callback:
 
 | Layer | When it fires | What it catches |
 |-------|---------------|-----------------|
 | **Result** | `OnResultMismatch` — return value bytes differ | Different return values from local vs server execution |
 | **Random** | `OnRandomDesync` — scroll delta differs (method name `"[NamedRandom:{i}]"` suffix for named streams) | Mismatched number of `Context.Random` or `[NamedRandom]` calls |
 | **Patch** (deep desync) | `OnPatchDesync` — patch CRC differs | State mutations differ even when return values match |
+| **Cross-entity** (CrossOptimistic) | `OnCrossEntityResultMismatch` — serialized nested result differs | A nested call (`Wallet.TrySpend`) decided differently locally, so the outer method ran on divergent input |
 
 Result-level catches the easy cases. Patch-level catches "the method returned `true` on both sides but wrote different values to the state" — for example, `state.Money = rng.Next(100)` with `System.Random`. See [Deep Desync Detection](#deep-desync-detection-070) below.
 
@@ -4288,7 +4309,7 @@ public partial class ExpeditionService : IExpeditionService { … }
 
 The generator produces a `_PatchTracked` copy of the service class where every `State.X = …` write routes through a generated `{State}PatchWrapper`, recording the field id and serialized value into a `PatchNode` tree. Server computes FNV-1a CRC of the serialized tree after each call; client does the same for its local execution; the CRCs are compared in the existing `OnResult/OnRandom` validation pipeline. Mismatch fires `OnPatchDesync`.
 
-> **0.24.2+:** the `_PatchTracked` copy is no longer DeepDesync-exclusive. It is also auto-generated (per state, including siblings) for **force-patch-able** services so force-patch produces a real diff — see *ServerPatch Mode → Auto-generated patch-tracking copy*. `DeepDesync = true` still forces the copy (for CRC detection) even when the service isn't force-patch-able. The compile-time tracking guard below applies to both.
+> **0.24.2+:** the `_PatchTracked` copy is no longer DeepDesync-exclusive. It is also auto-generated (per state, including siblings) for **force-patch-able** services so force-patch produces a real diff — see *ServerPatch Mode → Auto-generated patch-tracking copy*. `DeepDesync = true` still forces the copy (for CRC detection) even when the service isn't force-patch-able. The rules for helpers, raw objects and adapters below apply to both.
 
 **Runtime activation** is a separate, server-owned decision:
 
@@ -4414,25 +4435,47 @@ public partial class PartyService : IPartyService
 }
 ```
 
-**Compile-time tracking guard.** Helper methods that look up an element must be typed as `{Element}PatchWrapper`, not raw `{Element}`. The same source compiles in both the regular service class and the generated `_PatchTracked` copy thanks to a one-way `implicit operator {Wrapper}({State}?)`. The reverse direction is intentionally absent — returning raw `Hero` from a helper compiles in the regular branch but fails the `_PatchTracked` copy with `CS0029`, catching silent loss of patch tracking at compile time.
+**Helpers and raw objects.** In the `_PatchTracked` copy, state values are wrappers; the original code keeps raw types and still compiles:
+- Methods of the service itself are retyped in the copy (signatures, typed locals), so a private helper `Hero? FindById(int id)` returns a `HeroPatchWrapper` there. Use `var` for locals.
+- A **static helper in a `partial` class** gets a generated wrapper overload: a pass-through when it only reads its arguments, a tracked copy of its body when it writes. Overload resolution picks it in tracked code.
+- Anything else that receives a raw state object — a helper in a non-`partial` class, a method of another assembly, a store into a raw field — gets it through the wrapper's conversion to the raw type. That object is **marked whole and final** (it travels whole, serialized at the end of the call), and **SMPATCH002** reports the line with the fix: make the class `partial`, add a wrapper overload, declare the member on the `partial` wrapper, or mark the parameter `[PatchWhole]` to accept whole and silence the warning.
+- Arguments a helper only reads are passed raw and unmarked (`PatchRead.Raw`), so lookups cost nothing.
 
 ```csharp
-private PartyStatePatchWrapper.HeroPatchWrapper? FindById(int heroId)
-    => state.Heroes.FirstOrDefault(h => h.Id == heroId);
+public static partial class HeroRules           // partial → tracked overload generated
+{
+    public static void Award(Hero hero, int exp) => hero.Exp += exp;
+}
 
 public void AwardExpById(int heroId, int amount)
 {
-    var hero = FindById(heroId);    // var = HeroPatchWrapper in _PatchTracked
-    if (hero != null) hero.Exp += amount;
+    var hero = state.Heroes.FirstOrDefault(h => h.Id == heroId);   // HeroPatchWrapper in the copy
+    if (hero != null) HeroRules.Award(hero, amount);                // tracked: Heroes/[i]/Exp only
 }
 ```
 
-If you write `Hero? FindById(...)` instead, the regular branch compiles fine (it returns raw `Hero` from `List<Hero>.FirstOrDefault`), but the `_PatchTracked` branch fails:
+**Opaque types and `[PatchAdapter]`.** A member type the generator cannot wrap — a serialized member with a non-public setter, a ref indexer, an API of its own — is a terminal: it travels whole when written, and SMPATCH001 reports it. An adapter makes its writes visible:
+
+```csharp
+[PatchAdapter(typeof(BagPatchAdapter<,>))]          // or [assembly: PatchAdapter(typeof(Bag<,>), typeof(BagPatchAdapter<,>))]
+public sealed partial class Bag<TKey, TValue> where TKey : struct, Enum   // [MemoryPackable], constructors omitted
+{
+    [MemoryPackOrder(0)] public TValue[] Values { get; private set; }
+    public ref TValue this[TKey key] => ref Values[Convert.ToInt32(key)];
+}
+
+public sealed partial class BagPatchAdapter<TKey, TValue> : PatchAdapter<Bag<TKey, TValue>>
+    where TKey : struct, Enum
+{
+    public TValue this[TKey key]
+    {
+        get => Raw[key];
+        set { Raw[key] = value; MarkChanged(); }     // the member travels whole, once, at the end of the call
+    }
+}
 ```
-error CS0029: Cannot implicitly convert type
-'PartyStatePatchWrapper.HeroPatchWrapper' to 'Hero'
-```
-Use `var` for locals so the same source works in both branches.
+
+The generator completes the adapter's constructor and conversions; services write `State.Cargo[res] += 5` unchanged.
 
 **Structural ops.** `Add` / `Insert` / `RemoveAt` / `Remove` / `Clear` and indexer assignment record individual `PatchListOp` entries on the collection node's `StructuralOps` list:
 
@@ -4467,11 +4510,24 @@ The receiver applies all ops in submission order — `FullReplace` → `Insert` 
 
 **Scalar lists also benefit.** `PatchableList<T>` for `List<int>`, `List<byte>`, `List<string>`, etc. uses op-based recording in 0.9.0. A single `state.Cells[5] = newValue` writes one `Set` op instead of dumping the entire array — important for things like `List<byte> Cells` map data.
 
+**Dictionaries travel per entry.** A `Dictionary<K, V>` field records changes under the entry's key (`PatchChildKind.EntryByKey`, key serialized in `PatchNode.Key`):
+
+| Operation | Patch |
+|-----------|-------|
+| `state.Players[id].Gold += 5` (value has a patch wrapper) | `{id}` entry with the `Gold` field only |
+| `state.Players[id] = p`, `Add`, `TryAdd` | `{id}` entry with the value as it is at the end of the call |
+| `Remove(id)` | `{id}` entry, `EntryRemoved` |
+| `Clear()` | a `Clear` op on the dictionary, then the entries set afterwards |
+| raw `Dictionary` access (SMPATCH002), `SetDirty()`, reassigning the field | the whole dictionary, packed in key order |
+
+Entries read but not written stay out of the patch. **Iteration order is not replicated**: the client ends up with the same entries, not the same order (an added key may take a removed key's slot on one side only). Shared logic must not depend on it (see Common Desync Causes, item 3). Desync tooling compares content: entries in a patch are sorted by key, a dictionary or hash set shipped whole is packed in key order, and `DeepStateCheck` compares the generated `{State}CanonicalHash`, which hashes dictionaries and hash sets as unordered sets. A type the hash cannot walk (non-public serialized members) is hashed through its serialized bytes; if those contain a dictionary or set, SMHASH001 asks it to implement `ICanonicalHashable`.
+
 ### Common Desync Causes
 
 1. **Using `System.Random`** instead of `Context.Random` — different seeds
 2. **Using `DateTime.Now`** instead of `Context.ServerTimeTicks` — clock difference
-3. **Dictionary iteration order** — different on client vs server
+3. **Dictionary / HashSet iteration order** — the order is the history of inserts and removals, not the content: a server dictionary that had removals and the client's copy rebuilt from a snapshot or patch enumerate the same entries differently. Per-entry ServerPatch dictionaries diverge in order the same way. Logic that iterates them (first match, accumulation with side effects, a random draw per element, float sums) diverges. `DeepStateCheck` and deep desync compare content and do not flag order alone; logic that depends on order is still a bug. Iterate in a defined order (`OrderBy(k => k)`), or keep a list.
+   The analyzer checks client-run code — Optimistic, Server (the client replays the body), CrossOptimistic, and the methods they call — for loops and queries over dictionaries / hash sets that come from state (method arguments and configs are deserialized identically on both sides and are not reported): SMORDER001 for `First` / `ElementAt` / `Take` / `ToList` / `MinBy` / floating-point `Sum`… without an `OrderBy`, SMORDER002 for a `foreach`. A loop whose result does not depend on the order (a count, an integer sum, removal by key, a lookup of a unique key) states it with `.Unordered()` (`foreach (var p in State.Players.Values.Unordered())`, no allocation); SMORDER003 then checks its body for what does depend on the order — a random draw, a floating-point accumulation, appending to a list.
 4. **Floating point operations** — platform-dependent precision (see below)
 5. **LINQ with unordered collections** — `FirstOrDefault` on HashSet
 6. **Async methods in broadcast replay** — must complete synchronously. If a method returns `Task`, the framework logs an error if the Task is not immediately completed. Check for network calls or async subscribe in the replay path.
@@ -4631,29 +4687,53 @@ Both MemoryPack and the SharedMeta source generator require `partial`. If you fo
 
 ## 20. Code Generation Reference
 
-The source generator (`SharedMeta.Generator`) scans assemblies for attributes and generates:
+The source generator (`SharedMeta.Generator`) scans assemblies for attributes and generates the files below. Per-type file names are prefixed with the type's namespace (`MyGame.Shared.IShopDispatcher.g.cs`), so same-named types in different namespaces never collide.
 
 | Input | Output | Description |
 |-------|--------|-------------|
-| `[MetaService]` interface | `*Dispatcher.g.cs` | Server-side method routing (switch-based) |
-| `[MetaService]` interface | `*ApiClient.g.cs` | Typed async client with execution mode handling |
-| `[MetaService]` interface | `*ServiceExtensions.g.cs` | DI registration helpers |
-| `[MetaServiceImpl]` class | `*.Context.g.cs` | Context injection (State, CallerId, dependencies) |
-| Assembly with `[MetaService]` | `ServerMetaConfiguration.g.cs` | MetaProvider generation, service wiring |
-| `[Tracked]` field | `ChangeTracking.g.cs` | Push-based change tracking properties for UI binding (client-only) |
+| `[MetaService]` interface | `I{Svc}Dispatcher.g.cs` | Server-side method routing (switch on `GameMethodIds`), plus `I{Svc}SignalDispatcher` when the service has Signal methods |
+| `[MetaService]` interface | `{Svc}ApiClient.g.cs` | Typed client: `{Method}Async` per mode, `{Method}Sync`, `{Method}Signal`, replay events. Query methods have no member here |
+| `[MetaService]` interface | `{Svc}QueryApi.g.cs` | `{Svc}QueryApi` / `{Svc}EntityQueryApi` for `Mode = Query` methods (no subscription) |
+| `[MetaService]` interface | `{Svc}ServerApi.g.cs` | `grainFactory.GetServerApi<I{Svc}>(entityId)` — call meta methods from server code (excludes Query / LocalQuery / Signal) |
+| `[MetaService]` interface | `{Svc}ServiceExtensions.g.cs` | `MetaServiceConfig` registration, method-id set, foreign-service replay dispatcher |
+| `[MetaService]` set (per assembly) | `GameServiceDiscovery.g.cs` | `GameMethodIds`, `ClientSignature`, `ServerSignature` |
+| `[MetaService]` set (per assembly) | `MetaClientExtensions.g.cs` | `RegisterAllServices()`, `Get{Svc}Async()`, `TryGet{Svc}()`, `MetaRefs` |
+| `[MetaServiceContract]` interface | `I{Contract}ServerApi.g.cs` | Awaitable mirror for calling a service through its contract |
+| `[MetaServiceImpl]` class | `{Impl}.Context.g.cs` | Context injection: `State`, `{Name}` configs, `{Name}Random`, dependency accessors |
+| `[MetaServiceImpl]` with dependencies | `{Ns}_{Dep}_EntityCallerHelpers.g.cs` | `I{Dep}EntityCaller` + Recorder / Replayer / LocalEntityCaller / SiblingCaller for cross-entity calls |
+| `[MetaServiceImpl]` on a patch-tracked state | `{Impl}_PatchTracked.g.cs` | Copy of the impl whose `State` is the patch wrapper (ServerPatch, force-patch, deep desync) |
+| `[MetaServiceImpl]` with Query / LocalQuery methods | `{Impl}.ReadOnlyChecks.g.cs` | `#error` per read-only contract violation (only emitted when there is one) |
+| `[ServerMetaService]` interface | `{Svc}Recorder.g.cs`, `{Svc}Replayer.g.cs` | Server records bridge results, client replays them |
+| `[StatelessMetaService]` + impl | `{Impl}.Context.g.cs`, `I{Svc}StatelessClientExtensions.g.cs`, `GeneratedStatelessConfigVersionSource.g.cs` | Typed `Config`, `client.Get{Svc}Async()`, server-side version source |
+| `ISharedState` class (directly or via a base class) | `{State}Patch.g.cs`, `{State}PatchSchema.g.cs` | `{State}PatchWrapper` / `{State}PatchApplier` for ServerPatch and deep desync; schema for desync rendering |
+| `[Tracked]` field | `ChangeTracking.g.cs` | Tracked properties, `TrackingProperty` enum, `Tracked{Type}` subscriptions (client-only) |
+| Assembly with `[MetaServiceImpl]` (shared project) | `ServerMetaConfiguration.g.cs` (`#if SHAREDMETA_SERVER`) | Same as below, compiled only where `SHAREDMETA_SERVER` is defined |
+| Server project referencing a shared assembly | `ServerMetaConfiguration.g.cs`, `{Svc}ServerApi.g.cs` | `Generated{State}MetaProvider`, `ConfigureMeta()`, config sources and catalog |
+| Compilation (per assembly) | `DesyncFormatters.g.cs` | `MetaDescribe` overloads so desync messages print member values |
+| Compilation with MessagePack resolvers | `GeneratedMetaMessagePackConfiguration.g.cs` | Composite resolver over every referenced generated resolver |
 | Server project referencing `[assembly: MetaCallTapProvider]` (e.g. `SharedMeta.Inspector`) | `MetaMethodDescriptors.g.cs` + call-tap wrappers in `ServerMetaConfiguration.g.cs` | `GeneratedMetaMethodDescriptors` (method table, argument/result codecs on wire types) and `DispatchCall` / `DispatchSignal` / init wrapped in `IMetaCallTap`. Without the marker the output is byte-for-byte unchanged |
+
+**Build diagnostics.** Misconfigurations that the generator can see fail the build rather than the first call. The `SHMETA_*` ids are proper diagnostics (suppressible with `#pragma`); the rest arrive as `#error` (CS1029) inside the generated file that names the problem:
+
+| Id | Raised when |
+|----|-------------|
+| `SHMETA_OPT_GLOBAL` | `Optimistic` / `CrossOptimistic` method (including no `Mode`) on an `[EntityScope(Global)]` service that declares a config — opt out with `AllowOptimisticOnGlobal = true` |
+| `SHMETA_DSC_MODE` | `DeepStateCheck` on a method whose effective mode is not `Optimistic` |
+| `#error` | read-only contract violations, misdeclared `[Tracked]` fields, `Sync` on non-Optimistic methods, `SkipServerOnFalse` on void / non-Optimistic methods, value-returning Notification, LocalQuery returning a `Task`, missing transformer configs, and similar |
 
 ### Dispatcher Pattern (generated)
 
 ```csharp
-// Generated switch-based routing (no reflection)
-public DispatchResult DispatchCall(string serviceName, string methodName, byte[] payload)
+// Generated switch-based routing (no reflection). Methods are addressed by a ushort id
+// from the generated GameMethodIds table — no service/method name strings on the wire.
+protected override ValueTask<DispatchResult> DispatchCall(ushort methodId, ReadOnlyMemory<byte> payload)
 {
-    return serviceName switch
+    return methodId switch
     {
-        "ICardGameService" => DispatchCardGameService(methodName, payload),
-        "IProfileService" => DispatchProfileService(methodName, payload),
-        _ => throw new InvalidOperationException($"Unknown service: {serviceName}")
+        GameMethodIds.ICardGameService_PlayCard_v0 => ICardGameServiceDispatcher.Dispatch(GetCardGameService(), methodId, payload, Context.Serializer),
+        GameMethodIds.IProfileService_SetName_v0   => IProfileServiceDispatcher.Dispatch(GetProfileService(), methodId, payload, Context.Serializer),
+        // ...one case per (service, method alias, version)
+        _ => throw new InvalidOperationException($"Unknown method id: {methodId}")
     };
 }
 ```
@@ -4662,7 +4742,7 @@ public DispatchResult DispatchCall(string serviceName, string methodName, byte[]
 
 The generator emits a `MetaClientSignature` constant containing every `[MetaMethod]` the client knows about. On `SessionConnect` the client sends just its `ClientSignatureHash` (8 bytes). The server side:
 
-1. Looks up the hash in its silo-local cache. **Known + same `ServerSignatureHash` as client's cached entry** → ships back a `ClientSignatureAnnotated` (verdict + id-translation array) directly on the SessionConnect response. **Unknown OR server redeployed** → returns `NeedsSignatureRegistration = true`, prompting the client to follow up with `RegisterClientSignatureRequest` carrying the full signature; server computes the annotation, persists the signature, returns the annotation on the phase-2 response.
+1. Looks up the hash in its silo-local cache. **Known + same `ServerSignatureHash` as client's cached entry** → ships back a `ClientSignatureAnnotated` (verdict + id-translation array) directly on the SessionConnect response. **Unknown OR server redeployed** → returns `NeedsSignatureRegistration = true`, prompting the client to follow up with `RegisterClientSignatureRequest` carrying the full signature; server computes the annotation, persists the signature, returns the annotation on the phase-2 response. Phase 2 is accepted only on the connection whose SessionConnect succeeded, with its own `SessionId`. The server recomputes `MetaClientSignature.ComputeHash()` (SHA-256 of the canonical content, first 8 bytes) and refuses a signature whose hash does not follow from its content, repeats a method id, or exceeds the size limits — the registry is cluster-wide and keyed by hash, so otherwise the first registrant of a build's hash would decide its method table for everyone.
 2. The annotation lives on the silo-local cache for the lifetime of the silo; the underlying signature is persisted in `IClientSignatureGrain` keyed by hash and survives silo restarts.
 
 **Client wiring is automatic (0.24.0+).** The generator publishes the assembly's `GameServiceDiscoveryBase.ClientSignature` into `ClientSignatureDefault.Value` — from the generated `RegisterAllServices()` (primary path, works on Unity) and, on net5+, additionally from a module initializer. The client resolves that default at connect time when `MetaClientOptions.ClientSignature` is left null — so a normal client needs **no** manual wiring (just call `RegisterAllServices()` before connecting, as usual). Set `MetaClientOptions.ClientSignature` explicitly only to pin one signature when several signature-bearing assemblies are loaded (last writer otherwise wins). To force legacy opt-out (Hash=0, no negotiation) set `MetaClientOptions.DisableClientSignatureNegotiation = true` — but note 0.24.0 servers reject Hash=0 on RPC dispatch, so opt-out only works against a pre-0.24 server.
@@ -4684,7 +4764,7 @@ public enum MethodStatus : byte { Ok, ForceServerPatch, Rejected }
 
 **What goes into the signature hashes:**
 - `MetaClientSignature.SignatureHash` = FNV-1a over canonical `{ServiceName}.{MethodAlias}@{Version}#{ArgHash}` lines, sorted.
-- `MetaServerSignature.SignatureHash` = same, plus per-method server-only fields (`MinCompatibleVersion`, `GenerateClientApi`, `ConfigTypeFullName`, `PatchTrackingAvailable`) and `[MetaConfigStructureBoundary]` declarations.
+- `MetaServerSignature.SignatureHash` = same, plus per-method server-only fields (`MinCompatibleVersion`, `GenerateClientApi`, `ConfigTypeFullNames`, `PatchTrackingAvailable`) and `[MetaConfigStructureBoundary]` declarations.
 
 **What the per-method `Statuses[clientId]` verdict can be:**
 - `Ok` (default) — the client's `Version` exactly matches a version the server still declares; call proceeds normally on the wire.
@@ -4706,7 +4786,7 @@ Handshake[playerX] phase-2 REGISTER: clientHash=0x... (47 methods) -> serverHash
 
 ### Method Version (`MetaMethod.Version`)
 
-The `Version` property on `[MetaMethod]` is transmitted in `RpcCall.MethodVersion`. Use it for gradual rollout when you need to support old and new clients simultaneously:
+The `Version` property on `[MetaMethod]` is part of the method's identity: each `(alias, version)` pair gets its own `GameMethodIds` entry, and the call carries only that `ushort MethodId`. Use it for gradual rollout when you need to support old and new clients simultaneously:
 
 ```csharp
 [MetaMethod(Mode = ExecutionMode.Optimistic, Version = 0)]
@@ -4717,10 +4797,27 @@ bool PlayCard(Card card);
 bool PlayCardV2(Card card, bool autoDefend);
 ```
 
-The server dispatcher receives `MethodVersion` and can route to different implementations. Combined with signature validation, this allows controlled API evolution:
+Each version is a separate dispatcher case, so the server routes an old client's id to the old body. Combined with signature negotiation, this allows controlled API evolution:
 
-1. **Signature validation** catches accidental breaking changes at connection time
-2. **MethodVersion** enables intentional coexistence of old and new method signatures
+1. **Signature negotiation** catches accidental breaking changes at connection time
+2. **Method versions** enable intentional coexistence of old and new method signatures
+
+### Several Service Assemblies (`[MetaMethodIdRange]`)
+
+Method ids are compile-time constants inside each assembly that declares `[MetaService]` interfaces. A process that loads two such assemblies (a server hosting `Auth.Shared` and `Gameplay.Shared`, a client using both, or a shared assembly that references another) needs them to number methods in disjoint ranges:
+
+```csharp
+// Gameplay.Shared/AssemblyInfo.cs — Auth.Shared keeps the default range from 0
+[assembly: SharedMeta.Core.MetaMethodIdRange(1000)]
+```
+
+- Without the attribute an assembly numbers from 0, so a single service assembly needs nothing.
+- Any build that sees two overlapping ranges fails with `SHMETA_ID_RANGE`; a range running past `0xFFFE` fails with `SHMETA_ID_OVERFLOW`. Each service assembly records its range in a generated `[assembly: MetaServiceAssembly(...)]`, which is what referencing builds check.
+- Each service assembly needs its own interface namespaces: `GameMethodIds`, `GameServiceDiscoveryBase` and the client aggregates are generated per interface namespace, so two assemblies declaring `[MetaService]` interfaces in the same namespace fail with `SHMETA_SERVICE_NS`.
+- A service in one assembly may bind a state declared in another (`Gameplay.Shared` adding a service over `Auth.Shared`'s state); each method keeps its own assembly's id.
+- The server registers `MetaServerSignature.Merge(...)` over every referenced service assembly; on the client each assembly adds its signature to `ClientSignatureDefault` and the default is their merge (`MetaClientSignature.Merge` for an explicit `MetaClientOptions.ClientSignature`).
+- Ranges may move or grow between releases. The handshake matches client and server methods by `(service, alias, version)`, never by number; the start is folded into the signature hashes, so a moved range re-registers once.
+- Server-side tables indexed by method id are sized by `MetaServerSignature.MethodIdCapacity` (highest id + 1), not `Methods.Count`.
 
 ### `[GeneratedFromMetaMethod]` — IDE-tool linkback (0.16.0+)
 
@@ -4728,6 +4825,7 @@ Every method emitted as a mirror of a `[MetaMethod]` is stamped with `[Generated
 
 * `*ApiClient.{Name}Async` / `{Name}Sync` / `{Name}Signal`
 * `*EntityQueryApi.{Name}Async`
+* `{Service}ServerApi.{Name}Async`
 * `{I}EntityCaller.{Name}Async` (the cross-entity caller interface)
 * `{Service}EntityRecorder.{Name}Async`, `{Service}EntityReplayer.{Name}Async`, `{Service}LocalEntityCaller.{Name}Async` (its three runtime implementations)
 
@@ -4751,16 +4849,20 @@ The runtime ignores the attribute. It is purely a marker for downstream tooling.
 | Attribute | Target | Description |
 |-----------|--------|-------------|
 | `[MetaService]` | Interface | Marks shared service for code generation |
-| `[MetaMethod]` | Method | Configures execution mode, alias, versioning |
-| `[MetaServiceImpl]` | Class | Marks service implementation for context injection |
+| `[MetaMethod]` | Method | Configures execution mode, alias, versioning (see properties below). Read through the compiler, so `using static SharedMeta.Core.ExecutionMode;` and named constants work |
+| `[MetaServiceImpl(typeof(IService), typeof(TState), params Type[] deps)]` | Class | Marks service implementation for context injection; `deps` declares cross-entity / sibling / bridge / stateless dependencies. `DeepDesync = true` forces the patch-tracked copy. The class may have any name and namespace, but must be in the same assembly as its interface (client code for the interface is generated there) |
+| `[MetaServiceContract]` | Interface | Contract a service may inherit; generates `I{Contract}ServerApi` so server code can call any implementing service through it. Inherited contract methods get `[MetaMethod]` on the impl class |
+| `[EntityScope(EntityScope.X)]` | Class (state) | `Private` (default), `Shared` or `Global` — governs config pinning and who may join (§3) |
+| `[NamedRandom("Name")]` | Class (state) | Independent deterministic random stream, exposed as `{Name}Random` (§5). `Seed = "..."` pins a fixed seed |
+| `[MetaConfigStructureBoundary("M.m", Reason = ...)]` | Class (config) | Clients whose resolved config is below `M.m` are forced to ServerPatch for services bound to this config |
 | `[MetaInit]` | Method | State initialization/migration. One- or two-arg form: `Init(int version)` or `Init(int version, int target)` |
 | `[MetaStateVersion(N, "M.m", typeof(TConfig))]` | Class (state) | Schema migration breakpoint — schema N requires `TConfig >= M.m`. Multiple per state form an AND gate. (0.19.0+) |
-| `[NoMigrate]` | Method | Skip lazy migration; pin `Context.Config` to the schema-floor branch. (0.19.0+) |
+| `[NoMigrate]` | Method | Skip lazy migration; pin each gated config to its schema-floor branch. (0.19.0+) |
 | `[MinStateVersion(N)]` | Method | Cap migration target at schema N for this method. (0.19.0+) |
 | `[MetaConfig]` | Class | Marks a class as static game configuration |
-| `[ServiceConfig(typeof(TConfig), "Name")]` | Interface | Independently-versioned config, repeatable, all symmetric (no privileged "primary") — resolves synchronously in every execution mode; replaces `[MetaService].ConfigType`/`DefaultConfig` (obsolete but functional). (0.33.0+) |
+| `[ServiceConfig(typeof(TConfig), "Name")]` | Interface | Independently-versioned config, repeatable, all symmetric (no privileged "primary") — resolves synchronously in every execution mode; the only way to bind a config. (0.33.0+) |
 | `[MetaConfigVersion(Client = …, Config = …)]` | Class (config) | Per-client config branch routing rule. Pattern grammar: literal / `x` capture / `N+` range / `*` wildcard. Multiple per class. (0.19.0+) |
-| `[SharedState]` | Class | Marks shared state entity |
+| `[SharedState]` | Class | Optional readability marker; no effect on generation or runtime — state classes are recognized by `ISharedState` |
 | `[Tracked]` | Field | Push-based change tracking property for UI binding (client-only) |
 | `[Trigger]` | Method | Auto-execute after condition on another method |
 | `[MetaMethod(ReplayEvents = ...)]` | Method | Client-side UI events around an incoming broadcast: `On{Method}_Replaying` (before local state changes) / `On{Method}_Replayed` (after). Opt-in; default `None`. (0.41.0+) |
@@ -4773,8 +4875,13 @@ The runtime ignores the attribute. It is purely a marker for downstream tooling.
 | `[Transformer]` | Class | Register argument transformer |
 | `[Transform]` | Parameter | Explicit transformer for parameter |
 | `[SkipTransform]` | Parameter | Disable auto-transformation |
-| `[OrderedExecution]` | Interface | Broadcast ordering mode |
+| `[ResultComparer]` | Class | Optional marker on an `IMetaResultComparer<T>` (auto-discovered without it): `NoAutoRegister`, `Priority` |
 | `[MetaSerializer]` | Assembly | Serializer type configuration |
+| `[MetaMethodIdRange(start)]` | Assembly | First method id of this service assembly; needed only when one process loads several service assemblies (§20) |
+| `[MetaServiceAssembly]` | Assembly | Generated on every service assembly (id range, discovery and interface namespaces) — not applied by hand |
+| `[SharedMetaCompatibilityOptions(Enabled = false)]` | Assembly | Drop the signature-negotiation surface (client signature, capability gates) from generated code |
+| `[SharedMetaDiagnosticsOptions(DesyncValues = ...)]` | Assembly | Detail level of generated desync value dumps (`MetaDescribe`) |
+| `[MetaCallTapProvider]` | Assembly | Marks an `IMetaCallTap` implementation (e.g. `SharedMeta.Inspector`); referencing it makes the server generator wrap dispatch with the tap |
 | `[MemoryPackable]` | Class | MemoryPack transport serialization |
 | `[MessagePackObject]` | Class | MessagePack transport serialization |
 | `[MemoryPackOrder(n)]` | Property | MemoryPack field ordering for version tolerance |
@@ -4784,23 +4891,30 @@ The runtime ignores the attribute. It is purely a marker for downstream tooling.
 
 | Property | Type | Default | Description |
 |----------|------|---------|-------------|
-| `Mode` | ExecutionMode | Optimistic | Execution strategy |
+| `Mode` | ExecutionMode | Optimistic | Execution strategy. A method without `Mode` runs Optimistic on both sides |
+| `AllowOptimisticOnGlobal` | bool | false | Permit `Optimistic` / `CrossOptimistic` on an `[EntityScope(Global)]` service that declares a config (otherwise build error `SHMETA_OPT_GLOBAL`). Only for bodies that do not read config |
 | `Alias` | string | method name | RPC method identifier |
-| `Version` | int | 0 | Method version |
+| `Version` | int | 0 | Method version (§20) |
+| `MinCompatibleVersion` | int | 0 | Lowest client version still served; below it the method is rejected instead of force-patched |
 | `GenerateClientApi` | bool | true | Generate API client method. When `false`: client API not generated **and** the server rejects forged client RPCs to this method (cross-entity / sibling calls still work). |
-| `SkipServerOnFalse` | bool | false | Skip server if local returns false/default |
+| `SkipServerOnFalse` | bool | false | Skip the server call when the local Optimistic run returns false/default. Optimistic only |
 | `ForcePersist` | bool | false | Always persist after execution |
-| `Query` | bool | false | Callable without subscribing (read-only, no broadcast/replay) |
+| `Sync` | SyncApi | None (`OnlySync` for LocalQuery) | `Generate` / `OnlySync` emit `{Method}Sync()`. Optimistic / LocalQuery only |
+| `SyncPolicy` | SyncPolicy | Throw | What `{Method}Sync` does when the mode was overridden away from Optimistic: `Throw`, `Warn`, `Silent`. A server-forced ServerPatch always throws |
+| `DeepStateCheck` | SnapshotTiming | None | Compare client/server state snapshots `Before` / `After` / `Both` the call. Optimistic only (`SHMETA_DSC_MODE`) |
+| `ReplayEvents` | ReplayEvents | None | Client UI events around an incoming broadcast (§17) |
+| `Metrics` | MetaMetrics | Default | Own metric series (`On`) or folded into `_other` (`Off`) |
 | `OpenAccess` | bool | false | Bypass EntityAccessPolicy for query methods |
+| `Query` / `Signal` | bool | false | Obsolete — use `Mode = ExecutionMode.Query` / `Signal` |
 
 ### MetaService Properties
 
 | Property | Type | Default | Description |
 |----------|------|---------|-------------|
 | `StateType` | Type | required | State class type |
-| `ConfigType` | Type | null | Explicit config type for this service |
-| `DefaultConfig` | bool | false | Use config class with `[MetaConfig(Default = true)]`. Also opts the service into the generator's auto-`StaticConfigProvider<T>(new T())` fallback on the client (0.17.0+); without this flag, an explicit `RegisterConfigProvider<T>` is required and a missing one throws at first subscribe |
 | `AccessPolicy` | EntityAccessPolicy | Open | Subscribe access control |
+| `PatchTracking` | bool | true | Generate the patch-tracked copy when the service can be force-patched; `false` rejects force-patched clients instead |
+| `Metrics` | MetaMetrics | Default | Service-wide default for `[MetaMethod(Metrics)]` |
 
 ---
 
@@ -5108,7 +5222,7 @@ app.MapSharedMetaInspectorUi("/inspector", "/mcp");       // web viewer
 
 | Category | Capabilities |
 |----------|-------------|
-| **Core** | Shared state definitions, source-generated dispatchers/API clients, context injection, 6 execution modes (Local, Optimistic, Server, CrossOptimistic, ServerPatch, ServerReplace) |
+| **Core** | Shared state definitions, source-generated dispatchers/API clients, context injection, 9 execution modes (LocalQuery, Optimistic, Server, CrossOptimistic, ServerPatch, ServerReplace, Query, Signal, Notification) |
 | **Networking** | SignalR (WebSocket), HTTP Long-Polling, BestHTTP (Unity all platforms incl. WebGL), InProcess (testing). All transports implement `IConnection` — swappable at configuration time |
 | **Session** | Per-player session management, reconnection with missed packet replay, request idempotency via RequestId, session supersede (single active session per player), optional server-side RPC reordering with stall notifications (0.8.0+) |
 | **Broadcast Ordering** | Per-entity sequence ordering, RPC broadcast bundling, deferred responses for gap filling |
@@ -5127,7 +5241,6 @@ app.MapSharedMetaInspectorUi("/inspector", "/mcp");       // web viewer
 
 - Unit & integration test framework improvements
 - Multi-node cluster deployment support
-- Unity UPM package with editor tools and IL2CPP/WebGL support
 
 ---
 
@@ -5215,32 +5328,9 @@ builder.Host.UseOrleans(silo =>
 
 builder.Services.AddSignalR();
 var app = builder.Build();
-app.MapMetaHub("/meta");  // SignalR endpoint
+app.MapHub<MetaHub>("/meta");  // SignalR endpoint
 app.Run();
 ```
-
-#### Optional: Outgoing-payload pool (0.23.0+)
-
-`PooledPayloadRegistry` is a silo-scoped ref-counted byte-buffer pool. When enabled, broadcast and response payloads serialize into pool slots instead of fresh `byte[]` per call — fan-out reuses one buffer across N receivers. Default OFF; opt in once profiling shows the pool pays off for your workload (it favours high-fan-out broadcasts; single-receiver paths see no win).
-
-```csharp
-silo.AddStartupTask<PooledPayloadRegistryStartupTask>()   // assigns unique SiloId via cluster-singleton coordinator grain
-    .ConfigureServices(services =>
-    {
-        services.AddSingleton<IMetaSerializer>(new MemoryPackMetaSerializer());
-        services.Configure<PooledPayloadOptions>(o =>
-        {
-            o.UsePoolPath   = true;   // route broadcast/response through ref-counted slots
-            o.EnableHistory = false;  // per-slot Acquire/IncrementRef/Release stack capture (debug only)
-        });
-        services.AddSingleton<PooledPayloadRegistry>();
-        services.ConfigureMeta();
-    });
-```
-
-When OFF, `MetaProviderBase.PackBroadcastVariant` falls back to a fresh `byte[]` wrapped as `PooledPayload(bytes, 0)` — GC-managed, no pool plumbing involved at runtime. The wire shape is identical either way; the difference is just where the bytes live.
-
-> **Note.** Intermediate serializations (dispatcher result, patch tree, state pack) always route through the per-grain `GrainScopedSerializer` scratch buffer, regardless of `UsePoolPath`. The pool toggle only affects the outgoing wire payload. ADR: [docs/adr/0.23.0-meta-operation-unification.md](adr/0.23.0-meta-operation-unification.md).
 
 ### Step 5: Client Configuration
 
@@ -5356,7 +5446,7 @@ public partial class ExpeditionState : ISharedState
 ### Static Configuration
 
 ```csharp
-[MetaConfig(Default = true)]
+[MetaConfig]
 [MemoryPackable, MessagePackObject]
 public partial class ExpeditionConfig
 {
@@ -5371,7 +5461,7 @@ public partial class ExpeditionConfig
 }
 ```
 
-Balance parameters are served by `IMetaConfigProvider<ExpeditionConfig>` on the server, downloaded and cached by clients.
+Balance parameters are served by `IMetaConfigProvider<ExpeditionConfig>` on the server, downloaded and cached by clients. Each service binds it with `[ServiceConfig(typeof(ExpeditionConfig), "Config")]`.
 
 ### Service Interfaces
 

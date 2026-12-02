@@ -37,8 +37,8 @@ public class PatchMechanismTests
         root.Prune();
         Assert.True(root.HasChanges);
 
-        var patchBytes = _serializer.Pack(root);
-        var deserialized = _serializer.Unpack<PatchNode>(patchBytes)!;
+        var patchBytes = PatchCodec.Encode(root);
+        var deserialized = PatchCodec.Decode(patchBytes);
         CounterStatePatchApplier.Apply(copy, deserialized, _serializer);
 
         // Assert: both states match
@@ -72,8 +72,8 @@ public class PatchMechanismTests
         root.Prune();
         Assert.True(root.HasChanges);
 
-        var patchBytes = _serializer.Pack(root);
-        var patch = _serializer.Unpack<PatchNode>(patchBytes)!;
+        var patchBytes = PatchCodec.Encode(root);
+        var patch = PatchCodec.Decode(patchBytes);
         CounterStatePatchApplier.Apply(copy, patch, _serializer);
 
         // Assert
@@ -144,7 +144,7 @@ public class PatchMechanismTests
 
         root.Prune();
 
-        var patch = _serializer.Unpack<PatchNode>(_serializer.Pack(root))!;
+        var patch = PatchCodec.Decode(PatchCodec.Encode(root));
         CounterStatePatchApplier.Apply(copy, patch, _serializer);
 
         Assert.Equal(999, copy.Sum);
@@ -177,7 +177,7 @@ public class PatchMechanismTests
 
         root.Prune();
 
-        var patch = _serializer.Unpack<PatchNode>(_serializer.Pack(root))!;
+        var patch = PatchCodec.Decode(PatchCodec.Encode(root));
         CounterStatePatchApplier.Apply(copy, patch, _serializer);
 
         Assert.Single(copy.Operations);
@@ -219,8 +219,8 @@ public class PatchMechanismTests
         root.Prune();
         Assert.True(root.HasChanges);
 
-        var bytes = _serializer.Pack(root);
-        var deserialized = _serializer.Unpack<PatchNode>(bytes)!;
+        var bytes = PatchCodec.Encode(root);
+        var deserialized = PatchCodec.Decode(bytes);
 
         Assert.Equal(-1, deserialized.FieldId);
         Assert.NotNull(deserialized.Children);
@@ -256,7 +256,7 @@ public class PatchMechanismTests
         root.Prune();
         Assert.True(root.HasChanges);
 
-        var patch = _serializer.Unpack<PatchNode>(_serializer.Pack(root))!;
+        var patch = PatchCodec.Decode(PatchCodec.Encode(root));
         CounterStatePatchApplier.Apply(copy, patch, _serializer);
 
         Assert.Single(copy.Operations);

@@ -45,12 +45,13 @@ namespace SharedMeta.Server.Core.Config.Admin
         /// <summary>
         /// Publish <paramref name="bytes"/> under (name, version). Routes through
         /// <see cref="ConfigRegistryExtensions.PublishIfChangedAsync"/> — same-content
-        /// re-publish is a no-op; drift (different content under the same version) is
-        /// detected and surfaced via <paramref name="failOnDrift"/>.
-        /// Records the audit entry via <see cref="IConfigMetadataGrain"/>.
+        /// re-publish is a no-op; drift (different content under the same version) throws
+        /// <see cref="ConfigContentDriftException"/> unless <paramref name="failOnDrift"/> is false —
+        /// a published version is served as immutable, so a correction needs a new patch.
+        /// Records the audit entry via <see cref="IConfigMetadataGrain"/> when bytes were written.
         /// </summary>
         /// <param name="origin">Project-supplied label for delivery route (e.g. <c>"upload"</c>, <c>"edit"</c>).</param>
-        Task<ConfigOverview> UploadAsync(string name, string version, byte[] bytes, string origin, string publishedBy, string? notes = null, bool failOnDrift = false);
+        Task<ConfigOverview> UploadAsync(string name, string version, byte[] bytes, string origin, string publishedBy, string? notes = null, bool failOnDrift = true);
 
         /// <summary>
         /// Drop the (name, version) pair from both the registry and audit. Returns <c>false</c>

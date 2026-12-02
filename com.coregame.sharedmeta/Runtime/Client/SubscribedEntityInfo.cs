@@ -28,19 +28,10 @@ namespace SharedMeta.Client
         public Type StateType { get; init; } = null!;
 
         /// <summary>
-        /// <c>[MetaConfig]</c> class type pinned for this entity, or null if the service is
-        /// declared without a config (no <c>ConfigType</c> on <c>[MetaService]</c> and no
-        /// <c>DefaultConfig = true</c>).
+        /// The entity's configs — one per <c>[ServiceConfig]</c> type declared by any service of
+        /// its state — at the versions resolved for this client. Empty when none applies.
         /// </summary>
-        public Type? ConfigType { get; init; }
-
-        /// <summary>
-        /// Config version branch that was resolved for this client at subscribe time —
-        /// driven by <c>[MetaConfigVersion]</c> rules on the config class and the client's
-        /// app version. <see cref="MetaConfigVersion.Major"/> 0 / <see cref="MetaConfigVersion.Minor"/>
-        /// 0 means "no config or unversioned config".
-        /// </summary>
-        public MetaConfigVersion ConfigVersion { get; init; }
+        public IReadOnlyList<ResolvedConfig> Configs { get; init; } = System.Array.Empty<ResolvedConfig>();
 
         /// <summary>
         /// Service names (the <c>[MetaService]</c> interface name without leading "I" hasn't
@@ -57,11 +48,5 @@ namespace SharedMeta.Client
         /// returns. Safe to inspect on the dispatcher thread. Cast to <see cref="StateType"/>.
         /// </summary>
         public object State { get; init; } = null!;
-
-        /// <summary>
-        /// Resolved config object pinned for this entity, or null when no config applies.
-        /// Same instance that's exposed via <c>Context.Config</c> for this entity's calls.
-        /// </summary>
-        public object? Config { get; init; }
     }
 }

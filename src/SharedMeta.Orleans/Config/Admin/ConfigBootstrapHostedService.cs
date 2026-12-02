@@ -35,21 +35,23 @@ namespace SharedMeta.Orleans.Config.Admin
     public sealed class ConfigBootstrapHostedService : IHostedService
     {
         private readonly IServiceProvider _sp;
-        private readonly IConfigBootstrapper _bootstrapper;
+        private readonly IConfigBootstrapper? _bootstrapper;
         private readonly IConfigCatalog _catalog;
         private readonly IConfigRegistry _registry;
         private readonly IGrainFactory _grains;
         private readonly ConfigsOptions _options;
         private readonly ILogger<ConfigBootstrapHostedService> _logger;
 
+        /// <param name="bootstrapper">Null when configs arrive only through the admin API: nothing to
+        /// seed, but the broadcasting providers still need their warmup and shutdown.</param>
         public ConfigBootstrapHostedService(
             IServiceProvider sp,
-            IConfigBootstrapper bootstrapper,
             IConfigCatalog catalog,
             IConfigRegistry registry,
             IGrainFactory grains,
             IOptions<ConfigsOptions> options,
-            ILogger<ConfigBootstrapHostedService>? logger = null)
+            ILogger<ConfigBootstrapHostedService>? logger = null,
+            IConfigBootstrapper? bootstrapper = null)
         {
             _sp = sp;
             _bootstrapper = bootstrapper;
@@ -62,8 +64,8 @@ namespace SharedMeta.Orleans.Config.Admin
 
         public async Task StartAsync(CancellationToken cancellationToken)
         {
-            var seeder = new SeedHandler(this);
-            await _catalog.ForEachAsync(seeder, cancellationToken).ConfigureAwait(false);
+            if (_bootstrapper != null)
+                await _catalog.ForEachAsync(new SeedHandler(this), cancellationToken).ConfigureAwait(false);
 
             if (_catalog.Entries.Count > 0)
             {
@@ -100,7 +102,7 @@ namespace SharedMeta.Orleans.Config.Admin
                 }
 
                 var log = _owner._logger;
-                var version = await _owner._bootstrapper.GetVersionAsync<TConfig>(ct).ConfigureAwait(false);
+                var version = await _owner._bootstrapper!.GetVersionAsync<TConfig>(ct).ConfigureAwait(false);
                 if (version == null)
                 {
                     log.LogDebug("ConfigBootstrap: bootstrapper has no version for {Name}", fullName);
@@ -120,7 +122,7 @@ namespace SharedMeta.Orleans.Config.Admin
                 ConfigBootstrapBytes? seed;
                 try
                 {
-                    seed = await _owner._bootstrapper.GetBytesAsync<TConfig>(version.Value, ct).ConfigureAwait(false);
+                    seed = await _owner._bootstrapper!.GetBytesAsync<TConfig>(version.Value, ct).ConfigureAwait(false);
                 }
                 catch (Exception ex)
                 {
@@ -136,9 +138,14 @@ namespace SharedMeta.Orleans.Config.Admin
                     return;
                 }
 
-                var outcome = await _owner._registry.PublishIfChangedAsync<TConfig>(version.Value, seed.Bytes).ConfigureAwait(false);
+                // LoadAlways is the dev strategy whose point is that an edited file overwrites the
+                // version it reports; every other strategy refuses to change a published version.
+                var outcome = await _owner._registry.PublishIfChangedAsync<TConfig>(version.Value, seed.Bytes,
+                    failOnDrift: _owner._options.Strategy != ConfigSeedStrategy.LoadAlways).ConfigureAwait(false);
 
-                await _owner.RecordAuditAsync(fullName, version.Value, seed).ConfigureAwait(false);
+                // Unchanged wrote nothing: the audit keeps the original publish (who, when, origin).
+                if (outcome != ConfigPublishOutcome.Unchanged)
+                    await _owner.RecordAuditAsync(fullName, version.Value, seed).ConfigureAwait(false);
 
                 log.LogInformation(
                     "ConfigBootstrap: {Name} v{Version} ({Size} B, {Origin}, {Strategy}) → {Outcome}",
@@ -228,7 +235,7 @@ namespace SharedMeta.Orleans.Config.Admin
         private async Task HandleHashDiffAsync<TConfig>(string fullName, CancellationToken ct) where TConfig : class
         {
             // 1. Resolve the target branch (Major.Minor). ListVersionsAsync is ascending.
-            var reported = await _bootstrapper.GetVersionAsync<TConfig>(ct).ConfigureAwait(false);
+            var reported = await _bootstrapper!.GetVersionAsync<TConfig>(ct).ConfigureAwait(false);
             var existing = await _registry.ListVersionsAsync<TConfig>().ConfigureAwait(false);
 
             MetaConfigVersion branch;
@@ -255,7 +262,7 @@ namespace SharedMeta.Orleans.Config.Admin
             ConfigBootstrapBytes? seed;
             try
             {
-                seed = await _bootstrapper.GetBytesAsync<TConfig>(reported ?? branch, ct).ConfigureAwait(false);
+                seed = await _bootstrapper!.GetBytesAsync<TConfig>(reported ?? branch, ct).ConfigureAwait(false);
             }
             catch (Exception ex)
             {

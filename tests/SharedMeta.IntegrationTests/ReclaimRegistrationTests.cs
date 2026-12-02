@@ -39,8 +39,8 @@ public class ReclaimRegistrationTests
         var legacySession = Guid.NewGuid();
         Assert.True((await legacy.ConnectAsync(legacySession, 0, SessionConnectMode.StartNew, 0, null, "1.0.0", legacyHash)).Success);
         var legacyObserver = new CapturingObserver();
-        await legacy.SetObserverAsync(_fixture.GrainFactory.CreateObjectReference<ISessionObserver>(legacyObserver));
-        var legacySub = await legacy.SubscribeToEntityAsync(entityId, stateType, "1.0.0", legacyHash);
+        await legacy.SetObserverAsync(legacySession, _fixture.GrainFactory.CreateObjectReference<ISessionObserver>(legacyObserver));
+        var legacySub = await legacy.SubscribeToEntityAsync(legacySession, entityId, stateType, "1.0.0", legacyHash);
         Assert.True(legacySub.Success, legacySub.Error);
 
         // Current-build writer.
@@ -48,7 +48,7 @@ public class ReclaimRegistrationTests
         var writer = _fixture.GrainFactory.GetGrain<ISessionManager>(writerId);
         var writerSession = Guid.NewGuid();
         Assert.True((await writer.ConnectAsync(writerSession, 0, SessionConnectMode.StartNew, 0, null, "1.0.0", 0UL)).Success);
-        Assert.True((await writer.SubscribeToEntityAsync(entityId, stateType, "1.0.0")).Success);
+        Assert.True((await writer.SubscribeToEntityAsync(writerSession, entityId, stateType, "1.0.0")).Success);
 
         // Baseline: before any disconnect the legacy subscriber receives the patch variant.
         Assert.False((await writer.SendToEntityAsync(entityId, stateType, 1, BuildAddCall(1), 0, writerSession)).HasError);
@@ -56,7 +56,7 @@ public class ReclaimRegistrationTests
         Assert.False(Unpack(before).PatchBytes.IsEmpty);
 
         // Transport drop + Resume at the sequence the legacy client last saw → Continued.
-        await legacy.OnTransportDisconnectedAsync();
+        await legacy.OnTransportDisconnectedAsync(legacySession);
         var claims = new List<SubscriptionClaim>
         {
             new() { EntityId = entityId, StateTypeName = stateType, LastKnownEntitySequence = before.EntitySequenceNumber },
@@ -64,7 +64,7 @@ public class ReclaimRegistrationTests
         var resume = await legacy.ConnectAsync(legacySession, 0, SessionConnectMode.Resume, 0, claims, "1.0.0", legacyHash);
         Assert.True(resume.Success, resume.Error);
         Assert.Equal(SubscriptionStatus.Continued, Assert.Single(resume.Subscriptions!).Status);
-        await legacy.SetObserverAsync(_fixture.GrainFactory.CreateObjectReference<ISessionObserver>(legacyObserver));
+        await legacy.SetObserverAsync(legacySession, _fixture.GrainFactory.CreateObjectReference<ISessionObserver>(legacyObserver));
 
         // After the reclaim the legacy subscriber must still get the patch variant.
         Assert.False((await writer.SendToEntityAsync(entityId, stateType, 2, BuildAddCall(2), 0, writerSession)).HasError);
@@ -91,7 +91,7 @@ public class ReclaimRegistrationTests
             GlobalIndex = m.GlobalIndex,
         }).ToList();
 
-        var hash = (ulong)Random.Shared.NextInt64(1, long.MaxValue);
+        var hash = MetaClientSignature.ComputeHash(methods, new List<string>());
         var registry = new ClientSignatureRegistry(_fixture.GrainFactory, GameServiceDiscoveryBase.ServerSignature);
         var annotated = await registry.RegisterAsync(new MetaClientSignature
         {

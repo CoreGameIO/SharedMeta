@@ -53,7 +53,7 @@ public class InspectorClusterFixture : IAsyncLifetime
 
     public IMetaConnectionHandlerFactory CreateHandlerFactory()
     {
-        var serverSignature = SharedMeta.Test.Meta1.GameServiceDiscoveryBase.ServerSignature;
+        var serverSignature = TestClusterFixture.ServerSignature;
         return new MetaConnectionHandlerFactory(
             GrainFactory,
             new GeneratedEntityGrainResolver(),

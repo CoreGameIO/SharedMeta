@@ -123,7 +123,10 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine($"        public static async Task<{info.InterfaceFullName}> Get{info.InterfaceName}Async(this SharedMeta.Client.MetaClient client)");
             sb.AppendLine("        {");
             sb.AppendLine("            var clientAppVersion = client.ClientAppVersion ?? throw new InvalidOperationException(\"MetaClient.ClientAppVersion must be set to resolve a StatelessMetaService.\");");
-            sb.AppendLine($"            var resolved = await client.Connection.ResolveStatelessConfigVersionAsync(\"{info.ConfigName}\", clientAppVersion).ConfigureAwait(false);");
+            // Full name: two configs may share a short name across namespaces. The server source
+            // has always accepted both forms, so this stays compatible with older servers.
+            // Type.FullName, as the server's version source compares (Outer+Inner for a nested config).
+            sb.AppendLine($"            var resolved = await client.Connection.ResolveStatelessConfigVersionAsync(typeof({info.ConfigFullName}).FullName!, clientAppVersion).ConfigureAwait(false);");
             sb.AppendLine("            if (!resolved.Success)");
             sb.AppendLine($"                throw new InvalidOperationException($\"Failed to resolve config version for {info.InterfaceName}: {{resolved.Error}}\");");
             sb.AppendLine("            if (!resolved.Found)");
@@ -166,18 +169,27 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("    public sealed class GeneratedStatelessConfigVersionSource : SharedMeta.Server.Core.IConfigVersionResolutionSource");
             sb.AppendLine("    {");
 
-            // Dedup by ConfigName — several stateless services may share one config type.
+            // Dedup by full config name — several stateless services may share one config type.
             var byConfig = infos
                 .GroupBy(i => i.ConfigFullName)
                 .Select(g => g.First())
                 .ToList();
 
+            // Field names come from the full name and the short-name case only exists when it is
+            // unambiguous: two configs named alike in different namespaces otherwise produced a
+            // duplicate field (CS0102) and a duplicate case label (CS0152).
+            string FieldName(StatelessImplInfo entry)
+                => "_" + new string(entry.ConfigFullName.Select(c => char.IsLetterOrDigit(c) ? c : '_').ToArray()) + "ConfigProvider";
+            var uniqueShortNames = new HashSet<string>(byConfig.GroupBy(e => e.ConfigName).Where(g => g.Count() == 1).Select(g => g.Key));
+
             if (byConfig.Count > 0)
             {
                 foreach (var entry in byConfig)
                 {
-                    var fieldName = $"_{char.ToLower(entry.ConfigName[0])}{entry.ConfigName.Substring(1)}ConfigProvider";
-                    sb.AppendLine($"        private readonly SharedMeta.Server.Core.IMetaConfigProvider<{entry.ConfigFullName}>? {fieldName};");
+                    sb.AppendLine($"        private readonly SharedMeta.Server.Core.IMetaConfigProvider<{entry.ConfigFullName}>? {FieldName(entry)};");
+                    // Parsed once: the rules are attributes, fixed for the process.
+                    sb.AppendLine($"        private static readonly SharedMeta.Core.MetaConfigVersionResolver? {FieldName(entry)}Policy");
+                    sb.AppendLine($"            = SharedMeta.Core.MetaConfigVersionResolver.ForType(typeof({entry.ConfigFullName}));");
                 }
                 sb.AppendLine();
 
@@ -185,8 +197,7 @@ namespace SharedMeta.Generator.Generators
                 sb.AppendLine("        {");
                 foreach (var entry in byConfig)
                 {
-                    var fieldName = $"_{char.ToLower(entry.ConfigName[0])}{entry.ConfigName.Substring(1)}ConfigProvider";
-                    sb.AppendLine($"            {fieldName} = sp.GetService<SharedMeta.Server.Core.IMetaConfigProvider<{entry.ConfigFullName}>>();");
+                    sb.AppendLine($"            {FieldName(entry)} = sp.GetService<SharedMeta.Server.Core.IMetaConfigProvider<{entry.ConfigFullName}>>();");
                 }
                 sb.AppendLine("        }");
                 sb.AppendLine();
@@ -197,13 +208,15 @@ namespace SharedMeta.Generator.Generators
                 sb.AppendLine("            {");
                 foreach (var entry in byConfig)
                 {
-                    var fieldName = $"_{char.ToLower(entry.ConfigName[0])}{entry.ConfigName.Substring(1)}ConfigProvider";
-                    sb.AppendLine($"                case \"{entry.ConfigName}\":");
-                    sb.AppendLine($"                case \"{entry.ConfigFullName}\":");
+                    var fieldName = FieldName(entry);
+                    // Type.FullName is what a client sends — "Outer+Inner" for a nested config.
+                    var shortName = uniqueShortNames.Contains(entry.ConfigName) && entry.ConfigName != entry.ConfigFullName
+                        ? $" || _n == \"{entry.ConfigName}\""
+                        : "";
+                    sb.AppendLine($"                case string _n when _n == typeof({entry.ConfigFullName}).FullName{shortName}:");
                     sb.AppendLine("                {");
                     sb.AppendLine($"                    if ({fieldName} == null) return null;");
-                    sb.AppendLine($"                    var policyResolver = SharedMeta.Core.MetaConfigVersionResolver.ForType(typeof({entry.ConfigFullName}));");
-                    sb.AppendLine($"                    return {fieldName}.ResolveForClient(clientAppVersion, policyResolver);");
+                    sb.AppendLine($"                    return {fieldName}.ResolveForClient(clientAppVersion, {fieldName}Policy);");
                     sb.AppendLine("                }");
                 }
                 sb.AppendLine("                default: return null;");

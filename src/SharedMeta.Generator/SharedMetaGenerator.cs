@@ -12,6 +12,14 @@ namespace SharedMeta.Generator
     [Generator]
     public class SharedMetaGenerator : IIncrementalGenerator
     {
+        // Hint names must be unique across the generator's whole output. Short type names are
+        // not: two services or impls with the same name in different namespaces threw on the
+        // second AddSource and took the entire generator down (CS8785).
+        private static string Hint(ISymbol owner, string fileName)
+            => owner.ContainingNamespace is { IsGlobalNamespace: false } ns
+                ? ns.ToDisplayString() + "." + fileName
+                : fileName;
+
         public void Initialize(IncrementalGeneratorInitializationContext context)
         {
             // Debugging helper: Uncomment to launch debugger
@@ -36,13 +44,18 @@ namespace SharedMeta.Generator
 
                 // Its own file, emitted only on failure: reported once per service, whichever of
                 // the outputs below the service ends up producing.
-                var configErrors = Utilities.TransformerAnalysis.ConfigDeclarationErrors(symbol, ctx.SemanticModel.Compilation);
+                foreach (var diagnostic in GlobalScopeModeValidator.Validate(symbol, ctx.SemanticModel.Compilation))
+                    spc.ReportDiagnostic(diagnostic);
+                foreach (var diagnostic in DeepStateCheckModeValidator.Validate(symbol, ctx.SemanticModel.Compilation))
+                    spc.ReportDiagnostic(diagnostic);
+
+                var configErrors = Utilities.TransformerAnalysis.DeclarationErrors(symbol, ctx.SemanticModel.Compilation);
                 if (configErrors.Count > 0)
-                    spc.AddSource($"{interfaceName}TransformerConfigErrors.g.cs", string.Join("\n", configErrors) + "\n");
+                    spc.AddSource(Hint(symbol, $"{interfaceName}TransformerConfigErrors.g.cs"), string.Join("\n", configErrors) + "\n");
 
                 // Server Dispatcher Generation (with trigger support)
                 var serverSource = ServerDispatcherGenerator.Generate(interfaceName, namespaceName, node, symbol, ctx.SemanticModel.Compilation);
-                spc.AddSource($"{interfaceName}Dispatcher.g.cs", serverSource);
+                spc.AddSource(Hint(symbol, $"{interfaceName}Dispatcher.g.cs"), serverSource);
                 
                 // ApiClient Generation (INetwork-based with runtime mode switching)
                 // Replaces the old XApiClientGenerator
@@ -52,7 +65,7 @@ namespace SharedMeta.Generator
                     var baseName = interfaceName.StartsWith("I") && interfaceName.Length > 1 && char.IsUpper(interfaceName[1])
                         ? interfaceName.Substring(1)
                         : interfaceName;
-                    spc.AddSource($"{baseName}ApiClient.g.cs", simplifiedSource);
+                    spc.AddSource(Hint(symbol, $"{baseName}ApiClient.g.cs"), simplifiedSource);
                 }
 
                 // QueryClient Generation (for [MetaMethod(Query = true)] methods)
@@ -62,7 +75,7 @@ namespace SharedMeta.Generator
                     var baseName = interfaceName.StartsWith("I") && interfaceName.Length > 1 && char.IsUpper(interfaceName[1])
                         ? interfaceName.Substring(1)
                         : interfaceName;
-                    spc.AddSource($"{baseName}QueryApi.g.cs", querySource);
+                    spc.AddSource(Hint(symbol, $"{baseName}QueryApi.g.cs"), querySource);
                 }
 
                 // Server-side service API — lets server code (admin tooling, framework grains,
@@ -73,7 +86,7 @@ namespace SharedMeta.Generator
                     var baseName = interfaceName.StartsWith("I") && interfaceName.Length > 1 && char.IsUpper(interfaceName[1])
                         ? interfaceName.Substring(1)
                         : interfaceName;
-                    spc.AddSource($"{baseName}ServerApi.g.cs", serverApiSource);
+                    spc.AddSource(Hint(symbol, $"{baseName}ServerApi.g.cs"), serverApiSource);
                 }
 
                 // Service Registration Extensions (DI registration)
@@ -83,7 +96,7 @@ namespace SharedMeta.Generator
                     var baseName = interfaceName.StartsWith("I") && interfaceName.Length > 1 && char.IsUpper(interfaceName[1])
                         ? interfaceName.Substring(1)
                         : interfaceName;
-                    spc.AddSource($"{baseName}ServiceExtensions.g.cs", registrationSource);
+                    spc.AddSource(Hint(symbol, $"{baseName}ServiceExtensions.g.cs"), registrationSource);
                 }
             });
 
@@ -99,7 +112,7 @@ namespace SharedMeta.Generator
             {
                 var source = MetaServiceContractApiGenerator.Generate(symbol!);
                 if (source != null)
-                    spc.AddSource($"{symbol!.Name}ServerApi.g.cs", source);
+                    spc.AddSource(Hint(symbol!, $"{symbol!.Name}ServerApi.g.cs"), source);
             });
 
             // Context Injection (Partial Classes)
@@ -121,24 +134,24 @@ namespace SharedMeta.Generator
                 var source = ContextInjectionGenerator.Generate(node, symbol, ctx.SemanticModel.Compilation);
                 if (source != null)
                 {
-                    spc.AddSource($"{symbol.Name}.Context.g.cs", source);
+                    spc.AddSource(Hint(symbol, $"{symbol.Name}.Context.g.cs"), source);
                 }
 
                 // Deep desync: generate PatchTracked copy of the service class
                 var deepDesyncSource = PatchTrackedClassGenerator.Generate(node, symbol, ctx.SemanticModel.Compilation);
                 if (deepDesyncSource != null)
                 {
-                    spc.AddSource($"{symbol.Name}_PatchTracked.g.cs", deepDesyncSource);
+                    spc.AddSource(Hint(symbol, $"{symbol.Name}_PatchTracked.g.cs"), deepDesyncSource);
                 }
 
-                // 0.29.1+ validator runs as a SEPARATE RegisterSourceOutput below, combined with
+                // validator runs as a SEPARATE RegisterSourceOutput below, combined with
                 // AnalyzerConfigOptionsProvider so it can be opt-out via MSBuild property
                 // <SharedMetaDisableReadOnlyValidator>true</SharedMetaDisableReadOnlyValidator>.
                 // Kept here as a comment so the connection between the impl pipeline and the
                 // validator is visible at the wiring site; actual call is at the bottom of Initialize().
             });
 
-            // 0.20.0: Entity-caller helper classes (Interface + Recorder/Replayer/
+            // Entity-caller helper classes (Interface + Recorder/Replayer/
             // LocalEntityCaller/SiblingCaller) — emitted once per (namespace, dep) pair, not
             // per consumer. Multiple [MetaServiceImpl] classes in the same namespace declaring
             // the same dep all reference the same helpers, no CS0111 conflict. Pipeline:
@@ -224,13 +237,13 @@ namespace SharedMeta.Generator
                 var (info, error) = StatelessServiceGenerator.Analyze(symbol);
                 if (error != null)
                 {
-                    spc.AddSource($"{symbol.Name}.StatelessError.g.cs", $"#error {error}\n");
+                    spc.AddSource(Hint(symbol, $"{symbol.Name}.StatelessError.g.cs"), $"#error {error}\n");
                     return;
                 }
                 if (info == null) return;
 
-                spc.AddSource($"{symbol.Name}.Context.g.cs", StatelessServiceGenerator.GenerateImplContext(info));
-                spc.AddSource($"{info.InterfaceName}StatelessClientExtensions.g.cs", StatelessServiceGenerator.GenerateClientExtension(info));
+                spc.AddSource(Hint(symbol, $"{symbol.Name}.Context.g.cs"), StatelessServiceGenerator.GenerateImplContext(info));
+                spc.AddSource(Hint(symbol, $"{info.InterfaceName}StatelessClientExtensions.g.cs"), StatelessServiceGenerator.GenerateClientExtension(info));
             });
 
             // Stateless config-version source — source-based (Shared projects). Wrapped in
@@ -326,11 +339,11 @@ namespace SharedMeta.Generator
                 
                 if (recorder != null)
                 {
-                    spc.AddSource($"{baseName}Recorder.g.cs", recorder);
+                    spc.AddSource(Hint(symbol, $"{baseName}Recorder.g.cs"), recorder);
                 }
                 if (replayer != null)
                 {
-                    spc.AddSource($"{baseName}Replayer.g.cs", replayer);
+                    spc.AddSource(Hint(symbol, $"{baseName}Replayer.g.cs"), replayer);
                 }
             });
 
@@ -349,15 +362,28 @@ namespace SharedMeta.Generator
 
             var collectedServices = discoveryPipeline.Collect();
 
-            context.RegisterSourceOutput(collectedServices, (spc, services) =>
+            context.RegisterSourceOutput(collectedServices.Combine(context.CompilationProvider), (spc, tuple) =>
             {
+                var (services, compilation) = tuple;
                 var validServices = services.Where(s => s != null && s!.StateTypeFullName != null).ToList()!;
+
+                // Method-id ranges: this assembly's own (when it declares services) against every
+                // referenced service assembly. Runs in servers and clients too, which declare none.
+                var ownStart = MethodIdRangeValidator.OwnStart(compilation);
+                var ranges = MethodIdRangeValidator.Referenced(compilation);
+                if (validServices.Count > 0)
+                    ranges.Add(new MethodIdRangeValidator.Range(compilation.AssemblyName ?? "this assembly", ownStart,
+                        validServices.SelectMany(s => s!.MethodSignatures).Count(), validServices.First()!.Namespace,
+                        validServices.Select(s => s!.Namespace).Distinct().ToList()));
+                foreach (var diagnostic in MethodIdRangeValidator.Check(ranges))
+                    spc.ReportDiagnostic(diagnostic);
+
                 if (validServices.Count == 0) return;
 
                 // Use the first namespace as the root namespace for the discovery class
                 var rootNamespace = validServices.First()!.Namespace;
 
-                var source = GameServiceDiscoveryGenerator.Generate(rootNamespace, validServices!);
+                var source = GameServiceDiscoveryGenerator.Generate(rootNamespace, validServices!, ownStart);
                 if (!string.IsNullOrEmpty(source))
                 {
                     spc.AddSource("GameServiceDiscovery.g.cs", source);
@@ -417,11 +443,6 @@ namespace SharedMeta.Generator
                 }
             });
 
-            // NOTE: MetaProviderBase generation is disabled because it generates server-side code
-            // that depends on SharedMeta.Server.Core, but [MetaService] interfaces are in Shared projects.
-            // Instead, create MetaProviderBase manually in your server project.
-            // See CardGame.Server for an example.
-
             // Server Meta Configuration Generation - Source-based (for Shared projects)
             // Collects [MetaServiceImpl] classes from SOURCE and generates with #if wrapper.
             var serverConfigSourcePipeline = context.SyntaxProvider.ForAttributeWithMetadataName(
@@ -437,12 +458,14 @@ namespace SharedMeta.Generator
 
             var collectedSourceImpls = serverConfigSourcePipeline.Collect();
 
-            // Combine with compilation to check if this is NOT a server project
-            var sourceImplsWithCompilation = collectedSourceImpls.Combine(context.CompilationProvider);
+            // Combine with compilation to check if this is NOT a server project, and with the
+            // collected interfaces to name GameServiceDiscoveryBase's namespace by the same rule
+            // the discovery output uses.
+            var sourceImplsWithCompilation = collectedSourceImpls.Combine(collectedServices).Combine(collectedStatelessSource).Combine(context.CompilationProvider);
 
             context.RegisterSourceOutput(sourceImplsWithCompilation, (spc, tuple) =>
             {
-                var (impls, compilation) = tuple;
+                var (((impls, discovered), statelessInfos), compilation) = tuple;
                 var validImpls = impls.Where(i => i != null).ToList()!;
                 if (validImpls.Count == 0) return;
 
@@ -452,16 +475,16 @@ namespace SharedMeta.Generator
                     .Any(a => a.Name == "SharedMeta.Server.Core");
                 if (isServerProject) return;
 
-                // Resolve DefaultConfig references
-                ServerMetaConfigurationGenerator.ResolveDefaultConfigs(validImpls!, compilation);
-
                 var rootNamespace = validImpls.First()!.Namespace;
-                // 0.27.0+ Auto-emit AddSharedMetaConfigProvider<T>() only when the
+                // Auto-emit AddSharedMetaConfigProvider<T>() only when the
                 // SharedMeta.Orleans assembly is referenced — pure SharedMeta.Server.Core hosts
                 // (tests, in-proc backends, alternative registries) don't see those calls.
                 var hasOrleansConfig = compilation.ReferencedAssemblyNames
                     .Any(a => a.Name == "SharedMeta.Orleans");
-                var source = ServerMetaConfigurationGenerator.Generate(rootNamespace, validImpls!, hasOrleansConfig);
+                var discoveryNamespace = discovered.FirstOrDefault(s => s != null && s.StateTypeFullName != null)?.Namespace;
+                var statelessConfigs = statelessInfos.Where(i => i != null).Select(i => i!.ConfigFullName).Distinct().ToList();
+                var source = ServerMetaConfigurationGenerator.Generate(rootNamespace, validImpls!, hasOrleansConfig,
+                    discoveryNamespace == null ? null : new[] { discoveryNamespace }, statelessConfigs);
                 if (!string.IsNullOrEmpty(source))
                 {
                     spc.AddSource("ServerMetaConfiguration.g.cs", source!);
@@ -478,6 +501,7 @@ namespace SharedMeta.Generator
                 if (!isServerProject) return;
 
                 var implInfos = new List<ServiceImplInfo>();
+                var statelessConfigs = new List<string>();
                 var metaServiceImplAttrName = "SharedMeta.Core.MetaServiceImplAttribute";
 
                 // Scan all referenced assemblies for [MetaServiceImpl] types
@@ -504,18 +528,31 @@ namespace SharedMeta.Generator
                             implInfos.Add(info);
                         }
                     }
+
+                    // Stateless services' configs are served and catalogued like state configs.
+                    foreach (var typeSymbol in GetTypesWithAttribute(assemblySymbol.GlobalNamespace, "SharedMeta.Core.StatelessMetaServiceImplAttribute"))
+                    {
+                        var (statelessInfo, statelessError) = StatelessServiceGenerator.Analyze(typeSymbol);
+                        if (statelessError == null && statelessInfo != null && !statelessConfigs.Contains(statelessInfo.ConfigFullName))
+                            statelessConfigs.Add(statelessInfo.ConfigFullName);
+                    }
                 }
 
                 if (implInfos.Count == 0) return;
-
-                // Resolve DefaultConfig references
-                ServerMetaConfigurationGenerator.ResolveDefaultConfigs(implInfos, compilation);
 
                 var rootNamespace = implInfos.First().Namespace;
                 var hasOrleansConfig = compilation.ReferencedAssemblyNames
                     .Any(a => a.Name == "SharedMeta.Orleans");
                 var emitCallTap = CallTapEmitter.IsTapReferenced(compilation);
-                var source = ServerMetaConfigurationGenerator.GenerateForServerProject(rootNamespace, implInfos, hasOrleansConfig, emitCallTap);
+                // Every referenced service assembly contributes its signature; each names the
+                // namespace of its GameServiceDiscoveryBase in the marker its generator wrote.
+                var discoveryNamespaces = MethodIdRangeValidator.Referenced(compilation)
+                    .Select(r => r.DiscoveryNamespace)
+                    .Distinct()
+                    .OrderBy(n => n, System.StringComparer.Ordinal)
+                    .ToList();
+                var source = ServerMetaConfigurationGenerator.GenerateForServerProject(rootNamespace, implInfos, hasOrleansConfig, emitCallTap,
+                    discoveryNamespaces, statelessConfigs);
                 if (!string.IsNullOrEmpty(source))
                 {
                     spc.AddSource("ServerMetaConfiguration.g.cs", source!);
@@ -544,16 +581,16 @@ namespace SharedMeta.Generator
                         && char.IsUpper(impl.InterfaceName[1])
                         ? impl.InterfaceName.Substring(1)
                         : impl.InterfaceName;
-                    spc.AddSource($"{apiBaseName}ServerApi.g.cs", apiSource!);
+                    spc.AddSource(Hint(serviceSymbol, $"{apiBaseName}ServerApi.g.cs"), apiSource!);
                 }
             });
 
             // State Patch Generation (PatchWrapper + PatchApplier per ISharedState type)
+            // Any class with a base list: ISharedState may come through a base class, which the
+            // syntax alone cannot show. The symbol check below is the real filter.
             var sharedStatePipeline = context.SyntaxProvider.CreateSyntaxProvider(
                 predicate: static (node, _) =>
-                    node is ClassDeclarationSyntax cds &&
-                    cds.BaseList != null &&
-                    cds.BaseList.Types.Any(t => t.ToString().Contains("ISharedState")),
+                    node is ClassDeclarationSyntax cds && cds.BaseList != null,
                 transform: static (ctx, _) =>
                 {
                     var symbol = ctx.SemanticModel.GetDeclaredSymbol(ctx.Node) as INamedTypeSymbol;
@@ -562,7 +599,13 @@ namespace SharedMeta.Generator
                     if (!symbol.AllInterfaces.Any(i =>
                         i.ToDisplayString() == "SharedMeta.Core.ISharedState"))
                         return null;
-                    return StatePatchGenerator.Analyze(symbol);
+                    var info = StatePatchGenerator.Analyze(symbol, ctx.SemanticModel.Compilation);
+                    if (info != null)
+                    {
+                        info.PatchTracked = PatchTrackingPolicy.StateNeedsPatchCopy(symbol);
+                        info.CanonicalHashSource = CanonicalHashGenerator.Generate(symbol, ctx.SemanticModel.Compilation, info.Diagnostics);
+                    }
+                    return info;
                 }
             ).Where(static info => info != null);
 
@@ -570,22 +613,54 @@ namespace SharedMeta.Generator
 
             context.RegisterSourceOutput(collectedStates, (spc, states) =>
             {
-                var validStates = states.Where(s => s != null).ToList();
+                // One entry per state type: a partial state whose parts each restate a base list
+                // arrives once per part, and a second AddSource with the same hint name throws.
+                var validStates = states.Where(s => s != null)
+                    .GroupBy(s => s!.RootType.TypeFullName)
+                    .Select(g => g.First())
+                    .ToList();
+                var completedAdapters = new HashSet<string>();
+                var reported = new HashSet<string>();
                 foreach (var state in validStates)
                 {
+                    foreach (var d in state!.Diagnostics)
+                    {
+                        if (!state.PatchTracked && d.Id.StartsWith("SMPATCH", System.StringComparison.Ordinal)) continue;
+                        if (reported.Add(d.Id + d.Location + d.GetMessage()))
+                            spc.ReportDiagnostic(d);
+                    }
+                    foreach (var adapter in state.Adapters)
+                        if (completedAdapters.Add(adapter.FullName))
+                            spc.AddSource(new string(adapter.FullName.Select(ch => char.IsLetterOrDigit(ch) || ch == '.' ? ch : '_').ToArray()) + ".PatchAdapter.g.cs",
+                                StatePatchGenerator.GenerateAdapterCompletion(adapter));
+
                     var source = StatePatchGenerator.Generate(state!);
                     if (source != null)
                     {
-                        spc.AddSource($"{state!.RootType.TypeName}Patch.g.cs", source);
+                        spc.AddSource($"{state!.RootType.TypeFullName}Patch.g.cs", source);
                     }
 
                     // Companion schema for diagnostic / desync rendering
                     var schemaSource = PatchSchemaGenerator.Generate(state!);
                     if (schemaSource != null)
                     {
-                        spc.AddSource($"{state!.RootType.TypeName}PatchSchema.g.cs", schemaSource);
+                        spc.AddSource($"{state!.RootType.TypeFullName}PatchSchema.g.cs", schemaSource);
                     }
+
+                    if (state.CanonicalHashSource != null)
+                        spc.AddSource($"{state.RootType.TypeFullName}CanonicalHash.g.cs", state.CanonicalHashSource);
                 }
+            });
+
+            // Wrapper overloads of static helpers in partial classes (patch-tracked states only).
+            context.RegisterSourceOutput(collectedStates.Combine(context.CompilationProvider), (spc, pair) =>
+            {
+                var states = pair.Left.Where(s => s != null)
+                    .GroupBy(s => s!.RootType.TypeFullName)
+                    .Select(g => g.First()!)
+                    .ToList();
+                foreach (var (hint, source) in PatchHelperCopyGenerator.Generate(pair.Right, states))
+                    spc.AddSource(hint, source);
             });
 
             // Push-Based Change Tracking (classes with [Tracked] private fields → generated property setters)
@@ -613,7 +688,7 @@ namespace SharedMeta.Generator
                 }
             });
 
-            // 0.29.1+ Read-only contract validator (LocalQuery / Query method bodies). Combines
+            // Read-only contract validator (LocalQuery / Query method bodies). Combines
             // the impl pipeline with AnalyzerConfigOptionsProvider so the validator becomes a
             // no-op when the host opts out via
             //   <PropertyGroup>
@@ -639,7 +714,7 @@ namespace SharedMeta.Generator
                 var readOnlyChecks = ReadOnlyMethodValidator.Generate(node, symbol, ctx.SemanticModel.Compilation);
                 if (readOnlyChecks != null)
                 {
-                    spc.AddSource($"{symbol.Name}.ReadOnlyChecks.g.cs", readOnlyChecks);
+                    spc.AddSource(Hint(symbol, $"{symbol.Name}.ReadOnlyChecks.g.cs"), readOnlyChecks);
                 }
             });
         }

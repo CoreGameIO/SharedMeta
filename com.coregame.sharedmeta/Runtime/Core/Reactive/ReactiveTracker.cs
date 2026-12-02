@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Threading;
+using SharedMeta.Core.Logging;
 
 namespace SharedMeta.Core.Reactive
 {
@@ -30,19 +31,28 @@ namespace SharedMeta.Core.Reactive
 
         private List<ChangeNode> _nodes = null!;
         private readonly List<int> _rootIndices = new();
+        // The tracker this one replaced as Current (a replay inside a tracked call); restored on
+        // flush / discard so the outer call keeps recording.
+        private ChangeTracker? _previous;
 
-        // Subscriber registry: rootTypeId -> Action<ChangeTreeArgs>
+        // Subscriber registry: rootTypeId -> Action<ChangeTreeArgs>. UI code subscribes on the
+        // main thread while a drain may flush on another, so access is locked; the delegate is
+        // read under the lock and invoked outside it.
         private static readonly Dictionary<int, Action<ChangeTreeArgs>> _subscribers = new();
+        private static readonly object _subscribersLock = new();
 
         /// <summary>
         /// Register a type-level subscriber for changes to a specific root type.
         /// </summary>
         public static void Subscribe(int rootTypeId, Action<ChangeTreeArgs> handler)
         {
-            if (_subscribers.TryGetValue(rootTypeId, out var existing))
-                _subscribers[rootTypeId] = existing + handler;
-            else
-                _subscribers[rootTypeId] = handler;
+            lock (_subscribersLock)
+            {
+                if (_subscribers.TryGetValue(rootTypeId, out var existing))
+                    _subscribers[rootTypeId] = existing + handler;
+                else
+                    _subscribers[rootTypeId] = handler;
+            }
         }
 
         /// <summary>
@@ -50,13 +60,16 @@ namespace SharedMeta.Core.Reactive
         /// </summary>
         public static void Unsubscribe(int rootTypeId, Action<ChangeTreeArgs> handler)
         {
-            if (_subscribers.TryGetValue(rootTypeId, out var existing))
+            lock (_subscribersLock)
             {
-                var updated = (Action<ChangeTreeArgs>?)Delegate.Remove(existing, handler);
-                if (updated == null)
-                    _subscribers.Remove(rootTypeId);
-                else
-                    _subscribers[rootTypeId] = updated;
+                if (_subscribers.TryGetValue(rootTypeId, out var existing))
+                {
+                    var updated = (Action<ChangeTreeArgs>?)Delegate.Remove(existing, handler);
+                    if (updated == null)
+                        _subscribers.Remove(rootTypeId);
+                    else
+                        _subscribers[rootTypeId] = updated;
+                }
             }
         }
 
@@ -72,6 +85,7 @@ namespace SharedMeta.Core.Reactive
             }
             tracker._nodes = ListPool<ChangeNode>.Rent();
             tracker._rootIndices.Clear();
+            tracker._previous = Current;
             Current = tracker;
             return tracker;
         }
@@ -87,7 +101,9 @@ namespace SharedMeta.Core.Reactive
             {
                 Field = -1,
                 CollectionIndex = -1,
-                ChildStartIndex = -1, // children will be appended later
+                FirstChildIndex = -1,
+                LastChildIndex = -1,
+                NextSiblingIndex = -1,
                 ChildCount = 0,
                 Root = root,
                 RootTypeId = rootTypeId
@@ -107,7 +123,9 @@ namespace SharedMeta.Core.Reactive
             {
                 Field = field,
                 CollectionIndex = collectionIndex,
-                ChildStartIndex = -1,
+                FirstChildIndex = -1,
+                LastChildIndex = -1,
+                NextSiblingIndex = -1,
                 ChildCount = 0
             });
             AddChild(parentNodeIndex, index);
@@ -137,10 +155,20 @@ namespace SharedMeta.Core.Reactive
         }
 
         /// <summary>
-        /// Add a leaf node (actual field value change).
+        /// Add a leaf node (actual field value change). A field written again under the same parent
+        /// updates its existing leaf, so the leaf always reads "value before the call → value now".
         /// </summary>
         public void RecordLeaf(int parentNodeIndex, int field, ChangeValue oldValue, ChangeValue newValue)
         {
+            for (int i = _nodes[parentNodeIndex].FirstChildIndex; i >= 0; i = _nodes[i].NextSiblingIndex)
+            {
+                var existing = _nodes[i];
+                if (existing.Field != field || existing.ChildCount != 0 || existing.CollectionIndex != -1) continue;
+                existing.NewValue = newValue;
+                _nodes[i] = existing;
+                return;
+            }
+
             var index = _nodes.Count;
             _nodes.Add(new ChangeNode
             {
@@ -148,7 +176,9 @@ namespace SharedMeta.Core.Reactive
                 CollectionIndex = -1,
                 OldValue = oldValue,
                 NewValue = newValue,
-                ChildStartIndex = -1,
+                FirstChildIndex = -1,
+                LastChildIndex = -1,
+                NextSiblingIndex = -1,
                 ChildCount = 0
             });
             AddChild(parentNodeIndex, index);
@@ -159,56 +189,62 @@ namespace SharedMeta.Core.Reactive
             var parent = _nodes[parentIndex];
             if (parent.ChildCount == 0)
             {
-                parent.ChildStartIndex = childIndex;
-                parent.ChildCount = 1;
+                parent.FirstChildIndex = childIndex;
             }
             else
             {
-                // Children may not be contiguous if interleaved with other branches.
-                // We keep ChildStartIndex pointing to first child and increment count.
-                // For correct traversal, we also need contiguous children.
-                // Strategy: children are always appended right after RecordBranch,
-                // so they are naturally contiguous within a branch's scope.
-                parent.ChildCount++;
+                var last = _nodes[parent.LastChildIndex];
+                last.NextSiblingIndex = childIndex;
+                _nodes[parent.LastChildIndex] = last;
             }
+            parent.LastChildIndex = childIndex;
+            parent.ChildCount++;
             _nodes[parentIndex] = parent;
         }
 
         /// <summary>
         /// Walk the change tree, group by root, invoke type-level subscribers, then clean up.
+        /// The tracker is detached before any subscriber runs — a subscriber that mutates tracked
+        /// state records into the enclosing tracker (or none), never into the list being read —
+        /// and a subscriber that throws is logged without keeping the others from running.
         /// </summary>
         public void FlushAndNotify()
         {
-            if (_nodes.Count > 0)
+            var nodes = _nodes;
+            var roots = _rootIndices.ToArray();
+            Detach();
+            try
             {
-                foreach (var rootIndex in _rootIndices)
+                foreach (var rootIndex in roots)
                 {
-                    var rootNode = _nodes[rootIndex];
+                    var rootNode = nodes[rootIndex];
                     if (rootNode.ChildCount == 0) continue; // no changes recorded
 
-                    if (_subscribers.TryGetValue(rootNode.RootTypeId, out var handler))
+                    Action<ChangeTreeArgs>? handler;
+                    lock (_subscribersLock) _subscribers.TryGetValue(rootNode.RootTypeId, out handler);
+                    if (handler == null) continue;
+
+                    var args = new ChangeTreeArgs
                     {
-                        var args = new ChangeTreeArgs
+                        Root = rootNode.Root!,
+                        RootTypeId = rootNode.RootTypeId,
+                        Nodes = nodes,
+                        RootNodeIndex = rootIndex
+                    };
+                    foreach (Action<ChangeTreeArgs> subscriber in handler.GetInvocationList())
+                    {
+                        try { subscriber(args); }
+                        catch (Exception ex)
                         {
-                            Root = rootNode.Root!,
-                            RootTypeId = rootNode.RootTypeId,
-                            Nodes = _nodes,
-                            RootNodeIndex = rootIndex
-                        };
-                        handler.Invoke(args);
+                            MetaLog.Error($"[ChangeTracker] A change subscriber threw: {ex.Message}", ex);
+                        }
                     }
                 }
             }
-
-            // Return pooled resources
-            ListPool<ChangeNode>.Return(_nodes);
-            _nodes = null!;
-            _rootIndices.Clear();
-            Current = null;
-
-            lock (_poolLock)
+            finally
             {
-                _trackerPool.Push(this);
+                ListPool<ChangeNode>.Return(nodes);
+                ReturnToPool();
             }
         }
 
@@ -217,11 +253,22 @@ namespace SharedMeta.Core.Reactive
         /// </summary>
         public void Discard()
         {
-            ListPool<ChangeNode>.Return(_nodes);
+            var nodes = _nodes;
+            Detach();
+            ListPool<ChangeNode>.Return(nodes);
+            ReturnToPool();
+        }
+
+        private void Detach()
+        {
             _nodes = null!;
             _rootIndices.Clear();
-            Current = null;
+            if (ReferenceEquals(Current, this)) Current = _previous;
+            _previous = null;
+        }
 
+        private void ReturnToPool()
+        {
             lock (_poolLock)
             {
                 _trackerPool.Push(this);
@@ -256,47 +303,28 @@ namespace SharedMeta.Core.Reactive
         /// <summary>
         /// Check if a specific field was changed anywhere in the tree.
         /// </summary>
-        public bool HasChange(int field)
-        {
-            var rootNode = Nodes[RootNodeIndex];
-            return SearchField(rootNode, field);
-        }
-
-        private bool SearchField(ChangeNode node, int field)
-        {
-            if (node.Field == field) return true;
-            if (node.ChildCount > 0)
-            {
-                for (int i = 0; i < node.ChildCount; i++)
-                {
-                    if (SearchField(Nodes[node.ChildStartIndex + i], field))
-                        return true;
-                }
-            }
-            return false;
-        }
+        public bool HasChange(int field) => Find(RootNodeIndex, field, leafOnly: false) >= 0;
 
         /// <summary>
-        /// Find a leaf node by field ID. Returns null if not found.
+        /// Find a leaf node by field ID. Returns null if not found. A field written several times
+        /// in one call has one leaf: the value before the call and the value after the last write.
         /// </summary>
         public ChangeNode? FindLeaf(int field)
         {
-            var rootNode = Nodes[RootNodeIndex];
-            return FindLeafRecursive(rootNode, field);
+            var index = Find(RootNodeIndex, field, leafOnly: true);
+            return index >= 0 ? Nodes[index] : null;
         }
 
-        private ChangeNode? FindLeafRecursive(ChangeNode node, int field)
+        private int Find(int nodeIndex, int field, bool leafOnly)
         {
-            if (node.IsLeaf && node.Field == field) return node;
-            if (node.ChildCount > 0)
+            var node = Nodes[nodeIndex];
+            if (node.Field == field && (!leafOnly || node.IsLeaf)) return nodeIndex;
+            for (int child = node.FirstChildIndex; child >= 0; child = Nodes[child].NextSiblingIndex)
             {
-                for (int i = 0; i < node.ChildCount; i++)
-                {
-                    var result = FindLeafRecursive(Nodes[node.ChildStartIndex + i], field);
-                    if (result != null) return result;
-                }
+                var found = Find(child, field, leafOnly);
+                if (found >= 0) return found;
             }
-            return null;
+            return -1;
         }
     }
 }

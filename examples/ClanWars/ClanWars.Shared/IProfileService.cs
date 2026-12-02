@@ -19,13 +19,8 @@ namespace ClanWars.Shared
     // raw-field leaks, see PartyService), the example opts out: force-patch clients are rejected
     // at negotiation instead of mis-served. (The ClanConfig 2.0 boundary still force-patches
     // IClanService, whose body IS copy-compatible.)
-    // Deliberately kept on the legacy ConfigType (obsolete but functional), same reasoning as
-    // IClanService — no xUnit coverage for ClanWars, and shares ClanConfig (which carries
-    // [MetaConfigStructureBoundary("2.0")]) with IClanService, so migrate both together once
-    // that's verified.
-#pragma warning disable CS0618
-    [MetaService(StateType = typeof(ProfileState), ConfigType = typeof(ClanConfig), PatchTracking = false)]
-#pragma warning restore CS0618
+    [MetaService(StateType = typeof(ProfileState), PatchTracking = false)]
+    [ServiceConfig(typeof(ClanConfig), "Config")]
     public interface IProfileService : IMetaService
     {
         /// <summary>Award bonus power to the player. Forwarded to the clan (if any).</summary>
@@ -51,16 +46,15 @@ namespace ClanWars.Shared
         /// vice versa — the engine of the cross-version subscription mix that drives force-patch.
         /// <para>
         /// Mode = Query: read-only, no state sync, no replay validation. Callers invoke via the
-        /// generated <c>ProfileServiceQueryApi.EntityApi(playerId).GetRecommendedClansAsync(n)</c>
-        /// (RPC variant) — the regular ApiClient local wrapper would return the client-side
-        /// empty list (server-only DI is unreachable from client-side replay).
+        /// generated <c>ProfileServiceQueryApi.EntityApi(playerId).GetRecommendedClansAsync(n)</c>.
+        /// The body returns an empty list off-server (server-only DI is unreachable there).
         /// </para>
         /// </summary>
         [MetaMethod(Mode = ExecutionMode.Query)]
         List<ClanSummary> GetRecommendedClans(int limit);
 
-        /// <summary>Read profile summary without modifying state.</summary>
-        [MetaMethod(Mode = ExecutionMode.Query)]
+        /// <summary>Read profile summary from the subscribed replica, no RPC.</summary>
+        [MetaMethod(Mode = ExecutionMode.LocalQuery)]
         ProfileSummary GetSummary();
 
         // ── Day-to-day profile mutations ─────────────────────────────────────────

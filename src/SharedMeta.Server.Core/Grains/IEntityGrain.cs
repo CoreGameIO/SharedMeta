@@ -99,19 +99,45 @@ namespace SharedMeta.Server.Core.Grains
         Task HandleSignalAsync(RpcCall call);
 
         /// <summary>
-        /// Get the current serialized state of this entity (read-only).
-        /// Returns null if the entity hasn't been activated or has no state.
+        /// Get the current serialized state of this entity (read-only). Returns null for an entity
+        /// that was never written and has no in-memory changes.
+        /// <para>
+        /// <c>[AlwaysInterleave]</c>: it only packs the current state, so it may run while the
+        /// grain awaits inside another call — that is what lets A → B → <c>GetState(A)</c> answer
+        /// instead of waiting for A's own call to finish. The reader sees A's state as of that await.
+        /// </para>
         /// </summary>
+        [AlwaysInterleave]
         Task<byte[]?> GetEntityStateAsync();
 
         /// <summary>
         /// Admin force-migrate: drives state schema up to the floor required by
-        /// <paramref name="floorClientVersion"/>. No subscriber required — works on cold or
-        /// active entities. Use case: dropping support for an old config branch — iterate
-        /// known entity IDs and call on each. Active pins are not overwritten; only
-        /// <c>state.Version</c> advances.
+        /// <paramref name="floorClientVersion"/>, with every <c>[MetaInit]</c> step bound to that
+        /// version's configs. Use case: dropping support for an old config branch — iterate known
+        /// entity IDs and call on each.
+        /// <para>
+        /// An entity with live subscribers is left alone (<see cref="ForceMigrateOutcome.SkippedActiveSubscribers"/>):
+        /// they hold the state and config branch being retired. <paramref name="evenWithSubscribers"/>
+        /// migrates it anyway — for an old schema that must not stay live (an exploit). Every
+        /// subscription is then revoked along with the config pins: each client is told it lost the
+        /// subscription and subscribes again through the full checks, so it gets the migrated state,
+        /// its config versions and force-patch overlay for the new schema — or a refusal when its
+        /// code cannot run it (<c>Breaking</c>).
+        /// </para>
         /// </summary>
-        Task<bool> ForceMigrateToFloorAsync(string floorClientVersion);
+        Task<ForceMigrateOutcome> ForceMigrateToFloorAsync(string floorClientVersion, bool evenWithSubscribers = false);
+    }
+
+    /// <summary>Result of <see cref="IEntityGrainBase.ForceMigrateToFloorAsync"/>.</summary>
+    [GenerateSerializer]
+    public enum ForceMigrateOutcome : byte
+    {
+        /// <summary>The entity's schema already meets the floor.</summary>
+        AlreadyAtFloor = 0,
+        /// <summary>Migrated and persisted.</summary>
+        Migrated = 1,
+        /// <summary>Not migrated: the entity has live subscribers and the call did not ask to override.</summary>
+        SkippedActiveSubscribers = 2,
     }
 
     /// <summary>

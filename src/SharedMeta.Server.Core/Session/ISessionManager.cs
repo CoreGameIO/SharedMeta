@@ -44,6 +44,8 @@ namespace SharedMeta.Server.Core.Session
         /// can drive per-client config branch resolution + force-patch refcount setup on the Refreshed path.</param>
         /// <param name="clientSignatureHash">0.24.0+ Forwarded to <c>ReclaimSubscriptionAsync</c> for signature-aware
         /// reclaim. Mismatch with the entity grain's stored hash triggers Refreshed (force-patch refs recompute).</param>
+        /// <param name="observer">Attached on success in the same turn that computes the missed
+        /// packets, so no broadcast falls between the response and a separate SetObserver.</param>
         /// <returns>Connection result with missed packets, subscription verdicts, new id, or structured failure.</returns>
         Task<SessionConnectionResult> ConnectAsync(
             Guid sessionId,
@@ -52,19 +54,21 @@ namespace SharedMeta.Server.Core.Session
             long lastCompletedRequestId,
             IReadOnlyList<SubscriptionClaim>? claimedSubscriptions,
             string? clientVersion,
-            ulong clientSignatureHash);
+            ulong clientSignatureHash,
+            ISessionObserver? observer = null);
 
         /// <summary>
         /// Set the observer for receiving notifications.
         /// Called after successful ConnectAsync.
         /// </summary>
+        /// <param name="sessionId">Caller's session — ignored unless it is the current one.</param>
         /// <param name="observer">The observer (Hub connection).</param>
-        Task SetObserverAsync(ISessionObserver observer);
+        Task SetObserverAsync(Guid sessionId, ISessionObserver observer);
 
         /// <summary>
-        /// Clear the observer when disconnecting.
+        /// Clear the observer when disconnecting. Ignored unless <paramref name="sessionId"/> is the current session.
         /// </summary>
-        Task ClearObserverAsync();
+        Task ClearObserverAsync(Guid sessionId);
 
         /// <summary>
         /// Graceful disconnect: client explicitly leaves.
@@ -76,21 +80,24 @@ namespace SharedMeta.Server.Core.Session
         /// cause: old SignalR connection's tear-down arrives at the grain after a fresh
         /// session has been established on a new connection). Mismatched sessionId →
         /// the grain logs and skips cleanup, leaving the current session intact.
+        /// <see cref="Guid.Empty"/> never matches.
         /// </para>
         /// </summary>
         Task GracefulDisconnectAsync(Guid sessionId);
 
         /// <summary>
-        /// Transport disconnected (timeout/network loss).
-        /// Saves subscriptions for reconnect, unsubscribes from entity grains,
-        /// but keeps session alive so client can resume with the same sessionId.
+        /// Transport disconnected (timeout/network loss): unsubscribes from entity grains but
+        /// keeps the session alive so the client can resume with the same sessionId. Ignored
+        /// unless <paramref name="sessionId"/> is the current session — a superseded connection
+        /// closing late must not tear down the session that replaced it.
         /// </summary>
-        Task OnTransportDisconnectedAsync();
+        Task OnTransportDisconnectedAsync(Guid sessionId);
 
         /// <summary>
         /// Subscribe to an entity.
         /// Returns current state and registers for broadcasts.
         /// </summary>
+        /// <param name="sessionId">Caller's session — refused unless it is the current one.</param>
         /// <param name="entityId">The entity to subscribe to.</param>
         /// <param name="stateTypeName">The state type name for auto-creation.</param>
         /// <param name="clientVersion">Caller's app version for per-client config resolution.</param>
@@ -98,11 +105,12 @@ namespace SharedMeta.Server.Core.Session
         ///     <see cref="ClientSignatureAnnotated"/> locally via <c>IClientSignatureRegistry</c>.
         ///     0 = no negotiation (no force-patch contributions).</param>
         /// <returns>Subscription result with current state.</returns>
-        Task<EntitySubscriptionResult> SubscribeToEntityAsync(string entityId, string stateTypeName, string? clientVersion = null, ulong clientSignatureHash = 0);
+        Task<EntitySubscriptionResult> SubscribeToEntityAsync(Guid sessionId, string entityId, string stateTypeName, string? clientVersion = null, ulong clientSignatureHash = 0);
 
         /// <summary>
-        /// Unsubscribe from an entity.
+        /// Unsubscribe from an entity. Ignored unless <paramref name="sessionId"/> is the current session.
         /// </summary>
+        /// <param name="sessionId">Caller's session.</param>
         /// <param name="entityId">The entity to unsubscribe from.</param>
         /// <param name="stateTypeName">
         /// The state type name identifying which subscription to remove. entityId alone is not
@@ -110,7 +118,7 @@ namespace SharedMeta.Server.Core.Session
         /// entityId can be shared by independent state types (e.g. Inventory/Profile/Wallet all
         /// keyed by playerId).
         /// </param>
-        Task UnsubscribeFromEntityAsync(string entityId, string stateTypeName);
+        Task UnsubscribeFromEntityAsync(Guid sessionId, string entityId, string stateTypeName);
 
         /// <summary>
         /// Send a request to an entity.
@@ -131,6 +139,14 @@ namespace SharedMeta.Server.Core.Session
         Task<SessionResponse> SendToEntityAsync(string entityId, string stateTypeName, long requestId, RpcCall call, long lastAcknowledgedSequence, Guid sessionId);
 
         /// <summary>
+        /// Answers a request the transport handler refused before it reached the session
+        /// (unknown method, rejected by the signature, unknown state type) with an error op, in
+        /// its ordering turn. Requests run in RequestId order, so an id answered outside the
+        /// session would leave a hole that holds every later call.
+        /// </summary>
+        Task<SessionResponse> RejectRequestAsync(Guid sessionId, long requestId, string entityId, string stateTypeName, string error, long lastAcknowledgedSequence);
+
+        /// <summary>
         /// Execute a query call on an entity without subscribing.
         /// Resolves the entity grain and forwards the call. No subscription check,
         /// no sequence numbers, no broadcasts.
@@ -147,10 +163,13 @@ namespace SharedMeta.Server.Core.Session
 
         /// <summary>
         /// Acknowledge that all packets up to and including this sequence have been received.
-        /// Allows SessionManager to clean up stored packets.
+        /// Allows SessionManager to clean up stored packets. Ignored unless
+        /// <paramref name="sessionId"/> is the current session: a late ack from an old session
+        /// would drop packets the new one has not received.
         /// </summary>
+        /// <param name="sessionId">Caller's session.</param>
         /// <param name="sequenceNumber">The highest received sequence number.</param>
-        Task AcknowledgeSequenceAsync(long sequenceNumber);
+        Task AcknowledgeSequenceAsync(Guid sessionId, long sequenceNumber);
 
         /// <summary>
         /// Get the current session ID.

@@ -133,15 +133,15 @@ namespace SharedMeta.Core.Network
                 "This transport does not support fire-and-forget signals. Use a MetaMethod without [Signal] or switch to a transport that supports signals (InProcess, SignalR, HttpPolling).");
 
         /// <summary>
-        /// Suppress broadcast processing. Must be paired with ResumeBroadcasts().
-        /// Used to prevent broadcasts from modifying state between receiving an RPC response
-        /// and completing the local replay (which would cause desyncs).
+        /// Open a replay window for the call about to be sent from this flow. Must be paired with
+        /// ResumeBroadcasts() on the same flow. Once the call's reply is delivered, nothing the
+        /// server sequenced after it is applied until the window closes, so the local replay of
+        /// the reply happens in server order (which would otherwise cause desyncs).
         /// </summary>
         void SuppressBroadcasts();
 
         /// <summary>
-        /// Resume broadcast processing after SuppressBroadcasts().
-        /// When the last suppress is released, pending broadcasts are drained.
+        /// Close the replay window opened by SuppressBroadcasts() and continue delivery.
         /// </summary>
         void ResumeBroadcasts();
 
@@ -244,16 +244,10 @@ namespace SharedMeta.Core.Network
         public uint? DeepDesyncCrc { get; set; }
 
         /// <summary>
-        /// The <see cref="MetaConfigVersion"/>s the server actually executed under — index 0 is
-        /// the target service's legacy primary config when declared, remaining indices are
-        /// <see cref="ServiceConfigAttribute"/> entries in declaration order. Subscribers use it
-        /// to pin <c>Context.Config</c> / <c>Context.Configs</c> during broadcast replay, so a
-        /// cross-version observer
-        /// (mid-session config rollout, or <c>[EntityScope(Global)]</c> where the server
-        /// normalized to <c>CurrentClientVersion</c>) replays the same config(s) the server saw.
-        /// Null/empty = no config system, fall back to session-resolved version(s). 0.33.0+ (was
-        /// a single scalar <c>ExecutedConfigVersion</c> pre-0.33).
+        /// The config versions the call executed under on the server, one keyed entry per config type
+        /// of the entity's state. The client replays the broadcast under configs at these versions, so
+        /// a subscriber on another version (or a mid-session rollout) replays what the server ran.
         /// </summary>
-        public List<MetaConfigVersion>? ExecutedConfigVersions { get; set; }
+        public List<ConfigVersionEntry>? ExecutedConfigVersions { get; set; }
     }
 }
