@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 
 namespace SharedMeta.Server.Core.Grains
 {
@@ -10,6 +11,14 @@ namespace SharedMeta.Server.Core.Grains
     /// </summary>
     public sealed class CrossEntityCycleException : InvalidOperationException
     {
-        public CrossEntityCycleException(string message) : base(message) { }
+        public CrossEntityCycleException(string message) : base(message) => Cycle = Array.Empty<string>();
+
+        public CrossEntityCycleException(string message, IReadOnlyList<string> cycle) : base(message) => Cycle = cycle;
+
+        /// <summary>
+        /// The refused path, outermost entity first, ending with the target that closes the cycle.
+        /// Entries are <see cref="CrossEntityCallScope.Key"/> keys (<c>StateTypeFullName|entityId</c>).
+        /// </summary>
+        public IReadOnlyList<string> Cycle { get; }
     }
 }

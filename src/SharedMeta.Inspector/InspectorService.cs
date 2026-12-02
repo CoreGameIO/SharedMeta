@@ -46,6 +46,11 @@ public sealed class InspectorService
             ["maxGlobalCaptureMinutes"] = _runtime.Options.MaxGlobalCaptureDuration is { } cap && cap > TimeSpan.Zero
                 ? Math.Round(cap.TotalMinutes, 2)
                 : null,
+            ["failureCapture"] = settings.Failures.ToString(),
+            ["storedFailures"] = _runtime.Failures.Count,
+            ["evictedFailures"] = _runtime.Failures.Evicted,
+            ["suppressedFailures"] = _runtime.SuppressedFailures,
+            ["maxFailuresPerMinute"] = _runtime.Options.MaxFailuresPerMinute,
             ["watchedEntities"] = settings.WatchedEntities.Count,
             ["watchedPlayers"] = settings.WatchedPlayers.Count,
             ["storedEvents"] = _runtime.Store.Count,
@@ -86,6 +91,131 @@ public sealed class InspectorService
         var events = _runtime.Store.Query(query);
         events.Reverse(); // newest first
         return includePayloads ? events : events.Select(e => e.Summary()).ToList();
+    }
+
+    // ── failures ───────────────────────────────────────────────────────────────
+
+    /// <summary>Failed calls from the failure journal, newest first.</summary>
+    public List<MetaInspectorEvent> RecentFailures(InspectorQuery query, bool includePayloads)
+    {
+        var events = _runtime.Failures.Query(query);
+        events.Reverse();
+        return includePayloads ? events : events.Select(e => e.Summary()).ToList();
+    }
+
+    /// <summary>
+    /// The failures of one call across entities, from where the error started back to the entity
+    /// the call entered first. A callee's error reaches its caller as an exception of the caller's
+    /// own, so every entity the error passed through has a record, each with its state at the
+    /// failure. With payloads, each record also gets the entity's state before the failure when
+    /// the ordinary capture recorded one (a Full watch or method rule).
+    /// </summary>
+    public async Task<JsonObject> FailureChainAsync(string callId, bool includePayloads, CancellationToken cancellationToken = default)
+    {
+        var failures = _runtime.Failures.Query(new InspectorQuery { CallId = callId });
+        if (failures.Count == 0)
+            failures = _runtime.Store.Query(new InspectorQuery { CallId = callId, Kind = InspectorEventKinds.CallFailed });
+
+        // The entity the error started in has the most entities waiting above it.
+        var ordered = failures
+            .OrderByDescending(f => f.CallChain?.Count ?? 0)
+            .ThenBy(f => f.StartedAtUtc)
+            .ThenBy(f => f.Id)
+            .ToList();
+
+        var links = new JsonArray();
+        int withStateBefore = 0;
+        foreach (var f in ordered)
+        {
+            var node = JsonSerializer.SerializeToNode(includePayloads ? f : f.Summary(), EventJson)!.AsObject();
+            if (includePayloads && f.EntityKey != null)
+            {
+                var before = await StateBeforeAsync(f, cancellationToken).ConfigureAwait(false);
+                if (before != null)
+                {
+                    node["stateBefore"] = before;
+                    withStateBefore++;
+                }
+            }
+            links.Add(node);
+        }
+
+        var origin = ordered.FirstOrDefault();
+        var cycle = ordered.Select(f => f.Cycle).FirstOrDefault(c => c is { Count: > 0 });
+        var otherEvents = _runtime.Store.Query(new InspectorQuery { CallId = callId }).Count(e => e.Kind != InspectorEventKinds.CallFailed);
+        return new JsonObject
+        {
+            ["callId"] = callId,
+            ["failures"] = ordered.Count,
+            ["origin"] = origin?.EntityKey,
+            ["originError"] = origin == null ? null : origin.ErrorKind + ": " + origin.Error,
+            ["cycle"] = cycle == null ? null : new JsonArray(cycle.Select(k => (JsonNode)JsonValue.Create(k)!).ToArray()),
+            ["chain"] = links,
+            ["otherCapturedEvents"] = otherEvents,
+            ["mermaid"] = ordered.Count > 0 ? FailureMermaid(ordered, cycle) : null,
+            ["note"] = ordered.Count == 0
+                ? "No failure recorded for this call: it succeeded, failure capture was Off, or the record was evicted or rate-limited (see inspector_status)."
+                : includePayloads && withStateBefore < ordered.Count
+                    ? "State before the failure is shown where the ordinary capture recorded one; watch an entity at Full (watch_entity) to always have it. The state on each record is the state at the failure."
+                    : null,
+        };
+    }
+
+    /// <summary>
+    /// The entity's last state the ordinary capture recorded before the failure: after the previous
+    /// operation, or after the method when one of its triggers failed.
+    /// </summary>
+    private async Task<JsonObject?> StateBeforeAsync(MetaInspectorEvent failure, CancellationToken cancellationToken)
+    {
+        var (_, events, _) = await EntityEventsAsync(failure.EntityKey!, cancellationToken).ConfigureAwait(false);
+        var prior = InEntityOrder(events.Where(e =>
+                e.Kind == InspectorEventKinds.CallCompleted && e.State != null && e.Result == "success"
+                && (e.EntitySequence < failure.EntitySequence
+                    || (e.EntitySequence == failure.EntitySequence && e.SubOrder < failure.SubOrder))))
+            .LastOrDefault();
+        if (prior == null) return null;
+        return new JsonObject
+        {
+            ["seq"] = prior.EntitySequence,
+            ["subOrder"] = prior.SubOrder,
+            ["after"] = prior.Method != null ? prior.Service + "." + prior.Method : prior.CallKind,
+            ["eventId"] = prior.Id,
+            // Same operation: the method completed and a trigger failed. Previous operation: the
+            // state the call started from, unless an uncaptured operation ran in between.
+            ["isExact"] = prior.EntitySequence == failure.EntitySequence || prior.EntitySequence == failure.EntitySequence - 1,
+            ["state"] = prior.State!.DeepClone(),
+        };
+    }
+
+    private static string FailureMermaid(List<MetaInspectorEvent> ordered, List<string>? cycle)
+    {
+        var ids = new Dictionary<string, string>(StringComparer.Ordinal);
+        var nodes = new StringBuilder();
+        var edges = new StringBuilder();
+        string Node(string key, string? label = null)
+        {
+            if (ids.TryGetValue(key, out var id)) return id;
+            id = "n" + ids.Count;
+            ids[key] = id;
+            nodes.Append("  ").Append(id).Append(key.StartsWith("player:") ? "([\"" : "[\"").Append(Escape(label ?? Short(key)))
+                .Append(key.StartsWith("player:") ? "\"])" : "\"]").Append('\n');
+            return id;
+        }
+
+        // Root first, so the diagram reads in call order.
+        foreach (var f in Enumerable.Reverse(ordered))
+        {
+            if (f.EntityKey == null) continue;
+            var label = Short(f.EntityKey) + " ✗ " + f.ErrorKind + (f.FailedTrigger != null ? " in " + f.FailedTrigger : "");
+            var target = Node(f.EntityKey, label);
+            var from = f.CallerEntity ?? (f.CallKind is "rpc" or "query" or "signal" && f.CallerId != null ? "player:" + f.CallerId : null);
+            if (from == null) continue;
+            var method = f.Service != null ? f.Service + "." + f.Method : f.Method ?? "?";
+            edges.Append("  ").Append(Node(from)).Append(" -->|\"").Append(Escape(method)).Append("\"| ").Append(target).Append('\n');
+        }
+        if (cycle is { Count: >= 2 })
+            edges.Append("  ").Append(Node(cycle[cycle.Count - 2])).Append(" -.->|\"cycle refused\"| ").Append(Node(cycle[cycle.Count - 1])).Append('\n');
+        return "flowchart LR\n" + nodes + edges;
     }
 
     /// <summary>Every event of one call, as a tree by span (roots first).</summary>
@@ -257,7 +387,8 @@ public sealed class InspectorService
         Dictionary<string, long>? dispatches = null;
         foreach (var e in events)
         {
-            if (e.Kind == InspectorEventKinds.CallCompleted && e.CallId != null && e.CallKind is "rpc" or "query" or "signal")
+            if (e.Kind is InspectorEventKinds.CallCompleted or InspectorEventKinds.CallFailed
+                && e.CallId != null && e.CallKind is "rpc" or "query" or "signal")
                 (dispatches ??= new(StringComparer.Ordinal))[e.CallId] = e.EntitySequence;
         }
         if (dispatches == null) return events;
@@ -411,6 +542,11 @@ public sealed class InspectorService
                     break;
                 case InspectorEventKinds.CallSent:
                     sb.Append("  ").Append(self).Append("->>").Append(Actor(Short(e.TargetEntity ?? "?"))).Append(": ").Append(Escape(note)).Append('\n');
+                    break;
+                case InspectorEventKinds.CallFailed:
+                    sb.Append("  Note over ").Append(self).Append(": ")
+                        .Append(Escape($"#{e.EntitySequence} ✗ {method}{(e.FailedTrigger != null ? " → " + e.FailedTrigger : "")}: {e.ErrorKind}"))
+                        .Append('\n');
                     break;
                 case InspectorEventKinds.BroadcastSent:
                     sb.Append("  ").Append(self).Append("-->>").Append(Actor("subscribers")).Append(": ")

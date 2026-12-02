@@ -48,7 +48,11 @@ public sealed class InspectorRuntime : IAsyncDisposable
         EnvironmentName = Options.EnvironmentName;
         Json = new MetaJson(Options.RedactMembers);
         Store = new InMemoryEventStore(Options.MaxEvents, Options.MaxBytes);
+        Failures = new InMemoryEventStore(Options.MaxFailures, Options.MaxFailureBytes);
+        _failureSink = new FailureJournalSink(Failures);
+        FailureBudget = new FailureBudget(Options.MaxFailuresPerMinute);
         _sinks.Add(Store);
+        _sinks.Add(_failureSink);
         if (!string.IsNullOrEmpty(Options.JsonlPath)) _sinks.Add(new JsonlFileSink(Options.JsonlPath!));
         _seen = new SeenEntities(Options.SeenEntitiesCapacity);
         _rules = new CaptureRules(Options.Capture.Clone(), null);
@@ -69,6 +73,33 @@ public sealed class InspectorRuntime : IAsyncDisposable
     public InspectorOptions Options { get; }
     public MetaJson Json { get; }
     public InMemoryEventStore Store { get; }
+
+    /// <summary>
+    /// Failed calls only (<see cref="InspectorEventKinds.CallFailed"/>), kept apart from
+    /// <see cref="Store"/> so that capturing many ordinary events cannot evict them. The same
+    /// failures are also in <see cref="Store"/>, under different ids.
+    /// </summary>
+    public InMemoryEventStore Failures { get; }
+
+    internal FailureBudget FailureBudget { get; }
+
+    /// <summary>Failures counted but not recorded because of <see cref="InspectorOptions.MaxFailuresPerMinute"/>.</summary>
+    public long SuppressedFailures => FailureBudget.Suppressed;
+
+    private readonly FailureJournalSink _failureSink;
+
+    /// <summary>Copies failure events into the journal; each store numbers its own copies.</summary>
+    private sealed class FailureJournalSink(InMemoryEventStore journal) : IMetaEventSink
+    {
+        public ValueTask WriteAsync(IReadOnlyList<MetaInspectorEvent> events)
+        {
+            List<MetaInspectorEvent>? failures = null;
+            foreach (var e in events)
+                if (e.Kind == InspectorEventKinds.CallFailed) (failures ??= new()).Add(e.Clone());
+            return failures == null ? default : journal.WriteAsync(failures);
+        }
+    }
+
     public SessionTracker Sessions { get; } = new();
 
     /// <summary>
@@ -99,7 +130,11 @@ public sealed class InspectorRuntime : IAsyncDisposable
     public void UseEventSource()
     {
         _storeFedBySource = true;
-        lock (_sinks) _sinks.Remove(Store);
+        lock (_sinks)
+        {
+            _sinks.Remove(Store);
+            _sinks.Remove(_failureSink);
+        }
     }
 
     public void UseControlChannel(IInspectorControlChannel control) => Control = control;
@@ -109,10 +144,11 @@ public sealed class InspectorRuntime : IAsyncDisposable
     public void DescribeDistribution(string description) => Distribution = description;
 
     /// <summary>Adds events from a source (other silos included) to the store.</summary>
-    public ValueTask IngestAsync(IReadOnlyList<MetaInspectorEvent> events)
+    public async ValueTask IngestAsync(IReadOnlyList<MetaInspectorEvent> events)
     {
         foreach (var e in events) TouchSeen(e);
-        return Store.WriteAsync(events);
+        await _failureSink.WriteAsync(events).ConfigureAwait(false);
+        await Store.WriteAsync(events).ConfigureAwait(false);
     }
 
     private void TouchSeen(MetaInspectorEvent e)
@@ -447,7 +483,7 @@ public sealed class InspectorRuntime : IAsyncDisposable
                     try
                     {
                         var e = Encode(raw);
-                        e.ApproxBytes = Size(raw);
+                        e.ApproxBytes = Size(raw, e);
                         PlaceInOperation(e);
                         if (e.Kind == InspectorEventKinds.BroadcastSent && raw.Reason != "watched"
                             && !_rules.Settings.BroadcastPerSubscriber && e.EntityKey != null)
@@ -512,7 +548,9 @@ public sealed class InspectorRuntime : IAsyncDisposable
     /// </summary>
     private void PlaceInOperation(MetaInspectorEvent e)
     {
-        if (e.Kind == InspectorEventKinds.CallCompleted)
+        // A failure stands for its dispatch when the ordinary capture did not record one; queued
+        // after it otherwise, with the operation number the call ended at (a refusal gives its back).
+        if (e.Kind is InspectorEventKinds.CallCompleted or InspectorEventKinds.CallFailed)
         {
             if (e.CallId == null || e.EntityKey == null || e.CallKind is not ("rpc" or "query" or "signal")) return;
             if (!_recentCalls.ContainsKey(e.CallId))
@@ -599,7 +637,41 @@ public sealed class InspectorRuntime : IAsyncDisposable
         if (raw.StateBytes != null) e.State = DecodeState(raw.StateType, raw.StateBytes);
         else if (raw.StateSkipped > 0) e.State = Skipped(raw.StateSkipped);
 
+        if (raw.Kind == InspectorEventKinds.CallFailed) EncodeFailure(raw, e);
         return e;
+    }
+
+    private void EncodeFailure(RawEvent raw, MetaInspectorEvent e)
+    {
+        e.Exception = FormatException(raw.Exception);
+        if (raw.FailedTriggerId is ushort trigger)
+        {
+            var entry = Signature?.GetMethodEntry(trigger);
+            var descriptor = Descriptors?.Get(trigger);
+            var service = entry?.ServiceName ?? descriptor?.ServiceName;
+            var alias = entry?.Alias ?? descriptor?.Alias;
+            e.FailedTrigger = service != null && alias != null ? service + "." + alias : "#" + trigger;
+        }
+        if (raw.CallChain is { Length: > 0 } chain)
+            e.CallChain = chain.Select(InspectorCallTap.ChainEntityKey).ToList();
+        for (var ex = raw.Exception; ex != null; ex = ex.InnerException)
+        {
+            if (ex is CrossEntityCycleException { Cycle.Count: > 0 } cycle)
+            {
+                e.Cycle = cycle.Cycle.Select(InspectorCallTap.ChainEntityKey).ToList();
+                break;
+            }
+        }
+        if (raw.SuppressedBefore > 0) e.SuppressedBefore = raw.SuppressedBefore;
+    }
+
+    // Formatted here, off the grain turn. A site that rethrows (signals) may still be unwinding and
+    // extending the stack trace while this reads it; a failed read keeps type and message.
+    private static string? FormatException(Exception? exception)
+    {
+        if (exception == null) return null;
+        try { return exception.ToString(); }
+        catch { return exception.GetType().FullName + ": " + exception.Message; }
     }
 
     private static JsonNode Skipped(int bytes) => new JsonObject { ["_skipped_bytes"] = bytes };
@@ -666,10 +738,11 @@ public sealed class InspectorRuntime : IAsyncDisposable
     // Serializing every snapshot just to measure it would double the encoder's work at Full.
     private const int JsonTreeBytesPerWireByte = 8;
 
-    private static int Size(RawEvent raw)
+    private static int Size(RawEvent raw, MetaInspectorEvent e)
     {
         long wire = (raw.Payload?.Length ?? 0) + (raw.ResultBytes?.Length ?? 0) + (raw.StateBytes?.Length ?? 0);
-        return (int)Math.Min(int.MaxValue, 400 + wire * JsonTreeBytesPerWireByte);
+        long exception = (e.Exception?.Length ?? 0) * sizeof(char);
+        return (int)Math.Min(int.MaxValue, 400 + exception + wire * JsonTreeBytesPerWireByte);
     }
 
     // ── seen entities ──────────────────────────────────────────────────────────

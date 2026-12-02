@@ -63,8 +63,30 @@ namespace SharedMeta.Server.Core.Grains
                 if (key == targetKey)
                     throw new CrossEntityCycleException(
                         $"Cross-entity call cycle through server code: {string.Join(" → ", frame.Chain)} → {targetKey}. " +
-                        "The target is waiting for this call; restructure so the server code does not call back.");
+                        "The target is waiting for this call; restructure so the server code does not call back.",
+                        Append(frame.Chain, targetKey));
             return frame.Chain;
+        }
+
+        /// <summary>
+        /// Entities waiting on the current flow, outermost first, ending with the running one; null
+        /// outside an entity call.
+        /// </summary>
+        public static string[]? CurrentChain
+        {
+            get
+            {
+                var frame = _current.Value;
+                return frame is { Active: true } ? frame.Chain : null;
+            }
+        }
+
+        internal static string[] Append(string[]? chain, string key)
+        {
+            var result = new string[(chain?.Length ?? 0) + 1];
+            chain?.CopyTo(result, 0);
+            result[result.Length - 1] = key;
+            return result;
         }
     }
 }

@@ -1823,7 +1823,7 @@ while (true)
 
 **Delivery rules:** frame mode (default) applies other clients' broadcasts only in `ProcessPendingBroadcasts()` (returns the count applied); a reply to the client's own call is applied on arrival together with the broadcasts sequenced before it, so `await` never needs the loop. Bots / console tools without a loop: `MetaClientOptions.ImmediateMode = true`. After a Server / ServerPatch / ServerReplace reply nothing later is applied until the caller has replayed it. Broadcast handlers are synchronous events and must not block on RPCs (`.Wait()` / `.Result` hangs) — continue with `await`.
 
-**Session loss:** pending RPCs fail with `SessionLostException` (an `InvalidOperationException`); `SessionRecoveryAction.Restart` = full restart like `MetaClient.RestartSessionAsync()` (transport re-dialled, nothing re-subscribed — re-acquire services on `Connected "Session restarted"`). Listen-only clients acknowledge received packets on their own (every 64 packets / 5 s).
+**Session loss:** pending RPCs fail with `SessionLostException` (an `InvalidOperationException`), including calls issued while `IMetaSessionRecoveryHandler` runs — issue new calls after `Connected`; a new session numbers RPCs from 1, a Resume continues; `SessionRecoveryAction.Restart` = full restart like `MetaClient.RestartSessionAsync()` (transport re-dialled, nothing re-subscribed — re-acquire services on `Connected "Session restarted"`). Listen-only clients acknowledge received packets on their own (every 64 packets / 5 s).
 
 ### Testing Pattern
 

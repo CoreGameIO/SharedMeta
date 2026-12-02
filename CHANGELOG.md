@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.50.1] - 2026-12-02
+
+Session-loss recovery no longer hangs client RPCs; Inspector failure journal. Wire-compatible with 0.50.0.
+
+### Added
+
+- Inspector failure capture: failed calls (exceptions, cross-entity cycles, gate refusals) are recorded whatever the capture rules, once per entity the error passed through, into a separate journal. Level `InspectorCaptureSettings.Failures` (Off / Ids / Args / Full, default Args), rate limit `MaxFailuresPerMinute`. Free while calls succeed.
+- MCP tools `list_failures`, `get_failure_chain`; `set_capture_config(failures)`.
+- `IMetaFailureTap` / `MetaTapFailure` (Server.Core.Diagnostics); `CrossEntityCycleException.Cycle`; `CrossEntityCallScope.CurrentChain`.
+
+### Fixed
+
+- After session loss recovered via `SessionRecoveryAction.Reconnect` (Resume → SessionUnknown, e.g. a meta restart), every client RPC hung: the client kept numbering requests from the old session while the new one waits for id 1. A new session now restarts request numbering; calls still pending then fail with `SessionLostException`.
+- `RestartSessionAsync` no longer carries the last completed request id into the next Resume (the server refused the new session's requests as stale).
+
 ## [0.50.0] - 2026-12-02
 
 Audit release: generator, one config model, server sessions and security, client dispatch, ServerPatch per collection element, config versioning and transformers. Lockstep client/server deploy.

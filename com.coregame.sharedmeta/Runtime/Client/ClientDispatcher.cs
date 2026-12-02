@@ -159,7 +159,7 @@ namespace SharedMeta.Client
         public long CurrentRequestId { get { lock (_lock) return _nextRequestId; } }
 
         /// <summary>Last request ID that received a real entity response.</summary>
-        public long LastCompletedRequestId => _lastCompletedRequestId;
+        public long LastCompletedRequestId { get { lock (_lock) return _lastCompletedRequestId; } }
 
         /// <summary>Last acknowledged sequence number.</summary>
         public long LastAcknowledgedSequence => _lastAcknowledgedSequence;
@@ -464,7 +464,7 @@ namespace SharedMeta.Client
                         return;
                     }
 
-                    lock (_lock) { _pendingRequests.Remove(pending.RequestId); }
+                    RemovePending(pending);
 
                     if (response.ErrorKind == SessionErrorKind.SessionSuperseded)
                     {
@@ -661,7 +661,11 @@ namespace SharedMeta.Client
             // advance its RPC ordering baseline past responses it may have lost (eviction/crash
             // before persistence flush). Without this, next-new RequestIds would be classified
             // OutOfOrder against a stale _lastDispatchedRequestId and stashed forever.
-            var result = await _connection.SessionConnectAsync(PlayerId, sessionId == Guid.Empty ? null : sessionId, lastAcknowledgedSequence, clientAppVersion, signatureHash, effectiveMode, _lastCompletedRequestId, claims);
+            // Only a Resume has a request stream to continue; a new session numbers from 1.
+            long lastCompletedRequestId = 0;
+            if (effectiveMode == SessionConnectMode.Resume)
+                lock (_lock) lastCompletedRequestId = _lastCompletedRequestId;
+            var result = await _connection.SessionConnectAsync(PlayerId, sessionId == Guid.Empty ? null : sessionId, lastAcknowledgedSequence, clientAppVersion, signatureHash, effectiveMode, lastCompletedRequestId, claims);
 
             if (!result.Success)
             {
@@ -764,6 +768,7 @@ namespace SharedMeta.Client
                 }
             }
 
+            List<PendingRequest>? orphaned = null;
             lock (_lock)
             {
                 _sessionId = result.SessionId;
@@ -777,16 +782,41 @@ namespace SharedMeta.Client
                     _localTimeAtLastSync = DateTime.UtcNow.Ticks;
                 }
 
-                // Server couldn't resume the old session — it created a fresh one and will
-                // number broadcasts from 1. Rewind ordering head to match; otherwise
-                // seq-1 packets would be discarded as duplicates of our stale _nextExpected.
+                // A new session numbers everything from 1 on the server: broadcasts (otherwise
+                // seq-1 packets read as duplicates of our stale _nextExpected) and RPCs (its
+                // ordering buffer waits for RequestId 1 and stashes anything higher forever).
                 if (result.IsNewSession)
                 {
                     _ordering.Reset(1);
                     _lastAcknowledgedSequence = 0;
                     _lastSentAck = 0;
                     _heldBy = null;
+                    _nextRequestId = 0;
+                    _lastCompletedRequestId = 0;
+
+                    // Requests still pending were issued for the lost session (e.g. while the
+                    // recovery handler ran). They cannot be resent: the new session has no
+                    // subscriptions until recovery re-subscribes, and an optimistic call's local
+                    // effect is about to be overwritten by the Refreshed snapshot, so running it on
+                    // the server would desync. They fail like the ones dropped on session loss.
+                    if (_pendingRequests.Count > 0)
+                    {
+                        orphaned = _pendingRequests.Values.ToList();
+                        _pendingRequests.Clear();
+                    }
+                    // Old retries would resend old ids into the new session.
+                    _scheduledRetries.Clear();
+                    _lifetime.Cancel();
+                    _lifetime.Dispose();
+                    _lifetime = new CancellationTokenSource();
                 }
+            }
+
+            if (orphaned != null)
+            {
+                MetaLog.Warning($"[ClientDispatcher] New session started — failing {orphaned.Count} request(s) issued for the previous session");
+                foreach (var pending in orphaned)
+                    pending.Tcs.TrySetException(new SessionLostException("Request was issued for a session that no longer exists; a new session has started"));
             }
 
             // Subscription verdicts go first, then the missed packets, then the resends. A Refreshed
@@ -903,6 +933,10 @@ namespace SharedMeta.Client
         {
             lock (_lock)
             {
+                // A late answer for a request of the previous session must not take the retry slot
+                // of the current request that reuses its id.
+                if (!_pendingRequests.TryGetValue(pending.RequestId, out var current) || !ReferenceEquals(current, pending))
+                    return;
                 if (!_scheduledRetries.Add(pending.RequestId)) return;
             }
             _ = RetryAfterDelayAsync(pending);
@@ -923,7 +957,10 @@ namespace SharedMeta.Client
             }
             finally
             {
-                lock (_lock) { _scheduledRetries.Remove(pending.RequestId); }
+                // A cancelled token means a new session already cleared the set and may be
+                // reusing this id for its own retry.
+                if (!token.IsCancellationRequested)
+                    lock (_lock) { _scheduledRetries.Remove(pending.RequestId); }
             }
             bool stillPending;
             lock (_lock) { stillPending = _pendingRequests.TryGetValue(pending.RequestId, out var current) && ReferenceEquals(current, pending); }
@@ -954,7 +991,7 @@ namespace SharedMeta.Client
                         return;
                     }
 
-                    lock (_lock) { _pendingRequests.Remove(pending.RequestId); }
+                    RemovePending(pending);
 
                     if (response.ErrorKind == SessionErrorKind.SessionSuperseded)
                     {
@@ -1372,14 +1409,15 @@ namespace SharedMeta.Client
             PendingRequest? pending;
             lock (_lock)
             {
-                _pendingRequests.Remove(op.RequestId, out pending);
+                // One turn with the removal: a new session resetting the counter in between would
+                // otherwise be overwritten with an id of the previous one.
+                if (_pendingRequests.Remove(op.RequestId, out pending) && pending.RequestId > _lastCompletedRequestId)
+                    _lastCompletedRequestId = pending.RequestId;
             }
 
             if (pending == null) return; // duplicate / stale / RequestId with no matching pending
 
             LogDiag($"CONFIRMED reqId={pending.RequestId} methodId={pending.MethodId}");
-            if (pending.RequestId > _lastCompletedRequestId)
-                _lastCompletedRequestId = pending.RequestId;
             // Held before the result is set: an inline continuation may replay and close the
             // window inside TrySetResult, and the release must find the hold already in place.
             if (pending.Window != null && !op.HasError)
@@ -2000,6 +2038,17 @@ namespace SharedMeta.Client
             };
         }
 
+        // Request ids restart at 1 with each new session, so a late answer to a request of the
+        // previous session can carry the id of a current one; remove only the request it answers.
+        private void RemovePending(PendingRequest pending)
+        {
+            lock (_lock)
+            {
+                if (_pendingRequests.TryGetValue(pending.RequestId, out var current) && ReferenceEquals(current, pending))
+                    _pendingRequests.Remove(pending.RequestId);
+            }
+        }
+
         /// <summary>
         /// Fail all pending requests. Acquires lock internally.
         /// </summary>
@@ -2097,6 +2146,9 @@ namespace SharedMeta.Client
                 _expectSelfSupersede = _sessionId != Guid.Empty;
                 _sessionId = Guid.Empty;
                 _nextRequestId = 0;
+                // Otherwise the next Resume claims a request id from the old session, and the
+                // server skips that far ahead, rejecting the new session's requests as stale.
+                _lastCompletedRequestId = 0;
                 _terminated = false;
                 IsSessionConnected = false;
                 _lastHealthStatus = ConnectionHealthStatus.Healthy;

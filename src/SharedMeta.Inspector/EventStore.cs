@@ -132,6 +132,7 @@ public sealed class InMemoryEventStore : IMetaEventSink
                 if (query.CallKind != null && e.CallKind != query.CallKind) continue;
                 if (query.Method != null && !MatchesMethod(e, query.Method)) continue;
                 if (query.ErrorsOnly && (e.Result == null || e.Result == "success")) continue;
+                if (query.ErrorKind != null && !string.Equals(e.ErrorKind, query.ErrorKind, StringComparison.OrdinalIgnoreCase)) continue;
                 result.Add(e);
             }
             if (query.Limit > 0 && result.Count > query.Limit)
@@ -169,6 +170,8 @@ public sealed class InspectorQuery
     public string? Kind { get; set; }
     public string? CallKind { get; set; }
     public bool ErrorsOnly { get; set; }
+    /// <summary>Exception type name (short), case-insensitive; <c>Refused</c> for a gate's answer without one.</summary>
+    public string? ErrorKind { get; set; }
     public long? SinceId { get; set; }
     /// <summary>Keep only the newest N; 0 = all.</summary>
     public int Limit { get; set; }

@@ -8,7 +8,7 @@ It attaches as an optional server module without modifying a single line of your
 - **Zero cost when idle (`Level = Off`)** — compile-time code generation (`[MetaCallTapProvider]`) emits fast-path call taps and wire-level method descriptors only when `SharedMeta.Inspector` is referenced. When capture is off, no arguments, results, or state snapshots are copied or decoded.
 - **TimeMachine** — pick any entity and inspect every RPC, `[MetaInit]` migration, `[Trigger]`, cross-entity hop, broadcast, and client reply in exact `(EntitySequence, SubOrder)` order, with per-sequence state snapshots and automatic field diffs.
 - **Built-in Web Viewer** — served directly from ASP.NET Core at `/inspector/` (zero Node.js / bundler dependencies), communicating over the same `/mcp` Streamable HTTP endpoint.
-- **AI Agent Access (MCP)** — 17 stateless Streamable HTTP MCP tools let Claude Code, Cursor, Antigravity, or custom scripts inspect timelines, diffs, live entity state, and (optionally) invoke methods on a running server.
+- **AI Agent Access (MCP)** — 19 stateless Streamable HTTP MCP tools let Claude Code, Cursor, Antigravity, or custom scripts inspect timelines, diffs, live entity state, and (optionally) invoke methods on a running server.
 - **Multi-Silo & History (NATS JetStream)** — optionally stream events across all silos, share watches and method schemas through NATS KV, and query durable per-entity history via an embedded silo inspector or the standalone `sharedmeta-inspector` CLI tool.
 
 <p align="center">
@@ -26,11 +26,12 @@ It attaches as an optional server module without modifying a single line of your
   - [Live Event Stream & Call Span Tree](#live-event-stream--call-span-tree)
   - [Methods Schema & Interactive Invoke](#methods-schema--interactive-invoke)
   - [Capture Rules, Watches & Auto-Revert TTL](#capture-rules-watches--auto-revert-ttl)
+  - [Failure Capture & Failure Chains](#failure-capture--failure-chains)
   - [Deep Links & Offline JSON Snapshots](#deep-links--offline-json-snapshots)
 - [Using with AI Agents (MCP)](#using-with-ai-agents-mcp)
   - [Connecting MCP Clients](#connecting-mcp-clients)
   - [Example Debugging Prompts](#example-debugging-prompts)
-  - [MCP Tool Reference (17 Tools)](#mcp-tool-reference-17-tools)
+  - [MCP Tool Reference (19 Tools)](#mcp-tool-reference-19-tools)
   - [Calling MCP Directly via HTTP / curl](#calling-mcp-directly-via-http--curl)
 - [Multi-Silo & Standalone Inspector (NATS JetStream)](#multi-silo--standalone-inspector-nats-jetstream)
 - [Deploying on a Shared Dev / Staging Server](#deploying-on-a-shared-dev--staging-server)
@@ -83,7 +84,7 @@ dotnet run --project examples/Expedition/Expedition.Server -f net10.0
 
 Open **`http://localhost:5100/inspector/`** in your browser, or connect an MCP client to **`http://localhost:5100/mcp`**.
 
-> **Tip:** Capture is `Off` by default so idle servers pay zero overhead. Start by adding an **Entity Watch** (level `Full`) in the **Capture** tab or via `watch_entity` before reproducing a scenario.
+> **Tip:** Capture is `Off` by default so idle servers pay zero overhead (failed calls are still recorded — see [Failure Capture](#failure-capture--failure-chains); that costs nothing while calls succeed). Start by adding an **Entity Watch** (level `Full`) in the **Capture** tab or via `watch_entity` before reproducing a scenario.
 
 ---
 
@@ -149,6 +150,27 @@ The **Capture** tab (`inspector_status`, `get_capture_config`, `set_capture_conf
 - **Per-Method Overrides:** target `"IService.Method"`, `"IService.*"`, or `"*"` with optional `sampleRate` (`0..1`).
 - **Global Auto-Revert TTL:** when raising the global capture level above `Off` on a shared server, a warning banner appears and an automatic TTL timer (default `15 min`, configurable or capped server-side via `InspectorOptions.MaxGlobalCaptureDuration`) automatically reverts the global level back to `Off` while keeping focused watches intact.
 
+### Failure Capture & Failure Chains
+
+Failed calls are recorded **whatever the capture rules say**, at their own level (`InspectorCaptureSettings.Failures`, default `Args`; change it with `set_capture_config(failures: …)`):
+
+| Level | Recorded |
+|---|---|
+| `Off` | nothing |
+| `Ids` | the call (entity, method, caller, call id, spans, call chain) and the **whole exception** (type, message, stack trace, inner exceptions) |
+| `Args` *(default)* | + decoded arguments (`ArgsResult` behaves as `Args`: a failed call has no result) |
+| `Full` | + the entity state **at the failure** |
+
+What counts as a failure: an exception in a method, a trigger, `[MetaInit]` / lazy migration or config resolution; a refused cross-entity cycle (`CrossEntityCycleException`, with the refused path in `cycle`); refusals by permission, access-policy and method-kind gates (`result: "rejected"`, also when the gate answers without throwing — `errorKind: "Refused"`). Signals and queries included.
+
+- **Free while calls succeed.** The hook sits on the failure path only (the provider's and the grain's `catch`); nothing is copied or checked on a successful call. It does not need the global level or a watch.
+- **One record per entity the error passed through.** A callee's error reaches its caller as the caller's own exception (`Cross-entity call failed: …`), so in `A → B → C` with `C` failing there are three `call_failed` records sharing the call id, each with its own state at the moment the error passed through it. The state is not rolled back on failure, so the recorded state is the one subscribers are resynced to.
+- **Separate journal.** Failures are kept apart from the event store (`MaxFailures`, `MaxFailureBytes`), so capturing many ordinary events does not evict them. They also appear as `call_failed` on entity timelines and in `get_call`.
+- **Rate limit.** At most `MaxFailuresPerMinute` (default 60) records per method and exception type; the rest are counted (`suppressedFailures` in `inspector_status`, `suppressedBefore` on the next record).
+- **State before the failure.** Not captured by the failure capture itself (the state is changed in place). `get_failure_chain` adds `stateBefore` when the ordinary capture recorded one — watch the entity at `Full` to always have it.
+
+`list_failures` lists the journal; `get_failure_chain(callId)` unwinds one failure from its origin (the entity with the longest chain of waiting callers) back to the entity the call entered first, with a Mermaid flowchart.
+
 ### Deep Links & Offline JSON Snapshots
 
 - **Deep Links (`Link` button):** Timeline, Graph, and Call Span Tree state is synced to the URL hash (`#view=timeline&stateType=ProfileState&entityId=hero_01&seq=3` or `#callId=...`). Copy and paste the URL in chat or issue trackers to open the exact view on another machine.
@@ -197,18 +219,20 @@ Once connected, your AI agent can debug live game state and causality directly:
 - *"Read live `Inventory.Items[0]` on `ProfileState` `hero_01`."*
 - *"Invoke `IExpeditionProfileService.AddMoney` with `amount = 500` on `hero_01` (clientVersion `2.0.0`) and verify the resulting state."*
 
-### MCP Tool Reference (17 Tools)
+### MCP Tool Reference (19 Tools)
 
 | Category | Tool | Purpose |
 |---|---|---|
 | **Overview** | `inspector_status` | Silo name, environment, capture availability, global level & TTL, watch counts, stored/dropped counts, sessions, distribution mode. |
 | | `list_methods` | All server-dispatched methods (service, alias, version, C# name, mode, stateType, declared/wire params, result) and state types. |
 | **Capture** | `get_capture_config` | Current global level, expiration deadline, per-method rules, watches, sample rate, broadcast folding. |
-| | `set_capture_config` | Update global `level`, `methodLevels`, `sampleRate`, `broadcastPerSubscriber`, and optional `globalTtlMinutes`. |
+| | `set_capture_config` | Update global `level`, `methodLevels`, `sampleRate`, `broadcastPerSubscriber`, optional `globalTtlMinutes`, and the failure capture level `failures`. |
 | | `watch_entity` / `unwatch_entity` | Capture all activity of one entity (default `Full`) without sampling; stop watching. |
 | | `watch_player` / `unwatch_player` | Capture all calls made by and broadcasts sent to one player; stop watching. |
 | **Events** | `recent_calls` | Filterable newest-first event log (`entityId`, `stateType`, `playerId`, `method`, `kind`, `callKind`, `errorsOnly`, `sinceId`, `limit`, `includePayloads`). |
 | | `get_call` | Full span tree of a single `callId` (dispatches, triggers, nested, cross-entity `call_sent`, broadcasts, client reply). |
+| **Failures** | `list_failures` | Failure journal, newest first (`entityId`, `stateType`, `playerId`, `method`, `errorKind`, `callKind`, `sinceId`, `limit`, `includePayloads`). |
+| | `get_failure_chain` | One failed call unwound across entities: origin first, each with the whole exception, args, state at the failure and `stateBefore` when captured; cycle path; Mermaid `flowchart LR`. |
 | **TimeMachine** | `entity_timeline` | Entity events in `(EntitySequence, SubOrder)` order (including broker history when attached) + Mermaid `sequenceDiagram`. |
 | | `entity_graph` | Connected entities and players within `depth` hops from the newest `window` events + Mermaid `flowchart LR`. |
 | | `entity_state_at` | Reconstruct entity state after sequence `seq` (from `Full`-captured events), reporting `actualSeq` and `isExact`. |

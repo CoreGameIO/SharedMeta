@@ -8,6 +8,12 @@ public static class InspectorEventKinds
 {
     /// <summary>The entity executed a dispatch (any <see cref="MetaInspectorEvent.CallKind"/>).</summary>
     public const string CallCompleted = "call_completed";
+    /// <summary>
+    /// A call failed on the entity (exception, cycle, refusal). Recorded by the failure capture,
+    /// independently of the capture rules, once per entity of the failing chain; also kept in the
+    /// failure journal.
+    /// </summary>
+    public const string CallFailed = "call_failed";
     /// <summary>The entity called another entity (recorded on the sender).</summary>
     public const string CallSent = "call_sent";
     /// <summary>The entity's operation was broadcast to subscribers.</summary>
@@ -67,6 +73,17 @@ public sealed class MetaInspectorEvent
     public string? ErrorKind { get; set; }
     public string? Error { get; set; }
 
+    /// <summary>The whole exception as caught (type, message, stack trace, inner exceptions); failures only.</summary>
+    public string? Exception { get; set; }
+    /// <summary><c>IService.Method</c> of the trigger that threw after the call's method completed.</summary>
+    public string? FailedTrigger { get; set; }
+    /// <summary>Entities waiting on the failed call, outermost first, ending with this one (entity keys).</summary>
+    public List<string>? CallChain { get; set; }
+    /// <summary>The refused path of a cross-entity cycle, ending with the entity that closed it (entity keys).</summary>
+    public List<string>? Cycle { get; set; }
+    /// <summary>Failures of the same method and exception type not recorded since the previous one (rate limit).</summary>
+    public int? SuppressedBefore { get; set; }
+
     public JsonNode? Args { get; set; }
     public JsonNode? ResultValue { get; set; }
     public JsonNode? State { get; set; }
@@ -88,13 +105,14 @@ public sealed class MetaInspectorEvent
     [JsonIgnore]
     public int ApproxBytes { get; set; }
 
-    /// <summary>Copy without the payload fields — for listings.</summary>
+    /// <summary>Copy without the payload fields and the exception text — for listings.</summary>
     public MetaInspectorEvent Summary()
     {
         var copy = (MetaInspectorEvent)MemberwiseClone();
         copy.Args = null;
         copy.ResultValue = null;
         copy.State = null;
+        copy.Exception = null;
         return copy;
     }
 

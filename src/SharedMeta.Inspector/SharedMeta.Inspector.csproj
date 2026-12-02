@@ -15,6 +15,10 @@
   </ItemGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="SharedMeta.IntegrationTests" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="..\SharedMeta.Core\SharedMeta.Core.csproj" />
     <ProjectReference Include="..\SharedMeta.Server.Core\SharedMeta.Server.Core.csproj" />
   </ItemGroup>
