@@ -37,6 +37,12 @@ namespace SharedMeta.Server.Core.Grains
         /// </summary>
         [Id(4)] public bool CallerNotSubscribed { get; set; }
 
+        /// <summary>
+        /// An idempotent call the entity had already applied: nothing ran, no sequence number was
+        /// consumed (<see cref="EntitySequenceNumber"/> is 0), nothing was broadcast.
+        /// </summary>
+        [Id(5)] public bool AlreadyApplied { get; set; }
+
         /// <summary>True if a top-level error was reported.</summary>
         public bool HasError => Error != null;
 

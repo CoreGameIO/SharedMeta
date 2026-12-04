@@ -164,7 +164,7 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine($"    /// API client for {interfaceName}.");
             sb.AppendLine($"    /// Supports runtime mode switching between Server and Optimistic.");
             sb.AppendLine($"    /// </summary>");
-            sb.AppendLine($"    public class {baseName2}ApiClient : IDisposable, IRefreshableApiClient");
+            sb.AppendLine($"    public class {baseName2}ApiClient : IDisposable, IRefreshableApiClient, global::SharedMeta.Core.Network.IRepredictingApiClient");
             sb.AppendLine("    {");
 
             // Const, not a static field: the aggregate registration reads it without touching this
@@ -447,7 +447,7 @@ namespace SharedMeta.Generator.Generators
                 if (IsGenerateClientApiFalse(method, compilation)) continue;
                 methodComparers.TryGetValue(method, out var comparer);
                 triggersByMethod.TryGetValue(method.Identifier.Text, out var methodTriggers);
-                GenerateMethod(sb, method, interfaceName, namespaceName, implClassName, stateTypeName, serializer, hasDeepDesync, comparer, capabilitiesEnabled, compilation, methodTriggers);
+                GenerateMethod(sb, method, interfaceName, namespaceName, implClassName, stateTypeName, serializer, hasDeepDesync, comparer, capabilitiesEnabled, compilation, methodTriggers, symbol);
             }
 
             // Context management
@@ -459,6 +459,9 @@ namespace SharedMeta.Generator.Generators
 
             // Trigger replay
             GenerateTriggerReplayMethods(sb, methods, stateTypeName, interfaceName, namespaceName);
+
+            // Re-prediction of pending Optimistic calls after a snapshot replaced their state
+            GenerateRepredict(sb, methods, interfaceName, namespaceName, stateTypeName, serializer, compilation, hasDeepDesync, triggersByMethod);
 
             // RefreshState — replace this client's view by hand. The resolver installs snapshots
             // through IRefreshableApiClient instead, so every client of the entity adopts the new
@@ -515,8 +518,9 @@ namespace SharedMeta.Generator.Generators
             string interfaceName, string namespaceName, string implClassName, string? stateTypeName,
             DetectedSerializer serializer, bool hasDeepDesync = false, ResultComparerInfo? resultComparer = null,
             bool capabilitiesEnabled = true, Compilation? compilation = null,
-            List<ServerDispatcherGenerator.TriggerInfo>? triggers = null)
+            List<ServerDispatcherGenerator.TriggerInfo>? triggers = null, INamedTypeSymbol? serviceSymbol = null)
         {
+            var idempotent = MetaMethodFacts.IsIdempotent(method, serviceSymbol, compilation);
             // Which arguments get boxed is decided here, once, from the compilation — the server
             // dispatcher derives the same answer from the same source, so both ends of the wire
             // agree without any runtime handshake.
@@ -851,7 +855,7 @@ namespace SharedMeta.Generator.Generators
             if (!onlySync)
             {
                 GenerateServerMethod(sb, method, methodAlias, innerReturnType, isVoidReturn, isAsync, paramCount, callArgs, transforms, serializer, interfaceName, namespaceName, stateTypeName, hasDeepDesync, resultComparer);
-                GenerateOptimisticMethod(sb, method, methodAlias, innerReturnType, isVoidReturn, isAsync, paramCount, callArgs, transforms, serializer, interfaceName, namespaceName, stateTypeName, hasDeepDesync, skipServerOnFalse, resultComparer, deepStateCheck, localTriggers);
+                GenerateOptimisticMethod(sb, method, methodAlias, innerReturnType, isVoidReturn, isAsync, paramCount, callArgs, transforms, serializer, interfaceName, namespaceName, stateTypeName, hasDeepDesync, skipServerOnFalse, resultComparer, deepStateCheck, localTriggers, idempotent);
                 GenerateCrossOptimisticMethod(sb, method, methodAlias, innerReturnType, isVoidReturn, isAsync, paramCount, callArgs, transforms, serializer, interfaceName, namespaceName, stateTypeName, hasDeepDesync, resultComparer, localTriggers);
                 GenerateServerPatchMethod(sb, method, methodAlias, innerReturnType, isVoidReturn, isAsync, paramCount, callArgs, transforms, serializer, interfaceName, namespaceName, stateTypeName);
                 GenerateServerReplaceMethod(sb, method, methodAlias, innerReturnType, isVoidReturn, isAsync, paramCount, callArgs, transforms, serializer, stateTypeName, interfaceName, namespaceName);
@@ -861,7 +865,7 @@ namespace SharedMeta.Generator.Generators
             // LocalQuery's sync overload calls the impl directly (no _Optimistic round-trip helper).
             if (wantsSync && !isAsync && defaultMode == "Optimistic")
             {
-                GenerateOptimisticMethodSync(sb, method, methodAlias, innerReturnType, isVoidReturn, paramCount, callArgs, transforms, serializer, interfaceName, namespaceName, stateTypeName, hasDeepDesync, skipServerOnFalse, resultComparer, deepStateCheck, localTriggers);
+                GenerateOptimisticMethodSync(sb, method, methodAlias, innerReturnType, isVoidReturn, paramCount, callArgs, transforms, serializer, interfaceName, namespaceName, stateTypeName, hasDeepDesync, skipServerOnFalse, resultComparer, deepStateCheck, localTriggers, idempotent);
             }
         }
 
@@ -874,6 +878,15 @@ namespace SharedMeta.Generator.Generators
         /// </summary>
         // SkipServerOnFalse: a default result means the call never reaches the server, so its
         // triggers never run there either.
+        /// <summary>
+        /// Flags of a plain Optimistic call: predicted locally — re-run if a snapshot erases the
+        /// prediction while it is pending — and, when idempotent, keyed for the entity.
+        /// </summary>
+        private static string OptimisticCallFlags(bool idempotent)
+            => idempotent
+                ? "global::SharedMeta.Core.Network.RpcCallFlags.Optimistic | global::SharedMeta.Core.Network.RpcCallFlags.Idempotent"
+                : "global::SharedMeta.Core.Network.RpcCallFlags.Optimistic";
+
         private static void EmitLocalTriggers(StringBuilder sb, string? localTriggers, bool skipServerOnFalse, string returnType)
         {
             if (localTriggers == null) return;
@@ -1299,8 +1312,9 @@ namespace SharedMeta.Generator.Generators
         private static void GenerateOptimisticMethod(StringBuilder sb, MethodDeclarationSyntax method,
             string methodAlias, string returnType, bool isVoidReturn, bool isAsyncServiceMethod, int paramCount, string callArgs, List<ParameterTransform> transforms,
             DetectedSerializer serializer, string interfaceName, string namespaceName, string? stateTypeName, bool hasDeepDesync = false, bool skipServerOnFalse = false, ResultComparerInfo? resultComparer = null, int deepStateCheck = 0,
-            string? localTriggers = null)
+            string? localTriggers = null, bool idempotent = false)
         {
+            var callFlags = OptimisticCallFlags(idempotent);
             var methodName = method.Identifier.Text;
             var methodVersion = GetMethodVersion(method);
             var parameters = string.Join(", ", method.ParameterList.Parameters);
@@ -1412,13 +1426,13 @@ namespace SharedMeta.Generator.Generators
             // Fire-and-forget to server with background validation
             if (isVoidReturn)
             {
-                sb.AppendLine($"            _ = _network.CallVoidAsync(global::{namespaceName}.Generated.GameMethodIds.{SignatureHashGenerator.MakeMethodIdConstName(interfaceName, methodAlias, methodVersion)}, argsBytes, serverTimeTicks: serverTimeTicks{dsDebugArg})");
+                sb.AppendLine($"            _ = _network.CallVoidAsync(global::{namespaceName}.Generated.GameMethodIds.{SignatureHashGenerator.MakeMethodIdConstName(interfaceName, methodAlias, methodVersion)}, argsBytes, serverTimeTicks: serverTimeTicks{dsDebugArg}, flags: {callFlags})");
                 sb.AppendLine("                .ContinueWith(t =>");
                 sb.AppendLine("                {");
                 sb.AppendLine("                    try");
                 sb.AppendLine("                    {");
                 sb.AppendLine($"                    global::SharedMeta.Client.Network.OptimisticSend.ReportIfFailed(t, ServiceName, \"{methodAlias}\");");
-                sb.AppendLine("                    if (t.IsCompletedSuccessfully)");
+                sb.AppendLine("                    if (t.IsCompletedSuccessfully && !t.Result.SkipDesyncChecks)");
                 sb.AppendLine("                    {");
                 sb.AppendLine("                        if (t.Result.RandomScrollDelta != localScrollDelta)");
                 sb.AppendLine("                        {");
@@ -1446,13 +1460,13 @@ namespace SharedMeta.Generator.Generators
                     sb.AppendLine($"            if (!System.Collections.Generic.EqualityComparer<{returnType}>.Default.Equals(localResult, default!))");
                     sb.AppendLine("            {");
                 }
-                sb.AppendLine($"            _ = _network.CallBytesAsync(global::{namespaceName}.Generated.GameMethodIds.{SignatureHashGenerator.MakeMethodIdConstName(interfaceName, methodAlias, methodVersion)}, argsBytes, serverTimeTicks: serverTimeTicks{dsDebugArg})");
+                sb.AppendLine($"            _ = _network.CallBytesAsync(global::{namespaceName}.Generated.GameMethodIds.{SignatureHashGenerator.MakeMethodIdConstName(interfaceName, methodAlias, methodVersion)}, argsBytes, serverTimeTicks: serverTimeTicks{dsDebugArg}, flags: {callFlags})");
                 sb.AppendLine("                .ContinueWith(t =>");
                 sb.AppendLine("                {");
                 sb.AppendLine("                    try");
                 sb.AppendLine("                    {");
                 sb.AppendLine($"                    global::SharedMeta.Client.Network.OptimisticSend.ReportIfFailed(t, ServiceName, \"{methodAlias}\");");
-                sb.AppendLine("                    if (t.IsCompletedSuccessfully)");
+                sb.AppendLine("                    if (t.IsCompletedSuccessfully && !t.Result.SkipDesyncChecks)");
                 sb.AppendLine("                    {");
                 GenerateOptimisticResultDeserialization(sb, returnType, methodAlias, serializer, resultComparer);
                 sb.AppendLine();
@@ -1488,8 +1502,9 @@ namespace SharedMeta.Generator.Generators
         private static void GenerateOptimisticMethodSync(StringBuilder sb, MethodDeclarationSyntax method,
             string methodAlias, string returnType, bool isVoidReturn, int paramCount, string callArgs, List<ParameterTransform> transforms,
             DetectedSerializer serializer, string interfaceName, string namespaceName, string? stateTypeName, bool hasDeepDesync = false, bool skipServerOnFalse = false, ResultComparerInfo? resultComparer = null, int deepStateCheck = 0,
-            string? localTriggers = null)
+            string? localTriggers = null, bool idempotent = false)
         {
+            var callFlags = OptimisticCallFlags(idempotent);
             var methodName = method.Identifier.Text;
             var methodVersion = GetMethodVersion(method);
             var parameters = string.Join(", ", method.ParameterList.Parameters);
@@ -1595,13 +1610,13 @@ namespace SharedMeta.Generator.Generators
             // sync method returns immediately.
             if (isVoidReturn)
             {
-                sb.AppendLine($"            _ = _network.CallVoidAsync(global::{namespaceName}.Generated.GameMethodIds.{SignatureHashGenerator.MakeMethodIdConstName(interfaceName, methodAlias, methodVersion)}, argsBytes, serverTimeTicks: serverTimeTicks{dsDebugArg})");
+                sb.AppendLine($"            _ = _network.CallVoidAsync(global::{namespaceName}.Generated.GameMethodIds.{SignatureHashGenerator.MakeMethodIdConstName(interfaceName, methodAlias, methodVersion)}, argsBytes, serverTimeTicks: serverTimeTicks{dsDebugArg}, flags: {callFlags})");
                 sb.AppendLine("                .ContinueWith(t =>");
                 sb.AppendLine("                {");
                 sb.AppendLine("                    try");
                 sb.AppendLine("                    {");
                 sb.AppendLine($"                    global::SharedMeta.Client.Network.OptimisticSend.ReportIfFailed(t, ServiceName, \"{methodAlias}\");");
-                sb.AppendLine("                    if (t.IsCompletedSuccessfully)");
+                sb.AppendLine("                    if (t.IsCompletedSuccessfully && !t.Result.SkipDesyncChecks)");
                 sb.AppendLine("                    {");
                 sb.AppendLine("                        if (t.Result.RandomScrollDelta != localScrollDelta)");
                 sb.AppendLine("                        {");
@@ -1626,13 +1641,13 @@ namespace SharedMeta.Generator.Generators
                     sb.AppendLine($"            if (!System.Collections.Generic.EqualityComparer<{returnType}>.Default.Equals(localResult, default!))");
                     sb.AppendLine("            {");
                 }
-                sb.AppendLine($"            _ = _network.CallBytesAsync(global::{namespaceName}.Generated.GameMethodIds.{SignatureHashGenerator.MakeMethodIdConstName(interfaceName, methodAlias, methodVersion)}, argsBytes, serverTimeTicks: serverTimeTicks{dsDebugArg})");
+                sb.AppendLine($"            _ = _network.CallBytesAsync(global::{namespaceName}.Generated.GameMethodIds.{SignatureHashGenerator.MakeMethodIdConstName(interfaceName, methodAlias, methodVersion)}, argsBytes, serverTimeTicks: serverTimeTicks{dsDebugArg}, flags: {callFlags})");
                 sb.AppendLine("                .ContinueWith(t =>");
                 sb.AppendLine("                {");
                 sb.AppendLine("                    try");
                 sb.AppendLine("                    {");
                 sb.AppendLine($"                    global::SharedMeta.Client.Network.OptimisticSend.ReportIfFailed(t, ServiceName, \"{methodAlias}\");");
-                sb.AppendLine("                    if (t.IsCompletedSuccessfully)");
+                sb.AppendLine("                    if (t.IsCompletedSuccessfully && !t.Result.SkipDesyncChecks)");
                 sb.AppendLine("                    {");
                 GenerateOptimisticResultDeserialization(sb, returnType, methodAlias, serializer, resultComparer);
                 sb.AppendLine();
@@ -2385,10 +2400,95 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine();
         }
 
+        /// <summary>
+        /// <c>IRepredictingApiClient.Repredict</c>: re-runs a pending Optimistic call of this service on
+        /// the current state after a snapshot replaced the one its prediction ran on. The arguments
+        /// come from the call's wire payload and are unboxed against the new state, like a replay; the
+        /// body and its local triggers run as on the first prediction, without replay events — it is
+        /// this client's own call, not a broadcast.
+        /// </summary>
+        private static void GenerateRepredict(StringBuilder sb, List<MethodDeclarationSyntax> methods,
+            string interfaceName, string namespaceName, string? stateTypeName, DetectedSerializer serializer,
+            Compilation? compilation, bool hasDeepDesync,
+            Dictionary<string, List<ServerDispatcherGenerator.TriggerInfo>> triggersByMethod)
+        {
+            sb.AppendLine("        bool global::SharedMeta.Core.Network.IRepredictingApiClient.Repredict(ushort methodId, ReadOnlyMemory<byte> argsBytes, long serverTimeTicks)");
+            sb.AppendLine("        {");
+            // Every method that has an _Optimistic path, not only the ones declared Optimistic: an
+            // IExecutionModeProvider can switch a declared Server method to Optimistic at runtime,
+            // and its pending call then carries the Optimistic flag.
+            var optimistic = methods
+                .Where(m => !IsGenerateClientApiFalse(m, compilation)
+                            && !IsQueryMethod(m, compilation) && !IsLocalQueryMethod(m, compilation) && !IsSignalMethod(m, compilation))
+                .ToList();
+            if (optimistic.Count > 0)
+            {
+                sb.AppendLine("            switch (methodId)");
+                sb.AppendLine("            {");
+                foreach (var method in optimistic)
+                {
+                    var methodName = method.Identifier.Text;
+                    var alias = GetMethodAlias(method, methodName);
+                    var version = GetMethodVersion(method);
+                    var idConst = $"global::{namespaceName}.Generated.GameMethodIds.{SignatureHashGenerator.MakeMethodIdConstName(interfaceName, alias, version)}";
+                    var paramCount = method.ParameterList.Parameters.Count;
+                    var transforms = paramCount > 0
+                        ? TransformerAnalysis.Analyze(method.ParameterList.Parameters, compilation)
+                        : new List<ParameterTransform>();
+                    var callArgs = string.Join(", ", method.ParameterList.Parameters.Select(p => p.Identifier.Text));
+                    triggersByMethod.TryGetValue(methodName, out var methodTriggers);
+                    var localTriggers = BuildLocalTriggerBlock(methodTriggers, alias, version, interfaceName, namespaceName, hasDeepDesync);
+
+                    sb.AppendLine($"                case {idConst}:");
+                    sb.AppendLine("                {");
+                    if (paramCount > 0)
+                    {
+                        // Same byte[] shape the broadcast replay reads; a rare path, the copy is fine.
+                        sb.AppendLine("                    var argsArray = argsBytes.ToArray();");
+                        GenerateBroadcastArgumentDeserialization(sb, method, transforms, paramCount, serializer, unboxScope: null, source: "argsArray");
+                    }
+                    sb.AppendLine($"                    var ctx = new ClientMetaContext<{stateTypeName}>(_state, _serializer);");
+                    sb.AppendLine("                    ctx.EntityId = _network.EntityId ?? string.Empty;");
+                    sb.AppendLine("                    ctx.CallerId = _network.PlayerId;");
+                    sb.AppendLine("                    ctx.ServerTimeTicks = serverTimeTicks;");
+                    sb.AppendLine("                    ctx.Random = _optimisticRandom;");
+                    sb.AppendLine("                    ctx.Configs = CurrentConfigs;");
+                    sb.AppendLine("                    ctx.NamedRandoms = _namedRandoms;");
+                    sb.AppendLine("                    ctx.SiblingServiceResolver = type => _crossEntityResolver?.ResolveSibling(type, ctx);");
+                    sb.AppendLine("                    _service.Context = ctx;");
+                    if (hasDeepDesync)
+                        sb.AppendLine("                    _patchTrackedService.Context = ctx;");
+                    sb.AppendLine("                    MetaContextAccessor.Current = ctx;");
+                    sb.AppendLine("                    var _tracker = SharedMeta.Core.Reactive.ChangeTracker.Activate();");
+                    sb.AppendLine("                    try");
+                    sb.AppendLine("                    {");
+                    EmitUnboxFromWire(sb, transforms, TransformScope.Context("ctx"), "                        ");
+                    if (IsAwaitable(method.ReturnType.ToString()))
+                        sb.AppendLine($"                        BroadcastValidator.EnsureSyncCompletion(_service.{methodName}({callArgs}), ServiceName, \"{alias}\");");
+                    else
+                        sb.AppendLine($"                        _service.{methodName}({callArgs});");
+                    sb.AppendLine("                    }");
+                    sb.AppendLine($"                    catch (Exception ex) {{ MetaContextAccessor.Current = null; _tracker.Discard(); SetError(ex, {idConst}, \"{alias}\"); throw; }}");
+                    sb.AppendLine("                    MetaContextAccessor.Current = null;");
+                    sb.AppendLine("                    _tracker.FlushAndNotify();");
+                    sb.AppendLine("                    _stateContainer.NotifyMutated();");
+                    if (localTriggers != null)
+                        sb.Append(localTriggers);
+                    sb.AppendLine("                    return true;");
+                    sb.AppendLine("                }");
+                }
+                sb.AppendLine("            }");
+            }
+            sb.AppendLine("            return false;");
+            sb.AppendLine("        }");
+            sb.AppendLine();
+        }
+
         /// <param name="unboxScope">Unbox transformed arguments right here, against this scope; null
         /// declares them unassigned for the caller to unbox where it has the right context.</param>
         private static void GenerateBroadcastArgumentDeserialization(StringBuilder sb, MethodDeclarationSyntax method,
-            List<ParameterTransform> transforms, int paramCount, DetectedSerializer serializer, TransformScope? unboxScope)
+            List<ParameterTransform> transforms, int paramCount, DetectedSerializer serializer, TransformScope? unboxScope,
+            string source = "broadcast.ArgsBytes")
         {
             // A broadcast carries the originating client's argument payload verbatim, so this reads
             // the boxed shape the caller wrote and unboxes it exactly as the server dispatcher did.
@@ -2399,13 +2499,13 @@ namespace SharedMeta.Generator.Generators
                 if (paramCount == 1)
                 {
                     var t = transforms[0];
-                    sb.AppendLine($"                    var {Target(t)} = MemoryPackSerializer.Deserialize<{t.WireType}>(broadcast.ArgsBytes)!;");
+                    sb.AppendLine($"                    var {Target(t)} = MemoryPackSerializer.Deserialize<{t.WireType}>({source})!;");
                 }
                 else
                 {
                     // Multiple parameters - use MemoryPackReader
                     sb.AppendLine("                    var mpState = MemoryPackReaderOptionalStatePool.Rent(null);");
-                    sb.AppendLine("                    var mpReader = new MemoryPackReader(broadcast.ArgsBytes, mpState);");
+                    sb.AppendLine($"                    var mpReader = new MemoryPackReader({source}, mpState);");
                     foreach (var t in transforms)
                     {
                         sb.AppendLine($"                    var {Target(t)} = mpReader.ReadValue<{t.WireType}>()!;");
@@ -2417,7 +2517,7 @@ namespace SharedMeta.Generator.Generators
             {
                 // Generic serializer — always use CreateReader for correct length-prefixed format
                 {
-                    sb.AppendLine("                    using var reader = _serializer.CreateReader(broadcast.ArgsBytes);");
+                    sb.AppendLine($"                    using var reader = _serializer.CreateReader({source});");
                     foreach (var t in transforms)
                     {
                         sb.AppendLine($"                    var {Target(t)} = reader.Read<{t.WireType}>()!;");

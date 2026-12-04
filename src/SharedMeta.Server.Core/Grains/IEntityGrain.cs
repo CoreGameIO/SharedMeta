@@ -23,8 +23,12 @@ namespace SharedMeta.Server.Core.Grains
         /// force-patch contributions so subsequent dispatches activate patch tracking
         /// when needed.
         /// </para>
+        /// <para>
+        /// <paramref name="clientInstanceId"/> = the subscribing client process; the snapshot then
+        /// carries the highest idempotent call of that process it already contains.
+        /// </para>
         /// </summary>
-        Task<EntitySnapshot> SubscribeAsync(string playerId, ISessionManagerReference sessionManager, string? clientVersion = null, ulong clientSignatureHash = 0);
+        Task<EntitySnapshot> SubscribeAsync(string playerId, ISessionManagerReference sessionManager, string? clientVersion = null, ulong clientSignatureHash = 0, Guid clientInstanceId = default);
 
         /// <summary>
         /// 0.24.0+ Client-driven reclaim path. The client claims a previously-held subscription
@@ -44,7 +48,16 @@ namespace SharedMeta.Server.Core.Grains
         /// Replaces the older server-driven re-subscribe-from-persisted-state flow; subscriptions
         /// are now owned by the client (single source of truth), the entity grain is the verifier.
         /// </summary>
-        Task<SubscriptionResult> ReclaimSubscriptionAsync(string playerId, ISessionManagerReference sessionManager, long lastKnownEntitySequence, string? clientVersion = null, ulong clientSignatureHash = 0);
+        Task<SubscriptionResult> ReclaimSubscriptionAsync(string playerId, ISessionManagerReference sessionManager, long lastKnownEntitySequence, string? clientVersion = null, ulong clientSignatureHash = 0, Guid clientInstanceId = default);
+
+        /// <summary>
+        /// Check-only: whether this entity applied the idempotent call keyed by
+        /// (<paramref name="playerId"/>, <paramref name="clientInstanceId"/>,
+        /// <paramref name="callCounter"/>) and still keeps its mark. False for a method that is not
+        /// idempotent, whatever key it carries. Never executes anything — the session asks it for a
+        /// resend it already dispatched once but can no longer answer from cache.
+        /// </summary>
+        Task<bool> IsCallAppliedAsync(string playerId, Guid clientInstanceId, ushort methodId, long callCounter);
 
         /// <summary>
         /// Unsubscribe from this entity.

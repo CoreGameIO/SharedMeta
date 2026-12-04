@@ -36,5 +36,11 @@ namespace SharedMeta.Server.Core.Session
         /// <c>SubscribeResponse.AugmentedCapabilities</c>.
         /// </summary>
         [Id(8)] public EntityAugmentedCapabilities? AugmentedCapabilities { get; set; }
+
+        /// <summary>See <see cref="EntitySnapshot.AppliedCallCounter"/>.</summary>
+        [Id(11)] public long AppliedCallCounter { get; set; }
+
+        /// <summary>Highest RequestId the session had applied when the snapshot was taken.</summary>
+        [Id(12)] public long LastDispatchedRequestId { get; set; }
     }
 }

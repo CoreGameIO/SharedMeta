@@ -33,5 +33,11 @@ namespace SharedMeta.Server.Core.Grains
         /// <c>SubscribeResponse.AugmentedCapabilities</c>.
         /// </summary>
         [Id(5)] public EntityAugmentedCapabilities? AugmentedCapabilities { get; set; }
+
+        /// <summary>
+        /// Highest idempotent call counter of the subscribing client instance the state already
+        /// contains, read in the same turn as <see cref="StateBytes"/>. 0 when none.
+        /// </summary>
+        [Id(8)] public long AppliedCallCounter { get; set; }
     }
 }

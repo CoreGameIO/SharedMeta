@@ -48,6 +48,17 @@ namespace SharedMeta.Core.Transport
         Task<ConnectionSessionConnectResult> SessionConnectAsync(string playerId, Guid? sessionId = null, long lastAcknowledgedSequence = 0, string? clientAppVersion = null, ulong clientSignatureHash = 0, SessionConnectMode mode = SessionConnectMode.StartNew, long lastCompletedRequestId = 0, List<SubscriptionClaim>? claimedSubscriptions = null);
 
         /// <summary>
+        /// <see cref="SessionConnectAsync(string, Guid?, long, string?, ulong, SessionConnectMode, long, List{SubscriptionClaim}?)"/>
+        /// that also sends <see cref="SessionConnectRequest.ClientInstanceId"/> for idempotent calls.
+        /// The default drops the id: the server then answers
+        /// <see cref="ConnectionSessionConnectResult.SupportsIdempotentCalls"/> = false and the
+        /// client sends no idempotency keys — a transport that has not been updated loses the
+        /// protection, never correctness.
+        /// </summary>
+        Task<ConnectionSessionConnectResult> SessionConnectAsync(string playerId, Guid? sessionId, long lastAcknowledgedSequence, string? clientAppVersion, ulong clientSignatureHash, SessionConnectMode mode, long lastCompletedRequestId, List<SubscriptionClaim>? claimedSubscriptions, Guid clientInstanceId)
+            => SessionConnectAsync(playerId, sessionId, lastAcknowledgedSequence, clientAppVersion, clientSignatureHash, mode, lastCompletedRequestId, claimedSubscriptions);
+
+        /// <summary>
         /// 0.22.0+: Phase-2 of the compatibility handshake. Called by the higher-level
         /// client when <see cref="ConnectionSessionConnectResult.NeedsSignatureRegistration"/>
         /// is true on the previous <see cref="SessionConnectAsync"/> reply. Sends the full
@@ -262,6 +273,18 @@ namespace SharedMeta.Core.Transport
         /// transport untouched, like <see cref="DeepDesyncActive"/>.
         /// </summary>
         public SharedMeta.Core.PlayerPermissions? Permissions { get; set; }
+
+        /// <summary>
+        /// Mirror of <c>SessionConnectResponse.SupportsIdempotentCalls</c>. A transport that does not
+        /// map it leaves the client sending no idempotency keys — safe, only unprotected.
+        /// </summary>
+        public bool SupportsIdempotentCalls { get; set; }
+
+        /// <summary>
+        /// Mirror of <c>SessionConnectResponse.LastDispatchedRequestId</c>. 0 (not mapped) means the
+        /// client does not re-predict pending calls on a Refreshed snapshot — today's behaviour.
+        /// </summary>
+        public long LastDispatchedRequestId { get; set; }
     }
 
     /// <summary>
@@ -302,5 +325,11 @@ namespace SharedMeta.Core.Transport
         /// <c>*ApiClient</c> code can consult both session-level and per-entity caps in its gate.
         /// </summary>
         public EntityAugmentedCapabilities? AugmentedCapabilities { get; set; }
+
+        /// <summary>Mirror of <c>SubscribeResponse.AppliedCallCounter</c>; 0 when not mapped.</summary>
+        public long AppliedCallCounter { get; set; }
+
+        /// <summary>Mirror of <c>SubscribeResponse.LastDispatchedRequestId</c>; 0 when not mapped.</summary>
+        public long LastDispatchedRequestId { get; set; }
     }
 }

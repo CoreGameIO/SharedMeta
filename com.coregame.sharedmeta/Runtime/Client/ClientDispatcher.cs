@@ -15,7 +15,8 @@ namespace SharedMeta.Client
     /// </summary>
     internal class PendingRequest
     {
-        public long RequestId { get; init; }
+        // Settable: a call kept across a lost session is renumbered into the new one.
+        public long RequestId { get; set; }
         public string EntityId { get; init; } = "";
         // entityId alone doesn't uniquely identify a subscription (see SendAsync) — carried
         // through to RpcCallRequest so SessionManagerGrain can route to the right one.
@@ -26,10 +27,12 @@ namespace SharedMeta.Client
         public ushort MethodId { get; init; }  // 0.24.0+: stamped from RpcCall.MethodId
         public ReadOnlyMemory<byte> Payload { get; init; }
         public bool IsCrossOptimistic { get; init; }
-        public long ServerTimeTicks { get; init; }
+        // Restamped when a call kept across a lost session is re-predicted: the resend and the
+        // prediction must run under one time, and the old one may be past the server's skew clamp.
+        public long ServerTimeTicks { get; set; }
         // 0.26.6+ piggybacked debug-channel data (PayloadDebug); carries deep-state CRCs
         // for methods annotated [MetaMethod(DeepStateCheck = SnapshotTiming.X)].
-        public SharedMeta.Core.PayloadDebug? Debug { get; init; }
+        public SharedMeta.Core.PayloadDebug? Debug { get; set; }
         // Captured when the call is issued — resends after a reconnect keep the original call id.
         public string? TraceParent { get; init; }
         public TaskCompletionSource<SessionOp> Tcs { get; } = new();
@@ -37,6 +40,18 @@ namespace SharedMeta.Client
         // Set when the call was issued inside a replay window: its reply holds delivery until
         // the window closes.
         public ReplayWindow? Window { get; set; }
+
+        // Plain Optimistic: the body ran locally before sending, so a snapshot installed while
+        // the call is pending erased that prediction.
+        public bool IsOptimistic { get; init; }
+        // Idempotency key (0 = none). Kept across resends and sessions.
+        public long CallCounter { get; init; }
+        // Re-run on a snapshot: the values the caller's continuation captured no longer describe it.
+        public bool WasRepredicted { get; set; }
+        // Kept from a lost session and renumbered into the new one, not yet sent there: waits for
+        // its entity's resubscribe. Until sent, its time may be restamped and its key compared with
+        // the snapshot's applied mark.
+        public bool AwaitingResubscribe { get; set; }
     }
 
     /// <summary>
@@ -89,6 +104,14 @@ namespace SharedMeta.Client
         private MetaClientSignature? _stateTypeIdsSignature;
         private Dictionary<string, ushort>? _stateTypeIds;
         private long _nextRequestId;
+
+        // Idempotent calls: this process's id and its call counter. Neither resets with a session —
+        // together they name a call to the entity across sessions.
+        private readonly Guid _clientInstanceId = Guid.NewGuid();
+        private long _nextCallCounter;
+        // Idempotent calls taken out of a lost session, waiting for the recovery's StartNew. Non-null
+        // (possibly empty) while a ResendIdempotent recovery is under way.
+        private List<PendingRequest>? _heldIdempotent;
 
         // Pending RPC requests awaiting response
         private readonly Dictionary<long, PendingRequest> _pendingRequests = new();
@@ -380,7 +403,7 @@ namespace SharedMeta.Client
             }
         }
 
-        public Task<SessionOp> SendAsync(string entityId, RpcCall call, string? stateTypeName = null)
+        public Task<SessionOp> SendAsync(string entityId, RpcCall call, string? stateTypeName = null, SharedMeta.Core.Network.RpcCallFlags flags = SharedMeta.Core.Network.RpcCallFlags.None)
         {
             if (string.IsNullOrEmpty(entityId))
                 throw new ArgumentNullException(nameof(entityId));
@@ -394,9 +417,16 @@ namespace SharedMeta.Client
             lock (_lock)
             {
                 var requestId = ++_nextRequestId;
+                // Assigned in the same turn as the request id, so a client calling from several
+                // threads cannot send a higher key ahead of a lower one.
+                var callCounter = (flags & SharedMeta.Core.Network.RpcCallFlags.Idempotent) != 0 && SupportsIdempotentCalls
+                    ? ++_nextCallCounter
+                    : 0;
                 pending = new PendingRequest
                 {
                     RequestId = requestId,
+                    IsOptimistic = (flags & SharedMeta.Core.Network.RpcCallFlags.Optimistic) != 0,
+                    CallCounter = callCounter,
                     EntityId = entityId,
                     StateTypeName = stateTypeName ?? "",
                     StateTypeId = stateTypeId,
@@ -599,6 +629,21 @@ namespace SharedMeta.Client
         /// </summary>
         public IMetaSessionRecoveryHandler? SessionRecoveryHandler { get; set; }
 
+        /// <summary>What happens to pending calls when the session is lost. Set by <see cref="MetaClient"/>.</summary>
+        public PendingOnSessionLost PendingOnSessionLost { get; set; } = PendingOnSessionLost.Fail;
+
+        /// <summary>
+        /// The server keys idempotent calls for this session (and reports the applied request id
+        /// with its snapshots). Without it no key is sent and nothing is re-predicted.
+        /// </summary>
+        public bool SupportsIdempotentCalls { get; private set; }
+
+        /// <summary>
+        /// Re-runs a pending Optimistic call (entityId, state type, method id, wire args, server time)
+        /// on the entity's current state; false when nothing owns the method. Set by <see cref="MetaClient"/>.
+        /// </summary>
+        public Func<string, string, ushort, ReadOnlyMemory<byte>, long, bool>? RepredictHandler { get; set; }
+
         /// <summary>
         /// True if session has been established with server.
         /// </summary>
@@ -665,7 +710,7 @@ namespace SharedMeta.Client
             long lastCompletedRequestId = 0;
             if (effectiveMode == SessionConnectMode.Resume)
                 lock (_lock) lastCompletedRequestId = _lastCompletedRequestId;
-            var result = await _connection.SessionConnectAsync(PlayerId, sessionId == Guid.Empty ? null : sessionId, lastAcknowledgedSequence, clientAppVersion, signatureHash, effectiveMode, lastCompletedRequestId, claims);
+            var result = await _connection.SessionConnectAsync(PlayerId, sessionId == Guid.Empty ? null : sessionId, lastAcknowledgedSequence, clientAppVersion, signatureHash, effectiveMode, lastCompletedRequestId, claims, _clientInstanceId);
 
             if (!result.Success)
             {
@@ -689,6 +734,7 @@ namespace SharedMeta.Client
             Annotated = result.Annotated;
             DeepDesyncActive = result.DeepDesyncActive;
             SupportsTraceContext = result.SupportsTraceContext;
+            SupportsIdempotentCalls = result.SupportsIdempotentCalls;
             // Assigned rather than routed through ApplyPermissions: a reconnect can legitimately
             // hand back a lower generation (different silo, restored state), and the connect answer
             // is authoritative for the session it opens.
@@ -803,6 +849,36 @@ namespace SharedMeta.Client
                     {
                         orphaned = _pendingRequests.Values.ToList();
                         _pendingRequests.Clear();
+                        // During a ResendIdempotent recovery an idempotent call the game made while
+                        // it ran is kept like those of the lost session — its key protects it the same way.
+                        if (_heldIdempotent != null)
+                        {
+                            _heldIdempotent.AddRange(orphaned.Where(o => o.CallCounter > 0));
+                            orphaned.RemoveAll(o => o.CallCounter > 0);
+                        }
+                    }
+
+                    // Idempotent calls kept from the lost session take the first ids, in the order
+                    // they were made: the entity keeps one high-water key per player, so a later
+                    // key applied first would make an earlier one look applied. A new call made
+                    // before the resubscribe gets a higher id and waits behind them on the server.
+                    if (_heldIdempotent != null)
+                    {
+                        var held = _heldIdempotent;
+                        _heldIdempotent = null;
+                        if (result.SupportsIdempotentCalls)
+                        {
+                            foreach (var p in held.OrderBy(h => h.CallCounter))
+                            {
+                                p.RequestId = ++_nextRequestId;
+                                p.AwaitingResubscribe = true;
+                                _pendingRequests[p.RequestId] = p;
+                            }
+                        }
+                        else
+                        {
+                            (orphaned ??= new List<PendingRequest>()).AddRange(held);
+                        }
                     }
                     // Old retries would resend old ids into the new session.
                     _scheduledRetries.Clear();
@@ -812,7 +888,7 @@ namespace SharedMeta.Client
                 }
             }
 
-            if (orphaned != null)
+            if (orphaned is { Count: > 0 })
             {
                 MetaLog.Warning($"[ClientDispatcher] New session started — failing {orphaned.Count} request(s) issued for the previous session");
                 foreach (var pending in orphaned)
@@ -867,6 +943,24 @@ namespace SharedMeta.Client
                 }
             }
 
+            // A Refreshed snapshot erased the local predictions of calls still pending. The ones the
+            // session had not dispatched are not in it: run them again on it, after the packets the
+            // server sequenced before them, before they are resent.
+            if (!result.IsNewSession && result.SupportsIdempotentCalls && result.Subscriptions is { Count: > 0 })
+            {
+                foreach (var v in result.Subscriptions)
+                {
+                    if (v.Status != SubscriptionStatus.Refreshed || v.StateTypeName.Length == 0) continue;
+                    RepredictPending(v.EntityId, v.StateTypeName, result.LastDispatchedRequestId, v.AppliedCallCounter);
+                }
+            }
+
+            // A Resume reclaims every subscription (a failed one aborts it), so calls kept from a lost
+            // session that a failed resubscribe left waiting can go out now with the rest.
+            if (!result.IsNewSession)
+                lock (_lock)
+                    foreach (var p in _pendingRequests.Values) p.AwaitingResubscribe = false;
+
             // Re-send remaining pending requests (those not resolved by missed packets). Runs
             // AFTER verdict application so resent RPCs hit the server with the post-Refreshed
             // state already installed locally.
@@ -893,7 +987,9 @@ namespace SharedMeta.Client
             List<PendingRequest> pendingList;
             lock (_lock)
             {
-                pendingList = _pendingRequests.Values.ToList();
+                // Dictionary enumeration order is not insertion order once entries were removed;
+                // sending in RequestId order spares the server's ordering buffer a reorder.
+                pendingList = _pendingRequests.Values.Where(p => !p.AwaitingResubscribe).OrderBy(p => p.RequestId).ToList();
             }
 
             if (pendingList.Count == 0)
@@ -1422,6 +1518,7 @@ namespace SharedMeta.Client
             // window inside TrySetResult, and the release must find the hold already in place.
             if (pending.Window != null && !op.HasError)
                 Volatile.Write(ref _heldBy, pending.Window);
+            if (pending.WasRepredicted) op.SkipDesyncChecks = true;
             pending.Tcs.TrySetResult(op);
         }
 
@@ -1765,6 +1862,24 @@ namespace SharedMeta.Client
             DeepDesyncActive = false;
             SupportsTraceContext = false;
 
+            // Idempotent calls may outlive the session: their keys let the entity recognise any of
+            // them it already applied. Taken out before the rest fail.
+            if (PendingOnSessionLost == PendingOnSessionLost.ResendIdempotent && SupportsIdempotentCalls)
+            {
+                lock (_lock)
+                {
+                    _heldIdempotent ??= new List<PendingRequest>();
+                    foreach (var p in _pendingRequests.Values.ToList())
+                    {
+                        if (p.CallCounter <= 0) continue;
+                        _pendingRequests.Remove(p.RequestId);
+                        _heldIdempotent.Add(p);
+                    }
+                }
+                if (_heldIdempotent.Count > 0)
+                    MetaLog.Info($"[ClientDispatcher] Keeping {_heldIdempotent.Count} idempotent call(s) for the next session");
+            }
+
             // Drop pending RPCs — they were bound to the old session and cannot be retried
             // there. Game logic catches SessionLostException on the call sites that care.
             FailAllPendingRequests($"Session lost: {reason}", sessionLost: true);
@@ -1787,6 +1902,10 @@ namespace SharedMeta.Client
             }
 
             MetaLog.Info($"[ClientDispatcher] SessionRecoveryAction: {action} (oldSessionId={oldSessionId}, knownEntities={knownEntityIds.Count})");
+
+            // Only Reconnect re-subscribes the entities these calls were predicted on.
+            if (action != SessionRecoveryAction.Reconnect)
+                FailHeldIdempotent($"Session lost: {reason} (recovery: {action})");
 
             switch (action)
             {
@@ -1849,6 +1968,7 @@ namespace SharedMeta.Client
                 if (!fresh.Success)
                 {
                     MetaLog.Error($"[ClientDispatcher] StartNew after session-loss failed: {fresh.Error}");
+                    FailHeldIdempotent($"Session lost; new session failed: {fresh.Error}");
                     OnConnectionStatusChanged?.Invoke(ConnectionStatus.Failed, fresh.Error);
                     return;
                 }
@@ -1865,7 +1985,12 @@ namespace SharedMeta.Client
                         if (_subscribedEntities.Contains(subscription))
                             toResubscribe.Add(subscription);
                 }
-                await ResubscribeAsRefreshedAsync(toResubscribe);
+                var allReached = await ResubscribeAsRefreshedAsync(toResubscribe);
+                // A resubscribe lost to the transport: the kept calls wait, and the Resume that
+                // follows the reconnect sends them. Sent now they would only be refused as not
+                // subscribed. Over a live connection they go out — refused in order, not stranded.
+                if (allReached || _connection.IsConnected)
+                    await SendHeldIdempotentAsync();
 
                 MetaLog.Info("[ClientDispatcher] Session recovery via Reconnect complete");
                 OnConnectionStatusChanged?.Invoke(ConnectionStatus.Connected, "Reconnected (new session)");
@@ -1873,7 +1998,100 @@ namespace SharedMeta.Client
             catch (Exception ex)
             {
                 MetaLog.Error($"[ClientDispatcher] Reconnect recovery failed: {ex.Message}");
+                FailHeldIdempotent($"Session lost; recovery failed: {ex.Message}");
+                // Calls already renumbered into the new session must still pass through it in order,
+                // or the hole they leave holds every later call.
+                if (_connection.IsConnected)
+                {
+                    try { await SendHeldIdempotentAsync(); }
+                    catch (Exception sendEx) { MetaLog.Warning($"[ClientDispatcher] Sending kept calls failed: {sendEx.Message}"); }
+                }
                 OnConnectionStatusChanged?.Invoke(ConnectionStatus.Failed, ex.Message);
+            }
+        }
+
+        /// <summary>
+        /// Sends the idempotent calls kept from the lost session, now that their entities are
+        /// subscribed again. They hold the lowest request ids of the new session, so the server
+        /// applies them before anything the game called since. A call whose entity could not be
+        /// resubscribed still goes out: the session answers it with an error in its turn, which a
+        /// local failure would leave as a hole that holds every later call.
+        /// </summary>
+        private async Task SendHeldIdempotentAsync()
+        {
+            List<PendingRequest> held;
+            lock (_lock)
+            {
+                held = _pendingRequests.Values.Where(p => p.AwaitingResubscribe).OrderBy(p => p.RequestId).ToList();
+                foreach (var p in held) p.AwaitingResubscribe = false;
+            }
+            if (held.Count == 0) return;
+            MetaLog.Info($"[ClientDispatcher] Resending {held.Count} idempotent call(s) kept from the lost session");
+            var sends = new Task[held.Count];
+            for (int i = 0; i < held.Count; i++) sends[i] = ResendRequestAsync(held[i]);
+            await Task.WhenAll(sends);
+        }
+
+        /// <summary>
+        /// Fails idempotent calls kept from a lost session that no new session has taken yet. Calls
+        /// already renumbered into one hold its request ids and must pass through it instead.
+        /// </summary>
+        private void FailHeldIdempotent(string reason)
+        {
+            List<PendingRequest>? toFail;
+            lock (_lock)
+            {
+                toFail = _heldIdempotent;
+                _heldIdempotent = null;
+            }
+            if (toFail == null) return;
+            foreach (var p in toFail)
+                p.Tcs.TrySetException(new SessionLostException(reason));
+        }
+
+        /// <summary>
+        /// Re-runs, on a snapshot just installed for the entity, the pending Optimistic calls it does
+        /// not contain, in the order the server applies them. A call above
+        /// <paramref name="lastDispatchedRequestId"/> never reached the entity; a call kept across a
+        /// lost session is in the snapshot when its key is at or below
+        /// <paramref name="appliedCallCounter"/>. Caller does not hold _lock: the bodies raise state
+        /// events into game code.
+        /// </summary>
+        private void RepredictPending(string entityId, string stateTypeName, long lastDispatchedRequestId, long appliedCallCounter)
+        {
+            List<PendingRequest> toRun;
+            lock (_lock)
+            {
+                toRun = _pendingRequests.Values
+                    .Where(p => p.IsOptimistic && p.EntityId == entityId && p.StateTypeName == stateTypeName
+                        && p.RequestId > lastDispatchedRequestId
+                        && !(p.AwaitingResubscribe && p.CallCounter <= appliedCallCounter))
+                    .OrderBy(p => p.RequestId)
+                    .ToList();
+                var now = ServerTimeTicks;
+                foreach (var p in toRun)
+                {
+                    p.WasRepredicted = true;
+                    p.Debug = null;
+                    // Never sent in this session: no copy with the old time is waiting on the server.
+                    if (p.AwaitingResubscribe) p.ServerTimeTicks = now;
+                }
+            }
+            if (toRun.Count == 0) return;
+
+            var handler = RepredictHandler;
+            MetaLog.Info($"[ClientDispatcher] Re-predicting {toRun.Count} pending call(s) on the snapshot of {entityId} ({stateTypeName})");
+            foreach (var p in toRun)
+            {
+                try
+                {
+                    if (handler == null || !handler(entityId, stateTypeName, p.MethodId, p.Payload, p.ServerTimeTicks))
+                        MetaLog.Warning($"[ClientDispatcher] No API client of {entityId} ({stateTypeName}) re-predicted methodId={p.MethodId}; its effect appears when the server's next state arrives");
+                }
+                catch (Exception ex)
+                {
+                    MetaLog.Error($"[ClientDispatcher] Re-predicting methodId={p.MethodId} on {entityId} threw: {ex.Message}", ex);
+                }
             }
         }
 
@@ -1882,9 +2100,12 @@ namespace SharedMeta.Client
         /// through <see cref="OnSubscriptionsReclaimed"/> as a Refreshed verdict — the same path a
         /// Resume's verdicts take — replacing the local view of those entities.
         /// </summary>
-        private async Task ResubscribeAsRefreshedAsync(IReadOnlyList<(string EntityId, string StateTypeName)> subscriptions)
+        /// <returns>False when a subscribe failed in the transport (no answer), true when every entity answered.</returns>
+        private async Task<bool> ResubscribeAsRefreshedAsync(IReadOnlyList<(string EntityId, string StateTypeName)> subscriptions)
         {
+            var allReached = true;
             var refreshed = new List<SubscriptionResult>(subscriptions.Count);
+            var lastDispatched = new Dictionary<(string, string), long>();
             foreach (var (entityId, stateTypeName) in subscriptions)
             {
                 try
@@ -1916,16 +2137,19 @@ namespace SharedMeta.Client
                         ConfigVersions = sub.ConfigVersions,
                         // The verdict replaces the entity's overlay; dropping it would clear it.
                         AugmentedCapabilities = sub.AugmentedCapabilities,
+                        AppliedCallCounter = sub.AppliedCallCounter,
                     });
+                    lastDispatched[(entityId, stateTypeName)] = sub.LastDispatchedRequestId;
                     MetaLog.Info($"[ClientDispatcher] Re-subscribed to {entityId}");
                 }
                 catch (Exception ex)
                 {
+                    allReached = false;
                     MetaLog.Error($"[ClientDispatcher] Failed to re-subscribe to {entityId}: {ex.Message}");
                 }
             }
 
-            if (refreshed.Count == 0) return;
+            if (refreshed.Count == 0) return allReached;
             lock (_lock)
             {
                 // The snapshot is now the local view; the next Resume claims its sequence.
@@ -1936,6 +2160,15 @@ namespace SharedMeta.Client
                 }
             }
             await ApplyVerdictsAsync(refreshed);
+
+            // The snapshots replaced local state the pending calls were predicted on.
+            if (!SupportsIdempotentCalls) return allReached;
+            foreach (var v in refreshed)
+            {
+                lastDispatched.TryGetValue((v.EntityId, v.StateTypeName), out var dispatched);
+                RepredictPending(v.EntityId, v.StateTypeName, dispatched, v.AppliedCallCounter);
+            }
+            return allReached;
         }
 
         private async Task ReloadLostSubscriptionAsync(SubscriptionLostNotice lost)
@@ -1993,6 +2226,7 @@ namespace SharedMeta.Client
 
                 pendingToFail = _pendingRequests.Values.ToList();
                 _pendingRequests.Clear();
+                if (_heldIdempotent != null) { pendingToFail.AddRange(_heldIdempotent); _heldIdempotent = null; }
             }
 
             // Fail TCS outside lock
@@ -2035,6 +2269,7 @@ namespace SharedMeta.Client
                 ServerTimeTicks = pending.ServerTimeTicks,
                 Debug = pending.Debug,
                 TraceParent = pending.TraceParent,
+                CallCounter = pending.CallCounter,
             };
         }
 
@@ -2130,6 +2365,7 @@ namespace SharedMeta.Client
                 _heldBy = null;
                 pendingToFail = _pendingRequests.Values.ToList();
                 _pendingRequests.Clear();
+                if (_heldIdempotent != null) { pendingToFail.AddRange(_heldIdempotent); _heldIdempotent = null; }
                 _scheduledRetries.Clear();
                 _lifetime.Cancel();
                 _lifetime.Dispose();
@@ -2175,6 +2411,7 @@ namespace SharedMeta.Client
             {
                 pendingToFail = _pendingRequests.Values.ToList();
                 _pendingRequests.Clear();
+                if (_heldIdempotent != null) { pendingToFail.AddRange(_heldIdempotent); _heldIdempotent = null; }
                 _broadcastHandlers.Clear();
                 _ordering.Reset(1);
                 _heldBy = null;

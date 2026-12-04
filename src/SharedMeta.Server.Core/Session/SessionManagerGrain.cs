@@ -31,6 +31,8 @@ namespace SharedMeta.Server.Core.Session
         // Session state
         private readonly string _playerId;
         private Guid _currentSessionId;
+        // The client process behind the current session (idempotent calls); Empty when it sends none.
+        private Guid _clientInstanceId;
         private readonly List<Guid> _previousSessionIds = [];
         private long _sequenceNumber;
 
@@ -446,7 +448,7 @@ namespace SharedMeta.Server.Core.Session
 
         #region Session Management
 
-        public async Task<SessionConnectionResult> ConnectAsync(Guid sessionId, long lastAcknowledgedSequence, SessionConnectMode mode, long lastCompletedRequestId, IReadOnlyList<SubscriptionClaim>? claimedSubscriptions, string? clientVersion, ulong clientSignatureHash, ISessionObserver? observer = null)
+        public async Task<SessionConnectionResult> ConnectAsync(Guid sessionId, long lastAcknowledgedSequence, SessionConnectMode mode, long lastCompletedRequestId, IReadOnlyList<SubscriptionClaim>? claimedSubscriptions, string? clientVersion, ulong clientSignatureHash, ISessionObserver? observer = null, Guid clientInstanceId = default)
         {
             // 0.24.0+ Resume path: sessionId must match the currently-known one. Otherwise the
             // server-side state is gone (grain reactivated without persistent state, or this is
@@ -463,6 +465,7 @@ namespace SharedMeta.Server.Core.Session
                     // or crash before persistence flush) but the client did receive them, the
                     // client's next-new RequestId would be classified OutOfOrder against a stale
                     // _lastDispatchedRequestId and stashed forever.
+                    _clientInstanceId = clientInstanceId;
                     var baselineBefore = _orderingBuffer.LastDispatchedRequestId;
                     if (lastCompletedRequestId > 0)
                         _orderingBuffer.AdvanceLastDispatched(lastCompletedRequestId);
@@ -533,6 +536,9 @@ namespace SharedMeta.Server.Core.Session
                         ServerTimeTicks = now,
                         Subscriptions = subscriptionResults,
                         FailureReason = SessionConnectFailureReason.None,
+                        // RPCs don't interleave with this turn, so every call up to here completed
+                        // at its entity before the reclaim snapshots were read.
+                        LastDispatchedRequestId = _orderingBuffer.LastDispatchedRequestId,
                     };
                 }
 
@@ -581,6 +587,7 @@ namespace SharedMeta.Server.Core.Session
             }
 
             _currentSessionId = sessionId;
+            _clientInstanceId = clientInstanceId;
             _sequenceNumber = 0;
             if (observer != null) AttachObserver(observer);
 
@@ -720,8 +727,9 @@ namespace SharedMeta.Server.Core.Session
 
         #region Entity Subscriptions
 
-        public async Task<EntitySubscriptionResult> SubscribeToEntityAsync(Guid sessionId, string entityId, string stateTypeName, string? clientVersion = null, ulong clientSignatureHash = 0)
+        public async Task<EntitySubscriptionResult> SubscribeToEntityAsync(Guid sessionId, string entityId, string stateTypeName, string? clientVersion = null, ulong clientSignatureHash = 0, Guid clientInstanceId = default)
         {
+            if (clientInstanceId == Guid.Empty) clientInstanceId = _clientInstanceId;
             if (RejectStale(sessionId, nameof(SubscribeToEntityAsync)))
                 return new EntitySubscriptionResult { Success = false, Error = "Session superseded" };
 
@@ -737,7 +745,7 @@ namespace SharedMeta.Server.Core.Session
                 BeginSnapshot(entityId, stateTypeName);
                 try
                 {
-                    snapshot = await existing.GrainRef.SubscribeAsync(_playerId, this.AsReference<ISessionManagerReference>(), clientVersion, clientSignatureHash);
+                    snapshot = await existing.GrainRef.SubscribeAsync(_playerId, this.AsReference<ISessionManagerReference>(), clientVersion, clientSignatureHash, clientInstanceId);
                 }
                 catch (Exception ex)
                 {
@@ -756,6 +764,8 @@ namespace SharedMeta.Server.Core.Session
                     NamedRandomsBytes = snapshot.NamedRandomsBytes,
                     ConfigVersions = snapshot.ConfigVersions,
                     AugmentedCapabilities = snapshot.AugmentedCapabilities,
+                    AppliedCallCounter = snapshot.AppliedCallCounter,
+                    LastDispatchedRequestId = _orderingBuffer.LastDispatchedRequestId,
                 };
             }
 
@@ -780,7 +790,7 @@ namespace SharedMeta.Server.Core.Session
                 BeginSnapshot(entityId, stateTypeName);
                 try
                 {
-                    snapshot = await entityGrain.SubscribeAsync(_playerId, this.AsReference<ISessionManagerReference>(), clientVersion, clientSignatureHash);
+                    snapshot = await entityGrain.SubscribeAsync(_playerId, this.AsReference<ISessionManagerReference>(), clientVersion, clientSignatureHash, clientInstanceId);
                 }
                 catch
                 {
@@ -809,6 +819,8 @@ namespace SharedMeta.Server.Core.Session
                     NamedRandomsBytes = snapshot.NamedRandomsBytes,
                     ConfigVersions = snapshot.ConfigVersions,
                     AugmentedCapabilities = snapshot.AugmentedCapabilities,
+                    AppliedCallCounter = snapshot.AppliedCallCounter,
+                    LastDispatchedRequestId = _orderingBuffer.LastDispatchedRequestId,
                 };
             }
             catch (SharedMeta.Core.IncompatibleFeatureException incompat)
@@ -946,6 +958,30 @@ namespace SharedMeta.Server.Core.Session
                 }
                 if (position == RequestPosition.Stale)
                 {
+                    // An idempotent call can still be answered: its entity keeps the mark. Check
+                    // only — a call that already ran in this session is never run again, so an
+                    // evicted mark falls through to the error below.
+                    if (call is { CallCounter: > 0 } && call.ClientInstanceId != Guid.Empty
+                        && TryGetSubscription(entityId, stateTypeName, out var staleSub) && staleSub.GrainRef != null)
+                    {
+                        bool applied;
+                        try { applied = await staleSub.GrainRef.IsCallAppliedAsync(_playerId, call.ClientInstanceId, call.MethodId, call.CallCounter); }
+                        catch (Exception ex)
+                        {
+                            _logger.LogWarning(ex, "[Session:{Player}] Applied-call check failed for requestId={ReqId}", _playerId, requestId);
+                            applied = false;
+                        }
+                        if (applied)
+                        {
+                            return new SessionResponse
+                            {
+                                SequenceNumber = 0,
+                                Operations = new List<SessionOp> { AlreadyAppliedOp(entityId, stateTypeName, requestId) },
+                                ServerTimeTicks = DateTime.UtcNow.Ticks,
+                            };
+                        }
+                    }
+
                     // Stale + cache-miss: the idempotency cache check above missed (response was
                     // evicted from _pendingPackets, or grain reactivated without it), but the
                     // ordering baseline says this RequestId was already dispatched. We must NOT
@@ -1080,6 +1116,16 @@ namespace SharedMeta.Server.Core.Session
                 _inActiveRpc = false;
             }
 
+            // Nothing ran and no entity sequence was consumed: the answer goes out at once, with
+            // no sequence comparison that could defer it or mistake it for a lost subscription.
+            if (result.AlreadyApplied)
+            {
+                AppendPrecedingOps(GetOrCreateEntityState(entityId, stateTypeName), entityId, stateTypeName, allOps);
+                allOps.Add(AlreadyAppliedOp(entityId, stateTypeName, requestId));
+                MergeOutgoingBatch(allOps);
+                return false;
+            }
+
             // CrossOptimistic: reserve the target's sequence slot for this cross-call. The
             // target's own broadcast no longer reaches us — EntityGrain.HandleCallFromEntityAsync
             // now excludes the originating caller from DistributeBroadcasts — but we still
@@ -1186,6 +1232,15 @@ namespace SharedMeta.Server.Core.Session
             return true;
         }
 
+        private SessionOp AlreadyAppliedOp(string entityId, string stateTypeName, long requestId) => new()
+        {
+            EntityId = entityId,
+            RequestId = requestId,
+            OpBytes = ReadOnlyMemory<byte>.Empty,
+            StateTypeId = StateTypeIdOf(stateTypeName),
+            AlreadyApplied = true,
+        };
+
         /// <summary>
         /// The entity reported that it no longer broadcasts to us — its subscriber record was lost
         /// across a reactivation. When nothing was missed (this call is the next op after what we
@@ -1202,7 +1257,7 @@ namespace SharedMeta.Server.Core.Session
 
             var verdict = await grainRef.ReclaimSubscriptionAsync(
                 _playerId, this.AsReference<ISessionManagerReference>(), callSequence,
-                sub.ClientVersion, sub.ClientSignatureHash);
+                sub.ClientVersion, sub.ClientSignatureHash, _clientInstanceId);
             _logger.LogWarning(
                 "[SessionManager:{Player}] Entity {EntityId} had lost this subscription; reclaim verdict {Status}",
                 _playerId, entityId, verdict.Status);
@@ -2030,7 +2085,7 @@ namespace SharedMeta.Server.Core.Session
                     {
                         verdict = await entityGrain.ReclaimSubscriptionAsync(
                             _playerId, sessionRef, claim.LastKnownEntitySequence,
-                            clientVersion, clientSignatureHash);
+                            clientVersion, clientSignatureHash, _clientInstanceId);
                     }
                     catch
                     {

@@ -1000,6 +1000,12 @@ public abstract class MetaProviderBase<TState> : IMetaProvider<TState>, SharedMe
     protected virtual ExecutionMode GetDeclaredExecutionMode(ushort methodId) => ExecutionMode.Optimistic;
 
     /// <summary>
+    /// The method is <c>[MetaMethod(Idempotent = true)]</c> (or inherits it from its service): the
+    /// entity skips a call whose idempotency key it already applied. Generated per provider.
+    /// </summary>
+    public virtual bool IsIdempotentMethod(ushort methodId) => false;
+
+    /// <summary>
     /// For <c>[NoMigrate]</c> calls: each <c>[ServiceConfig]</c> entry's config — for a config a
     /// <c>[MetaStateVersion]</c> condition names, the highest branch that does not require migration
     /// past <paramref name="stateSchema"/>; for any other, the caller's usual one. Positional,

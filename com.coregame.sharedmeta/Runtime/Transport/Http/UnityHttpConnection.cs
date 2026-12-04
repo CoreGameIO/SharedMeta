@@ -140,8 +140,10 @@ namespace SharedMeta.Client.Network
             catch { /* best effort */ }
         }
 
-        public async Task<ConnectionSessionConnectResult> SessionConnectAsync(
-            string playerId, Guid? sessionId = null, long lastAcknowledgedSequence = 0, string? clientAppVersion = null, ulong clientSignatureHash = 0, SessionConnectMode mode = SessionConnectMode.StartNew, long lastCompletedRequestId = 0, List<SubscriptionClaim>? claimedSubscriptions = null)
+        public Task<ConnectionSessionConnectResult> SessionConnectAsync(string playerId, Guid? sessionId = null, long lastAcknowledgedSequence = 0, string? clientAppVersion = null, ulong clientSignatureHash = 0, SessionConnectMode mode = SessionConnectMode.StartNew, long lastCompletedRequestId = 0, List<SubscriptionClaim>? claimedSubscriptions = null)
+            => SessionConnectAsync(playerId, sessionId, lastAcknowledgedSequence, clientAppVersion, clientSignatureHash, mode, lastCompletedRequestId, claimedSubscriptions, Guid.Empty);
+
+        public async Task<ConnectionSessionConnectResult> SessionConnectAsync(string playerId, Guid? sessionId, long lastAcknowledgedSequence, string? clientAppVersion, ulong clientSignatureHash, SessionConnectMode mode, long lastCompletedRequestId, List<SubscriptionClaim>? claimedSubscriptions, Guid clientInstanceId)
         {
             EnsureConnected();
 
@@ -155,6 +157,7 @@ namespace SharedMeta.Client.Network
                 Mode = mode,
                 LastCompletedRequestId = lastCompletedRequestId,
                 ClaimedSubscriptions = claimedSubscriptions,
+                ClientInstanceId = clientInstanceId,
             };
 
             SessionConnectResponse? response = await PostAsync<SessionConnectResponse>(
@@ -189,6 +192,8 @@ namespace SharedMeta.Client.Network
                 FailureReason = response.FailureReason,
                 DeepDesyncActive = response.DeepDesyncActive,
                 SupportsTraceContext = response.SupportsTraceContext,
+                SupportsIdempotentCalls = response.SupportsIdempotentCalls,
+                LastDispatchedRequestId = response.LastDispatchedRequestId,
                 Permissions = response.Permissions,
             };
         }
@@ -220,6 +225,8 @@ namespace SharedMeta.Client.Network
                 EntitySequenceNumber = response.EntitySequenceNumber,
                 FeatureRequirement = response.FeatureRequirement,
                 AugmentedCapabilities = response.AugmentedCapabilities,
+                AppliedCallCounter = response.AppliedCallCounter,
+                LastDispatchedRequestId = response.LastDispatchedRequestId,
             };
         }
 

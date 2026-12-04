@@ -260,6 +260,13 @@ namespace SharedMeta.Core
         /// <see cref="MetaMethodAttribute.Metrics"/> wins. See <see cref="MetaMetrics"/>.
         /// </summary>
         public MetaMetrics Metrics { get; set; } = MetaMetrics.Default;
+
+        /// <summary>
+        /// Makes every <see cref="ExecutionMode.Optimistic"/> method of the service idempotent; see
+        /// <see cref="MetaMethodAttribute.Idempotent"/>. Methods in other modes are not affected,
+        /// and a method's own explicit value wins.
+        /// </summary>
+        public bool Idempotent { get; set; }
     }
 
     /// <summary>
@@ -698,6 +705,20 @@ namespace SharedMeta.Core
         /// changing it never invalidates client compatibility.
         /// </summary>
         public MetaMetrics Metrics { get; set; } = MetaMetrics.Default;
+
+        /// <summary>
+        /// The entity applies each call of this method at most once, even when the client resends it
+        /// after a lost response or a lost session. Every call carries a key that survives sessions;
+        /// the entity keeps, per player, the highest key it applied — in the same storage write as the
+        /// call's effect — and answers a repeat without running it. That makes it safe to keep these
+        /// calls when the session is lost and resend them in the new one
+        /// (<c>MetaClientOptions.PendingOnSessionLost = ResendIdempotent</c>).
+        /// <para>
+        /// <see cref="ExecutionMode.Optimistic"/> only; any other mode fails the build. An explicit
+        /// value overrides <see cref="MetaServiceAttribute.Idempotent"/>.
+        /// </para>
+        /// </summary>
+        public bool Idempotent { get; set; }
     }
 
     /// <summary>

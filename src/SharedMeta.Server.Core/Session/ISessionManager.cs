@@ -46,6 +46,9 @@ namespace SharedMeta.Server.Core.Session
         /// reclaim. Mismatch with the entity grain's stored hash triggers Refreshed (force-patch refs recompute).</param>
         /// <param name="observer">Attached on success in the same turn that computes the missed
         /// packets, so no broadcast falls between the response and a separate SetObserver.</param>
+        /// <param name="clientInstanceId">The connecting client process (idempotent calls). Kept for
+        /// the session and forwarded to entity subscribe / reclaim so their snapshots report the
+        /// highest idempotent call of this process they contain.</param>
         /// <returns>Connection result with missed packets, subscription verdicts, new id, or structured failure.</returns>
         Task<SessionConnectionResult> ConnectAsync(
             Guid sessionId,
@@ -55,7 +58,8 @@ namespace SharedMeta.Server.Core.Session
             IReadOnlyList<SubscriptionClaim>? claimedSubscriptions,
             string? clientVersion,
             ulong clientSignatureHash,
-            ISessionObserver? observer = null);
+            ISessionObserver? observer = null,
+            Guid clientInstanceId = default);
 
         /// <summary>
         /// Set the observer for receiving notifications.
@@ -105,7 +109,7 @@ namespace SharedMeta.Server.Core.Session
         ///     <see cref="ClientSignatureAnnotated"/> locally via <c>IClientSignatureRegistry</c>.
         ///     0 = no negotiation (no force-patch contributions).</param>
         /// <returns>Subscription result with current state.</returns>
-        Task<EntitySubscriptionResult> SubscribeToEntityAsync(Guid sessionId, string entityId, string stateTypeName, string? clientVersion = null, ulong clientSignatureHash = 0);
+        Task<EntitySubscriptionResult> SubscribeToEntityAsync(Guid sessionId, string entityId, string stateTypeName, string? clientVersion = null, ulong clientSignatureHash = 0, Guid clientInstanceId = default);
 
         /// <summary>
         /// Unsubscribe from an entity. Ignored unless <paramref name="sessionId"/> is the current session.

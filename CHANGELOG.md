@@ -1,5 +1,20 @@
 # Changelog
 
+## [Unreleased]
+
+Idempotent Optimistic calls; pending calls survive a lost session. Wire-compatible with 0.50.x (new fields optional).
+
+### Added
+
+- `[MetaMethod(Idempotent = true)]` / `[MetaService(Idempotent = true)]` (Optimistic only; `SHMETA_IDEMPOTENT_MODE` otherwise). The entity keeps per player the highest applied call key in its state record (`EntityGrainState.AppliedCallMarksBytes`) and answers a repeat as already applied, without running it.
+- `MetaClientOptions.PendingOnSessionLost = ResendIdempotent`: idempotent calls pending when the session is lost are re-predicted on the resubscribe snapshot and delivered in the new session, in order, at most once.
+- `EntityGrainOptions.IdempotencyMarkRetention` (2 h), `IdempotencyMaxCallers` (256).
+- `IConnection.SessionConnectAsync(..., clientInstanceId)` overload (default drops the id: idempotency off for that transport).
+
+### Fixed
+
+- A `Refreshed` snapshot on Resume (or a mid-session reload) erased the local predictions of calls still pending, and the client stayed without their effects. Calls the session had not dispatched are now re-predicted on the snapshot.
+
 ## [0.50.1] - 2026-12-02
 
 Session-loss recovery no longer hangs client RPCs; Inspector failure journal. Wire-compatible with 0.50.0.

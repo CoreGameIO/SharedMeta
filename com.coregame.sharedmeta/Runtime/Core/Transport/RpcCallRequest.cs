@@ -78,5 +78,13 @@ namespace SharedMeta.Core.Transport
         /// untrusted — the server parses it strictly and may ignore it by policy.
         /// </summary>
         [Id(12), Key(12)] public string? TraceParent { get; set; }
+
+        /// <summary>
+        /// Idempotency key of an <c>[MetaMethod(Idempotent = true)]</c> call, unique per
+        /// <see cref="SessionConnectRequest.ClientInstanceId"/> and kept across resends and
+        /// sessions. 0 = not idempotent. Sent only when the server announced
+        /// <see cref="SessionConnectResponse.SupportsIdempotentCalls"/>.
+        /// </summary>
+        [Id(13), Key(13)] public long CallCounter { get; set; }
     }
 }

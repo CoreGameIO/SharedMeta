@@ -210,6 +210,31 @@ namespace SharedMeta.Generator.Utilities
             => DeclaredModeName(metaMethodAttribute) ?? "Optimistic";
 
         /// <summary>
+        /// Whether a method is idempotent: Optimistic, and either its own explicit
+        /// <c>Idempotent</c> or, when it sets none, its service's. Server dispatch and the API client
+        /// both read this, so a call keyed by the client is the call the entity checks.
+        /// </summary>
+        public static bool IsIdempotent(IMethodSymbol method, INamedTypeSymbol? service)
+        {
+            var metaMethod = method.GetAttributes()
+                .FirstOrDefault(a => a.AttributeClass?.ToDisplayString() == MetaMethodAttributeFullName);
+            if (EffectiveModeName(metaMethod) != "Optimistic") return false;
+            if (metaMethod != null && NamedValue(metaMethod, "Idempotent") is bool own) return own;
+
+            var metaService = service?.GetAttributes()
+                .FirstOrDefault(a => a.AttributeClass?.ToDisplayString() == "SharedMeta.Core.MetaServiceAttribute");
+            return metaService != null && NamedValue(metaService, "Idempotent") is true;
+        }
+
+        /// <summary><see cref="IsIdempotent(IMethodSymbol, INamedTypeSymbol?)"/> for a syntax-declared method.</summary>
+        public static bool IsIdempotent(MethodDeclarationSyntax method, INamedTypeSymbol? service, Compilation? compilation)
+        {
+            if (compilation == null || !compilation.ContainsSyntaxTree(method.SyntaxTree)) return false;
+            if (compilation.GetSemanticModel(method.SyntaxTree).GetDeclaredSymbol(method) is not IMethodSymbol symbol) return false;
+            return IsIdempotent(symbol, service);
+        }
+
+        /// <summary>
         /// Execution modes clients can never originate. <c>Notification</c> is entity → entity
         /// fire-and-forget; there is no client-side caller by construction.
         /// </summary>

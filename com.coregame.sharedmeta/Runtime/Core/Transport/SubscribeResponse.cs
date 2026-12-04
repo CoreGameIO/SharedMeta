@@ -59,5 +59,14 @@ namespace SharedMeta.Core.Transport
         /// <see cref="SharedMeta.Core.ConfigTypeKey"/>. Null/empty means "no configs".
         /// </summary>
         [Id(12), Key(12)] public System.Collections.Generic.List<ConfigVersionEntry>? ConfigVersions { get; set; }
+
+        /// <summary>See <see cref="SubscriptionResult.AppliedCallCounter"/>.</summary>
+        [Id(13), Key(13)] public long AppliedCallCounter { get; set; }
+
+        /// <summary>
+        /// Highest RequestId the session had applied when the snapshot was taken; pending calls
+        /// above it are not in <see cref="StateBytes"/>. 0 when unknown.
+        /// </summary>
+        [Id(14), Key(14)] public long LastDispatchedRequestId { get; set; }
     }
 }

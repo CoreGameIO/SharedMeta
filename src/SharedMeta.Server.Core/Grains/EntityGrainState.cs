@@ -32,6 +32,13 @@ public partial class EntityGrainState<TState> where TState : class, ISharedState
     /// Null/empty for states without named randoms. Restored via IMetaProviderContext.NamedRandomsBytes.
     /// </summary>
     [Id(7), Key(7), MemoryPackOrder(7)] public byte[]? NamedRandomsBytes { get; set; }
+
+    /// <summary>
+    /// Packed <see cref="AppliedCallMarks"/>: per player, the highest idempotent call this entity
+    /// applied. Written in the same record as <see cref="UserState"/>, so a call's effect and its
+    /// mark are durable — or lost — together. Null for entities that never ran an idempotent call.
+    /// </summary>
+    [Id(8), Key(8), MemoryPackOrder(8)] public byte[]? AppliedCallMarksBytes { get; set; }
 }
 
 /// <summary>

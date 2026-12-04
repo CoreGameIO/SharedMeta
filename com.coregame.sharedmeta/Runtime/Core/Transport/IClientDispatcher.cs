@@ -122,8 +122,9 @@ namespace SharedMeta.Core.Transport
         /// <param name="entityId">Target entity</param>
         /// <param name="call">The RPC call</param>
         /// <param name="stateTypeName">State type name (required for Orleans routing)</param>
+        /// <param name="flags">How the generated client issued the call: locally predicted, idempotent.</param>
         /// <returns>The RPC result operation</returns>
-        Task<SessionOp> SendAsync(string entityId, RpcCall call, string? stateTypeName = null);
+        Task<SessionOp> SendAsync(string entityId, RpcCall call, string? stateTypeName = null, SharedMeta.Core.Network.RpcCallFlags flags = SharedMeta.Core.Network.RpcCallFlags.None);
 
         /// <summary>
         /// The connected server reads <c>TraceParent</c> on call requests (announced at

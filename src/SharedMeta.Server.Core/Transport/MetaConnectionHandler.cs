@@ -88,6 +88,9 @@ namespace SharedMeta.Server.Core.Transport
         /// so it can resolve the correct [MetaConfigVersion] branch for this client.</summary>
         private string? _clientVersion;
 
+        /// <summary>Client process from SessionConnect; stamped on every RpcCall, never taken from it.</summary>
+        private Guid _clientInstanceId;
+
         /// <summary>
         /// 0.24.0+ Session-scoped annotation. Populated from
         /// <see cref="Session.IClientSignatureRegistry"/> at SessionConnect (phase-1) or
@@ -365,6 +368,7 @@ namespace SharedMeta.Server.Core.Transport
                     StateTypeId = _serverSignature?.StateTypeIdOrUnknown(v.StateTypeName)
                                   ?? ClientSignatureAnnotated.UnknownClientStateTypeId,
                     AugmentedCapabilities = v.AugmentedCapabilities,
+                    AppliedCallCounter = v.AppliedCallCounter,
                 });
             }
             return wire;
@@ -488,6 +492,7 @@ namespace SharedMeta.Server.Core.Transport
 
                 PlayerId = request.PlayerId;
                 _clientVersion = request.ClientVersion; // stored for per-client config resolution at subscribe time
+                _clientInstanceId = request.ClientInstanceId;
 
                 // Cache the session-manager grain reference for the lifetime of this connection.
                 // Subsequent RPCs reuse it via SessionManagerGrainOrThrow without going through
@@ -521,7 +526,8 @@ namespace SharedMeta.Server.Core.Transport
                     await ResolveClaimsAsync(request.ClaimedSubscriptions, request.ClientSignatureHash),
                     request.ClientVersion,
                     request.ClientSignatureHash,
-                    _observerRef);
+                    _observerRef,
+                    request.ClientInstanceId);
 
                 if (result.Success)
                 {
@@ -613,6 +619,10 @@ namespace SharedMeta.Server.Core.Transport
                     Permissions = Permissions,
                     Subscriptions = ToWireVerdicts(result.Subscriptions),
                     SupportsTraceContext = true,
+                    // Only with an instance id: a transport that did not forward one leaves every
+                    // call unkeyed, and the client must not count on resends being recognised.
+                    SupportsIdempotentCalls = request.ClientInstanceId != Guid.Empty,
+                    LastDispatchedRequestId = result.LastDispatchedRequestId,
                 };
                 return __scResponse;
             }
@@ -718,7 +728,7 @@ namespace SharedMeta.Server.Core.Transport
                 // Subscribe has no RpcCall to carry the trace — the request context does (rare op).
                 using var __t = StartScope(SharedMetaActivities.SpanServerSubscribe, MetaCallOps.Subscribe,
                     null, request.EntityId, 0, stateType: stateTypeName, propagate: true);
-                var result = await grain.SubscribeToEntityAsync(SessionId, request.EntityId, stateTypeName, _clientVersion, _clientSignatureHash);
+                var result = await grain.SubscribeToEntityAsync(SessionId, request.EntityId, stateTypeName, _clientVersion, _clientSignatureHash, _clientInstanceId);
                 __t.Activity?.SetTag(SharedMetaActivities.TagResult, result.Success ? MetaCallResults.Success : MetaCallResults.Error);
 
                 _logger.HandlerSubscribe(PlayerId!, request.EntityId, result.Success);
@@ -738,6 +748,8 @@ namespace SharedMeta.Server.Core.Transport
                     ConfigVersions = result.ConfigVersions,
                     FeatureRequirement = result.FeatureRequirement,
                     AugmentedCapabilities = result.AugmentedCapabilities,
+                    AppliedCallCounter = result.AppliedCallCounter,
+                    LastDispatchedRequestId = result.LastDispatchedRequestId,
                 };
             }
             catch (Exception ex)
@@ -869,7 +881,9 @@ namespace SharedMeta.Server.Core.Transport
                     ServerTimeTicks = ClampClientTime(request.ServerTimeTicks, serverMethodId),
                     DeepDesyncActive = DeepDesyncActive,
                     CallerPermissions = _permissionNames,
-                    Debug = request.Debug  // 0.26.6+ piggybacked PayloadDebug (deep-state CRCs)
+                    Debug = request.Debug,  // 0.26.6+ piggybacked PayloadDebug (deep-state CRCs)
+                    ClientInstanceId = _clientInstanceId,
+                    CallCounter = _clientInstanceId == Guid.Empty ? 0 : request.CallCounter,
                 };
 
                 var stateTypeName = await ResolveClientStateTypeAsync(request.StateTypeId, _clientSignatureHash);

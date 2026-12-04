@@ -90,6 +90,9 @@ namespace SharedMeta.Generator.Generators
         /// Telemetry only — never folded into a signature hash.
         /// </summary>
         public int Metrics { get; set; }
+
+        /// <summary>Resolved <c>Idempotent</c> (method, else service; Optimistic only). Not hashed.</summary>
+        public bool Idempotent { get; set; }
     }
 
     /// <summary>
@@ -274,6 +277,7 @@ namespace SharedMeta.Generator.Generators
                     RequiredPermissions = MetaMethodFacts.ReadRequiredPermissions(member, symbol).Names,
                     DeclaredMode = declaredMode,
                     Metrics = metrics,
+                    Idempotent = MetaMethodFacts.IsIdempotent(member, symbol),
                 });
             }
 
