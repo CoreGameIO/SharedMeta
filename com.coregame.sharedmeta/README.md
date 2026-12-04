@@ -12,7 +12,7 @@ Framework for shared game meta-logic between Client and Server with deterministi
 - **Push-based change tracking** — `[Tracked]` fields for reactive UI binding (client-only, zero server overhead)
 - **Cross-entity calls** — call methods on other entities from server-side logic
 - **State patching** — ServerPatch mode ships only what changed: list ops, dictionary entries, set items, array elements
-- **Resilient sync** — subscriptions survive entity deactivation, reconnect and session loss re-install server state, and a method failing on the server resyncs every client instead of stalling them
+- **Resilient sync** — subscriptions survive entity deactivation, reconnect and session loss re-install server state, and a method failing on the server resyncs every client instead of stalling them; idempotent calls are applied at most once and survive a lost session
 - **Pluggable transport** — SignalR, HTTP polling, in-process (testing)
 - **Pluggable serialization** — MemoryPack, MessagePack
 - **Observability** — call id shared by client and server logs, OpenTelemetry metrics and traces, opt-in per-method metrics, call observers for analytics

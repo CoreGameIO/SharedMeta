@@ -67,6 +67,13 @@ namespace SharedMeta.Core.Network
         /// mismatch) <see cref="PayloadDebug.DesyncStateBytes"/> + <see cref="PayloadDebug.DesyncTiming"/>.
         /// </summary>
         public PayloadDebug? Debug { get; set; }
+
+        /// <summary>
+        /// Nothing in this answer may be compared with the caller's local execution: the entity had
+        /// already applied the call (an idempotent resend), or the call was re-predicted on a snapshot
+        /// after the caller captured its local values. The result and deltas are defaults.
+        /// </summary>
+        public bool SkipDesyncChecks { get; set; }
     }
 
     /// <summary>
@@ -127,6 +134,13 @@ namespace SharedMeta.Core.Network
         /// mismatch) <see cref="PayloadDebug.DesyncStateBytes"/> + <see cref="PayloadDebug.DesyncTiming"/>.
         /// </summary>
         public PayloadDebug? Debug { get; set; }
+
+        /// <summary>
+        /// Nothing in this answer may be compared with the caller's local execution: the entity had
+        /// already applied the call (an idempotent resend), or the call was re-predicted on a snapshot
+        /// after the caller captured its local values. The result and deltas are defaults.
+        /// </summary>
+        public bool SkipDesyncChecks { get; set; }
     }
 
     /// <summary>
@@ -194,5 +208,12 @@ namespace SharedMeta.Core.Network
         /// <see cref="PayloadDebug.DesyncTiming"/>.
         /// </summary>
         public PayloadDebug? Debug { get; set; }
+
+        /// <summary>
+        /// Nothing in this answer may be compared with the caller's local execution: the entity had
+        /// already applied the call (an idempotent resend), or the call was re-predicted on a snapshot
+        /// after the caller captured its local values. The result and deltas are defaults.
+        /// </summary>
+        public bool SkipDesyncChecks { get; set; }
     }
 }

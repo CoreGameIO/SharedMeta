@@ -99,6 +99,15 @@ namespace SharedMeta.Core.Transport
         /// </para>
         /// </summary>
         [Id(8), Key(8)] public List<SubscriptionClaim>? ClaimedSubscriptions { get; set; }
+
+        /// <summary>
+        /// Identifies this client process for idempotent calls: together with
+        /// <see cref="RpcCallRequest.CallCounter"/> it names a call across sessions, so a call
+        /// resent after the session was lost is recognised by the entity that already applied it.
+        /// Generated once per client process; <see cref="Guid.Empty"/> from clients that do not
+        /// send idempotency keys.
+        /// </summary>
+        [Id(9), Key(9)] public Guid ClientInstanceId { get; set; }
     }
 
     /// <summary>

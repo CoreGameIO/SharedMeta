@@ -98,5 +98,15 @@ namespace SharedMeta.Core
         /// Null for calls from a client or from server code outside an entity call.
         /// </summary>
         [Id(11), Key(11)] public string[]? CallChain { get; set; }
+
+        /// <summary>
+        /// Client process that sent the call — server-set by the transport handler from the
+        /// session's connect request, like <see cref="CallerId"/>. With <see cref="CallCounter"/>
+        /// it keys the entity's applied-call mark for idempotent methods.
+        /// </summary>
+        [Id(12), Key(12)] public Guid ClientInstanceId { get; set; }
+
+        /// <summary>Idempotency key from the client; 0 = not idempotent.</summary>
+        [Id(13), Key(13)] public long CallCounter { get; set; }
     }
 }

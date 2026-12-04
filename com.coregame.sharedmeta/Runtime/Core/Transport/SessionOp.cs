@@ -61,6 +61,20 @@ namespace SharedMeta.Core.Transport
         /// </summary>
         [Id(6), Key(6), MemoryPackOrder(6)] public ushort StateTypeId { get; set; }
 
+        /// <summary>
+        /// The entity had already applied this idempotent call (a resend after a lost response or
+        /// session). Nothing ran: <see cref="OpBytes"/> is empty, <see cref="EntitySequenceNumber"/>
+        /// is 0, and the caller resolves the request as a success without any desync check.
+        /// </summary>
+        [Id(7), Key(7), MemoryPackOrder(7)] public bool AlreadyApplied { get; set; }
+
+        /// <summary>
+        /// Client-side only: the call was re-predicted on a snapshot after it was sent, so the
+        /// values its continuation captured before the snapshot no longer describe it and its
+        /// answer is not compared against them.
+        /// </summary>
+        [NonSerialized, IgnoreMember, MemoryPackIgnore] public bool SkipDesyncChecks;
+
         /// <summary>True if there was a top-level error.</summary>
         [IgnoreMember, MemoryPackIgnore] public bool HasError => Error != null;
 

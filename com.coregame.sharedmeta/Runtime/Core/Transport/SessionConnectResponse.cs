@@ -135,6 +135,20 @@ namespace SharedMeta.Core.Transport
         [Id(19), Key(19)] public bool SupportsTraceContext { get; set; }
 
         /// <summary>
+        /// The server honours <see cref="RpcCallRequest.CallCounter"/>. The client sends
+        /// idempotency keys — and keeps idempotent calls across a lost session — only when true.
+        /// </summary>
+        [Id(20), Key(20)] public bool SupportsIdempotentCalls { get; set; }
+
+        /// <summary>
+        /// On Resume: the highest RequestId the session had applied when it built
+        /// <see cref="Subscriptions"/>. Every call up to it is inside a <c>Refreshed</c> snapshot,
+        /// every pending call above it is not — the client re-predicts those on the snapshot.
+        /// 0 when unknown (StartNew, older server).
+        /// </summary>
+        [Id(21), Key(21)] public long LastDispatchedRequestId { get; set; }
+
+        /// <summary>
         /// The canonical shape of an authentication rejection. Both server transports answer with
         /// this, and clients synthesize it when a 401 arrives with no body (an ASP.NET
         /// authorization-middleware rejection carries none) — so the dispatcher sees one shape
@@ -293,5 +307,12 @@ namespace SharedMeta.Core.Transport
         /// services takes effect without a resubscribe. Null when nothing applies.
         /// </summary>
         [Id(14), Key(14)] public EntityAugmentedCapabilities? AugmentedCapabilities { get; set; }
+
+        /// <summary>
+        /// Highest idempotent <c>CallCounter</c> of this client instance the entity had applied
+        /// when it built the snapshot. Pending idempotent calls at or below it are inside the
+        /// snapshot. 0 when none, or the entity's mark belongs to another client instance.
+        /// </summary>
+        [Id(15), Key(15)] public long AppliedCallCounter { get; set; }
     }
 }

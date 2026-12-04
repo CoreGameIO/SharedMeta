@@ -474,6 +474,7 @@ namespace SharedMeta.Generator.Generators
                     GenerateClientApi = generateClientApi,
                     RequiredPermissions = MetaMethodFacts.ReadRequiredPermissions(member, serviceInterface).Names,
                     DeclaredMode = declaredMode,
+                    Idempotent = MetaMethodFacts.IsIdempotent(member, serviceInterface),
                 });
             }
 
@@ -1894,6 +1895,24 @@ namespace SharedMeta.Generator.Generators
                 foreach (var m in serverComputedMethods)
                     sb.AppendLine($"                {MethodIdConstFor(services, m)} => global::SharedMeta.Core.ExecutionMode.{m.DeclaredMode},");
                 sb.AppendLine("                _ => global::SharedMeta.Core.ExecutionMode.Optimistic");
+                sb.AppendLine("            };");
+                sb.AppendLine("        }");
+                sb.AppendLine();
+            }
+
+            var idempotentMethods = services
+                .SelectMany(s => s.MethodSignatures)
+                .Where(m => m.Idempotent)
+                .ToList();
+            if (idempotentMethods.Count > 0)
+            {
+                sb.AppendLine("        public override bool IsIdempotentMethod(ushort methodId)");
+                sb.AppendLine("        {");
+                sb.AppendLine("            return methodId switch");
+                sb.AppendLine("            {");
+                foreach (var m in idempotentMethods)
+                    sb.AppendLine($"                {MethodIdConstFor(services, m)} => true,");
+                sb.AppendLine("                _ => false");
                 sb.AppendLine("            };");
                 sb.AppendLine("        }");
                 sb.AppendLine();

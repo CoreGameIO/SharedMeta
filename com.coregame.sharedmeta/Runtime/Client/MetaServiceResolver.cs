@@ -1170,6 +1170,31 @@ namespace SharedMeta.Client
         }
 
         /// <summary>
+        /// Re-runs a pending Optimistic call on the entity's current state through the API client
+        /// that owns the method. False when no client of the entity knows it (the client that made
+        /// the call was released).
+        /// </summary>
+        public bool Repredict(string entityId, string stateTypeName, ushort methodId, ReadOnlyMemory<byte> argsBytes, long serverTimeTicks)
+        {
+            List<Core.Network.IRepredictingApiClient> clients;
+            lock (_lock)
+            {
+                if (!_byStateTypeName.TryGetValue(stateTypeName, out var entry)
+                    || !TryGetConnection(entityId, entry.Config.StateType, out var connection))
+                    return false;
+                clients = new List<Core.Network.IRepredictingApiClient>(connection.ApiClients.Count);
+                foreach (var apiClient in connection.ApiClients.Values)
+                    if (apiClient is Core.Network.IRepredictingApiClient repredicting)
+                        clients.Add(repredicting);
+            }
+            // Outside the lock: the body raises state events into game code.
+            foreach (var client in clients)
+                if (client.Repredict(methodId, argsBytes, serverTimeTicks))
+                    return true;
+            return false;
+        }
+
+        /// <summary>
         /// The server's state (and random positions) replace the local ones, whatever this client
         /// predicted or replayed — after a method failed there, or an administrator migrated it.
         /// </summary>

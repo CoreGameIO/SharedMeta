@@ -74,7 +74,10 @@ namespace SharedMeta.Debug.InProcess
             MetaLog.Debug($"[InProcess] Disconnected: {_connectionId}");
         }
 
-        public async Task<ConnectionSessionConnectResult> SessionConnectAsync(string playerId, Guid? sessionId = null, long lastAcknowledgedSequence = 0, string? clientAppVersion = null, ulong clientSignatureHash = 0, SessionConnectMode mode = SessionConnectMode.StartNew, long lastCompletedRequestId = 0, List<SubscriptionClaim>? claimedSubscriptions = null)
+        public Task<ConnectionSessionConnectResult> SessionConnectAsync(string playerId, Guid? sessionId = null, long lastAcknowledgedSequence = 0, string? clientAppVersion = null, ulong clientSignatureHash = 0, SessionConnectMode mode = SessionConnectMode.StartNew, long lastCompletedRequestId = 0, List<SubscriptionClaim>? claimedSubscriptions = null)
+            => SessionConnectAsync(playerId, sessionId, lastAcknowledgedSequence, clientAppVersion, clientSignatureHash, mode, lastCompletedRequestId, claimedSubscriptions, Guid.Empty);
+
+        public async Task<ConnectionSessionConnectResult> SessionConnectAsync(string playerId, Guid? sessionId, long lastAcknowledgedSequence, string? clientAppVersion, ulong clientSignatureHash, SessionConnectMode mode, long lastCompletedRequestId, List<SubscriptionClaim>? claimedSubscriptions, Guid clientInstanceId)
         {
             EnsureConnected();
 
@@ -88,6 +91,7 @@ namespace SharedMeta.Debug.InProcess
                 Mode = mode,
                 LastCompletedRequestId = lastCompletedRequestId,
                 ClaimedSubscriptions = claimedSubscriptions,
+                ClientInstanceId = clientInstanceId,
             });
 
             // Missed packets carry pool-backed payloads that the server retains in
@@ -118,6 +122,8 @@ namespace SharedMeta.Debug.InProcess
                 FailureReason = response.FailureReason,
                 DeepDesyncActive = response.DeepDesyncActive,
                 SupportsTraceContext = response.SupportsTraceContext,
+                SupportsIdempotentCalls = response.SupportsIdempotentCalls,
+                LastDispatchedRequestId = response.LastDispatchedRequestId,
                 Permissions = response.Permissions,
             };
         }
@@ -143,6 +149,8 @@ namespace SharedMeta.Debug.InProcess
                 EntitySequenceNumber = response.EntitySequenceNumber,
                 FeatureRequirement = response.FeatureRequirement,
                 AugmentedCapabilities = response.AugmentedCapabilities,
+                AppliedCallCounter = response.AppliedCallCounter,
+                LastDispatchedRequestId = response.LastDispatchedRequestId,
             };
         }
 

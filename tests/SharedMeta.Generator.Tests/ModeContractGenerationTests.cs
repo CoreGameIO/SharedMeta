@@ -164,6 +164,36 @@ public class ModeContractGenerationTests
         Assert.Contains("IModesSignalDispatcher", dispatcher);
     }
 
+    [Theory]
+    [InlineData("Server")]
+    [InlineData("CrossOptimistic")]
+    [InlineData("ServerPatch")]
+    public void Idempotent_OutsideOptimistic_IsAnError(string mode)
+    {
+        var result = RunShared(Service(
+            $"[MetaMethod(Mode = ExecutionMode.{mode}, Idempotent = true)] void Bump();",
+            "public void Bump() { State.Value++; }"));
+
+        var d = Assert.Single(result.GeneratorDiagnostics, x => x.Id == "SHMETA_IDEMPOTENT_MODE");
+        Assert.Equal(DiagnosticSeverity.Error, d.Severity);
+        Assert.Contains(mode, d.GetMessage());
+    }
+
+    [Fact]
+    public void Idempotent_OnOptimistic_KeysTheCallAndRepredicts()
+    {
+        var result = RunShared(Service(
+            "[MetaMethod(Mode = ExecutionMode.Optimistic, Idempotent = true)] void Bump();",
+            "public void Bump() { State.Value++; }"));
+
+        Assert.True(result.Errors.Count == 0, result.ErrorText);
+        Assert.DoesNotContain(result.GeneratorDiagnostics, x => x.Id == "SHMETA_IDEMPOTENT_MODE");
+        var client = result.File("ModesApiClient.g.cs");
+        Assert.Contains("RpcCallFlags.Optimistic | global::SharedMeta.Core.Network.RpcCallFlags.Idempotent", client);
+        Assert.Contains("IRepredictingApiClient.Repredict(", client);
+        Assert.Contains("!t.Result.SkipDesyncChecks", client);
+    }
+
     [Fact]
     public void DeepStateCheck_OnDefaultMode_IsAccepted()
     {

@@ -306,6 +306,7 @@ namespace SharedMeta.Server.Core.Grains
             // Only persist if there were actual player interactions
             if (_isDirty)
             {
+                SyncAppliedMarks();
                 await _persistentState.WriteStateAsync();
                 _logger.EntityStatePersisted(entityId);
             }
@@ -328,7 +329,7 @@ namespace SharedMeta.Server.Core.Grains
             await base.OnDeactivateAsync(reason, cancellationToken);
         }
 
-        public async Task<EntitySnapshot> SubscribeAsync(string playerId, ISessionManagerReference sessionManager, string? clientVersion = null, ulong clientSignatureHash = 0)
+        public async Task<EntitySnapshot> SubscribeAsync(string playerId, ISessionManagerReference sessionManager, string? clientVersion = null, ulong clientSignatureHash = 0, Guid clientInstanceId = default)
         {
             using var __frame = CrossEntityCallScope.Enter(null, SelfChainKey);
             using var __t = StartHop(SharedMeta.Server.Core.Telemetry.SharedMetaActivities.SpanEntitySubscribe,
@@ -464,6 +465,7 @@ namespace SharedMeta.Server.Core.Grains
                 // dispatch under, not its own natural branch. One keyed entry per config type.
                 ConfigVersions = BuildConfigVersionsList(clientVersion),
                 AugmentedCapabilities = augmentedCaps,
+                AppliedCallCounter = AppliedCallCounterFor(playerId, clientInstanceId),
             };
             }
             catch
@@ -472,6 +474,44 @@ namespace SharedMeta.Server.Core.Grains
                 throw;
             }
         }
+
+        // ── Idempotent calls ─────────────────────────────────────────────
+        // Unpacked on first use, so entities without idempotent methods never pay for it.
+        private AppliedCallMarks? _appliedCallMarks;
+
+        private AppliedCallMarks AppliedMarks
+            => _appliedCallMarks ??= AppliedCallMarks.Unpack(_persistentState.State.AppliedCallMarksBytes);
+
+        private long AppliedCallCounterFor(string playerId, Guid clientInstanceId)
+        {
+            if (clientInstanceId == Guid.Empty) return 0;
+            if (_appliedCallMarks == null && _persistentState.State.AppliedCallMarksBytes == null) return 0;
+            return AppliedMarks.AppliedCounter(playerId, clientInstanceId, DateTime.UtcNow.Ticks, _options.IdempotencyMarkRetention);
+        }
+
+        private bool IsIdempotentCall(RpcCall call)
+            => call.CallCounter > 0
+               && call.ClientInstanceId != Guid.Empty
+               && call.CallerId != null
+               && _activeProviderBase != null
+               && _activeProviderBase.IsIdempotentMethod(call.MethodId);
+
+        private void RecordAppliedCall(RpcCall call)
+            => AppliedMarks.Record(call.CallerId!, call.ClientInstanceId, call.CallCounter,
+                DateTime.UtcNow.Ticks, _options.IdempotencyMarkRetention, _options.IdempotencyMaxCallers);
+
+        // Called before every state write: whichever write persists a call's effect persists its
+        // mark with it. Packed only when a mark changed — a deferred policy skips the work.
+        private void SyncAppliedMarks()
+        {
+            if (_appliedCallMarks is { Dirty: true } marks)
+                _persistentState.State.AppliedCallMarksBytes = marks.Pack();
+        }
+
+        public Task<bool> IsCallAppliedAsync(string playerId, Guid clientInstanceId, ushort methodId, long callCounter)
+            => Task.FromResult(callCounter > 0
+                && _activeProviderBase != null && _activeProviderBase.IsIdempotentMethod(methodId)
+                && AppliedCallCounterFor(playerId, clientInstanceId) >= callCounter);
 
         private Dictionary<string, PersistedSubscriberInfo> Subscribers => _subscribersState.State.Subscribers;
 
@@ -605,7 +645,8 @@ namespace SharedMeta.Server.Core.Grains
             ISessionManagerReference sessionManager,
             long lastKnownEntitySequence,
             string? clientVersion = null,
-            ulong clientSignatureHash = 0)
+            ulong clientSignatureHash = 0,
+            Guid clientInstanceId = default)
         {
             using var __frame = CrossEntityCallScope.Enter(null, SelfChainKey);
             try
@@ -670,7 +711,7 @@ namespace SharedMeta.Server.Core.Grains
                 // Full path — sequence gap or signature change. Run the canonical Subscribe to
                 // re-establish access policy, migration, config pin, force-patch refs, snapshot.
                 // Caller treats the result as Refreshed.
-                var snapshot = await SubscribeAsync(playerId, sessionManager, clientVersion, clientSignatureHash);
+                var snapshot = await SubscribeAsync(playerId, sessionManager, clientVersion, clientSignatureHash, clientInstanceId);
                 return new SubscriptionResult
                 {
                     EntityId = _entityId,
@@ -682,6 +723,7 @@ namespace SharedMeta.Server.Core.Grains
                     ConfigVersions = snapshot.ConfigVersions,
                     StateTypeName = StateTypeName,
                     AugmentedCapabilities = snapshot.AugmentedCapabilities,
+                    AppliedCallCounter = snapshot.AppliedCallCounter,
                 };
             }
             catch (EntityAccessDeniedException ex)
@@ -910,6 +952,19 @@ namespace SharedMeta.Server.Core.Grains
             using var __m = SharedMeta.Server.Core.Telemetry.RpcMeasurement.Start(tags, call.Payload.Length, __t.Activity);
 
             var state = _persistentState.State;
+
+            // Before the sequence number: a repeat runs nothing and must not leave a number that
+            // no subscriber ever receives an op for.
+            var idempotent = IsIdempotentCall(call);
+            if (idempotent && AppliedMarks.IsApplied(call.CallerId!, call.ClientInstanceId, call.CallCounter,
+                    DateTime.UtcNow.Ticks, _options.IdempotencyMarkRetention))
+            {
+                _logger.LogInformation(
+                    "[EntityGrain] Idempotent call already applied: entity={EntityId} player={PlayerId} counter={Counter}",
+                    _entityId, call.CallerId, call.CallCounter);
+                return new EntityCallResult { AlreadyApplied = true };
+            }
+
             var operationSequence = ++state.EntitySequenceNumber;
             var forcePersist = false;
             var failed = false;
@@ -971,6 +1026,7 @@ namespace SharedMeta.Server.Core.Grains
                 }
 
                 PersistRandomBytes();
+                if (idempotent) RecordAppliedCall(call);
 
                 await DistributeBroadcasts(
                     replayPayload,
@@ -1463,6 +1519,7 @@ namespace SharedMeta.Server.Core.Grains
         {
             using (SharedMeta.Server.Core.Telemetry.PersistenceWriteMeasurement.Start(typeof(TState).Name))
             {
+                SyncAppliedMarks();
                 await _persistentState.WriteStateAsync();
             }
             var entityId = _entityId;
@@ -1858,6 +1915,7 @@ namespace SharedMeta.Server.Core.Grains
             state.OptimisticRandomBytes = _provider.GetOptimisticRandomBytes();
             var namedBytes = _provider.GetNamedRandomsBytes();
             state.NamedRandomsBytes = namedBytes.Length > 0 ? namedBytes : null;
+            SyncAppliedMarks();
         }
 
         // Fan-out: each broadcast variant is a ROM-over-byte[] from the provider. The same

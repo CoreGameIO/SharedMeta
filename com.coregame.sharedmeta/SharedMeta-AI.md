@@ -1683,6 +1683,7 @@ bool PlayCardV2(Card card, bool autoDefend);
 | `GenerateClientApi` | bool | true | Generate API client method. When `false`: client API not generated **and** the server gates direct client RPCs (forged packet → "not callable from clients"). Cross-entity and sibling calls still work because they don't traverse the client-RPC boundary. |
 | `SkipServerOnFalse` | bool | false | Skip server call if local returns false/default |
 | `ForcePersist` | bool | false | Always persist state after execution |
+| `Idempotent` | bool | service's | (0.51.0+) Entity applies each call at most once, even when resent after a lost session. Optimistic only (`SHMETA_IDEMPOTENT_MODE`) |
 
 ### MetaService Properties
 
@@ -1692,6 +1693,7 @@ bool PlayCardV2(Card card, bool autoDefend);
 | `AccessPolicy` | EntityAccessPolicy | Open | Subscribe access control |
 | `PatchTracking` | bool | true | (0.24.2+) Allow the auto-generated `{Impl}_PatchTracked` copy for force-patch. `false` = opt out: no copy, force-patch clients rejected at negotiation/subscribe instead of served an empty patch. Set false only when the body can't be copy-compatible. See *ServerPatch → Patch-tracking copy* |
 | `Metrics` | MetaMetrics | Default | (0.47.0+) Default per-method metric series for the service's methods; `[MetaMethod(Metrics)]` wins |
+| `Idempotent` | bool | false | (0.51.0+) Service-wide default for `[MetaMethod(Idempotent)]`; applies to Optimistic methods only |
 
 ---
 
@@ -2208,6 +2210,30 @@ new MetaClient(connection, serializer, new MetaClientOptions
 - **`ResumeSessionAsync()`**: restore session without restart (same `sessionId`, missed packet recovery).
 - **`DebugConnectionWrapper`**: wraps `IConnection` for latency/loss/disconnect simulation. `PacketLossMode.ConnectionDrop` (SignalR) vs `RequestHang` (HTTP polling). `SimulateTemporaryDisconnectAsync(ms)` for metro-style testing.
 - **`DiagnosticsLog`**: `Action<string>` on `ClientDispatcher` for file-based request lifecycle tracing (SEND/RECV/CONFIRMED/AUTO_RETRY/RESEND).
+
+### Idempotent Calls Across a Lost Session (0.51.0+)
+
+A session is lost when the server forgets it (meta process killed without graceful shutdown). By default calls pending at that moment fail with `SessionLostException`. Opt in to keep them:
+
+```csharp
+[MetaService(StateType = typeof(RoomState), Idempotent = true)]   // every Optimistic method
+public interface IRoomService : IMetaService
+{
+    [MetaMethod(Mode = ExecutionMode.Optimistic)] void ApplyPlayerActions(PlayerActions actions);
+    [MetaMethod(Mode = ExecutionMode.Optimistic, Idempotent = false)] void Cosmetic(int id); // opt out
+}
+
+new MetaClient(connection, serializer, new MetaClientOptions
+{
+    PendingOnSessionLost = PendingOnSessionLost.ResendIdempotent,
+});
+```
+
+- Each idempotent call carries a key (client process id + counter). The entity stores the highest applied key per player **in its own state record**, so a repeat is answered as already applied without running it, even after a hard kill.
+- On a `Reconnect` recovery the kept calls are re-predicted on the resubscribe snapshot and sent in order in the new session. Non-idempotent calls still fail.
+- Optimistic only: a repeat returns no result. Marks live `EntityGrainOptions.IdempotencyMarkRetention` (2 h), at most `IdempotencyMaxCallers` (256) players per entity.
+- Independently of idempotency, pending Optimistic calls are re-predicted on any `Refreshed` snapshot (Resume after a gap, subscription reload) instead of being erased; re-predicted calls skip desync checks.
+- All wire fields are optional: with an old server or a transport without the `clientInstanceId` overload the feature is simply off.
 
 ---
 

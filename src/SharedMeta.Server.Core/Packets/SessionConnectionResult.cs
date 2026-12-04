@@ -45,5 +45,8 @@ namespace SharedMeta.Server.Core.Session
         /// distinguish from generic rejection (no string parsing).
         /// </summary>
         [Id(7)] public SessionConnectFailureReason FailureReason { get; set; }
+
+        /// <summary>On Resume: highest RequestId applied when the verdicts' snapshots were taken.</summary>
+        [Id(8)] public long LastDispatchedRequestId { get; set; }
     }
 }

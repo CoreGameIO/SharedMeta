@@ -48,6 +48,8 @@ namespace SharedMeta.Generator
                     spc.ReportDiagnostic(diagnostic);
                 foreach (var diagnostic in DeepStateCheckModeValidator.Validate(symbol, ctx.SemanticModel.Compilation))
                     spc.ReportDiagnostic(diagnostic);
+                foreach (var diagnostic in IdempotentModeValidator.Validate(symbol, ctx.SemanticModel.Compilation))
+                    spc.ReportDiagnostic(diagnostic);
 
                 var configErrors = Utilities.TransformerAnalysis.DeclarationErrors(symbol, ctx.SemanticModel.Compilation);
                 if (configErrors.Count > 0)

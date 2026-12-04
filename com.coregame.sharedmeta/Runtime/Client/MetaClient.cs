@@ -99,6 +99,14 @@ namespace SharedMeta.Client
         public IMetaSessionRecoveryHandler? SessionRecoveryHandler { get; set; }
 
         /// <summary>
+        /// What happens to calls still pending when the session is lost. Default
+        /// <see cref="SharedMeta.Client.PendingOnSessionLost.Fail"/>;
+        /// <see cref="SharedMeta.Client.PendingOnSessionLost.ResendIdempotent"/> keeps
+        /// <c>[MetaMethod(Idempotent = true)]</c> calls and delivers them in the new session.
+        /// </summary>
+        public PendingOnSessionLost PendingOnSessionLost { get; set; } = PendingOnSessionLost.Fail;
+
+        /// <summary>
         /// 0.26.7+ When true (default), <see cref="MetaClient"/> auto-subscribes a handler that
         /// routes <see cref="SharedMeta.Core.Transport.IClientDispatcher.OnConnectionStatusChanged"/>
         /// transitions to <see cref="SharedMeta.Core.Logging.MetaLog"/> at sensible levels
@@ -260,6 +268,9 @@ namespace SharedMeta.Client
             _dispatcher.ExecutedConfigsPrefetch = (op, stateTypeName) => _resolver?.PrefetchExecutedConfigs(op, stateTypeName);
             _dispatcher.RestartHandler = RestartSessionAsync;
             _dispatcher.ImmediateMode = options.ImmediateMode;
+            _dispatcher.PendingOnSessionLost = options.PendingOnSessionLost;
+            _dispatcher.RepredictHandler = (entityId, stateTypeName, methodId, payload, serverTimeTicks)
+                => _resolver?.Repredict(entityId, stateTypeName, methodId, payload, serverTimeTicks) ?? false;
 
             // 0.26.7+ Default connection-status logger — routes Reconnecting/Disconnected/Failed
             // transitions to MetaLog so noisy boilerplate doesn't show up in every game's startup

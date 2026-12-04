@@ -276,8 +276,10 @@ namespace SharedMeta.Transport.BestHttp
             }
         }
 
-        public async Task<ConnectionSessionConnectResult> SessionConnectAsync(
-            string playerId, Guid? sessionId = null, long lastAcknowledgedSequence = 0, string? clientAppVersion = null, ulong clientSignatureHash = 0, SessionConnectMode mode = SessionConnectMode.StartNew, long lastCompletedRequestId = 0, List<SubscriptionClaim>? claimedSubscriptions = null)
+        public Task<ConnectionSessionConnectResult> SessionConnectAsync(string playerId, Guid? sessionId = null, long lastAcknowledgedSequence = 0, string? clientAppVersion = null, ulong clientSignatureHash = 0, SessionConnectMode mode = SessionConnectMode.StartNew, long lastCompletedRequestId = 0, List<SubscriptionClaim>? claimedSubscriptions = null)
+            => SessionConnectAsync(playerId, sessionId, lastAcknowledgedSequence, clientAppVersion, clientSignatureHash, mode, lastCompletedRequestId, claimedSubscriptions, Guid.Empty);
+
+        public async Task<ConnectionSessionConnectResult> SessionConnectAsync(string playerId, Guid? sessionId, long lastAcknowledgedSequence, string? clientAppVersion, ulong clientSignatureHash, SessionConnectMode mode, long lastCompletedRequestId, List<SubscriptionClaim>? claimedSubscriptions, Guid clientInstanceId)
         {
             EnsureConnected();
 
@@ -291,6 +293,7 @@ namespace SharedMeta.Transport.BestHttp
                 Mode = mode,
                 LastCompletedRequestId = lastCompletedRequestId,
                 ClaimedSubscriptions = claimedSubscriptions,
+                ClientInstanceId = clientInstanceId,
             });
 
             return new ConnectionSessionConnectResult
@@ -311,6 +314,8 @@ namespace SharedMeta.Transport.BestHttp
                 FailureReason = response.FailureReason,
                 DeepDesyncActive = response.DeepDesyncActive,
                 SupportsTraceContext = response.SupportsTraceContext,
+                SupportsIdempotentCalls = response.SupportsIdempotentCalls,
+                LastDispatchedRequestId = response.LastDispatchedRequestId,
                 Permissions = response.Permissions,
             };
         }
@@ -349,6 +354,8 @@ namespace SharedMeta.Transport.BestHttp
                 EntitySequenceNumber = response.EntitySequenceNumber,
                 FeatureRequirement = response.FeatureRequirement,
                 AugmentedCapabilities = response.AugmentedCapabilities,
+                AppliedCallCounter = response.AppliedCallCounter,
+                LastDispatchedRequestId = response.LastDispatchedRequestId,
             };
         }
 

@@ -67,7 +67,10 @@ namespace SharedMeta.Debug.Mux
         public Task GracefulDisconnectAsync()
             => _channel.IsConnected ? _hub.GracefulDisconnect(_sessionTag) : Task.CompletedTask;
 
-        public async Task<ConnectionSessionConnectResult> SessionConnectAsync(string playerId, Guid? sessionId = null, long lastAcknowledgedSequence = 0, string? clientAppVersion = null, ulong clientSignatureHash = 0, SessionConnectMode mode = SessionConnectMode.StartNew, long lastCompletedRequestId = 0, List<SubscriptionClaim>? claimedSubscriptions = null)
+        public Task<ConnectionSessionConnectResult> SessionConnectAsync(string playerId, Guid? sessionId = null, long lastAcknowledgedSequence = 0, string? clientAppVersion = null, ulong clientSignatureHash = 0, SessionConnectMode mode = SessionConnectMode.StartNew, long lastCompletedRequestId = 0, List<SubscriptionClaim>? claimedSubscriptions = null)
+            => SessionConnectAsync(playerId, sessionId, lastAcknowledgedSequence, clientAppVersion, clientSignatureHash, mode, lastCompletedRequestId, claimedSubscriptions, Guid.Empty);
+
+        public async Task<ConnectionSessionConnectResult> SessionConnectAsync(string playerId, Guid? sessionId, long lastAcknowledgedSequence, string? clientAppVersion, ulong clientSignatureHash, SessionConnectMode mode, long lastCompletedRequestId, List<SubscriptionClaim>? claimedSubscriptions, Guid clientInstanceId)
         {
             var resp = await _hub.SessionConnect(_sessionTag, new SessionConnectRequest
             {
@@ -79,6 +82,7 @@ namespace SharedMeta.Debug.Mux
                 Mode = mode,
                 LastCompletedRequestId = lastCompletedRequestId,
                 ClaimedSubscriptions = claimedSubscriptions,
+                ClientInstanceId = clientInstanceId,
             });
             return new ConnectionSessionConnectResult
             {
@@ -98,6 +102,8 @@ namespace SharedMeta.Debug.Mux
                 FailureReason = resp.FailureReason,
                 DeepDesyncActive = resp.DeepDesyncActive,
                 SupportsTraceContext = resp.SupportsTraceContext,
+                SupportsIdempotentCalls = resp.SupportsIdempotentCalls,
+                LastDispatchedRequestId = resp.LastDispatchedRequestId,
                 Permissions = resp.Permissions,
             };
         }
@@ -126,6 +132,8 @@ namespace SharedMeta.Debug.Mux
                 ConfigVersions = resp.ConfigVersions,
                 FeatureRequirement = resp.FeatureRequirement,
                 AugmentedCapabilities = resp.AugmentedCapabilities,
+                AppliedCallCounter = resp.AppliedCallCounter,
+                LastDispatchedRequestId = resp.LastDispatchedRequestId,
             };
         }
 

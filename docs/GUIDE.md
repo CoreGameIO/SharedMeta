@@ -2931,6 +2931,32 @@ var client = new MetaClient(connection, serializer, new MetaClientOptions
 
 A single `TriggerRecovery` entry point handles both transport-reconnect (SignalR `Reconnected`) and server-pushed `RequireSessionReconnect` notifications. `Interlocked` debounce prevents concurrent `ConnectSessionAsync` calls racing inside SignalR's connection lock.
 
+### Idempotent Calls and Pending Calls Across a Lost Session
+
+A session is lost when the server forgets it — typically a meta process killed without a graceful shutdown (the session record is written only on deactivation). Calls queued while the server was unreachable then fail with `SessionLostException`, because the server cannot tell which of them an entity already applied.
+
+Mark calls that must survive this as idempotent:
+
+```csharp
+[MetaService(StateType = typeof(RoomState), Idempotent = true)]   // every Optimistic method
+public interface IRoomService : IMetaService
+{
+    [MetaMethod(Mode = ExecutionMode.Optimistic)] void ApplyPlayerActions(PlayerActions actions);
+    [MetaMethod(Mode = ExecutionMode.Optimistic, Idempotent = false)] void Cosmetic(int id); // opt out
+}
+
+var client = new MetaClient(connection, serializer, new MetaClientOptions
+{
+    PendingOnSessionLost = PendingOnSessionLost.ResendIdempotent,
+});
+```
+
+- Each idempotent call carries a key (client process id + counter) that survives resends and sessions. The entity keeps, per player, the highest key it applied — **in the same storage write as the call's effect** — and answers a repeat as already applied without running it. Under `PersistencePolicy.EveryCall` this is exactly-once; under lazier policies the mark and the effect are lost together, so a resend re-applies correctly.
+- With `ResendIdempotent`, on a `Reconnect` recovery the kept calls are re-predicted on the resubscribe snapshot (except those the snapshot already contains) and sent in the new session ahead of any new call. Non-idempotent calls fail as before; on `Restart` / `Disconnect`, or against a server without support, everything fails.
+- Optimistic only (`SHMETA_IDEMPOTENT_MODE` for other modes): a repeat returns no result, which only an Optimistic caller — already holding its local one — does not need. The mark covers this entity, not entities a CrossOptimistic call writes.
+- Marks are kept `EntityGrainOptions.IdempotencyMarkRetention` (2 h) and for at most `IdempotencyMaxCallers` (256) players per entity; a client that held its queue longer can see a call applied twice.
+- A `Refreshed` snapshot on a live session (Resume after a sequence gap, or a reload after a lost subscription) also erases local predictions: calls the session had not dispatched are re-predicted on it, idempotent or not. Re-predicted calls skip their desync checks.
+
 ### RPC Ordering Baseline Persistence (0.24.0+)
 
 After silo restart, the grain rehydrates the persisted `RpcOrderingBuffer.LastDispatchedRequestId` from `SessionManagerGrainState`. Without this baseline, the buffer would reset to 0 and the client's re-sent RequestIds would be misclassified `OutOfOrder` against a stale baseline, stashed forever, producing infinite client retry loops.
@@ -4906,6 +4932,7 @@ The runtime ignores the attribute. It is purely a marker for downstream tooling.
 | `DeepStateCheck` | SnapshotTiming | None | Compare client/server state snapshots `Before` / `After` / `Both` the call. Optimistic only (`SHMETA_DSC_MODE`) |
 | `ReplayEvents` | ReplayEvents | None | Client UI events around an incoming broadcast (§17) |
 | `Metrics` | MetaMetrics | Default | Own metric series (`On`) or folded into `_other` (`Off`) |
+| `Idempotent` | bool | service's | Entity applies each call at most once, even when resent after a lost session (§12). Optimistic only (`SHMETA_IDEMPOTENT_MODE`) |
 | `OpenAccess` | bool | false | Bypass EntityAccessPolicy for query methods |
 | `Query` / `Signal` | bool | false | Obsolete — use `Mode = ExecutionMode.Query` / `Signal` |
 
@@ -4917,6 +4944,7 @@ The runtime ignores the attribute. It is purely a marker for downstream tooling.
 | `AccessPolicy` | EntityAccessPolicy | Open | Subscribe access control |
 | `PatchTracking` | bool | true | Generate the patch-tracked copy when the service can be force-patched; `false` rejects force-patched clients instead |
 | `Metrics` | MetaMetrics | Default | Service-wide default for `[MetaMethod(Metrics)]` |
+| `Idempotent` | bool | false | Service-wide default for `[MetaMethod(Idempotent)]`; applies to Optimistic methods only |
 
 ---
 

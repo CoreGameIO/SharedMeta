@@ -64,6 +64,25 @@ namespace SharedMeta.Client
     }
 
     /// <summary>
+    /// What happens to calls still pending when the session is lost.
+    /// </summary>
+    public enum PendingOnSessionLost
+    {
+        /// <summary>Every pending call fails with <see cref="SessionLostException"/>.</summary>
+        Fail = 0,
+
+        /// <summary>
+        /// Pending <c>[MetaMethod(Idempotent = true)]</c> calls survive a <see cref="SessionRecoveryAction.Reconnect"/>:
+        /// once their entity is subscribed again they are re-predicted on its snapshot — except those
+        /// the snapshot already contains — and resent in the new session, in the order they were made.
+        /// The entity applies each at most once. Other calls fail as with <see cref="Fail"/>, and so
+        /// does everything on <see cref="SessionRecoveryAction.Restart"/> / <see cref="SessionRecoveryAction.Disconnect"/>
+        /// or against a server that does not support idempotent calls.
+        /// </summary>
+        ResendIdempotent = 1,
+    }
+
+    /// <summary>
     /// 0.24.0+ Context passed to <see cref="IMetaSessionRecoveryHandler.OnSessionLostAsync"/>.
     /// </summary>
     public sealed class SessionLostInfo

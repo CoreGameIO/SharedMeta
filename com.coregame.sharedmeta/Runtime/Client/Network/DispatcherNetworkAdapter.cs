@@ -275,14 +275,14 @@ namespace SharedMeta.Client.Network
 
         // Wire round trip of one call, reported once it settles. The call context was set by the
         // generated API client on this flow before the call reached the adapter.
-        private async Task<SessionOp> SendTrackedAsync(RpcCall call)
+        private async Task<SessionOp> SendTrackedAsync(RpcCall call, RpcCallFlags flags = RpcCallFlags.None)
         {
             var context = SharedMeta.Core.Diagnostics.MetaCallContext.Current;
             long start = System.Diagnostics.Stopwatch.GetTimestamp();
             SessionOp sessionOp;
             try
             {
-                sessionOp = await _dispatcher.SendAsync(_entityId, call, _stateTypeName);
+                sessionOp = await _dispatcher.SendAsync(_entityId, call, _stateTypeName, flags);
             }
             catch
             {
@@ -348,7 +348,7 @@ namespace SharedMeta.Client.Network
             }
         }
 
-        public async Task<CallResponse<T>> CallAsync<T>(ushort methodId, ReadOnlyMemory<byte> args, bool isCrossOptimistic = false, long serverTimeTicks = 0, PayloadDebug? debug = null)
+        public async Task<CallResponse<T>> CallAsync<T>(ushort methodId, ReadOnlyMemory<byte> args, bool isCrossOptimistic = false, long serverTimeTicks = 0, PayloadDebug? debug = null, RpcCallFlags flags = RpcCallFlags.None)
         {
             ThrowIfDisposed(methodId);
 
@@ -367,13 +367,17 @@ namespace SharedMeta.Client.Network
                 Debug = debug
             };
 
-            var sessionOp = await SendTrackedAsync(call);
+            var sessionOp = await SendTrackedAsync(call, flags);
 
             if (sessionOp.HasError)
             {
                 RaiseStateResyncFromFailedCall(sessionOp);
                 throw new InvalidOperationException(CallFailedMessage(sessionOp));
             }
+
+            // Already applied: nothing ran, so there is no op to read and nothing to compare.
+            if (sessionOp.AlreadyApplied)
+                return new CallResponse<T> { SkipDesyncChecks = true };
 
             var op = UnpackOp(sessionOp);
             TranslateTriggerMethodIds(op.Triggers);
@@ -399,10 +403,11 @@ namespace SharedMeta.Client.Network
                 ExecutedConfigVersions = op.ExecutedConfigVersions,
                 ContainedInSnapshot = InSnapshot(sessionOp),
                 Debug = op.Debug,
+                SkipDesyncChecks = sessionOp.SkipDesyncChecks,
             };
         }
 
-        public async Task<VoidCallResponse> CallVoidAsync(ushort methodId, ReadOnlyMemory<byte> args, bool isCrossOptimistic = false, long serverTimeTicks = 0, PayloadDebug? debug = null)
+        public async Task<VoidCallResponse> CallVoidAsync(ushort methodId, ReadOnlyMemory<byte> args, bool isCrossOptimistic = false, long serverTimeTicks = 0, PayloadDebug? debug = null, RpcCallFlags flags = RpcCallFlags.None)
         {
             ThrowIfDisposed(methodId);
 
@@ -416,13 +421,17 @@ namespace SharedMeta.Client.Network
                 Debug = debug
             };
 
-            var sessionOp = await SendTrackedAsync(call);
+            var sessionOp = await SendTrackedAsync(call, flags);
 
             if (sessionOp.HasError)
             {
                 RaiseStateResyncFromFailedCall(sessionOp);
                 throw new InvalidOperationException(CallFailedMessage(sessionOp));
             }
+
+            // Already applied: nothing ran, so there is no op to read and nothing to compare.
+            if (sessionOp.AlreadyApplied)
+                return new VoidCallResponse { SkipDesyncChecks = true };
 
             var op = UnpackOp(sessionOp);
             TranslateTriggerMethodIds(op.Triggers);
@@ -440,10 +449,11 @@ namespace SharedMeta.Client.Network
                 ExecutedConfigVersions = op.ExecutedConfigVersions,
                 ContainedInSnapshot = InSnapshot(sessionOp),
                 Debug = op.Debug,
+                SkipDesyncChecks = sessionOp.SkipDesyncChecks,
             };
         }
 
-        public async Task<ByteCallResponse> CallBytesAsync(ushort methodId, ReadOnlyMemory<byte> args, bool isCrossOptimistic = false, long serverTimeTicks = 0, PayloadDebug? debug = null)
+        public async Task<ByteCallResponse> CallBytesAsync(ushort methodId, ReadOnlyMemory<byte> args, bool isCrossOptimistic = false, long serverTimeTicks = 0, PayloadDebug? debug = null, RpcCallFlags flags = RpcCallFlags.None)
         {
             ThrowIfDisposed(methodId);
 
@@ -457,13 +467,17 @@ namespace SharedMeta.Client.Network
                 Debug = debug
             };
 
-            var sessionOp = await SendTrackedAsync(call);
+            var sessionOp = await SendTrackedAsync(call, flags);
 
             if (sessionOp.HasError)
             {
                 RaiseStateResyncFromFailedCall(sessionOp);
                 throw new InvalidOperationException(CallFailedMessage(sessionOp));
             }
+
+            // Already applied: nothing ran, so there is no op to read and nothing to compare.
+            if (sessionOp.AlreadyApplied)
+                return new ByteCallResponse { SkipDesyncChecks = true };
 
             var op = UnpackOp(sessionOp);
             TranslateTriggerMethodIds(op.Triggers);
@@ -482,6 +496,7 @@ namespace SharedMeta.Client.Network
                 ExecutedConfigVersions = op.ExecutedConfigVersions,
                 ContainedInSnapshot = InSnapshot(sessionOp),
                 Debug = op.Debug,
+                SkipDesyncChecks = sessionOp.SkipDesyncChecks,
             };
         }
 
