@@ -1,8 +1,8 @@
 # Changelog
 
-## [Unreleased]
+## [0.51.0] - 2026-12-04
 
-Idempotent Optimistic calls; pending calls survive a lost session. Wire-compatible with 0.50.x (new fields optional).
+Idempotent Optimistic calls; pending calls survive a lost session. Wire- and storage-compatible with 0.50.x (new fields optional), client and server can be updated in any order.
 
 ### Added
 

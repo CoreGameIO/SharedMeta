@@ -877,6 +877,35 @@ Each failure sends the whole state to every subscriber. Never let client input m
 
 ---
 
+## Calls That Must Survive a Server Crash (0.51.0+)
+
+If the meta server is killed without a graceful shutdown, it forgets the client's session. By default
+calls the client queued while the server was down then fail with `SessionLostException`: the server
+cannot tell which of them were already applied. To keep them, mark them idempotent and opt in on the
+client:
+
+```csharp
+[MetaService(StateType = typeof(RoomState), Idempotent = true)]   // every Optimistic method
+public interface IRoomService : IMetaService
+{
+    [MetaMethod(Mode = ExecutionMode.Optimistic)] void ApplyPlayerActions(PlayerActions actions);
+    [MetaMethod(Mode = ExecutionMode.Optimistic, Idempotent = false)] void Cosmetic(int id); // opt out
+}
+
+var client = new MetaClient(connection, serializer, new MetaClientOptions
+{
+    PendingOnSessionLost = PendingOnSessionLost.ResendIdempotent,
+});
+```
+
+- The entity remembers which of your calls it already applied, in the same save as their effect, so a
+  resend is never applied twice.
+- After the client reconnects, the kept calls are replayed locally on the fresh server state and sent
+  again, in the order you made them. Calls not marked idempotent still fail.
+- Only Optimistic methods can be idempotent (the generator reports `SHMETA_IDEMPOTENT_MODE` otherwise).
+
+---
+
 ## Holding a Service Reference (`MetaRef<T>`, 0.40.0+)
 
 Do **not** cache an API client in a field or a DI singleton. Disconnecting an entity — and the
