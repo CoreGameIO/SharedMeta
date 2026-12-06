@@ -115,7 +115,10 @@ public class NotificationSyncCallerTests
                 public partial class Self : ISelf
                 {
                     public int Quicks;
-                    public async Task Slow(int v) { await Task.Yield(); }
+                    // Never completes. Task.Yield would race: its continuation can finish on the
+                    // thread pool before the caller checks IsCompleted.
+                    private readonly TaskCompletionSource _never = new();
+                    public async Task Slow(int v) { await _never.Task; }
                     // Both return an already-faulted awaitable instead of throwing from the call,
                     // so only the caller's GetResult() can surface the failure.
                     #pragma warning disable CS1998
