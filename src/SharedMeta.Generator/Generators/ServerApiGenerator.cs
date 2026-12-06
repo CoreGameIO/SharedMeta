@@ -144,14 +144,14 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("        }");
 
             foreach (var method in methods)
-                EmitMethod(sb, method, symbol, stateFqn, interfaceName, namespaceName, serializer, compilation);
+                EmitMethod(sb, method, methods, symbol, stateFqn, interfaceName, namespaceName, serializer, compilation);
 
             sb.AppendLine("    }");
             sb.AppendLine();
         }
 
         private static void EmitMethod(
-            StringBuilder sb, IMethodSymbol method, INamedTypeSymbol symbol, string stateFqn,
+            StringBuilder sb, IMethodSymbol method, List<IMethodSymbol> methods, INamedTypeSymbol symbol, string stateFqn,
             string interfaceName, string namespaceName, DetectedSerializer serializer, Compilation compilation)
         {
             var (alias, version) = ReadAliasAndVersion(method);
@@ -174,8 +174,9 @@ namespace SharedMeta.Generator.Generators
             // the target's: a state-aware transformer would box against the wrong data. A compile
             // error where it is called.
             var stateful = transforms.FirstOrDefault(t => t.StateType != null);
-            if (stateful != null)
-                sb.AppendLine($"        [System.Obsolete(\"{method.Name}: parameter '{stateful.Name}' uses state-aware transformer {TransformScope.Display(stateful.TransformerType)}, which cannot box against the target entity's state from server code. Pass a plain value or use [SkipTransform].\", true)]");
+            var obsolete = stateful == null ? null
+                : $"        [System.Obsolete(\"{method.Name}: parameter '{stateful.Name}' uses state-aware transformer {TransformScope.Display(stateful.TransformerType)}, which cannot box against the target entity's state from server code. Pass a plain value or use [SkipTransform].\", true)]";
+            if (obsolete != null) sb.AppendLine(obsolete);
 
             // Notification is fire-and-forget by declaration: the [OneWay] grain entry suppresses
             // the reply envelope, so the returned Task completes on dispatch, not on completion.
@@ -192,6 +193,21 @@ namespace SharedMeta.Generator.Generators
                 sb.AppendLine("                CallerClientVersion = _callerClientVersion,");
                 sb.AppendLine("            });");
                 sb.AppendLine("        }");
+
+                var syncName = NotificationSync.For(method, methods, out var collides);
+                if (syncName == null) return;
+                if (collides)
+                {
+                    sb.AppendLine(NotificationSync.CollisionError(symbol.ToDisplayString(), method.Name, syncName));
+                    return;
+                }
+                // Packing and the send are started synchronously; the dropped Task carries only a
+                // failed send, which server code that must observe it gets by awaiting XAsync.
+                sb.AppendLine();
+                sb.AppendLine($"        [global::SharedMeta.Core.GeneratedFromMetaMethod(typeof(global::{symbol.ToDisplayString()}), \"{method.Name}\")]");
+                if (obsolete != null) sb.AppendLine(obsolete);
+                var args = string.Join(", ", method.Parameters.Select(p => "@" + p.Name));
+                sb.AppendLine($"        public void {syncName}({parameters}) => _ = {methodName}({args});");
                 return;
             }
 

@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.52.0] - 2026-12-06
+
+Synchronous callers for Notification methods. Additive, no wire or signature change; client and server can be updated in any order.
+
+### Added
+
+- `Mode = Notification` methods returning no value get a synchronous `void X(...)` next to `Task XAsync(...)` on cross-entity callers and `{Service}ServerApi`. Use it instead of `_ = XAsync(...)`: it disappears if the method stops being a Notification, so the call site fails to compile.
+
+### Changed
+
+- A synchronous Notification call to the same entity throws `InvalidOperationException` when the async body has not completed.
+- Failed OneWay sends are logged by the source grain; a missing `EntityCallOneWayHandler` throws at the call instead of faulting the Task.
+
 ## [0.51.0] - 2026-12-04
 
 Idempotent Optimistic calls; pending calls survive a lost session. Wire- and storage-compatible with 0.50.x (new fields optional), client and server can be updated in any order.

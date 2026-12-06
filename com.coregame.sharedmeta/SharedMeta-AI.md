@@ -356,7 +356,7 @@ For server code that is not itself running inside a meta call: admin tooling, fr
 await grainFactory.GetServerApi<IProfileService>(playerId).AddResourcesAsync("gold", 500);
 ```
 
-Routes through `IEntityGrainBase.HandleCallFromEntityAsync` — the same server-internal entry cross-entity calls use. The call is an ordinary dispatch: replay recording, broadcast to every subscriber, persistence, sequence advance. No subscriber is required; a cold entity activates, migrates and persists. `Mode = Notification` methods route to the `[OneWay]` entry instead and return a Task that completes on dispatch.
+Routes through `IEntityGrainBase.HandleCallFromEntityAsync` — the same server-internal entry cross-entity calls use. The call is an ordinary dispatch: replay recording, broadcast to every subscriber, persistence, sequence advance. No subscriber is required; a cold entity activates, migrates and persists. `Mode = Notification` methods route to the `[OneWay]` entry instead and return a Task that completes on dispatch; one returning no value also gets a synchronous `void X(...)`.
 
 Errors surface as `InvalidOperationException` — a server-originated call has no client response channel to carry them.
 
@@ -406,18 +406,18 @@ public partial class ProfileService : IProfileService
     {
         S.Score += amount;
         if (!string.IsNullOrEmpty(S.ClanId))
-            GetIClanService(S.ClanId).AddPower(amount);  // void call, no await
+            GetIClanService(S.ClanId).AddPower(amount);  // synchronous, fire-and-forget
         return Task.CompletedTask;
     }
 }
 ```
 
-**Generator emit:** EntityCaller method is `void {Name}(args)` — not `Task {Name}Async(args)`. Recorder fires `_context.CallEntityOneWay(...)` without recording a result. Replayer is a no-op for this call site (server didn't record anything).
+**Generator emit:** EntityCaller (and `{Service}ServerApi`) get two forms. `Task {Name}Async(args)` has the same shape as a Server method; its Task completes when the OneWay call is sent. `void {Name}(args)` (the declared name without `Async`) exists only for a Notification returning no value. Prefer it to `_ = XAsync(...)`: if the method leaves Notification, the synchronous form disappears and the call site stops compiling. A name clash with another generated caller is an `#error`. Recorder fires `_context.CallEntityOneWay(...)` without recording a result. Replayer is a no-op for this call site (server didn't record anything). For a same-entity target the body runs in place; a synchronous call to a `Task`/`ValueTask` body that has not completed by the time it returns throws `InvalidOperationException`.
 
 **Server route:** caller-grain → `IEntityGrain.HandleCallFromEntityOneWayAsync` (marked Orleans `[OneWay]`) → `EntityGrain.HandleCallFromEntityAsync` internally → result discarded. Source grain doesn't await; target grain processes normally, broadcasts to its own subscribers, persists per impl method's `ForcePersist`.
 
 **Constraints (validated via `#error`):**
-- Return type must be `Task` or `void` — no `Task<T>` (no value to return)
+- Return type must be `void`, `Task` or `ValueTask` — no `Task<T>` / `ValueTask<T>` (no value to return)
 - Implicit `GenerateClientApi = false` — clients never originate Notifications. Enforced on both sides since 0.35.0: no client API is generated, the dispatcher rejects a client-originated call, and negotiation marks the method `Rejected` while still mapping server→client so broadcasts replay. (Before 0.35.0 only the client-side suppression happened — a forged packet reached the body.)
 - Cannot be overridden at runtime — structural trait
 

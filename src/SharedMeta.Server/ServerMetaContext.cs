@@ -346,8 +346,10 @@ namespace SharedMeta.Server
         /// <see cref="CrossEntityOperationInfo"/> is recorded (nothing to replay client-side),
         /// and no result is observed by the caller.
         /// </summary>
-        public async Task CallEntityOneWay(string targetEntityId, ushort methodId, ReadOnlyMemory<byte> argsBytes)
+        public Task CallEntityOneWay(string targetEntityId, ushort methodId, ReadOnlyMemory<byte> argsBytes)
         {
+            // Not async: a synchronous Notification caller drops the returned Task, so a missing
+            // handler has to throw here rather than fault a Task nobody observes.
             if (EntityCallOneWayHandler == null)
             {
                 throw new InvalidOperationException(
@@ -355,7 +357,7 @@ namespace SharedMeta.Server
                     "The MetaProvider must set EntityCallOneWayHandler to enable fire-and-forget cross-entity calls.");
             }
 
-            await EntityCallOneWayHandler(targetEntityId, methodId, argsBytes, ServerTimeTicks);
+            return EntityCallOneWayHandler(targetEntityId, methodId, argsBytes, ServerTimeTicks);
         }
 
         // EntityId is inherited from MetaContext base class

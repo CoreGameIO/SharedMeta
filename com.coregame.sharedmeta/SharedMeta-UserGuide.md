@@ -1038,16 +1038,17 @@ public partial class ProfileService : IProfileService
     {
         S.Score += amount;
         if (!string.IsNullOrEmpty(S.ClanId))
-            GetIClanService(S.ClanId).AddPower(amount);  // void, no await
+            GetIClanService(S.ClanId).AddPower(amount);  // synchronous, fire-and-forget
         return Task.CompletedTask;
     }
 }
 ```
 
-- Method must return `Task` or `void` (no `Task<T>`)
+- Method must return `void`, `Task` or `ValueTask` (no value)
 - Implicit `GenerateClientApi = false` — clients never originate notifications
 - Caller never observes the target's result; errors in target are logged server-side only
-- Generator emits the cross-entity caller as `void {Method}(args)`, not `Task {Method}Async(args)` — pre-0.22 `await GetIFoo(id).BarAsync(...)` call sites compile-error and migrate
+- Two caller forms: `Task {Method}Async(args)` (same shape as a Server method; completes when the call is sent) and synchronous `void {Method}(args)`. Prefer the synchronous one to `_ = …Async(...)`: if the method stops being a Notification, it disappears and the call site fails to compile
+- On a same-entity target, a synchronous call to an async body that has not finished by the time it returns throws — await `…Async` there
 - Server-side runs through Orleans `[OneWay]` grain entry — source grain does not wait
 
 **Do not use** when caller reads target state after the call, or needs transactional consistency, or needs to react to target's failure.

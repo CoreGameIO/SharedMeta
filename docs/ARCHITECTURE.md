@@ -3,8 +3,8 @@
 > Single source of truth for architectural decisions, chosen technologies, and their rationale.
 > Maintained alongside the codebase. Check this document when evaluating consistency of new changes.
 
-**Current version:** 0.51.0  
-**Last updated:** 2026-12-04 (version history: 0.51.0; sections on 0.42–0.51 changes not yet written up)
+**Current version:** 0.52.0  
+**Last updated:** 2026-12-06 (version history: 0.52.0; sections on 0.42–0.52 changes not yet written up)
 
 ---
 
@@ -597,6 +597,7 @@ The same business code runs on Orleans server and local backend without modifica
 
 | Version | Architectural change |
 |---|---|
+| 0.52.0 | **Synchronous Notification callers.** A `Mode = Notification` method returning no value gets `void X(...)` next to `Task XAsync(...)` on every cross-entity caller and on `{Service}ServerApi`. A fire-and-forget call site needs no discarded Task, and stops compiling if the method leaves Notification instead of silently becoming an unawaited request/response call. A same-entity call to an async body that has not completed throws; failed OneWay sends are logged by the source grain. |
 | 0.51.0 | **Idempotent Optimistic calls.** An opted-in call carries a key (per-process client instance id + monotonic counter); the entity grain keeps, per player, the highest applied counter in its own state record (`EntityGrainState.AppliedCallMarksBytes`, written with the state) and answers a repeat with `AlreadyApplied` instead of executing it. The session record is not involved, so the check survives a hard kill of the process. With `PendingOnSessionLost = ResendIdempotent` the client keeps such calls across a lost session, renumbers them in the new session and sends them after the resubscribe snapshot. **Re-prediction:** pending Optimistic calls the session had not dispatched are re-run locally on top of a `Refreshed` snapshot instead of being erased by it. All new wire fields are optional; idempotency is on only when both sides send them. |
 | 0.50.1 | **RPC numbering is per session.** A new session (`StartNew`, any session-loss recovery) restarts client request ids at 1, matching the server's ordering buffer; calls still pending then fail with `SessionLostException` instead of being resent into a session that has no subscriptions yet. Inspector failure journal: failed calls are captured whatever the capture rules, via `IMetaFailureTap`. |
 | 0.50.0 | **Audit release, lockstep deploy.** **One config model:** `[ServiceConfig]` only. Versions travel as `ConfigVersionEntry` keyed by type. Each grain keeps two caches per config type — the version per client version, and the instance per version — and pins take precedence. The client keeps one config pool per entity and waits for an executed version it lacks before delivering the response. **Sessions:** RPC ordering is always on; session-bound `ISessionManager` calls; verified SHA-256 client signatures; an entity can revoke a subscription (`NotifySubscriptionRevokedAsync`). **Client dispatch:** real frame mode, a replay hold per reply, a single drainer, snapshot-first Resume. **ServerPatch:** dictionary entries by key, set items and array elements, lazy nodes, own wire format `PatchCodec`. Project-level support covers what wrappers cannot: `[PatchAdapter]`, helper copies, whole-object fallback with SMPATCH002. **Iteration order is not part of the contract:** canonical patch order, `{State}CanonicalHash`, SMORDER analyzer. **Several service assemblies per process** (`[MetaMethodIdRange]`, signature merge) |
