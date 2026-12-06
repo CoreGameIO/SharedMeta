@@ -1359,7 +1359,7 @@ await grainFactory.GetServerApi<IProfileService>(playerId).AddResourcesAsync("go
 
 It routes through `IEntityGrainBase.HandleCallFromEntityAsync`, the same server-internal entry cross-entity calls use, so the call is an ordinary dispatch — replay recording, broadcast to every subscriber, persistence and sequence advance all happen, and a connected player sees the effect immediately. The entity needs no active subscriber: a cold entity activates, runs its migration ladder and persists.
 
-`Mode = Notification` methods route to the `[OneWay]` grain entry instead; the returned Task completes on dispatch, not on the target's completion. Errors surface as `InvalidOperationException` rather than being swallowed — a server-originated call has no client response channel to carry them.
+`Mode = Notification` methods route to the `[OneWay]` grain entry instead; the returned Task completes on dispatch, not on the target's completion. A Notification returning no value also gets a synchronous `void X(...)` that drops that Task (await `XAsync` to observe a failed send). Errors of other modes surface as `InvalidOperationException` rather than being swallowed — a server-originated call has no client response channel to carry them.
 
 **Declaring an admin method.** Nothing special is required — it is an ordinary meta method that clients cannot call:
 
@@ -1413,21 +1413,28 @@ public interface IClanService : IMetaService
 {
     // ProfileService.GainPoints fires this and continues without awaiting.
     [MetaMethod(Mode = ExecutionMode.Notification)]
-    Task AddPower(int delta);
+    void AddPower(int delta);
 }
 
 [MetaServiceImpl(typeof(IProfileService), typeof(ProfileState), typeof(IClanService))]
 public partial class ProfileService : IProfileService
 {
-    public Task GainPoints(int amount)
+    public void GainPoints(int amount)
     {
         S.Score += amount;
         if (!string.IsNullOrEmpty(S.ClanId))
-            GetIClanService(S.ClanId).AddPower(amount);  // void call — no await
-        return Task.CompletedTask;
+            GetIClanService(S.ClanId).AddPower(amount);  // synchronous, fire-and-forget
     }
 }
 ```
+
+**Two call forms.** The cross-entity caller of a Notification has:
+- `Task AddPowerAsync(int)` — the same shape as a `Server` method. The Task completes when the `[OneWay]` call has been sent, not when the target ran it. An `await` call site survives switching the method between `Server` and `Notification`.
+- `void AddPower(int)` — only for a Notification returning no value (`void`, `Task`, `ValueTask`). Use it from code that does not otherwise await. If the method leaves Notification, the synchronous form disappears and every such call site stops compiling. A discarded `_ = AddPowerAsync(...)` would instead keep compiling and turn into an unawaited request/response call, which breaks the caller's replay recording.
+
+`{Service}ServerApi` has the same pair. The synchronous name is the declared name without an `Async` suffix (`Task NotifyAsync()` → `Notify()`). If it collides with another generated caller with the same parameters, generation fails with an `#error` asking for a rename (keep the wire name with `Alias`).
+
+**Same-entity target.** When the target is this very entity, the call runs in place inside the outer call (no OneWay hop). A synchronous call to a `Task`/`ValueTask` body that has not finished by the time it returns throws `InvalidOperationException`: nothing awaits it, and its continuation would mutate state after the outer call has already broadcast and persisted. Await `XAsync` in that case, or keep the body synchronous.
 
 **What changes vs `Mode = Server` cross-entity call:**
 | | `Server` cross-entity (await) | `Notification` |
@@ -1440,13 +1447,11 @@ public partial class ProfileService : IProfileService
 | Caller can read target state after this call | Yes | **No** — there's no observable order |
 
 **Contract:**
-- Return type must be `Task` or `void` — no `Task<T>` (there is no return value)
+- Return type must be `void`, `Task` or `ValueTask` — no `Task<T>` / `ValueTask<T>` (there is no return value)
 - `GenerateClientApi = false` is implicit — clients never originate Notifications. Enforced on both sides since 0.35.0: no client API is generated, the dispatcher rejects a client-originated call, and negotiation marks the method `Rejected` while still mapping server→client so broadcasts replay normally. Before 0.35.0 only the client-side suppression happened, so a forged packet carrying the method id reached the body.
 - Cannot combine with `Sync`, `SkipServerOnFalse`, `ForcePersist`
 - Cannot be overridden at runtime — structural trait
-- Generator emits cross-entity caller as `void {Method}(args)` (not `Task {Method}Async(args)`) — any pre-0.22.0 `await GetIFoo(id).BarAsync(...)` call site is forced to compile-error and migrate
-
-**Server routing:** caller-grain dispatches via `IEntityGrain.HandleCallFromEntityOneWayAsync` (marked Orleans `[OneWay]`). Source grain returns immediately; target grain processes the call body normally (state mutates, broadcasts to its own subscribers, persists if `ForcePersist` was set on the impl method) but the `EntityCallResult` is discarded. No `CrossEntityCallInfo` is recorded into the caller's replay payload, so client-side replay reads nothing for this call site.
+**Server routing:** caller-grain dispatches via `IEntityGrain.HandleCallFromEntityOneWayAsync` (marked Orleans `[OneWay]`). Source grain does not wait for the target; a failed send is logged by the source grain. The target grain processes the call body normally (state mutates, broadcasts to its own subscribers, persists if `ForcePersist` was set on the impl method) but the `EntityCallResult` is discarded. No `CrossEntityCallInfo` is recorded into the caller's replay payload, so client-side replay reads nothing for this call site.
 
 **When to use Notification:**
 - Caller doesn't read the target's state after the call (clan-power delta from profile is a textbook fit: profile never reads clan state)
@@ -4855,7 +4860,8 @@ Every method emitted as a mirror of a `[MetaMethod]` is stamped with `[Generated
 * `*EntityQueryApi.{Name}Async`
 * `{Service}ServerApi.{Name}Async`
 * `{I}EntityCaller.{Name}Async` (the cross-entity caller interface)
-* `{Service}EntityRecorder.{Name}Async`, `{Service}EntityReplayer.{Name}Async`, `{Service}LocalEntityCaller.{Name}Async` (its three runtime implementations)
+* `{Service}EntityRecorder.{Name}Async`, `{Service}EntityReplayer.{Name}Async`, `{Service}LocalEntityCaller.{Name}Async`, `{Service}SiblingCaller.{Name}Async` (its runtime implementations)
+* the synchronous `{Name}` of a Notification on all of the cross-entity surfaces above and on `{Service}ServerApi`
 
 It captures `(ServiceInterface : Type, MethodName : string)` — a `typeof()` reference rather than a string FQN, so it follows refactor-rename of the interface type.
 

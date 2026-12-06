@@ -1820,7 +1820,7 @@ namespace SharedMeta.Server.Core.Grains
             // Return the [OneWay] grain-call Task — Orleans completes it on dispatch (not on
             // receiver completion), giving callers await-the-send semantics without waiting for
             // the reply envelope (which [OneWay] suppresses anyway).
-            return targetGrain.HandleCallFromEntityOneWayAsync(new RpcCall
+            var dispatch = targetGrain.HandleCallFromEntityOneWayAsync(new RpcCall
             {
                 MethodId = methodId,
                 Payload = argsBytes,
@@ -1830,6 +1830,25 @@ namespace SharedMeta.Server.Core.Grains
                 IsCrossOptimistic = isCrossOptimistic,
                 TraceParent = SharedMeta.Core.Diagnostics.MetaCallContext.Current?.Trace.ToTraceParent(),
             });
+            // The synchronous Notification caller drops this Task, so a failed send is logged here
+            // or nowhere.
+            return dispatch.IsCompletedSuccessfully
+                ? dispatch
+                : LogFailedOneWayDispatchAsync(dispatch, serviceName, methodId, targetEntityId);
+        }
+
+        private async Task LogFailedOneWayDispatchAsync(Task dispatch, string serviceName, ushort methodId, string targetEntityId)
+        {
+            try
+            {
+                await dispatch;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "[EntityGrain] OneWay {Service}.{MethodId} to entity {EntityId} failed to send",
+                    serviceName, methodId, targetEntityId);
+                throw;
+            }
         }
 
         // Chain of the call this grain is executing (null for a client call or server code outside

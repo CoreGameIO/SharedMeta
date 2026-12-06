@@ -416,11 +416,16 @@ namespace SharedMeta.Core
         /// <para>
         /// Constraints (validated by the generator with <c>#error</c>):
         /// <list type="bullet">
-        /// <item>Return type must be <c>Task</c> or <c>void</c> — no <c>Task&lt;T&gt;</c>.</item>
+        /// <item>Return type must be <c>void</c>, <c>Task</c> or <c>ValueTask</c> — no value.</item>
         /// <item>Implicit <c>GenerateClientApi = false</c> — clients never originate notifications.</item>
         /// <item>Cannot combine with <c>Sync</c>, <c>SkipServerOnFalse</c>, <c>ForcePersist</c>.</item>
         /// <item>Cannot be overridden at runtime — structural trait.</item>
         /// </list>
+        /// </para>
+        /// <para>
+        /// Cross-entity callers get <c>Task XAsync(...)</c>, completing when the call is sent, and a
+        /// synchronous <c>void X(...)</c> that stops compiling once the method is no longer a
+        /// Notification.
         /// </para>
         /// <para>
         /// Use when the cross-entity call doesn't need to block the caller — e.g.

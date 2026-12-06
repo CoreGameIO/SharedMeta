@@ -551,14 +551,14 @@ namespace SharedMeta.Generator.Generators
             {
                 if (member.MethodKind == MethodKind.Ordinary)
                 {
-                    GenerateSiblingCallerMethod(sb, member, interfaceFqn);
+                    GenerateSiblingCallerMethod(sb, member, interfaceFqn, surface);
                 }
             }
 
             sb.AppendLine("    }");
         }
 
-        private static void GenerateSiblingCallerMethod(StringBuilder sb, IMethodSymbol method, string interfaceFqn)
+        private static void GenerateSiblingCallerMethod(StringBuilder sb, IMethodSymbol method, string interfaceFqn, IReadOnlyList<IMethodSymbol> surface)
         {
             var methodName = method.Name;
             var returnType = method.ReturnType.ToDisplayString();
@@ -569,17 +569,11 @@ namespace SharedMeta.Generator.Generators
             var (isAsync, innerType, isValueTask) = ParseReturnType(method.ReturnType);
             var asTask = isValueTask ? ".AsTask()" : "";
 
-            // Notification sibling — same-grain self-target. Just call the impl and
-            // discard the Task. No grain RPC, no recording. The impl mutates this entity's state
-            // in place; subscribers of this entity get the broadcast as part of the outer op.
-            // Notification keeps the standard Task-returning shape (no Async-suffix shift,
-            // matches Mode = Server) so swapping modes never touches the call site. For a SIBLING
-            // caller (same grain), there's no OneWay hop — just direct in-process invocation; the
-            // returned Task is the impl's own Task (or Task.CompletedTask for a sync void impl).
+            // A Notification to this same entity: no OneWay hop, the impl runs in place inside the
+            // outer call, so its mutations land in the outer call's broadcast. XAsync returns the
+            // impl's own Task.
             if (IsNotificationMode(method))
             {
-                // Always-Async naming: method exposed as `XAsync(…)` regardless of source
-                // void vs Task, with dedup so a source already named `XAsync` doesn't double-suffix.
                 var siblingNotifyName = AsyncMethodName(methodName);
                 sb.AppendLine();
                 sb.AppendLine($"        [global::SharedMeta.Core.GeneratedFromMetaMethod(typeof(global::{interfaceFqn}), \"{methodName}\")]");
@@ -593,6 +587,30 @@ namespace SharedMeta.Generator.Generators
                 {
                     sb.AppendLine($"            _impl.{methodName}({callArgs});");
                     sb.AppendLine("            return System.Threading.Tasks.Task.CompletedTask;");
+                }
+                sb.AppendLine("        }");
+
+                var syncName = Utilities.NotificationSync.For(method, surface, out var collides);
+                if (syncName == null || collides) return;
+                sb.AppendLine();
+                sb.AppendLine($"        [global::SharedMeta.Core.GeneratedFromMetaMethod(typeof(global::{interfaceFqn}), \"{methodName}\")]");
+                sb.AppendLine($"        public void {syncName}({parameters})");
+                sb.AppendLine("        {");
+                if (isAsync)
+                {
+                    // Nobody awaits a synchronous call, so a body still suspended here would resume
+                    // after the outer call has broadcast and persisted, mutating state outside any
+                    // call. Fail the outer call instead. The body has already started by then and
+                    // its continuation stays queued; this only makes the misuse loud.
+                    sb.AppendLine($"            var __task = _impl.{methodName}({callArgs});");
+                    sb.AppendLine("            if (!__task.IsCompleted)");
+                    sb.AppendLine($"                throw new System.InvalidOperationException(\"{interfaceFqn}.{methodName} was called synchronously on its own entity but did not complete synchronously. Await {siblingNotifyName} instead.\");");
+                    // Rethrows a synchronous failure, and consumes a ValueTask as its contract requires.
+                    sb.AppendLine("            __task.GetAwaiter().GetResult();");
+                }
+                else
+                {
+                    sb.AppendLine($"            _impl.{methodName}({callArgs});");
                 }
                 sb.AppendLine("        }");
                 return;
@@ -716,14 +734,15 @@ namespace SharedMeta.Generator.Generators
             {
                 if (member.MethodKind == MethodKind.Ordinary)
                 {
-                    GenerateEntityCallerInterfaceMethod(sb, member, interfaceFqn, compilation);
+                    GenerateEntityCallerInterfaceMethod(sb, member, interfaceFqn, compilation, surface);
                 }
             }
 
             sb.AppendLine("    }");
         }
 
-        private static void GenerateEntityCallerInterfaceMethod(StringBuilder sb, IMethodSymbol method, string interfaceFqn, Compilation? compilation)
+        private static void GenerateEntityCallerInterfaceMethod(StringBuilder sb, IMethodSymbol method, string interfaceFqn, Compilation? compilation,
+            IReadOnlyList<IMethodSymbol> surface)
         {
             var methodName = method.Name;
             var returnType = method.ReturnType.ToDisplayString();
@@ -731,13 +750,11 @@ namespace SharedMeta.Generator.Generators
 
             var (isAsync, innerType, _) = ParseReturnType(method.ReturnType);
 
-            // Mode = ExecutionMode.Notification keeps the standard Task-returning shape
-            // on the cross-entity caller — under the hood the source grain dispatches via Orleans
-            // [OneWay] and the returned Task completes on send-flush (not on receiver completion).
-            // Switching a method between Mode = Server and Mode = Notification therefore does not
-            // require touching the existing `await GetIClanService(id).AddPower(delta);` call site.
-            // The #error guard still rejects value-returning Notification methods (Task<T> /
-            // ValueTask<T> / T) because OneWay has no return channel.
+            // A Notification gets the same Task-returning XAsync as Mode = Server (the Task
+            // completes when the [OneWay] call is sent, not when the target ran it), so an awaited
+            // call site survives a switch between the two modes. It also gets a synchronous
+            // `void X(...)`, emitted below. OneWay has no return channel, so a value-returning
+            // Notification is rejected.
             if (IsNotificationMode(method) && innerType != null)
             {
                 sb.AppendLine($"#error SharedMeta: '{interfaceFqn}.{methodName}' has Mode = ExecutionMode.Notification but returns a value. Notification methods must return Task, ValueTask or void.");
@@ -773,19 +790,23 @@ namespace SharedMeta.Generator.Generators
             // called; a sibling on the same entity uses Get{Iface}SiblingAsync, which passes the
             // object through.
             var stateful = TransformerAnalysis.Analyze(method.Parameters, compilation).FirstOrDefault(t => t.StateType != null);
-            if (stateful != null)
-                sb.AppendLine($"        [System.Obsolete(\"{methodName}: parameter '{stateful.Name}' uses state-aware transformer {TransformScope.Display(stateful.TransformerType)}, which cannot box against another entity's state. Pass a plain value or use [SkipTransform].\", true)]");
+            var obsolete = stateful == null ? null
+                : $"        [System.Obsolete(\"{methodName}: parameter '{stateful.Name}' uses state-aware transformer {TransformScope.Display(stateful.TransformerType)}, which cannot box against another entity's state. Pass a plain value or use [SkipTransform].\", true)]";
+            if (obsolete != null) sb.AppendLine(obsolete);
             sb.AppendLine($"        {asyncReturnType} {asyncMethodName}({parameters});");
+
+            var syncName = Utilities.NotificationSync.For(method, surface, out var collides);
+            if (syncName == null) return;
+            if (collides)
+            {
+                sb.AppendLine(Utilities.NotificationSync.CollisionError(interfaceFqn, methodName, syncName));
+                return;
+            }
+            sb.AppendLine($"        [global::SharedMeta.Core.GeneratedFromMetaMethod(typeof(global::{interfaceFqn}), \"{methodName}\")]");
+            if (obsolete != null) sb.AppendLine(obsolete);
+            sb.AppendLine($"        void {syncName}({parameters});");
         }
 
-        /// <summary>
-        /// True when the method carries <c>[MetaMethod(Mode = ExecutionMode.Notification)]</c>.
-        /// Cross-entity callers for Notification methods receive a void fire-and-forget variant
-        /// on the EntityCaller interface instead of the async one — the source grain dispatches
-        /// via the Orleans <c>[OneWay]</c> entry on the target and continues without awaiting.
-        /// ExecutionMode.Notification = 8 (after LocalQuery=0, Optimistic=1, Server=2, CrossOptimistic=3,
-        /// ServerPatch=4, ServerReplace=5, Query=6, Signal=7).
-        /// </summary>
         /// <summary>
         /// Single naming rule applied uniformly across every EntityCaller surface
         /// (interface, sibling, recorder, replayer, LocalEntityCaller) AND the client ApiClient —
@@ -799,11 +820,16 @@ namespace SharedMeta.Generator.Generators
         internal static string AsyncMethodName(string sourceMethodName)
             => sourceMethodName.EndsWith("Async") ? sourceMethodName : sourceMethodName + "Async";
 
-        private static bool IsNotificationMode(IMethodSymbol method)
+        private static bool IsNotificationMode(IMethodSymbol method) => Utilities.NotificationSync.IsNotification(method);
+
+        private static void EmitEmptyNotificationSync(StringBuilder sb, IMethodSymbol method, string interfaceFqn, string parameters,
+            IReadOnlyList<IMethodSymbol> surface)
         {
-            var attr = method.GetAttributes().FirstOrDefault(a =>
-                a.AttributeClass?.ToDisplayString() == "SharedMeta.Core.MetaMethodAttribute");
-            return SharedMeta.Generator.Utilities.MetaMethodFacts.ModeName(attr) == "Notification";
+            var syncName = Utilities.NotificationSync.For(method, surface, out var collides);
+            if (syncName == null || collides) return;
+            sb.AppendLine();
+            sb.AppendLine($"        [global::SharedMeta.Core.GeneratedFromMetaMethod(typeof(global::{interfaceFqn}), \"{method.Name}\")]");
+            sb.AppendLine($"        public void {syncName}({parameters}) {{ }}");
         }
 
         // Canonical Mode = Query or the legacy Query = true flag.
@@ -855,14 +881,15 @@ namespace SharedMeta.Generator.Generators
             {
                 if (member.MethodKind == MethodKind.Ordinary)
                 {
-                    GenerateEntityRecorderMethod(sb, member, interfaceName, interfaceFqn, interfaceNamespace, serializer, compilation);
+                    GenerateEntityRecorderMethod(sb, member, interfaceName, interfaceFqn, interfaceNamespace, serializer, compilation, surface);
                 }
             }
 
             sb.AppendLine("    }");
         }
 
-        private static void GenerateEntityRecorderMethod(StringBuilder sb, IMethodSymbol method, string interfaceName, string interfaceFqn, string interfaceNamespace, DetectedSerializer serializer, Compilation? compilation)
+        private static void GenerateEntityRecorderMethod(StringBuilder sb, IMethodSymbol method, string interfaceName, string interfaceFqn, string interfaceNamespace, DetectedSerializer serializer, Compilation? compilation,
+            IReadOnlyList<IMethodSymbol> surface)
         {
             var methodName = method.Name;
             var returnType = method.ReturnType.ToDisplayString();
@@ -920,6 +947,16 @@ namespace SharedMeta.Generator.Generators
                 // the OneWay carrier is GC-independent.
                 sb.AppendLine($"            return _context.CallEntityOneWay(_entityId, {methodIdConst}, ((System.ReadOnlyMemory<byte>)argsBytes).ToArray());");
                 sb.AppendLine("        }");
+
+                // XAsync packs and dispatches synchronously, so dropping its Task loses nothing
+                // but a failed send, which the grain's dispatch already logs.
+                var syncName = Utilities.NotificationSync.For(method, surface, out var collides);
+                if (syncName != null && !collides)
+                {
+                    sb.AppendLine();
+                    sb.AppendLine($"        [global::SharedMeta.Core.GeneratedFromMetaMethod(typeof(global::{interfaceFqn}), \"{methodName}\")]");
+                    sb.AppendLine($"        public void {syncName}({parameters}) => _ = {notifyMethodName}({string.Join(", ", paramNames)});");
+                }
                 return;
             }
 
@@ -1028,14 +1065,14 @@ namespace SharedMeta.Generator.Generators
             {
                 if (member.MethodKind == MethodKind.Ordinary)
                 {
-                    GenerateEntityReplayerMethod(sb, member, interfaceFqn);
+                    GenerateEntityReplayerMethod(sb, member, interfaceFqn, surface);
                 }
             }
 
             sb.AppendLine("    }");
         }
 
-        private static void GenerateEntityReplayerMethod(StringBuilder sb, IMethodSymbol method, string interfaceFqn)
+        private static void GenerateEntityReplayerMethod(StringBuilder sb, IMethodSymbol method, string interfaceFqn, IReadOnlyList<IMethodSymbol> surface)
         {
             var methodName = method.Name;
             var returnType = method.ReturnType.ToDisplayString();
@@ -1043,22 +1080,17 @@ namespace SharedMeta.Generator.Generators
 
             var (isAsync, innerType, _) = ParseReturnType(method.ReturnType);
 
-            // OneWay → emit void method that does nothing on replay. The server did
-            // not record anything for this call (it was fire-and-forget), so the client-side
-            // replay simply skips. Generated body intentionally consumes no payload bytes.
+            // The server records nothing for a OneWay call, so replay consumes no payload bytes.
             if (IsNotificationMode(method))
             {
-                // Task-returning to match the EntityCaller contract (see interface emit).
-                // OneWay records nothing server-side, so the client-side replay is a no-op that
-                // returns a completed Task.
                 var notifyMethodName = AsyncMethodName(methodName);
                 sb.AppendLine();
                 sb.AppendLine($"        [global::SharedMeta.Core.GeneratedFromMetaMethod(typeof(global::{interfaceFqn}), \"{methodName}\")]");
                 sb.AppendLine($"        public System.Threading.Tasks.Task {notifyMethodName}({parameters})");
                 sb.AppendLine("        {");
-                sb.AppendLine("            // OneWay: nothing recorded server-side → nothing to replay.");
                 sb.AppendLine("            return System.Threading.Tasks.Task.CompletedTask;");
                 sb.AppendLine("        }");
+                EmitEmptyNotificationSync(sb, method, interfaceFqn, parameters, surface);
                 return;
             }
 
@@ -1169,7 +1201,7 @@ namespace SharedMeta.Generator.Generators
             {
                 if (member.MethodKind == MethodKind.Ordinary)
                 {
-                    GenerateLocalEntityCallerMethod(sb, member, interfaceName, interfaceFqn, baseName, targetStateType, implNamespace, ImplLocator.FullName(interfaceSymbol, compilation), compilation);
+                    GenerateLocalEntityCallerMethod(sb, member, interfaceName, interfaceFqn, baseName, targetStateType, implNamespace, ImplLocator.FullName(interfaceSymbol, compilation), compilation, surface);
                 }
             }
 
@@ -1178,7 +1210,7 @@ namespace SharedMeta.Generator.Generators
 
         private static void GenerateLocalEntityCallerMethod(StringBuilder sb, IMethodSymbol method,
             string interfaceName, string interfaceFqn, string baseName, string targetStateType, string implNamespace, string implFullName,
-            Compilation? compilation)
+            Compilation? compilation, IReadOnlyList<IMethodSymbol> surface)
         {
             var methodName = method.Name;
             var returnType = method.ReturnType.ToDisplayString();
@@ -1188,24 +1220,18 @@ namespace SharedMeta.Generator.Generators
 
             var (isAsync, innerType, _) = ParseReturnType(method.ReturnType);
 
-            // OneWay variant for CrossOptimistic mode is a void no-op locally — the
-            // server-side dispatch happens via the optimistic→server confirm flow as usual,
-            // but the caller doesn't observe a result, so the local-side call body is just empty.
-            // Keep the subscription gate so CrossOptimistic continues to treat unknown entities
-            // as a soft-fail (no exception, no state mutation).
+            // Not predicted locally: the caller observes nothing from a OneWay call, and the
+            // target's own subscribers get its broadcast from the server.
             if (IsNotificationMode(method))
             {
-                // Task-returning to match the EntityCaller contract (see interface emit).
-                // OneWay + CrossOptimistic: no local execution, returns a completed Task.
                 var notifyMethodName = AsyncMethodName(methodName);
                 sb.AppendLine();
                 sb.AppendLine($"        [global::SharedMeta.Core.GeneratedFromMetaMethod(typeof(global::{interfaceFqn}), \"{methodName}\")]");
                 sb.AppendLine($"        public System.Threading.Tasks.Task {notifyMethodName}({parameters})");
                 sb.AppendLine("        {");
-                sb.AppendLine("            // OneWay + CrossOptimistic: no local execution. The server-side path");
-                sb.AppendLine("            // fires the cross-entity OneWay; the client observes nothing here.");
                 sb.AppendLine("            return System.Threading.Tasks.Task.CompletedTask;");
                 sb.AppendLine("        }");
+                EmitEmptyNotificationSync(sb, method, interfaceFqn, parameters, surface);
                 return;
             }
 
