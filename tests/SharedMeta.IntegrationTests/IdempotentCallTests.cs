@@ -200,7 +200,9 @@ public class IdempotentCallTests
         Assert.Equal(new[] { 10, 7 }, serverState.Log);
         Assert.Equal(17, api.State.Value);
         Assert.Equal(serverState.Log, api.State.Log);
-        Assert.Equal(0, Dispatcher(alice).PendingRequestCount);
+        // Resume returns once the resend is answered, but the answer clears the pending call
+        // through the ordered response drain, which may run after.
+        await WaitUntilAsync(() => Task.FromResult(Dispatcher(alice).PendingRequestCount == 0));
         Assert.Empty(alice.DetectedIssues);
     }
 
@@ -300,7 +302,7 @@ public class IdempotentCallTests
         var serverState = await ReadServerStateAsync(entityId);
         Assert.Equal(new[] { 100, 1, 9 }, serverState.Log);
         Assert.Equal(serverState.Log, api.State.Log);
-        Assert.Equal(0, Dispatcher(alice).PendingRequestCount);
+        await WaitUntilAsync(() => Task.FromResult(Dispatcher(alice).PendingRequestCount == 0));
     }
 
     /// <summary>
