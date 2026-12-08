@@ -385,15 +385,9 @@ namespace SharedMeta.Client
                 // misclassify the seed Guid as a resume attempt.
                 var sessionResult = await _dispatcher.ConnectSessionAsync(Guid.Empty, 0, ClientAppVersion, SessionConnectMode.StartNew);
 
+                // The catch below records connecting → failed for this throw too.
                 if (!sessionResult.Success)
-                {
-#if SHAREDMETA_CLIENT_TELEMETRY
-                    SharedMeta.Client.Telemetry.SharedMetaClientMeters.ConnectionStateTransition.Add(1,
-                        new KeyValuePair<string, object?>("from", "connecting"),
-                        new KeyValuePair<string, object?>("to", "failed"));
-#endif
                     throw new MetaSessionConnectException(sessionResult.FailureReason, sessionResult.Error);
-                }
 #if SHAREDMETA_CLIENT_TELEMETRY
                 SharedMeta.Client.Telemetry.SharedMetaClientMeters.ConnectionStateTransition.Add(1,
                     new KeyValuePair<string, object?>("from", "connecting"),

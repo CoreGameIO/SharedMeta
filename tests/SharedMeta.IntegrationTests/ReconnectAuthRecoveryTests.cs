@@ -281,6 +281,45 @@ public class ReconnectAuthRecoveryTests
         Assert.IsAssignableFrom<InvalidOperationException>(ex);
     }
 
+    private static readonly AsyncLocal<bool> CountTransitionsHere = new();
+
+    [Fact(Timeout = 60_000)]
+    public async Task ColdConnect_Rejection_RecordsOneFailedTransition()
+    {
+        // A rejected SessionConnect recorded connecting → failed twice: once before the throw and
+        // again in the catch that rethrows it.
+        var transitions = new System.Collections.Concurrent.ConcurrentQueue<(string? From, string? To)>();
+        using var listener = new System.Diagnostics.Metrics.MeterListener();
+        listener.InstrumentPublished = (i, l) =>
+        {
+            if (i.Meter.Name == SharedMeta.Client.Telemetry.SharedMetaClientMeters.MeterName
+                && i.Name == "sharedmeta.client.connection.state.transition")
+                l.EnableMeasurementEvents(i);
+        };
+        // The meter is process-wide; the AsyncLocal keeps other tests' connects out of the count.
+        listener.SetMeasurementEventCallback<long>((_, _, tags, _) =>
+        {
+            if (!CountTransitionsHere.Value) return;
+            string? from = null, to = null;
+            foreach (var t in tags)
+            {
+                if (t.Key == "from") from = t.Value as string;
+                else if (t.Key == "to") to = t.Value as string;
+            }
+            transitions.Enqueue((from, to));
+        });
+        listener.Start();
+
+        var (client, conn) = CreateUnconnected("cold-failcount-" + Guid.NewGuid().ToString("N")[..8]);
+        conn.FailNextWith(SessionConnectFailureReason.IdentityUnknown);
+        CountTransitionsHere.Value = true;
+
+        await Assert.ThrowsAsync<MetaSessionConnectException>(() => client.ConnectAsync());
+
+        Assert.Single(transitions, t => t is { From: "connecting", To: "failed" });
+        Assert.DoesNotContain(transitions, t => t.To == "connected");
+    }
+
     [Fact(Timeout = 60_000)]
     public async Task ColdConnect_IdentityUnknown_DefaultRecoveryDoesNotRetry()
     {
