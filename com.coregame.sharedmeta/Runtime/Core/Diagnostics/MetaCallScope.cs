@@ -46,6 +46,14 @@ namespace SharedMeta.Core.Diagnostics
         /// the first) continues the outer trace with a new span instead of starting a new one.
         /// </summary>
         public static MetaCallScope Begin(string service, string method, string op, string? entityId)
+            => Begin(service, method, op, entityId, null);
+
+        /// <summary>
+        /// Starts a call that runs in <paramref name="mode"/> (<see cref="MetaCallModes"/>): the
+        /// mode chosen at call time, after runtime overrides, which observers and the client meter
+        /// report.
+        /// </summary>
+        public static MetaCallScope Begin(string service, string method, string op, string? entityId, string? mode)
         {
             var outer = MetaCallContext.Current;
             MetaTraceContext trace;
@@ -56,7 +64,7 @@ namespace SharedMeta.Core.Diagnostics
                 var ambient = AmbientTrace?.Invoke();
                 trace = ambient is { IsValid: true } a ? a.WithNewSpan() : MetaTraceContext.CreateRandom();
             }
-            return new MetaCallScope(new MetaCallContext(trace, op, entityId: entityId, service: service, method: method));
+            return new MetaCallScope(new MetaCallContext(trace, op, entityId: entityId, service: service, method: method) { Mode = mode });
         }
 
         /// <summary><c>traceparent</c> of the current call, or null outside one — for wire requests.</summary>
@@ -78,6 +86,7 @@ namespace SharedMeta.Core.Diagnostics
                     Op = op,
                     Service = context.Service,
                     Method = context.Method,
+                    Mode = context.Mode,
                     EntityId = context.EntityId,
                     Result = errorKind == null ? MetaCallResults.Success : MetaCallResults.Error,
                     ErrorKind = errorKind,

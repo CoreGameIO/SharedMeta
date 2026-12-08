@@ -98,7 +98,7 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("        private readonly IMetaSerializer _serializer;");
             sb.AppendLine("        private readonly global::SharedMeta.Core.Diagnostics.IMetaClientCallObserver? _callObserver;");
             sb.AppendLine();
-            sb.AppendLine("        /// <param name=\"callObserver\">Told about every finished query (pass <c>MetaClientOptions.Telemetry.CallObserver</c>).</param>");
+            sb.AppendLine("        /// <param name=\"callObserver\">Told about every finished query (pass <c>MetaClient.CallObserver</c>: your observer plus client metrics reporting).</param>");
             sb.AppendLine($"        public {baseName}QueryApi(IConnection connection, IMetaSerializer serializer, global::SharedMeta.Core.Diagnostics.IMetaClientCallObserver? callObserver = null)");
             sb.AppendLine("        {");
             sb.AppendLine("            _connection = connection;");
@@ -171,7 +171,7 @@ namespace SharedMeta.Generator.Generators
                 sb.AppendLine($"        [System.Obsolete(\"{method.Name}: parameter '{contextual.Name}' uses transformer {TransformScope.Display(contextual.TransformerType)}, which needs the entity's state or config — this query proxy has neither. Call it through the subscribed ApiClient.\", true)]");
             sb.AppendLine($"        public async {asyncReturnType} {method.Name}Async({paramList})");
             sb.AppendLine("        {");
-            sb.AppendLine($"            using var __call = global::SharedMeta.Core.Diagnostics.MetaCallScope.Begin(ServiceName, \"{method.Alias}\", global::SharedMeta.Core.Diagnostics.MetaCallOps.Query, _entityId);");
+            sb.AppendLine($"            using var __call = global::SharedMeta.Core.Diagnostics.MetaCallScope.Begin(ServiceName, \"{method.Alias}\", global::SharedMeta.Core.Diagnostics.MetaCallOps.Query, _entityId, global::SharedMeta.Core.Diagnostics.MetaCallModes.Query);");
 
             // Query arguments go through the same dispatcher as any other RPC, so they must be
             // framed the way that dispatcher reads them — which is serializer-dependent. Under

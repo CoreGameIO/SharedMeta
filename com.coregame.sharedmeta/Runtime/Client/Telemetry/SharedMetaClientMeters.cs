@@ -53,6 +53,13 @@ namespace SharedMeta.Client.Telemetry
             Meter.CreateHistogram<double>("sharedmeta.client.replay.duration", "ms",
                 "Time to apply a server broadcast on the client side");
 
+        /// <summary>How long a server broadcast waited on the client before it was applied: the
+        /// game loop's <c>ProcessPendingBroadcasts</c> interval, a held local replay or a sequence
+        /// gap. Replies to this client's own calls are not counted. No tags.</summary>
+        public static readonly Histogram<double> BroadcastQueueDelay =
+            Meter.CreateHistogram<double>("sharedmeta.client.broadcast.queue_delay", "ms",
+                "Time a server broadcast waited on the client before it was applied");
+
         /// <summary>Connection state transitions. Tags: <c>from</c>, <c>to</c> — values from
         /// <c>disconnected | connecting | connected | reconnecting | failed</c>.</summary>
         public static readonly Counter<long> ConnectionStateTransition =

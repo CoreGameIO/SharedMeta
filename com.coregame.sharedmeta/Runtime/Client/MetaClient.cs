@@ -300,7 +300,10 @@ namespace SharedMeta.Client
             _dispatcher.OnSessionSuperseded += reason => OnSessionSuperseded?.Invoke(reason);
             _dispatcher.OnConnectionStatusChanged += (status, detail) => OnConnectionStatusChanged?.Invoke(status, detail);
             if (Metrics != null)
+            {
                 _dispatcher.OnConnectionStatusChanged += (status, _) => Metrics.OnConnectionStatus(status);
+                _dispatcher.BroadcastQueueDelayObserver = Metrics.OnBroadcastQueueDelay;
+            }
             _dispatcher.SubscriptionsReclaimedHandler = verdicts => _resolver!.ApplySubscriptionVerdictsAsync(verdicts);
             _dispatcher.ExecutedConfigsPrefetch = (op, stateTypeName) => _resolver?.PrefetchExecutedConfigs(op, stateTypeName);
             _dispatcher.RestartHandler = RestartSessionAsync;

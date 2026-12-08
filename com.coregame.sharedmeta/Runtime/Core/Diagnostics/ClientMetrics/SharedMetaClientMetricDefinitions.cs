@@ -89,10 +89,23 @@ namespace SharedMeta.Core.Diagnostics
             Description = "Desyncs detected on clients",
         };
 
+        /// <summary>
+        /// How long a server broadcast waited on the client before it was applied — mostly the game
+        /// loop's pump interval, so it splits by platform and version. Measured on the client's own
+        /// clock: server and client clocks never meet in it.
+        /// </summary>
+        public static readonly ClientMetricDefinition BroadcastQueueDelay = new ClientMetricDefinition(
+            "sharedmeta.client.broadcast.queue_delay", ClientMetricKind.Histogram, ClientMetricBuckets.LatencyMs)
+        {
+            SegmentByClient = true,
+            Unit = "ms",
+            Description = "Time a server broadcast waited on clients before it was applied",
+        };
+
         /// <summary>All built-ins, in a stable order.</summary>
         public static ClientMetricDefinition[] All => new[]
         {
-            CallDuration, SignalCount, CallErrors, ConnectDuration, ConnectionTransition, Desync,
+            CallDuration, SignalCount, CallErrors, ConnectDuration, ConnectionTransition, Desync, BroadcastQueueDelay,
         };
 
         private static string[] ConnectionStates()

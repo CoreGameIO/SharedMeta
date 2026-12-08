@@ -33,7 +33,7 @@ public partial class ClientMetricsCoreTests
         ClientMetricBuckets.Validate(ClientMetricBuckets.LatencyMs, "latency");
         ClientMetricBuckets.Validate(ClientMetricBuckets.Count, "count");
         ClientMetricBuckets.Validate(ClientMetricBuckets.Fps, "fps");
-        Assert.Equal(6, SharedMetaClientMetricDefinitions.All.Select(d => d.Name).Distinct().Count());
+        Assert.Equal(7, SharedMetaClientMetricDefinitions.All.Select(d => d.Name).Distinct().Count());
     }
 
     [Fact]

@@ -5218,7 +5218,7 @@ Transport metrics: `builder.Services.AddSignalR().AddMetaSignalRTelemetry()` (Me
 
 - `IMetaServerObserver` (register in the web host DI): `OnCallCompleted(in MetaCallInfo)` after every client call (call id, player, session, client version, entity, service, method, mode, result, error kind, duration), `OnSessionStarted`, `OnSessionEnded(MetaSessionEndReason)`. Runs outside grain turns; exceptions are logged and swallowed.
 - `AnalyticsLog = true`: built-in observer writing `call_completed` / `session_started` / `session_ended` to the `SharedMeta.Analytics` category (Information). One record per client call — size the sink for your RPS.
-- Client: `MetaClientOptions.Telemetry.CallObserver` (`IMetaClientCallObserver`) — wire time and result per RPC and Signal; works on Unity without DiagnosticSource. Query proxies are built by hand, so pass the client's observer: `new XServiceQueryApi(connection, serializer, metaClient.CallObserver)` (your observer plus client metrics reporting, when on).
+- Client: `MetaClientOptions.Telemetry.CallObserver` (`IMetaClientCallObserver`) — wire time, result and `Mode` (the mode the call actually ran in, after `IExecutionModeProvider` overrides and a server-forced ServerPatch; `MetaCallModes` values, same as the server's `mode` tag) per RPC, Query and Signal; works on Unity without DiagnosticSource. Query proxies are built by hand, so pass the client's observer: `new XServiceQueryApi(connection, serializer, metaClient.CallObserver)` (your observer plus client metrics reporting, when on).
 
 Unity: client meters compile with `SHAREDMETA_CLIENT_TELEMETRY`, set automatically when `System.Diagnostics.DiagnosticSource` comes as a UPM package; through NuGetForUnity add the scripting define by hand (same as `HAS_MEMORYPACK`). The NuGet `SharedMeta.Client` always has it.
 
@@ -5266,7 +5266,7 @@ public static class GameClientMetrics
 }
 ```
 
-Built in: `sharedmeta.client.call.duration` (RPC / Query round trip; per method), `.signal.count`, `.call.errors`, `.connect.duration` (cold / reconnect), `.connection.transition`, `.desync`. Rules the server enforces:
+Built in: `sharedmeta.client.call.duration` (RPC / Query round trip; per method), `.signal.count`, `.call.errors`, `.connect.duration` (cold / reconnect), `.connection.transition`, `.desync`, `.broadcast.queue_delay` (how long another player's update waited on the client before it was applied — mostly the `ProcessPendingBroadcasts` interval; measured on the client clock only). Rules the server enforces:
 
 - Undeclared metrics, a histogram counted with other bounds (`ClientMetricBuckets` preset changed) and malformed series are dropped (`sharedmeta.client_metrics.dropped{reason}`).
 - `service` / `method` go through the server's method table, like server metrics: methods without their own series (`MetaTelemetryOptions.MethodMetrics`, default `Annotated`) are `_other`, unknown names `_unknown`, and `mode` is added. Per-method series carry no client tags; `sharedmeta.client.op.duration` carries `op`, `result`, `platform`, `client_version` instead.

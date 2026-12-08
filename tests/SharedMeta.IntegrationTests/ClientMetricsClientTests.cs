@@ -287,6 +287,50 @@ public class ClientMetricsClientTests
         Assert.Equal(2, connects["cold|success"]);
     }
 
+    [Fact(Timeout = 30_000)]
+    public async Task BroadcastQueueDelay_CountsPureBroadcastsOnly()
+    {
+        var delays = new List<double>();
+        var ordering = new OrderedDispatcher(_ => { }) { BroadcastQueueDelay = delays.Add };
+        ordering.Push(new SessionResponse { SequenceNumber = 1 }, isReply: true);
+        ordering.Push(new SessionResponse { SequenceNumber = 2 }, isReply: false);
+        await Task.Delay(40);
+
+        Assert.Equal(2, ordering.Drain(repliesOnly: false, () => false));
+        var delay = Assert.Single(delays);
+        Assert.InRange(delay, 30, 10_000);
+    }
+
+    [Fact(Timeout = 30_000)]
+    public async Task BroadcastFromAnotherPlayer_IsReportedAsQueueDelay()
+    {
+        var uploader = new FakeUploader();
+        var server = new InProcessServer(_fixture.CreateHandlerFactory());
+        var entityId = $"cm_bq_{Guid.NewGuid():N}";
+        await using var watcher = new TestClientSetup(server, "cm-bq-w-" + Guid.NewGuid().ToString("N")[..6],
+            telemetry: new MetaClientTelemetryOptions { Reporting = Reporting(uploader) });
+        await using var actor = new TestClientSetup(server, "cm-bq-a-" + Guid.NewGuid().ToString("N")[..6]);
+        await watcher.ConnectAsync();
+        await actor.ConnectAsync();
+        var watched = await watcher.CreateResolver().GetServiceAsync<CounterServiceApiClient>(entityId);
+        var acting = await actor.CreateResolver().GetServiceAsync<CounterServiceApiClient>(entityId);
+
+        await acting.AddValueAsync(4, 1);
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        while (watched.State.Sum != 4 && DateTime.UtcNow < deadline)
+        {
+            watcher.MetaClient.Dispatcher.ProcessPendingBroadcasts();
+            await Task.Delay(10);
+        }
+        Assert.Equal(4, watched.State.Sum);
+
+        Assert.True(await watcher.MetaClient.Metrics!.FlushAsync());
+        var series = Assert.Single(Decode(uploader.Uploads.Single().Body).Histograms!,
+            h => h.Name == SharedMetaClientMetricDefinitions.BroadcastQueueDelay.Name);
+        Assert.True(Count(series) >= 1);
+        Assert.Empty(series.TagValues!);
+    }
+
     [Fact]
     public void ReportingWithoutUrl_IsRejectedAtConstruction()
     {

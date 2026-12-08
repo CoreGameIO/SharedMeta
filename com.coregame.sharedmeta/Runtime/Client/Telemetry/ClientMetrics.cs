@@ -66,6 +66,7 @@ namespace SharedMeta.Client.Telemetry
             _connectDuration = Histogram(SharedMetaClientMetricDefinitions.ConnectDuration);
             _transitions = Counter(SharedMetaClientMetricDefinitions.ConnectionTransition);
             _desyncs = Counter(SharedMetaClientMetricDefinitions.Desync);
+            _broadcastQueueDelay = Histogram(SharedMetaClientMetricDefinitions.BroadcastQueueDelay);
             if (options.AutoFlush && options.Interval > TimeSpan.Zero)
                 _timer = new Timer(_ => Tick(), null, options.Interval, options.Interval);
         }
@@ -76,6 +77,7 @@ namespace SharedMeta.Client.Telemetry
         private readonly ClientHistogram _connectDuration;
         private readonly ClientCounter _transitions;
         private readonly ClientCounter _desyncs;
+        private readonly ClientHistogram _broadcastQueueDelay;
 
         /// <summary>Recording handle of a histogram metric.</summary>
         public ClientHistogram Histogram(ClientMetricDefinition definition)
@@ -155,6 +157,8 @@ namespace SharedMeta.Client.Telemetry
         }
 
         internal void OnDesync(string kind) => _desyncs.Add(1, kind);
+
+        internal void OnBroadcastQueueDelay(double ms) => _broadcastQueueDelay.Record(ms);
 
         private void Transition(string to)
         {

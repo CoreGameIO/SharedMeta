@@ -11,6 +11,8 @@ Client metrics reporting: field latency percentiles and connect problems aggrega
 - Server: `AddMetaClientMetrics` / `MapMetaClientMetrics` (`POST /meta/client-metrics`), meter `SharedMeta.ClientReported` (Prometheus histograms via `.bucket{le}` / `.sum` / `.count`), `IClientMetricsSink` for raw data. Method tags fold by `MetaTelemetryOptions.MethodMetrics`; per-player rate limit; anonymous reports opt-in.
 - `UnityClientMetricsUploader` (UnityWebRequest), `HttpClientMetricsUploader` (.NET default).
 - Server meters `sharedmeta.client_metrics.reports{result}`, `sharedmeta.client_metrics.dropped{reason}`.
+- Client calls carry their execution mode: `MetaCallInfo.Mode` / `MetaCallContext.Mode` on the client (the mode the call ran in, after runtime overrides), `mode` tag on `sharedmeta.client.rpc.duration`. `MetaCallModes` holds the names; `MetaCallScope.Begin(..., mode)`.
+- Broadcast queue delay: `sharedmeta.client.broadcast.queue_delay` on the client meter and in client metrics reporting.
 
 ### Fixed
 

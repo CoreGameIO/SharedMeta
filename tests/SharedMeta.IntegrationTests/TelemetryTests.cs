@@ -88,6 +88,50 @@ public class TelemetryTests
     }
 
     [Fact(Timeout = 30_000)]
+    public async Task Observer_GetsTheModeTheCallRanIn_AfterRuntimeOverrides()
+    {
+        var entityId = $"tel_mode_{Guid.NewGuid():N}";
+        var server = new InProcessServer(_fixture.CreateHandlerFactory());
+
+        var declared = new RecordingObserver();
+        await using (var client = new TestClientSetup(server, "tel-mode-a",
+                         telemetry: new MetaClientTelemetryOptions { CallObserver = declared }))
+        {
+            await client.ConnectAsync();
+            var counter = await client.CreateResolver().GetServiceAsync<CounterServiceApiClient>(entityId);
+            await counter.AddValueAsync(1, 1);
+            await counter.ThrowIfNegativeAsync(1);
+            counter.NotifyHeartbeatSignal(DateTime.UtcNow.Ticks);
+            var query = new CounterServiceQueryApi(client.Connection, client.Serializer, client.MetaClient.CallObserver).EntityApi(entityId);
+            await query.PeekSumAsync();
+        }
+        Assert.Equal(MetaCallModes.Server, Assert.Single(declared.Calls, c => c.Method == "Add").Mode);
+        Assert.Equal(MetaCallModes.Optimistic, Assert.Single(declared.Calls, c => c.Method == "ThrowIfNegative").Mode);
+        Assert.Equal(MetaCallModes.Signal, Assert.Single(declared.Calls, c => c.Method == "NotifyHeartbeat").Mode);
+        Assert.Equal(MetaCallModes.Query, Assert.Single(declared.Calls, c => c.Method == "PeekSum").Mode);
+
+        // A client-side override decides how the call runs, so it is what the observer sees.
+        var overridden = new RecordingObserver();
+        var modes = new SharedMeta.Core.Network.ExecutionModeProvider()
+            .SetMode(SharedMeta.Test.Meta1.Generated.GameMethodIds.ICounterService_ThrowIfNegative_v0, ExecutionMode.Server);
+        await using (var client = new TestClientSetup(server, "tel-mode-b", modeProvider: modes,
+                         telemetry: new MetaClientTelemetryOptions { CallObserver = overridden }))
+        {
+            await client.ConnectAsync();
+            var counter = await client.CreateResolver().GetServiceAsync<CounterServiceApiClient>(entityId);
+            await counter.ThrowIfNegativeAsync(1);
+        }
+        Assert.Equal(MetaCallModes.Server, Assert.Single(overridden.Calls, c => c.Method == "ThrowIfNegative").Mode);
+    }
+
+    [Fact]
+    public void ContextMode_SurvivesHopsOfTheSameMethodOnly()
+    {
+        Assert.Null(new MetaCallContext(default, service: "S", method: "M") { Mode = MetaCallModes.Server }.With(method: "N").Mode);
+        Assert.Equal(MetaCallModes.Server, new MetaCallContext(default, service: "S", method: "M") { Mode = MetaCallModes.Server }.With(requestId: 5).Mode);
+    }
+
+    [Fact(Timeout = 30_000)]
     public async Task AcceptClientTraceContextOff_ServerStartsItsOwnTrace()
     {
         var entityId = $"tel_own_{Guid.NewGuid():N}";

@@ -319,13 +319,18 @@ namespace SharedMeta.Client.Network
 #if SHAREDMETA_CLIENT_TELEMETRY
             // Round-trip histogram is for calls that have a round trip — a signal's "duration"
             // is only the hand-off to the transport.
-            if (op == SharedMeta.Core.Diagnostics.MetaCallOps.Rpc)
+            if (op == SharedMeta.Core.Diagnostics.MetaCallOps.Rpc && SharedMeta.Client.Telemetry.SharedMetaClientMeters.RpcDuration.Enabled)
             {
                 var methodTag = Telemetry?.MethodMetrics == false ? "_other" : context?.Method ?? "_unknown";
-                SharedMeta.Client.Telemetry.SharedMetaClientMeters.RpcDuration.Record(elapsedMs,
-                    new System.Collections.Generic.KeyValuePair<string, object?>("service", context?.Service ?? "_unknown"),
-                    new System.Collections.Generic.KeyValuePair<string, object?>("method", methodTag),
-                    new System.Collections.Generic.KeyValuePair<string, object?>("result", result));
+                // TagList: four tags would otherwise take the params-array overload, one array per call.
+                var tags = new System.Diagnostics.TagList
+                {
+                    { "service", context?.Service ?? "_unknown" },
+                    { "method", methodTag },
+                    { "mode", context?.Mode ?? "_unknown" },
+                    { "result", result },
+                };
+                SharedMeta.Client.Telemetry.SharedMetaClientMeters.RpcDuration.Record(elapsedMs, in tags);
             }
 #endif
             var observer = Telemetry?.CallObserver;
@@ -338,6 +343,7 @@ namespace SharedMeta.Client.Network
                     Op = op,
                     Service = context?.Service,
                     Method = context?.Method,
+                    Mode = context?.Mode,
                     EntityId = _entityId,
                     StateType = _stateTypeName,
                     Result = result,

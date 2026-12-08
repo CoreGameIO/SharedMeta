@@ -250,10 +250,34 @@ namespace SharedMeta.Client
         /// </summary>
         public bool HasSequenceGap => _ordering.HasGap;
 
+        /// <summary>Told how long each pure broadcast waited before it was applied, in ms.</summary>
+        internal Action<double>? BroadcastQueueDelayObserver
+        {
+            get => _broadcastQueueDelayObserver;
+            set
+            {
+                _broadcastQueueDelayObserver = value;
+#if !SHAREDMETA_CLIENT_TELEMETRY
+                // Without the client meter nobody else listens: no hook, no per-broadcast call.
+                _ordering.BroadcastQueueDelay = value;
+#endif
+            }
+        }
+
+        private Action<double>? _broadcastQueueDelayObserver;
+
         public ClientDispatcher(IConnection connection)
         {
             _connection = connection ?? throw new ArgumentNullException(nameof(connection));
             _ordering = new OrderedDispatcher(DispatchResponseOps);
+#if SHAREDMETA_CLIENT_TELEMETRY
+            _ordering.BroadcastQueueDelay = ms =>
+            {
+                if (SharedMeta.Client.Telemetry.SharedMetaClientMeters.BroadcastQueueDelay.Enabled)
+                    SharedMeta.Client.Telemetry.SharedMetaClientMeters.BroadcastQueueDelay.Record(ms);
+                _broadcastQueueDelayObserver?.Invoke(ms);
+            };
+#endif
             _connection.OnBatch += HandleBatch;
             _connection.OnNotice += HandleNotice;
             _connection.OnDisconnected += HandleDisconnected;

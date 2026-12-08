@@ -126,19 +126,7 @@ namespace SharedMeta.Server.Core.Telemetry
         }
 
         /// <summary>Snake-case mode name used as the <c>mode</c> tag value.</summary>
-        public static string ModeName(ExecutionMode mode) => mode switch
-        {
-            ExecutionMode.LocalQuery => "local_query",
-            ExecutionMode.Optimistic => "optimistic",
-            ExecutionMode.Server => "server",
-            ExecutionMode.CrossOptimistic => "cross_optimistic",
-            ExecutionMode.ServerPatch => "server_patch",
-            ExecutionMode.ServerReplace => "server_replace",
-            ExecutionMode.Query => "query",
-            ExecutionMode.Signal => "signal",
-            ExecutionMode.Notification => "notification",
-            _ => "other",
-        };
+        public static string ModeName(ExecutionMode mode) => SharedMeta.Core.Diagnostics.MetaCallModes.Name(mode);
 
         /// <summary><c>Service.Method</c> / <c>Service.*</c> / <c>*</c> patterns, ordinal.</summary>
         private readonly struct PatternSet
