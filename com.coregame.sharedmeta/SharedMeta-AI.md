@@ -1889,9 +1889,41 @@ Task Buy(int itemId);
 
 Per-method rules: a method without its own series is recorded as `method="_other"` of its service (totals stay complete); unresolvable ids and client-supplied names become `_unknown`. `Metrics`/`Mode` never enter signature hashes.
 
-Hooks for analytics: `IMetaServerObserver` (server DI: `OnCallCompleted`, `OnSessionStarted`, `OnSessionEnded(MetaSessionEndReason)`), `IMetaClientCallObserver` (`MetaClientOptions.Telemetry.CallObserver`, works on Unity without DiagnosticSource). Hand-built `MetaConnectionHandlerFactory` must pass `telemetry: sp.GetService<SharedMetaTelemetry>()`. Unity: client meters compile with `SHAREDMETA_CLIENT_TELEMETRY` (versionDefine on the DiagnosticSource UPM package; define it manually under NuGetForUnity).
+Hooks for analytics: `IMetaServerObserver` (server DI: `OnCallCompleted`, `OnSessionStarted`, `OnSessionEnded(MetaSessionEndReason)`), `IMetaClientCallObserver` (`MetaClientOptions.Telemetry.CallObserver`, works on Unity without DiagnosticSource; `MetaCallInfo.Mode` is the mode the call ran in, after runtime overrides — `MetaCallModes` names, same as the server `mode` tag; pass `metaClient.CallObserver` to hand-built `{Service}QueryApi`). Hand-built `MetaConnectionHandlerFactory` must pass `telemetry: sp.GetService<SharedMetaTelemetry>()`. Unity: client meters compile with `SHAREDMETA_CLIENT_TELEMETRY` (versionDefine on the DiagnosticSource UPM package; define it manually under NuGetForUnity).
 
 Reference wire-up: `examples/ClanWars/ClanWars.Server/Program.cs` (Prometheus exporter on `/metrics`). Full catalog: [docs/GUIDE.md § Observability](../docs/GUIDE.md#observability-0230).
+
+### Client metrics reporting (0.53.0+)
+
+Field latency and connect problems as clients see them, as fleet-wide percentiles. Each `MetaClient` counts samples into fixed buckets and posts the delta since its last accepted report (default every 60 s) to an HTTP endpoint; the server adds buckets of all clients and exports Prometheus histograms. Undelivered data is carried into the next report (up to `MaxUnsentAge`).
+
+```csharp
+// Server (web host DI)
+builder.Services.AddMetaClientMetrics(o => o.Allow(GameClientMetrics.Fps));
+app.MapMetaClientMetrics();                                  // POST /meta/client-metrics
+// OpenTelemetry: .AddMeter(MeterClientMetricsSink.MeterName) // "SharedMeta.ClientReported"
+
+// Client
+options.Telemetry.Reporting = new ClientMetricsReportingOptions
+{
+    Url = "https://host/meta/client-metrics",
+    Platform = Application.platform.ToString(),
+    Uploader = new UnityClientMetricsUploader(),             // .NET: omit (HttpClient)
+};
+client.Metrics!.Histogram(GameClientMetrics.Fps).Record(fps, scene);
+await client.Metrics.FlushAsync();                           // on pause / quit
+
+// Shared code: the declaration is the server's allowlist
+public static readonly ClientMetricDefinition Fps = new("game.fps", ClientMetricKind.Histogram,
+    ClientMetricBuckets.Fps, ClientMetricTag.Free("scene", maxValues: 16)) { SegmentByClient = true };
+```
+
+- Built-ins (`SharedMetaClientMetricDefinitions`): `sharedmeta.client.call.duration` (RPC / Query, per method), `.signal.count`, `.call.errors`, `.connect.duration`, `.connection.transition`, `.desync`, `.broadcast.queue_delay`.
+- Server-side folding: service / method through the server's method table (`MetaTelemetryOptions.MethodMetrics`, + `mode`); other tags by `OneOf` / `Free(maxValues)` → `_other`; `platform` closed set; `client_version` → major.minor, `MaxClientVersions` per host. `SegmentByClient` adds platform / version; `sharedmeta.client.op.duration{op,result,platform,client_version}` is derived from call duration.
+- Histograms take non-negative samples; bounds ≥ 0, ≤ 32. Changing bounds drops older clients' series until they update.
+- Rate limit per player (burst 3, 1 / 30 s); anonymous reports opt-in (`AllowAnonymous`), per IP, only `AllowAnonymous` metrics. 202 / 400 / 401 / 413 / 429; the client retries 401, 429 and 5xx.
+- WebGL: `AutoFlush = false` and call `client.Metrics.Tick()` every frame.
+- Raw data with player id: register `IClientMetricsSink`; `UseMeterSink = false` disables the meter export. Client data is statistics only — never gameplay or billing.
 
 ### Inspector, MCP & TimeMachine (0.49.0+, preview)
 

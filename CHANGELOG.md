@@ -1,18 +1,17 @@
 # Changelog
 
-## [Unreleased] — 0.53.0
+## [0.53.0] - 2026-12-08
 
-Client metrics reporting: field latency percentiles and connect problems aggregated on the server. Additive; off unless configured on both sides.
+Client metrics reporting: fleet-wide p50/p90/p99 of what clients see, aggregated on the server. Off unless configured on both sides; the game protocol is unchanged, client and server can be updated in any order.
 
 ### Added
 
-- `MetaClientTelemetryOptions.Reporting` (`ClientMetricsReportingOptions`): the client counts call round trips, errors, signals, connects, connection transitions and desyncs into fixed buckets and posts deltas to the server once a minute; a failed upload is carried into the next one. `MetaClient.Metrics` records game metrics, `MetaClient.CallObserver` is the observer to pass to Query proxies.
-- `ClientMetricDefinition` / `ClientMetricBuckets` / `ClientMetricTag` (Core): a metric declared in shared code; the server accepts only declared metrics.
-- Server: `AddMetaClientMetrics` / `MapMetaClientMetrics` (`POST /meta/client-metrics`), meter `SharedMeta.ClientReported` (Prometheus histograms via `.bucket{le}` / `.sum` / `.count`), `IClientMetricsSink` for raw data. Method tags fold by `MetaTelemetryOptions.MethodMetrics`; per-player rate limit; anonymous reports opt-in.
-- `UnityClientMetricsUploader` (UnityWebRequest), `HttpClientMetricsUploader` (.NET default).
-- Server meters `sharedmeta.client_metrics.reports{result}`, `sharedmeta.client_metrics.dropped{reason}`.
-- Client calls carry their execution mode: `MetaCallInfo.Mode` / `MetaCallContext.Mode` on the client (the mode the call ran in, after runtime overrides), `mode` tag on `sharedmeta.client.rpc.duration`. `MetaCallModes` holds the names; `MetaCallScope.Begin(..., mode)`.
-- Broadcast queue delay: `sharedmeta.client.broadcast.queue_delay` on the client meter and in client metrics reporting.
+- `MetaClientTelemetryOptions.Reporting` (`ClientMetricsReportingOptions`): the client counts call round trips, errors, signals, connects, connection transitions, desyncs and broadcast queue delay into fixed buckets and posts the delta to the server once a minute; an undelivered report is carried into the next. `MetaClient.Metrics` records game metrics; `MetaClient.CallObserver` is the observer to pass to Query proxies.
+- `ClientMetricDefinition` / `ClientMetricBuckets` / `ClientMetricTag` (Core): a metric declared in shared code is the server's allowlist.
+- Server: `AddMetaClientMetrics` / `MapMetaClientMetrics` (`POST /meta/client-metrics`), meter `SharedMeta.ClientReported` (Prometheus histograms as `.bucket{le}` / `.sum` / `.count`), `IClientMetricsSink` for raw data; self-meters `sharedmeta.client_metrics.reports` / `.dropped`. Method tags fold by `MetaTelemetryOptions.MethodMetrics`; per-player rate limit; anonymous reports opt-in.
+- `UnityClientMetricsUploader` (UnityWebRequest); `HttpClientMetricsUploader` is the .NET default.
+- `MetaCallInfo.Mode` / `MetaCallContext.Mode` on the client — the mode the call ran in, after runtime overrides — and the `mode` tag on `sharedmeta.client.rpc.duration`. Names in `MetaCallModes`.
+- Client meter: `sharedmeta.client.broadcast.queue_delay`.
 
 ### Fixed
 
