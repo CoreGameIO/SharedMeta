@@ -757,7 +757,7 @@ namespace SharedMeta.Generator.Generators
                 sb.AppendLine("            if (_errorException != null) throw new ServiceErrorStateException(ServiceName, _errorException);");
                 sb.AppendLine($"            ThrowIfConnectionGone(\"{methodName}\");");
                 EmitPermissionGate(sb, method, compilation, methodAlias);
-                EmitCallScope(sb, methodAlias);
+                var modeLookup = $"_modeProvider.GetMode(global::{namespaceName}.Generated.GameMethodIds.{SignatureHashGenerator.MakeMethodIdConstName(interfaceName, methodAlias, methodVersion)}, ExecutionMode.{defaultMode})";
                 if (capabilitiesEnabled)
                 {
                     // capabilities gate. Two layers checked:
@@ -771,11 +771,17 @@ namespace SharedMeta.Generator.Generators
                     sb.AppendLine($"                throw global::SharedMeta.Core.Transport.CapabilitiesGate.RejectedException(ServiceName, \"{methodAlias}\", {methodVersion});");
                     // force-ServerPatch downgrade — server folded service-level rules into
                     // per-method Statuses, so the session-level check is also a single array index.
-                    sb.AppendLine($"            if (global::SharedMeta.Core.Transport.CapabilitiesGate.IsForcedServerPatch(_network.Annotated, {methodIdConst})");
-                    sb.AppendLine($"                || global::SharedMeta.Core.Transport.CapabilitiesGate.IsServiceForcedServerPatchByEntity(_network.EntityCapabilities, ServiceName))");
-                    sb.AppendLine($"                return {ContextInjectionGenerator.AsyncMethodName(methodName)}_ServerPatch({callArgs});");
+                    sb.AppendLine($"            var mode = global::SharedMeta.Core.Transport.CapabilitiesGate.IsForcedServerPatch(_network.Annotated, {methodIdConst})");
+                    sb.AppendLine($"                || global::SharedMeta.Core.Transport.CapabilitiesGate.IsServiceForcedServerPatchByEntity(_network.EntityCapabilities, ServiceName)");
+                    sb.AppendLine($"                ? ExecutionMode.ServerPatch");
+                    sb.AppendLine($"                : {modeLookup};");
                 }
-                sb.AppendLine($"            var mode = _modeProvider.GetMode(global::{namespaceName}.Generated.GameMethodIds.{SignatureHashGenerator.MakeMethodIdConstName(interfaceName, methodAlias, methodVersion)}, ExecutionMode.{defaultMode});");
+                else
+                {
+                    sb.AppendLine($"            var mode = {modeLookup};");
+                }
+                // The scope opens once the mode is final, so it reports the mode the call runs in.
+                EmitCallScope(sb, methodAlias, modeExpr: "global::SharedMeta.Core.Diagnostics.MetaCallModes.Name(mode)");
                 sb.AppendLine($"            if (mode == ExecutionMode.ServerPatch)");
                 sb.AppendLine($"                return {ContextInjectionGenerator.AsyncMethodName(methodName)}_ServerPatch({callArgs});");
                 sb.AppendLine($"            if (mode == ExecutionMode.ServerReplace)");
@@ -809,7 +815,6 @@ namespace SharedMeta.Generator.Generators
                 sb.AppendLine("            if (_errorException != null) throw new ServiceErrorStateException(ServiceName, _errorException);");
                 sb.AppendLine($"            ThrowIfConnectionGone(\"{methodName}\");");
                 EmitPermissionGate(sb, method, compilation, methodAlias);
-                EmitCallScope(sb, methodAlias);
                 if (capabilitiesEnabled)
                 {
                     // capabilities gate — same contract as the async overload (session + per-entity).
@@ -824,6 +829,9 @@ namespace SharedMeta.Generator.Generators
                     sb.AppendLine($"                || global::SharedMeta.Core.Transport.CapabilitiesGate.IsServiceForcedServerPatchByEntity(_network.EntityCapabilities, ServiceName))");
                     sb.AppendLine($"                throw new InvalidOperationException($\"[{{ServiceName}}.{methodAlias}] Sync invocation blocked: the server requires ServerPatch for this client. Use {ContextInjectionGenerator.AsyncMethodName(methodName)} (Sync = SyncApi.Generate emits both).\");");
                 }
+                // The sync overload always runs the local body optimistically, whatever the
+                // provider says (SyncPolicy throws or runs it anyway).
+                EmitCallScope(sb, methodAlias, modeExpr: "global::SharedMeta.Core.Diagnostics.MetaCallModes.Optimistic");
                 sb.AppendLine($"            var mode = _modeProvider.GetMode(global::{namespaceName}.Generated.GameMethodIds.{SignatureHashGenerator.MakeMethodIdConstName(interfaceName, methodAlias, methodVersion)}, ExecutionMode.{defaultMode});");
                 sb.AppendLine("            if (mode != ExecutionMode.Optimistic && mode != ExecutionMode.LocalQuery)");
                 sb.AppendLine("            {");
@@ -1169,9 +1177,9 @@ namespace SharedMeta.Generator.Generators
         /// server logs under. The per-mode body runs synchronously up to its first await inside
         /// this scope; its continuations keep the context through the captured execution context.
         /// </summary>
-        private static void EmitCallScope(StringBuilder sb, string methodAlias, string op = "Rpc")
+        private static void EmitCallScope(StringBuilder sb, string methodAlias, string op = "Rpc", string modeExpr = "null")
         {
-            sb.AppendLine($"            using var __call = global::SharedMeta.Core.Diagnostics.MetaCallScope.Begin(ServiceName, \"{methodAlias}\", global::SharedMeta.Core.Diagnostics.MetaCallOps.{op}, _network.EntityId);");
+            sb.AppendLine($"            using var __call = global::SharedMeta.Core.Diagnostics.MetaCallScope.Begin(ServiceName, \"{methodAlias}\", global::SharedMeta.Core.Diagnostics.MetaCallOps.{op}, _network.EntityId, {modeExpr});");
         }
 
         /// <summary>
@@ -2849,7 +2857,7 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("            if (_errorException != null) throw new ServiceErrorStateException(ServiceName, _errorException);");
             sb.AppendLine($"            ThrowIfConnectionGone(\"{methodName}\");");
             EmitPermissionGate(sb, method, compilation, methodAlias);
-            EmitCallScope(sb, methodAlias, "Signal");
+            EmitCallScope(sb, methodAlias, "Signal", "global::SharedMeta.Core.Diagnostics.MetaCallModes.Signal");
 
             var methodVersion = GetMethodVersion(method);
             if (capabilitiesEnabled)

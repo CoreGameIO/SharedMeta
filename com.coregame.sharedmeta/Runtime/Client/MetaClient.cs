@@ -190,6 +190,20 @@ namespace SharedMeta.Client
         /// </summary>
         public string? ClientAppVersion { get; set; }
 
+        /// <summary>
+        /// Client metrics reported to the server; null unless
+        /// <c>MetaClientOptions.Telemetry.Reporting</c> is set. Record game metrics here and call
+        /// <see cref="ClientMetrics.FlushAsync"/> on pause / quit.
+        /// </summary>
+        public ClientMetrics? Metrics { get; }
+
+        /// <summary>
+        /// The observer this client reports finished calls to: <c>Telemetry.CallObserver</c> and
+        /// <see cref="Metrics"/> together. Pass it to hand-built query APIs
+        /// (<c>new XServiceQueryApi(connection, serializer, client.CallObserver)</c>).
+        /// </summary>
+        public IMetaClientCallObserver? CallObserver { get; }
+
         /// <summary>The connection ID. Available after ConnectAsync.</summary>
         public string ConnectionId => Connection.ConnectionId;
 
@@ -242,6 +256,27 @@ namespace SharedMeta.Client
 
             var modeProvider = options.ModeProvider ?? new ExecutionModeProvider();
             var diagnostics = options.Diagnostics;
+
+            var reporting = options.Telemetry.Reporting;
+            if (reporting != null)
+            {
+                if (string.IsNullOrWhiteSpace(reporting.Url))
+                    throw new ArgumentException("Telemetry.Reporting.Url is required.", nameof(options));
+                Metrics = new ClientMetrics(reporting, reporting.Uploader ?? DefaultMetricsUploader(), serializer,
+                    options.AccessTokenSource, () => ClientAppVersion,
+                    () => _dispatcher?.ServerTimeTicks is long t && t > 0 ? t : DateTime.UtcNow.Ticks);
+            }
+            var userObserver = options.Telemetry.CallObserver;
+            CallObserver = Metrics == null ? userObserver
+                : userObserver == null ? Metrics
+                : new CompositeCallObserver(userObserver, Metrics);
+            // The caller's options object stays untouched; adapters get the combined observer.
+            var adapterTelemetry = new MetaClientTelemetryOptions
+            {
+                CallObserver = CallObserver,
+                MethodMetrics = options.Telemetry.MethodMetrics,
+                Reporting = reporting,
+            };
 #if SHAREDMETA_CLIENT_TELEMETRY
             // Client calls join the host's ambient trace (e.g. an OpenTelemetry-instrumented .NET client).
             SharedMeta.Core.Diagnostics.MetaCallScope.AmbientTrace ??= SharedMeta.Client.Telemetry.SharedMetaClientActivities.AmbientTrace;
@@ -264,6 +299,11 @@ namespace SharedMeta.Client
                 _dispatcher.ConnectionHealthOptions = options.ConnectionHealthOptions;
             _dispatcher.OnSessionSuperseded += reason => OnSessionSuperseded?.Invoke(reason);
             _dispatcher.OnConnectionStatusChanged += (status, detail) => OnConnectionStatusChanged?.Invoke(status, detail);
+            if (Metrics != null)
+            {
+                _dispatcher.OnConnectionStatusChanged += (status, _) => Metrics.OnConnectionStatus(status);
+                _dispatcher.BroadcastQueueDelayObserver = Metrics.OnBroadcastQueueDelay;
+            }
             _dispatcher.SubscriptionsReclaimedHandler = verdicts => _resolver!.ApplySubscriptionVerdictsAsync(verdicts);
             _dispatcher.ExecutedConfigsPrefetch = (op, stateTypeName) => _resolver?.PrefetchExecutedConfigs(op, stateTypeName);
             _dispatcher.RestartHandler = RestartSessionAsync;
@@ -306,7 +346,8 @@ namespace SharedMeta.Client
                     var network = new DispatcherNetworkAdapter(_dispatcher, Serializer, entityId, () => _dispatcher.ServerTimeTicks, stateTypeName)
                     {
                         PlayerId = PlayerId,
-                        Telemetry = options.Telemetry,
+                        Telemetry = adapterTelemetry,
+                        Metrics = Metrics,
                         // 0.22.0 Per-entity capability overlay from SubscribeResponse →
                         // ConnectResponse.AugmentedCapabilities. CapabilitiesGate consults this
                         // alongside session-level Capabilities at the generated *ApiClient gate.
@@ -375,6 +416,7 @@ namespace SharedMeta.Client
             using var __connActivity = SharedMeta.Client.Telemetry.SharedMetaClientActivities.Source.StartActivity(
                 SharedMeta.Client.Telemetry.SharedMetaClientActivities.SpanClientConnect);
 #endif
+            long connectStart = System.Diagnostics.Stopwatch.GetTimestamp();
             try
             {
                 await Connection.ConnectAsync();
@@ -385,20 +427,15 @@ namespace SharedMeta.Client
                 // misclassify the seed Guid as a resume attempt.
                 var sessionResult = await _dispatcher.ConnectSessionAsync(Guid.Empty, 0, ClientAppVersion, SessionConnectMode.StartNew);
 
+                // The catch below records connecting → failed for this throw too.
                 if (!sessionResult.Success)
-                {
-#if SHAREDMETA_CLIENT_TELEMETRY
-                    SharedMeta.Client.Telemetry.SharedMetaClientMeters.ConnectionStateTransition.Add(1,
-                        new KeyValuePair<string, object?>("from", "connecting"),
-                        new KeyValuePair<string, object?>("to", "failed"));
-#endif
                     throw new MetaSessionConnectException(sessionResult.FailureReason, sessionResult.Error);
-                }
 #if SHAREDMETA_CLIENT_TELEMETRY
                 SharedMeta.Client.Telemetry.SharedMetaClientMeters.ConnectionStateTransition.Add(1,
                     new KeyValuePair<string, object?>("from", "connecting"),
                     new KeyValuePair<string, object?>("to", "connected"));
 #endif
+                Metrics?.OnColdConnect(true, ElapsedMs(connectStart));
             }
             catch
             {
@@ -407,8 +444,23 @@ namespace SharedMeta.Client
                     new KeyValuePair<string, object?>("from", "connecting"),
                     new KeyValuePair<string, object?>("to", "failed"));
 #endif
+                Metrics?.OnColdConnect(false, ElapsedMs(connectStart));
                 throw;
             }
+        }
+
+        private static double ElapsedMs(long startTimestamp)
+            => (System.Diagnostics.Stopwatch.GetTimestamp() - startTimestamp) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+
+        private static IClientMetricsUploader DefaultMetricsUploader()
+        {
+#if !NETSTANDARD2_1 && !UNITY_5_3_OR_NEWER
+            return new HttpClientMetricsUploader();
+#else
+            throw new ArgumentException(
+                "Telemetry.Reporting.Uploader is required on this platform — UnityClientMetricsUploader " +
+                "for a Unity client, or your own IClientMetricsUploader.");
+#endif
         }
 
         // Does this connect failure look like the server rejecting the token (vs. a network error)?
@@ -589,6 +641,7 @@ namespace SharedMeta.Client
 
         public async ValueTask DisposeAsync()
         {
+            Metrics?.Dispose();
             _resolver.Dispose();
             _dispatcher.Dispose();
 
@@ -609,6 +662,7 @@ namespace SharedMeta.Client
 
         public void Dispose()
         {
+            Metrics?.Dispose();
             _resolver.Dispose();
             _dispatcher.Dispose();
             Connection.Dispose();

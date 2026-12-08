@@ -39,6 +39,39 @@ namespace SharedMeta.Core.Diagnostics
         public const string ProviderError       = "provider_error";
     }
 
+    /// <summary>
+    /// Values of <see cref="MetaCallInfo.Mode"/>, <see cref="MetaCallContext.Mode"/> and of the
+    /// <c>mode</c> metric tag: the execution mode in snake case. Constant names match
+    /// <see cref="ExecutionMode"/> members.
+    /// </summary>
+    public static class MetaCallModes
+    {
+        public const string LocalQuery      = "local_query";
+        public const string Optimistic      = "optimistic";
+        public const string Server          = "server";
+        public const string CrossOptimistic = "cross_optimistic";
+        public const string ServerPatch     = "server_patch";
+        public const string ServerReplace   = "server_replace";
+        public const string Query           = "query";
+        public const string Signal          = "signal";
+        public const string Notification    = "notification";
+        public const string Other           = "other";
+
+        public static string Name(ExecutionMode mode) => mode switch
+        {
+            ExecutionMode.LocalQuery => LocalQuery,
+            ExecutionMode.Optimistic => Optimistic,
+            ExecutionMode.Server => Server,
+            ExecutionMode.CrossOptimistic => CrossOptimistic,
+            ExecutionMode.ServerPatch => ServerPatch,
+            ExecutionMode.ServerReplace => ServerReplace,
+            ExecutionMode.Query => Query,
+            ExecutionMode.Signal => Signal,
+            ExecutionMode.Notification => Notification,
+            _ => Other,
+        };
+    }
+
     /// <summary>One finished meta call, as handed to call observers.</summary>
     public readonly struct MetaCallInfo
     {
@@ -51,7 +84,10 @@ namespace SharedMeta.Core.Diagnostics
         public string? Service { get; init; }
         public string? Method { get; init; }
 
-        /// <summary>Execution mode name (<c>Optimistic</c>, <c>Server</c>, …), null when unknown.</summary>
+        /// <summary>
+        /// <see cref="MetaCallModes"/> value — on the client the mode the call actually ran in,
+        /// after runtime overrides. Null when unknown.
+        /// </summary>
         public string? Mode { get; init; }
 
         public string? EntityId { get; init; }

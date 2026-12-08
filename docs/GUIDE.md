@@ -5218,9 +5218,72 @@ Transport metrics: `builder.Services.AddSignalR().AddMetaSignalRTelemetry()` (Me
 
 - `IMetaServerObserver` (register in the web host DI): `OnCallCompleted(in MetaCallInfo)` after every client call (call id, player, session, client version, entity, service, method, mode, result, error kind, duration), `OnSessionStarted`, `OnSessionEnded(MetaSessionEndReason)`. Runs outside grain turns; exceptions are logged and swallowed.
 - `AnalyticsLog = true`: built-in observer writing `call_completed` / `session_started` / `session_ended` to the `SharedMeta.Analytics` category (Information). One record per client call — size the sink for your RPS.
-- Client: `MetaClientOptions.Telemetry.CallObserver` (`IMetaClientCallObserver`) — wire time and result per RPC and Signal; works on Unity without DiagnosticSource. Query proxies are built by hand, so pass the same observer: `new XServiceQueryApi(connection, serializer, options.Telemetry.CallObserver)`.
+- Client: `MetaClientOptions.Telemetry.CallObserver` (`IMetaClientCallObserver`) — wire time, result and `Mode` (the mode the call actually ran in, after `IExecutionModeProvider` overrides and a server-forced ServerPatch; `MetaCallModes` values, same as the server's `mode` tag) per RPC, Query and Signal; works on Unity without DiagnosticSource. Query proxies are built by hand, so pass the client's observer: `new XServiceQueryApi(connection, serializer, metaClient.CallObserver)` (your observer plus client metrics reporting, when on).
 
 Unity: client meters compile with `SHAREDMETA_CLIENT_TELEMETRY`, set automatically when `System.Diagnostics.DiagnosticSource` comes as a UPM package; through NuGetForUnity add the scripting define by hand (same as `HAS_MEMORYPACK`). The NuGet `SharedMeta.Client` always has it.
+
+#### Client metrics reporting (0.53.0+)
+
+Field latency, error rates and connect problems as clients see them, aggregated on the server into fleet-wide p50/p90/p99. Each client counts samples into fixed buckets and posts the difference since its last accepted report once a minute; the server adds the buckets of all clients and exports a Prometheus histogram. A failed upload loses nothing — the next report carries it. Independent of the `SharedMeta.Client` meter and of DiagnosticSource, so it works on Unity.
+
+Server (web host DI):
+
+```csharp
+builder.Services.AddMetaClientMetrics(o =>
+{
+    o.Allow(GameClientMetrics.Fps);      // game metrics: declared in shared code
+    // o.AllowAnonymous = true;          // accept connect metrics from clients that have no token yet
+});
+app.MapMetaClientMetrics();              // POST /meta/client-metrics
+// OpenTelemetry: .AddMeter(MeterClientMetricsSink.MeterName)   // "SharedMeta.ClientReported"
+```
+
+Client:
+
+```csharp
+var client = new MetaClient(connection, serializer, new MetaClientOptions
+{
+    AccessTokenSource = tokens,          // reports are authenticated with the same token
+    Telemetry = { Reporting = new ClientMetricsReportingOptions
+    {
+        Url = "https://host/meta/client-metrics",
+        Platform = Application.platform.ToString(),
+        Uploader = new UnityClientMetricsUploader(),   // .NET: omit (HttpClient)
+        // AutoFlush = false on WebGL, then call client.Metrics.Tick() every frame
+    } },
+});
+client.Metrics!.Histogram(GameClientMetrics.Fps).Record(fps, sceneName);
+// OnApplicationPause / quit: await client.Metrics.FlushAsync();
+```
+
+A game metric is one `ClientMetricDefinition` both sides reference — it is the server's allowlist:
+
+```csharp
+public static class GameClientMetrics
+{
+    public static readonly ClientMetricDefinition Fps = new("game.fps", ClientMetricKind.Histogram, ClientMetricBuckets.Fps,
+        ClientMetricTag.Free("scene", maxValues: 16)) { SegmentByClient = true };
+}
+```
+
+Built in: `sharedmeta.client.call.duration` (RPC / Query round trip; per method), `.signal.count`, `.call.errors`, `.connect.duration` (cold / reconnect), `.connection.transition`, `.desync`, `.broadcast.queue_delay` (how long another player's update waited on the client before it was applied — mostly the `ProcessPendingBroadcasts` interval; measured on the client clock only). Rules the server enforces:
+
+- Undeclared metrics, a histogram counted with other bounds (`ClientMetricBuckets` preset changed) and malformed series are dropped (`sharedmeta.client_metrics.dropped{reason}`).
+- `service` / `method` go through the server's method table, like server metrics: methods without their own series (`MetaTelemetryOptions.MethodMetrics`, default `Annotated`) are `_other`, unknown names `_unknown`, and `mode` is added. Per-method series carry no client tags; `sharedmeta.client.op.duration` carries `op`, `result`, `platform`, `client_version` instead.
+- Tag values outside `OneOf` or past `Free(maxValues)` fold into `_other`; `platform` maps to a closed set; `client_version` is cut to `major.minor`, at most `MaxClientVersions` per host.
+- Histogram samples are non-negative (bounds ≥ 0; the client ignores negative values). A sum that does not fit the reported buckets is dropped or clamped.
+- Rate limit per player (token bucket, burst 3, one per 30 s); anonymous reports are limited per address and keep only `AllowAnonymous` metrics. 401 / 413 / 429 / 400 otherwise; 202 accepted. The client retries after 401, 429 and 5xx, and drops a report on other 4xx.
+- The route carries no authorization metadata. With `AllowAnonymous = true` on a host whose `FallbackPolicy` requires a user, append `.AllowAnonymous()` to `MapMetaClientMetrics()`.
+
+Export: a histogram `X` is `X.bucket{le}` (cumulative), `X.sum`, `X.count` observable counters, so with the Prometheus exporter:
+
+```promql
+histogram_quantile(0.99, sum by (le, method) (rate(sharedmeta_client_call_duration_bucket_total[5m])))
+histogram_quantile(0.5, sum by (le, platform) (rate(sharedmeta_client_op_duration_bucket_total[5m])))
+sum by (method) (rate(sharedmeta_client_call_duration_count_total[1m]))      # client RPS per method
+```
+
+Raw buckets with the player id go to every registered `IClientMetricsSink` (DWH, ClickHouse); `UseMeterSink = false` keeps only those. Client data is statistics only: never use it for gameplay or billing.
 
 #### Inspector, MCP & TimeMachine (0.49.0+, preview)
 

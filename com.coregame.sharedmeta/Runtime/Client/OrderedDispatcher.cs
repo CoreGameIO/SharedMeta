@@ -40,13 +40,28 @@ namespace SharedMeta.Client
             public readonly SessionResponse Response;
             public readonly bool IsReply;
             public readonly Task? Ready;
-            public Entry(SessionResponse response, bool isReply, Task? ready) { Response = response; IsReply = isReply; Ready = ready; }
+            public readonly long PushedTimestamp;
+            public Entry(SessionResponse response, bool isReply, Task? ready, long pushedTimestamp)
+            {
+                Response = response;
+                IsReply = isReply;
+                Ready = ready;
+                PushedTimestamp = pushedTimestamp;
+            }
         }
 
         public OrderedDispatcher(Action<SessionResponse> deliver)
         {
             _deliver = deliver ?? throw new ArgumentNullException(nameof(deliver));
         }
+
+        /// <summary>
+        /// Told, before delivery, how long a pure broadcast (not a reply to this client) waited
+        /// here, in ms: the game loop's pump interval, a held local replay or a sequence gap.
+        /// Replies are left out — they are delivered on arrival, and their wait is part of the
+        /// call's round trip.
+        /// </summary>
+        public Action<double>? BroadcastQueueDelay { get; set; }
 
         /// <summary>Next sequence number the dispatcher is waiting for (== head).</summary>
         public long Head
@@ -103,7 +118,7 @@ namespace SharedMeta.Client
             lock (_lock)
             {
                 if (response.SequenceNumber < _nextExpected) return; // already processed
-                _pending.TryAdd(response.SequenceNumber, new Entry(response, isReply, ready));
+                _pending.TryAdd(response.SequenceNumber, new Entry(response, isReply, ready, Stopwatch.GetTimestamp()));
             }
         }
 
@@ -135,7 +150,7 @@ namespace SharedMeta.Client
             {
                 while (true)
                 {
-                    SessionResponse next;
+                    Entry next;
                     lock (_lock)
                     {
                         if (isHeld() || !TryTakeHeadLocked(full, out next))
@@ -156,7 +171,8 @@ namespace SharedMeta.Client
                         }
                         _deliveryStarted = Stopwatch.GetTimestamp();
                     }
-                    _deliver(next);
+                    if (!next.IsReply) ReportQueueDelay(next.PushedTimestamp);
+                    _deliver(next.Response);
                     delivered++;
                 }
             }
@@ -171,9 +187,9 @@ namespace SharedMeta.Client
             }
         }
 
-        private bool TryTakeHeadLocked(bool full, out SessionResponse response)
+        private bool TryTakeHeadLocked(bool full, out Entry entry)
         {
-            response = null!;
+            entry = default;
             if (_pending.Count == 0) return false;
             var first = _pending.First();
             if (first.Key != _nextExpected) return false;
@@ -183,8 +199,22 @@ namespace SharedMeta.Client
 
             _pending.Remove(first.Key);
             _nextExpected = first.Key + 1;
-            response = first.Value.Response;
+            entry = first.Value;
             return true;
+        }
+
+        private void ReportQueueDelay(long pushedTimestamp)
+        {
+            var observer = BroadcastQueueDelay;
+            if (observer == null) return;
+            try
+            {
+                observer((Stopwatch.GetTimestamp() - pushedTimestamp) * 1000.0 / Stopwatch.Frequency);
+            }
+            catch (Exception ex)
+            {
+                MetaLog.Warning($"[Telemetry] Broadcast queue delay observer failed: {ex.Message}");
+            }
         }
 
         // Whether a reply sits in the contiguous run starting at the head.

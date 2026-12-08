@@ -98,6 +98,13 @@ namespace SharedMeta.Core.Diagnostics
         public string? StateType { get; }
         public string? Service { get; }
         public string? Method { get; }
+
+        /// <summary>
+        /// <see cref="MetaCallModes"/> value the call runs in, when known — set by client API
+        /// clients after runtime mode overrides. Not written to log scopes.
+        /// </summary>
+        public string? Mode { get; init; }
+
         public string? SessionId { get; }
 
         /// <summary>Client's per-session request id, 0 when the call has none.</summary>
@@ -109,7 +116,11 @@ namespace SharedMeta.Core.Diagnostics
         /// </summary>
         public ulong ParentSpanId { get; }
 
-        /// <summary>Copy with the given fields replaced; null keeps the current value.</summary>
+        /// <summary>
+        /// Copy with the given fields replaced; null keeps the current value. <see cref="Mode"/>
+        /// is kept only while the method stays the same (no <paramref name="service"/> /
+        /// <paramref name="method"/> given): another method has its own mode.
+        /// </summary>
         public MetaCallContext With(
             MetaTraceContext? trace = null,
             string? op = null,
@@ -131,7 +142,10 @@ namespace SharedMeta.Core.Diagnostics
                 method ?? Method,
                 sessionId ?? SessionId,
                 requestId ?? RequestId,
-                parentSpanId ?? ParentSpanId);
+                parentSpanId ?? ParentSpanId)
+            {
+                Mode = service == null && method == null ? Mode : null,
+            };
 
         /// <summary>
         /// Sets <see cref="Current"/> and returns a token that restores the previous value on

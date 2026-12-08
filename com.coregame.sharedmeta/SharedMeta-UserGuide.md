@@ -64,7 +64,29 @@ attribute and an unbuildable project.**
 **Call ids.** Every API call gets a call id (W3C trace id) that the server logs under too — client
 errors, desync reports and failed optimistic sends print `call=<id>`; search the server logs for the
 same id. For analytics without DiagnosticSource set `MetaClientOptions.Telemetry.CallObserver`
-(`IMetaClientCallObserver`: wire time, result and call id per call).
+(`IMetaClientCallObserver`: wire time, result, execution mode and call id per call).
+
+**Client metrics reporting (0.53.0+).** To see on the server what players' devices see — call
+latency percentiles, connect failures, desyncs, by platform and app version — set
+`MetaClientOptions.Telemetry.Reporting` and map the endpoint on the server
+(`AddMetaClientMetrics` + `MapMetaClientMetrics`). No DiagnosticSource needed. On Unity pass the
+uploader explicitly, and flush when the app pauses:
+
+```csharp
+options.Telemetry.Reporting = new ClientMetricsReportingOptions
+{
+    Url = "https://host/meta/client-metrics",
+    Platform = Application.platform.ToString(),
+    Uploader = new UnityClientMetricsUploader(),   // SharedMeta.Client.Config asmdef
+    // WebGL: AutoFlush = false, then call metaClient.Metrics.Tick() from Update()
+};
+
+void OnApplicationPause(bool paused) { if (paused) _ = metaClient.Metrics?.FlushAsync(); }
+```
+
+Game metrics (FPS, load times) are declared once in shared code as `ClientMetricDefinition`, allowed
+on the server with `o.Allow(...)` and recorded with `metaClient.Metrics.Histogram(def).Record(...)`.
+Details: `docs/GUIDE.md` → Client metrics reporting.
 
 **Logging.** SharedMeta logs through `Microsoft.Extensions.Logging.ILogger` (`MetaLog.SetLogger(ILogger)`,
 `Context.Log`). Without the real package the UPM ships a minimal, source-compatible shim

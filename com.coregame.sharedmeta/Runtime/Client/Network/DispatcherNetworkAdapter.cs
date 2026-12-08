@@ -273,6 +273,9 @@ namespace SharedMeta.Client.Network
         /// <summary>Observer / per-method metric settings from <c>MetaClientOptions.Telemetry</c>.</summary>
         public SharedMeta.Client.Telemetry.MetaClientTelemetryOptions? Telemetry { get; set; }
 
+        /// <summary>Client metrics reported to the server, when the owning client has them.</summary>
+        internal SharedMeta.Client.Telemetry.ClientMetrics? Metrics { get; set; }
+
         // Wire round trip of one call, reported once it settles. The call context was set by the
         // generated API client on this flow before the call reached the adapter.
         private async Task<SessionOp> SendTrackedAsync(RpcCall call, RpcCallFlags flags = RpcCallFlags.None)
@@ -316,13 +319,18 @@ namespace SharedMeta.Client.Network
 #if SHAREDMETA_CLIENT_TELEMETRY
             // Round-trip histogram is for calls that have a round trip — a signal's "duration"
             // is only the hand-off to the transport.
-            if (op == SharedMeta.Core.Diagnostics.MetaCallOps.Rpc)
+            if (op == SharedMeta.Core.Diagnostics.MetaCallOps.Rpc && SharedMeta.Client.Telemetry.SharedMetaClientMeters.RpcDuration.Enabled)
             {
                 var methodTag = Telemetry?.MethodMetrics == false ? "_other" : context?.Method ?? "_unknown";
-                SharedMeta.Client.Telemetry.SharedMetaClientMeters.RpcDuration.Record(elapsedMs,
-                    new System.Collections.Generic.KeyValuePair<string, object?>("service", context?.Service ?? "_unknown"),
-                    new System.Collections.Generic.KeyValuePair<string, object?>("method", methodTag),
-                    new System.Collections.Generic.KeyValuePair<string, object?>("result", result));
+                // TagList: four tags would otherwise take the params-array overload, one array per call.
+                var tags = new System.Diagnostics.TagList
+                {
+                    { "service", context?.Service ?? "_unknown" },
+                    { "method", methodTag },
+                    { "mode", context?.Mode ?? "_unknown" },
+                    { "result", result },
+                };
+                SharedMeta.Client.Telemetry.SharedMetaClientMeters.RpcDuration.Record(elapsedMs, in tags);
             }
 #endif
             var observer = Telemetry?.CallObserver;
@@ -335,6 +343,7 @@ namespace SharedMeta.Client.Network
                     Op = op,
                     Service = context?.Service,
                     Method = context?.Method,
+                    Mode = context?.Mode,
                     EntityId = _entityId,
                     StateType = _stateTypeName,
                     Result = result,
@@ -542,6 +551,14 @@ namespace SharedMeta.Client.Network
             if ((kind & DesyncMismatchKind.Result) != 0) Count("result");
             if ((kind & DesyncMismatchKind.Random) != 0) Count("optimistic_random");
 #endif
+            var metrics = Metrics;
+            if (metrics != null)
+            {
+                var mismatch = (DesyncMismatchKind)request.MismatchKind;
+                if ((mismatch & DesyncMismatchKind.Patch) != 0 || mismatch == DesyncMismatchKind.None) metrics.OnDesync("patch_crc");
+                if ((mismatch & DesyncMismatchKind.Result) != 0) metrics.OnDesync("result");
+                if ((mismatch & DesyncMismatchKind.Random) != 0) metrics.OnDesync("optimistic_random");
+            }
             try
             {
                 SharedMeta.Core.Logging.MetaLog.Debug($"[Desync] Sending report: {request.ServiceName}.{request.MethodName} entity={request.EntityId} clientPatch={request.ClientPatchBytes?.Length ?? 0}B" +
