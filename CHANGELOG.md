@@ -1,5 +1,21 @@
 # Changelog
 
+## [Unreleased] — 0.53.0
+
+Client metrics reporting: field latency percentiles and connect problems aggregated on the server. Additive; off unless configured on both sides.
+
+### Added
+
+- `MetaClientTelemetryOptions.Reporting` (`ClientMetricsReportingOptions`): the client counts call round trips, errors, signals, connects, connection transitions and desyncs into fixed buckets and posts deltas to the server once a minute; a failed upload is carried into the next one. `MetaClient.Metrics` records game metrics, `MetaClient.CallObserver` is the observer to pass to Query proxies.
+- `ClientMetricDefinition` / `ClientMetricBuckets` / `ClientMetricTag` (Core): a metric declared in shared code; the server accepts only declared metrics.
+- Server: `AddMetaClientMetrics` / `MapMetaClientMetrics` (`POST /meta/client-metrics`), meter `SharedMeta.ClientReported` (Prometheus histograms via `.bucket{le}` / `.sum` / `.count`), `IClientMetricsSink` for raw data. Method tags fold by `MetaTelemetryOptions.MethodMetrics`; per-player rate limit; anonymous reports opt-in.
+- `UnityClientMetricsUploader` (UnityWebRequest), `HttpClientMetricsUploader` (.NET default).
+- Server meters `sharedmeta.client_metrics.reports{result}`, `sharedmeta.client_metrics.dropped{reason}`.
+
+### Fixed
+
+- A rejected session connect recorded the `connecting → failed` transition twice.
+
 ## [0.52.0] - 2026-12-06
 
 Synchronous callers for Notification methods. Additive, no wire or signature change; client and server can be updated in any order.

@@ -18,5 +18,11 @@ namespace SharedMeta.Client.Telemetry
         /// cardinality is bounded by the schema.
         /// </summary>
         public bool MethodMetrics { get; set; } = true;
+
+        /// <summary>
+        /// Report client metrics (call round trips, connects, errors, desyncs, game metrics) to the
+        /// server's client-metrics endpoint. Null (default): nothing is collected or sent.
+        /// </summary>
+        public ClientMetricsReportingOptions? Reporting { get; set; }
     }
 }

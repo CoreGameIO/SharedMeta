@@ -247,5 +247,16 @@ namespace SharedMeta.Server.Core.Telemetry
             Meter.CreateCounter<long>("sharedmeta.auth.requests", "{request}",
                 "Auth endpoint requests by provider and outcome");
 
+        /// <summary>Reports posted to the client-metrics endpoint. Tag: <c>result</c>
+        /// (<c>accepted|unauthorized|too_large|rate_limited|bad_request</c>).</summary>
+        public static readonly Counter<long> ClientMetricsReports =
+            Meter.CreateCounter<long>("sharedmeta.client_metrics.reports", "{report}",
+                "Client metric reports received");
+
+        /// <summary>Series of accepted reports the server dropped. Tag: <c>reason</c>
+        /// (<c>unknown_metric|kind|anonymous|tags|bounds|malformed|too_large|too_many</c>).</summary>
+        public static readonly Counter<long> ClientMetricsDropped =
+            Meter.CreateCounter<long>("sharedmeta.client_metrics.dropped", "{series}",
+                "Client metric series dropped by validation");
     }
 }

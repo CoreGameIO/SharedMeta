@@ -273,6 +273,9 @@ namespace SharedMeta.Client.Network
         /// <summary>Observer / per-method metric settings from <c>MetaClientOptions.Telemetry</c>.</summary>
         public SharedMeta.Client.Telemetry.MetaClientTelemetryOptions? Telemetry { get; set; }
 
+        /// <summary>Client metrics reported to the server, when the owning client has them.</summary>
+        internal SharedMeta.Client.Telemetry.ClientMetrics? Metrics { get; set; }
+
         // Wire round trip of one call, reported once it settles. The call context was set by the
         // generated API client on this flow before the call reached the adapter.
         private async Task<SessionOp> SendTrackedAsync(RpcCall call, RpcCallFlags flags = RpcCallFlags.None)
@@ -542,6 +545,14 @@ namespace SharedMeta.Client.Network
             if ((kind & DesyncMismatchKind.Result) != 0) Count("result");
             if ((kind & DesyncMismatchKind.Random) != 0) Count("optimistic_random");
 #endif
+            var metrics = Metrics;
+            if (metrics != null)
+            {
+                var mismatch = (DesyncMismatchKind)request.MismatchKind;
+                if ((mismatch & DesyncMismatchKind.Patch) != 0 || mismatch == DesyncMismatchKind.None) metrics.OnDesync("patch_crc");
+                if ((mismatch & DesyncMismatchKind.Result) != 0) metrics.OnDesync("result");
+                if ((mismatch & DesyncMismatchKind.Random) != 0) metrics.OnDesync("optimistic_random");
+            }
             try
             {
                 SharedMeta.Core.Logging.MetaLog.Debug($"[Desync] Sending report: {request.ServiceName}.{request.MethodName} entity={request.EntityId} clientPatch={request.ClientPatchBytes?.Length ?? 0}B" +
