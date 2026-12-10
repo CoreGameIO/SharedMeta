@@ -34,16 +34,30 @@ public class CollectionElementPatchTests
         var observerResolver = observer.CreateResolver();
         await observerResolver.GetServiceAsync<RosterServiceApiClient>(entityId);
 
+        // Wait on OnMutated for all 5 broadcasts so observer has finished applying every patch
+        // with a proper happens-before barrier before reading ById and Slots.
+        var observerContainer = observerResolver.GetStateContainer<RosterState>(entityId);
+        var observerDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int observerMutations = 0;
+        observerContainer.OnMutated += () =>
+        {
+            if (Interlocked.Increment(ref observerMutations) >= 5)
+                observerDone.TrySetResult();
+        };
+
         await api.SeedAsync();
         await api.DamageAsync("a", 10);          // indexer
         await api.DamageViaTryGetAsync("b", 5);  // TryGetValue
         await api.DamageAllAsync(1);             // Values
         await api.DamageSlotAsync(0, 7);         // array element
 
+        await observerDone.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
         foreach (var resolver in new[] { callerResolver, observerResolver })
         {
-            await WaitUntilAsync(() => resolver.GetState<RosterState>(entityId).Slots is { Length: 1 } slots && slots[0].Hp == 43);
             var state = resolver.GetState<RosterState>(entityId);
+            Assert.Single(state.Slots);
+            Assert.Equal(43, state.Slots[0].Hp);
             Assert.Equal(89, state.ById["a"].Hp);
             Assert.Equal(74, state.ById["b"].Hp);
         }
@@ -112,15 +126,5 @@ public class CollectionElementPatchTests
         Assert.Empty(PatchNodeDiffer.Compare(Patch(5), Patch(5)));
         var diff = Assert.Single(PatchNodeDiffer.Compare(Patch(5), Patch(6)));
         Assert.Equal("3.0", diff.FieldPath);
-    }
-
-    private static async Task WaitUntilAsync(Func<bool> condition)
-    {
-        var deadline = DateTime.UtcNow.AddSeconds(10);
-        while (!condition())
-        {
-            if (DateTime.UtcNow > deadline) throw new TimeoutException("Condition not reached.");
-            await Task.Delay(10);
-        }
     }
 }

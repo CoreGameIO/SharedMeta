@@ -33,12 +33,25 @@ public class GenericSubTypePatchTests
         var observerResolver = observer.CreateResolver();
         await observerResolver.GetServiceAsync<GenericSlotsServiceApiClient>(entityId);
 
+        // Wait on OnMutated rather than polling Labels.Count: CollectionPatchApplier applies
+        // structural ops (Insert, making Count == 2) before element subtrees (Labels[0].Value = "b!"),
+        // so polling Count races mid-patch. OnMutated fires only after the whole patch has applied.
+        var observerContainer = observerResolver.GetStateContainer<GenericSlotsState>(entityId);
+        var observerDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int observerMutations = 0;
+        observerContainer.OnMutated += () =>
+        {
+            if (Interlocked.Increment(ref observerMutations) >= 2)
+                observerDone.TrySetResult();
+        };
+
         await api.FillAsync(10, 2, "a");
         await api.FillAsync(5, 1, "b");
 
+        await observerDone.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
         foreach (var resolver in new[] { callerResolver, observerResolver })
         {
-            await WaitUntilAsync(() => resolver.GetState<GenericSlotsState>(entityId).Labels.Count == 2);
             var state = resolver.GetState<GenericSlotsState>(entityId);
             Assert.Equal(15, state.Gold.Value);
             Assert.Equal(3, state.Charges.Value);
@@ -48,15 +61,5 @@ public class GenericSubTypePatchTests
         var other = await callerResolver.GetServiceAsync<OtherSlotsServiceApiClient>($"other_{Guid.NewGuid():N}");
         await other.ChargeAsync(4);
         Assert.Equal(4, other.State.Charges.Value);
-    }
-
-    private static async Task WaitUntilAsync(Func<bool> condition)
-    {
-        var deadline = DateTime.UtcNow.AddSeconds(10);
-        while (!condition())
-        {
-            if (DateTime.UtcNow > deadline) throw new TimeoutException("Condition not reached.");
-            await Task.Delay(10);
-        }
     }
 }

@@ -47,9 +47,15 @@ public class UnownedMethodBroadcastTests
     {
         await using var pair = await ConnectPairAsync(null);
 
-        var value = await pair.BobApi.BumpAsync(5);
-        await WaitUntilAsync(() => pair.AliceView.State.Value == value);
+        // Wait for both mutations (Bump + its OnBumped trigger) via OnStateMutated rather than
+        // polling State.Value: HandleEntityBroadcast applies Bump before ApplyTriggerOperations,
+        // so polling State.Value can race ahead of OnBumped setting State.Bumps = 1.
+        var done = WaitForMutations(pair.AliceView, 2);
 
+        var value = await pair.BobApi.BumpAsync(5);
+        await done.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal(value, pair.AliceView.State.Value);
         Assert.Equal(1, pair.AliceView.State.Bumps);
     }
 
@@ -58,10 +64,25 @@ public class UnownedMethodBroadcastTests
     {
         await using var pair = await ConnectPairAsync(LegacySignature(BumpId));
 
-        var value = await pair.BobApi.BumpAsync(5);
-        await WaitUntilAsync(() => pair.AliceView.State.Value == value);
+        var done = WaitForMutations(pair.AliceView, 2);
 
+        var value = await pair.BobApi.BumpAsync(5);
+        await done.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal(value, pair.AliceView.State.Value);
         Assert.Equal(1, pair.AliceView.State.Bumps);
+    }
+
+    private static Task WaitForMutations(ForcePatchFixtureViewServiceApiClient api, int expectedCount)
+    {
+        var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int seen = 0;
+        api.OnStateMutated += () =>
+        {
+            if (Interlocked.Increment(ref seen) >= expectedCount)
+                tcs.TrySetResult();
+        };
+        return tcs.Task;
     }
 
     /// <summary>

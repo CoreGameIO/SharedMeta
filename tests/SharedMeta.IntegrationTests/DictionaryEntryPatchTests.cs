@@ -38,6 +38,18 @@ public class DictionaryEntryPatchTests
         var observerResolver = observer.CreateResolver();
         await observerResolver.GetServiceAsync<RosterServiceApiClient>(entityId);
 
+        // Wait on OnMutated for all 7 broadcasts rather than polling Counters:
+        // !Counters.ContainsKey("y") && Counters.ContainsKey("x") is already true after call #4
+        // (Count("x") #1), before calls #5-#7 even land on observer.
+        var observerContainer = observerResolver.GetStateContainer<RosterState>(entityId);
+        var observerDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int observerMutations = 0;
+        observerContainer.OnMutated += () =>
+        {
+            if (Interlocked.Increment(ref observerMutations) >= 7)
+                observerDone.TrySetResult();
+        };
+
         await api.SeedAsync();
         await api.DismissAsync("b");
         await api.HireAsync("c", 33);
@@ -46,15 +58,16 @@ public class DictionaryEntryPatchTests
         await api.CountAsync("y");
         await api.UncountAsync("y");
 
+        await observerDone.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
         foreach (var resolver in new[] { callerResolver, observerResolver })
         {
-            await WaitUntilAsync(() => !resolver.GetState<RosterState>(entityId).Counters.ContainsKey("y")
-                                       && resolver.GetState<RosterState>(entityId).Counters.ContainsKey("x"));
             var state = resolver.GetState<RosterState>(entityId);
             Assert.Equal(new[] { "a", "c" }, state.ById.Keys.OrderBy(k => k));
             Assert.Equal(100, state.ById["a"].Hp);
             Assert.Equal(33, state.ById["c"].Hp);
             Assert.Equal(2, state.Counters["x"]);
+            Assert.False(state.Counters.ContainsKey("y"));
         }
     }
 

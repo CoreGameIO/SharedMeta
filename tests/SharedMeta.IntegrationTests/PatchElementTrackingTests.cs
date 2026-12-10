@@ -37,6 +37,18 @@ public class PatchElementTrackingTests
         var observerResolver = observer.CreateResolver();
         await observerResolver.GetServiceAsync<RecordsServiceApiClient>(entityId);
 
+        // Wait on OnMutated for all 7 patches rather than polling Records["a"].Xp:
+        // WorkAsync updates Records["a"] (Xp before Note) and State.Total in one patch,
+        // so polling Xp == 3 can observe the state mid-patch before Note and Total apply.
+        var observerContainer = observerResolver.GetStateContainer<RecordsState>(entityId);
+        var observerDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int observerMutations = 0;
+        observerContainer.OnMutated += () =>
+        {
+            if (Interlocked.Increment(ref observerMutations) >= 7)
+                observerDone.TrySetResult();
+        };
+
         await api.MainGrantAsync(150, 7);   // tracked helper copy
         await api.MainGemAsync();           // adapter
         await api.MainXpAsync(3);           // forwarded method of the record
@@ -46,24 +58,23 @@ public class PatchElementTrackingTests
         await api.AddRecordAsync("a");
         await api.WorkAsync("a", gold: 150, ore: 7, xp: 3, note: "rich");
 
+        await observerDone.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
         foreach (var resolver in new[] { callerResolver, observerResolver })
         {
-            await WaitUntilAsync(() =>
-            {
-                var s = resolver.GetState<RecordsState>(entityId);
-                return s.Records.TryGetValue("a", out var r) && r.Xp == 3;
-            });
-            var main = resolver.GetState<RecordsState>(entityId).Main;
+            var state = resolver.GetState<RecordsState>(entityId);
+            var main = state.Main;
             Assert.Equal(150, main.Gold);
             Assert.Equal(7, main.Bag[BagItem.Ore]);
             Assert.Equal(1, main.Bag[BagItem.Gem]);
             Assert.Equal(3, main.Xp);
             Assert.Equal("hello", main.Note);
 
-            var record = resolver.GetState<RecordsState>(entityId).Records["a"];
+            var record = state.Records["a"];
             Assert.Equal(150, record.Gold);
+            Assert.Equal(3, record.Xp);
             Assert.Equal("rich", record.Note);
-            Assert.Equal(150, resolver.GetState<RecordsState>(entityId).Total); // Work: Sum over Records
+            Assert.Equal(150, state.Total); // Work: Sum over Records
         }
     }
 
@@ -151,14 +162,4 @@ public class PatchElementTrackingTests
 
     private static PatchNode Child(PatchNode node, long fieldId)
         => node.Children!.Single(c => c.Kind == PatchChildKind.Field && c.FieldId == fieldId);
-
-    private static async Task WaitUntilAsync(Func<bool> condition)
-    {
-        var deadline = DateTime.UtcNow.AddSeconds(10);
-        while (!condition())
-        {
-            if (DateTime.UtcNow > deadline) throw new TimeoutException("Condition not reached.");
-            await Task.Delay(10);
-        }
-    }
 }
