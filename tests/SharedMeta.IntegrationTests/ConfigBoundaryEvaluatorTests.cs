@@ -38,9 +38,12 @@ public class ConfigBoundaryEvaluatorTests
 
     [Theory]
     [InlineData(ExecutionMode.Query, true)]
+    [InlineData(ExecutionMode.Query, false)]
+    [InlineData(ExecutionMode.LocalQuery, true)]
     [InlineData(ExecutionMode.ServerReplace, true)]
+    [InlineData(ExecutionMode.ServerReplace, false)]
     [InlineData(ExecutionMode.Signal, true)]
-    [InlineData(ExecutionMode.Optimistic, false)]   // server-only: no client body to diverge
+    [InlineData(ExecutionMode.Signal, false)]
     public void ServiceWithoutAClientRunBody_IsNotAffected(ExecutionMode mode, bool clientApi)
     {
         // Such a service has no patch-tracked copy (PatchTrackingAvailable = false); counting it as
@@ -53,6 +56,25 @@ public class ConfigBoundaryEvaluatorTests
         var result = Compute(new[] { Boundary("Cfg", "2.0") }, new[] { method },
             pinned: At(V(2, 0)), clientCode: At(V(1, 0)));
         Assert.Empty(result);
+    }
+
+    [Theory]
+    [InlineData(ExecutionMode.Optimistic, false)]
+    [InlineData(ExecutionMode.Server, false)]
+    [InlineData(ExecutionMode.CrossOptimistic, false)]
+    [InlineData(ExecutionMode.Notification, false)]
+    public void ServerOnlyAndNotificationMethods_AreAffectedByConfigBoundary(ExecutionMode mode, bool clientApi)
+    {
+        // Subscribers replay broadcasts of GenerateClientApi=false and Notification methods locally,
+        // so crossing a config structure boundary must force-patch these services too.
+        var method = new ServerMethodEntry
+        {
+            ServiceName = "IServerOnly", Alias = "X", ConfigTypeFullNames = new[] { "Cfg" },
+            Mode = mode, GenerateClientApi = clientApi,
+        };
+        var result = Compute(new[] { Boundary("Cfg", "2.0") }, new[] { method },
+            pinned: At(V(2, 0)), clientCode: At(V(1, 0)));
+        Assert.Equal(new[] { "IServerOnly" }, result);
     }
 
     private static List<string> Compute(

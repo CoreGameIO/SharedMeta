@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.54.0] - 2026-12-10
+
+Raising `Version` on a `Notification` or `GenerateClientApi = false` method now patches old clients instead of silently desyncing them. Server-side: rebuild the server with 0.54.0; clients need no update.
+
+### Fixed
+
+- Old clients of a re-versioned `Notification` / `GenerateClientApi = false` method dropped its broadcasts; they now get `ForceServerPatch` and receive patches, and still cannot call the method.
+- A `ServerPatch` method with `GenerateClientApi = false` got no patch-tracking copy and fell back to replay when no other method on the state needed one.
+- `[MetaConfigStructureBoundary]` did not force-patch services whose methods are all `Notification` / `GenerateClientApi = false`.
+- Force-patch fan-out skipped the method with id 0.
+- A `GenerateClientApi = false` method whose arguments differ between client and server mapped its broadcasts to the client anyway; it is now unmapped.
+
+### Changed
+
+- More services get a `{Impl}_PatchTracked` copy: those with a `Notification` / `GenerateClientApi = false` method above `MinCompatibleVersion`, or a `ServerPatch` method with `GenerateClientApi = false`. A body the copy can't compile needs `[MetaService(PatchTracking = false)]`.
+- Old clients subscribing to such a service with `PatchTracking = false` behind a config boundary are now refused at subscribe.
+- Where a service gains the copy, the server signature hash changes and each client build registers its signature once more.
+
 ## [0.53.0] - 2026-12-08
 
 Client metrics reporting: fleet-wide p50/p90/p99 of what clients see, aggregated on the server. Off unless configured on both sides; the game protocol is unchanged, client and server can be updated in any order.

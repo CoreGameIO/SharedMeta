@@ -22,32 +22,24 @@ namespace SharedMeta.Generator.Generators
         private const string MetaMethodAttr = "SharedMeta.Core.MetaMethodAttribute";
         private const string ConfigBoundaryAttr = "SharedMeta.Core.MetaConfigStructureBoundaryAttribute";
 
-        // ExecutionMode enum values (SharedMeta.Core.ExecutionMode):
-        // Local=0, Optimistic=1, Server=2, CrossOptimistic=3, ServerPatch=4, ServerReplace=5,
-        // Query=6, Signal=7, Notification=8. A missing Mode arg defaults to Optimistic.
-        // Optimistic, Server, and CrossOptimistic all run the method body on the client — Server
-        // replays it from the recorded buffer (ServerRandom / cross-entity returns) after the
-        // server responds — so all three diverge from a changed server body and are
-        // force-downgradeable to ServerPatch. ServerReplace/Local/Query/Signal/Notification do not.
-        private const int ModeOptimistic = 1;
-        private const int ModeServer = 2;
-        private const int ModeCrossOptimistic = 3;
-        private const int ModeServerPatch = 4;
-
         /// <summary>
-        /// A service needs the patch-tracking copy when it declares a client-callable method that
-        /// can run under server-side patch tracking:
+        /// A service needs the patch-tracking copy when it declares a method that can run under
+        /// server-side patch tracking — whether client-callable or server-originated
+        /// (<c>GenerateClientApi = false</c> / <c>Notification</c>), because subscribers replay
+        /// broadcasts of server-originated methods locally too:
         /// <list type="bullet">
-        ///   <item><b>ServerPatch</b> mode — always emits a diff, so the copy is required to produce it.</item>
-        ///   <item><b>Optimistic / Server / CrossOptimistic</b> that can be force-downgraded to
-        ///     ServerPatch: version-fallback band non-empty (<c>Version &gt; MinCompatibleVersion</c>)
-        ///     or bound config carries <c>[MetaConfigStructureBoundary]</c>. All three run the method
-        ///     body on the client (Server replays it from the recorded buffer after the server
-        ///     responds), so all three diverge from a changed server body.</item>
+        ///   <item><b>ServerPatch</b> mode — always emits a diff, so the copy is required to produce
+        ///     it regardless of <c>GenerateClientApi</c>.</item>
+        ///   <item><b>Optimistic / Server / CrossOptimistic / Notification</b> that can be
+        ///     force-downgraded to ServerPatch: version-fallback band non-empty
+        ///     (<c>Version &gt; MinCompatibleVersion</c>) or bound config carries
+        ///     <c>[MetaConfigStructureBoundary]</c>. All four run the method body on subscribed
+        ///     clients (directly or on broadcast replay), so all four diverge from a changed server
+        ///     body or post-boundary config.</item>
         /// </list>
-        /// Query / Signal / Notification / Local / ServerReplace methods never run a divergent local
-        /// body a patch would reconcile, so a config boundary alone does not make such a service
-        /// force-patch-able — it must also expose an Optimistic/Server/CrossOptimistic method.
+        /// Query / Signal / LocalQuery / ServerReplace methods never run a divergent local body a
+        /// patch would reconcile, so a config boundary alone does not make such a service
+        /// force-patch-able — it must also expose a body-replaying or ServerPatch method.
         /// </summary>
         public static bool InterfaceIsForcePatchable(INamedTypeSymbol serviceInterface)
         {
@@ -70,32 +62,19 @@ namespace SharedMeta.Generator.Generators
                     .FirstOrDefault(a => a.AttributeClass?.ToDisplayString() == MetaMethodAttr);
 
                 int version = 0, minCompat = 0;
-                bool clientCallable = true;
-                int mode = ModeOptimistic; // missing [MetaMethod] / missing Mode → Optimistic default
-
                 if (mm != null)
                 {
                     var versionArg = mm.NamedArguments.FirstOrDefault(a => a.Key == "Version");
                     if (!versionArg.Value.IsNull && versionArg.Value.Value is int v) version = v;
                     var minArg = mm.NamedArguments.FirstOrDefault(a => a.Key == "MinCompatibleVersion");
                     if (!minArg.Value.IsNull && minArg.Value.Value is int mc) minCompat = mc;
-                    var genArg = mm.NamedArguments.FirstOrDefault(a => a.Key == "GenerateClientApi");
-                    if (!genArg.Value.IsNull && genArg.Value.Value is false) clientCallable = false;
-
-                    var modeArg = mm.NamedArguments.FirstOrDefault(a => a.Key == "Mode");
-                    if (!modeArg.Value.IsNull && modeArg.Value.Value is int md) mode = md;
-                    // Legacy bool forms map to Query/Signal (never Optimistic-family).
-                    var queryArg = mm.NamedArguments.FirstOrDefault(a => a.Key == "Query");
-                    if (!queryArg.Value.IsNull && queryArg.Value.Value is true) mode = 6;
-                    var signalArg = mm.NamedArguments.FirstOrDefault(a => a.Key == "Signal");
-                    if (!signalArg.Value.IsNull && signalArg.Value.Value is true) mode = 7;
                 }
 
-                if (!clientCallable) continue;
+                var modeName = Utilities.MetaMethodFacts.EffectiveModeName(mm);
 
-                if (mode == ModeServerPatch)
+                if (modeName == "ServerPatch")
                     return true; // always patches → needs the copy unconditionally
-                if ((mode == ModeOptimistic || mode == ModeServer || mode == ModeCrossOptimistic)
+                if ((modeName == "Optimistic" || modeName == "Server" || modeName == "CrossOptimistic" || modeName == "Notification")
                     && (version > minCompat || configHasBoundary))
                     return true; // runs a divergent local/replay body → force-downgradeable to ServerPatch
             }

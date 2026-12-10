@@ -271,8 +271,10 @@ namespace SharedMeta.Core.Transport
         /// signature drift (Case 4) even when alias/version match.</summary>
         public ulong ArgHash { get; init; }
 
-        /// <summary>Mirror of <c>[MetaMethod(GenerateClientApi = false)]</c>. Methods with this
-        /// flag are server-only; if a client claims to know one, it is always rejected.</summary>
+        /// <summary>Mirror of <c>[MetaMethod(GenerateClientApi = false)]</c> (implied by
+        /// <c>Notification</c>). Clients can never originate the method, but still replay its
+        /// broadcasts: an older client version of it is force-patched on broadcasts, never routed
+        /// as a call.</summary>
         public bool GenerateClientApi { get; init; } = true;
 
         /// <summary>

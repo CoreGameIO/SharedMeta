@@ -3,8 +3,8 @@
 > Single source of truth for architectural decisions, chosen technologies, and their rationale.
 > Maintained alongside the codebase. Check this document when evaluating consistency of new changes.
 
-**Current version:** 0.53.0  
-**Last updated:** 2026-12-08 (version history: 0.53.0; sections on 0.42–0.53 changes not yet written up)
+**Current version:** 0.54.0  
+**Last updated:** 2026-12-10 (version history: 0.54.0; sections on 0.42–0.54 changes not yet written up)
 
 ---
 
@@ -597,6 +597,7 @@ The same business code runs on Orleans server and local backend without modifica
 
 | Version | Architectural change |
 |---|---|
+| 0.54.0 | **Version fallback covers server-originated methods.** A method clients cannot call (`Notification`, `GenerateClientApi = false`) is still replayed by every subscriber, so a changed body diverges on old clients the same way a client-called one does. Negotiation now falls back for it like for any method: the server→client id is mapped and the method is `ForceServerPatch`, while the client→server entry stays empty so a call from the client is still refused. The entity grain reads force-patched methods from the server→client map, which covers both directions. Patch-tracking copy generation and config-boundary force-patch count these methods too. |
 | 0.53.0 | **Client metrics reporting.** Percentiles cannot be averaged, so clients do not compute them: each `MetaClient` counts samples into fixed buckets shared with the server (`ClientMetricBuckets`) and posts the delta since its last accepted report over plain HTTP (`POST /meta/client-metrics`, serialized by `IMetaSerializer`, not the game hub — it must work when connecting fails). The server adds the buckets of all clients and exports Prometheus classic histograms as cumulative observable counters, so `histogram_quantile` gives fleet-wide p50/p90/p99. Client data never becomes a label unchecked: a metric must be declared (`ClientMetricDefinition`, the allowlist), service / method fold through the server's own method table like server metrics, other tag values are capped, platform is a closed set, version is cut to major.minor, counts and sums are checked against the buckets. Raw data goes to `IClientMetricsSink`. Client calls now carry the execution mode they ran in (`MetaCallModes`, shared with server tags). |
 | 0.52.0 | **Synchronous Notification callers.** A `Mode = Notification` method returning no value gets `void X(...)` next to `Task XAsync(...)` on every cross-entity caller and on `{Service}ServerApi`. A fire-and-forget call site needs no discarded Task, and stops compiling if the method leaves Notification instead of silently becoming an unawaited request/response call. A same-entity call to an async body that has not completed throws; failed OneWay sends are logged by the source grain. |
 | 0.51.0 | **Idempotent Optimistic calls.** An opted-in call carries a key (per-process client instance id + monotonic counter); the entity grain keeps, per player, the highest applied counter in its own state record (`EntityGrainState.AppliedCallMarksBytes`, written with the state) and answers a repeat with `AlreadyApplied` instead of executing it. The session record is not involved, so the check survives a hard kill of the process. With `PendingOnSessionLost = ResendIdempotent` the client keeps such calls across a lost session, renumbers them in the new session and sends them after the resubscribe snapshot. **Re-prediction:** pending Optimistic calls the session had not dispatched are re-run locally on top of a `Refreshed` snapshot instead of being erased by it. All new wire fields are optional; idempotency is on only when both sides send them. |
