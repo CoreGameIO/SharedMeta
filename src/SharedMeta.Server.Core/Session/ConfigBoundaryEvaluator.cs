@@ -80,16 +80,16 @@ namespace SharedMeta.Server.Core.Session
             if (triggeredConfigs == null) return result;
 
             // Map triggered config types back to the services binding them — only through methods
-            // the generator's PatchTrackingPolicy counts as force-patchable: client-callable, with a
-            // body the client runs. A service of only Query / ServerReplace / Signal / LocalQuery
+            // the generator's PatchTrackingPolicy counts as force-patchable: methods with a body
+            // the client executes locally or on broadcast replay (including GenerateClientApi=false
+            // and Notification). A service of only Query / ServerReplace / Signal / LocalQuery
             // methods never executes against the new config shape on the client, needs no
             // force-patch, and has no patch-tracked copy to give one — it must not be mistaken for a
             // service that opted out of patch tracking and be rejected.
             var seen = new HashSet<string>(System.StringComparer.Ordinal);
             foreach (var m in methods)
             {
-                if (!m.GenerateClientApi
-                    || m.Mode is not (ExecutionMode.Optimistic or ExecutionMode.Server or ExecutionMode.CrossOptimistic))
+                if (m.Mode is not (ExecutionMode.Optimistic or ExecutionMode.Server or ExecutionMode.CrossOptimistic or ExecutionMode.Notification))
                     continue;
                 bool binds = false;
                 foreach (var t in m.ConfigTypeFullNames)

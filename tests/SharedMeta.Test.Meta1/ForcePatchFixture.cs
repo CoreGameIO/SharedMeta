@@ -106,4 +106,53 @@ namespace SharedMeta.Test.Meta1
             State.Bumps++;
         }
     }
+
+    // ════════════════════════════════════════════════════════════════════════════
+    //  Server-only force-patch fixture — a state with ZERO client-callable methods.
+    //  Named IA0* so ApplyNotify sorts first in the assembly (GlobalIndex == 0),
+    //  exercising both server-only / Notification force-patch fan-out AND the
+    //  MethodId == 0 path in EntityGrain.SubscriberNeedsPatch.
+    // ════════════════════════════════════════════════════════════════════════════
+
+    [MemoryPackable]
+    public partial class ServerOnlyForcePatchState : ISharedState
+    {
+        [MemoryPackOrder(0)] public int Value { get; set; }
+        [MemoryPackOrder(1)] public int Notifications { get; set; }
+    }
+
+    [MetaService(StateType = typeof(ServerOnlyForcePatchState))]
+    public interface IA0ServerOnlyForcePatchService : IMetaService
+    {
+        [MetaMethod(Alias = "ApplyNotify", Mode = ExecutionMode.Notification, Version = 1)]
+        void ApplyNotify(int delta);
+
+        [MetaMethod(Alias = "ApplyServer", Mode = ExecutionMode.Server, GenerateClientApi = false, Version = 1)]
+        int ApplyServer(int delta);
+
+        [MetaMethod(Alias = "ApplyServerPatch", Mode = ExecutionMode.ServerPatch, GenerateClientApi = false)]
+        int ApplyServerPatch(int delta);
+    }
+
+    [MetaServiceImpl(typeof(IA0ServerOnlyForcePatchService), typeof(ServerOnlyForcePatchState))]
+    public partial class A0ServerOnlyForcePatchService : IA0ServerOnlyForcePatchService
+    {
+        public void ApplyNotify(int delta)
+        {
+            State.Value += delta;
+            State.Notifications++;
+        }
+
+        public int ApplyServer(int delta)
+        {
+            State.Value += delta;
+            return State.Value;
+        }
+
+        public int ApplyServerPatch(int delta)
+        {
+            State.Value += delta;
+            return State.Value;
+        }
+    }
 }

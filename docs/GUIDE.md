@@ -1166,7 +1166,7 @@ public void Attack(Card card)
 
 You usually **don't** need to write `PatchState` by hand. When a service is **force-patch-able**, the generator emits a `{Impl}_PatchTracked` copy of the impl where `State` is rebound to the wrapper — so ordinary `State.X = …` writes (and `private TState s => State;` aliases) track transparently. The server dispatcher routes to the copy whenever patch tracking is active (`MetaContext.PatchWrapper != null`): force-patch, `ServerPatch` mode, or deep desync.
 
-A service is force-patch-able when it declares a client-callable `Optimistic` / `Server` / `CrossOptimistic` method with `Version > MinCompatibleVersion`, or its bound config carries `[MetaConfigStructureBoundary]`, or any `ServerPatch` method. (All those modes run a divergent local/replay body on the client; `Query` / `Signal` / `Notification` / `Local` / `ServerReplace` don't, so a config boundary alone doesn't make an all-server service force-patch-able.)
+A service is force-patch-able when it declares an `Optimistic` / `Server` / `CrossOptimistic` / `Notification` method (including `GenerateClientApi = false`) with `Version > MinCompatibleVersion`, or its bound config carries `[MetaConfigStructureBoundary]`, or any `ServerPatch` method (regardless of `GenerateClientApi`). (All those modes run a divergent local or broadcast-replay body on subscribed clients; `Query` / `Signal` / `LocalQuery` / `ServerReplace` don't, so a config boundary alone doesn't make a service of only those modes force-patch-able.)
 
 - **Per-state, including siblings.** The copy is emitted for *every* service on a force-patch-able state, because a force-patched call fans out across sibling services on the same state (e.g. `ProfileService.BuyEnergy` → `EnergyService.AddPurchasedEnergy` via `GetIEnergyServiceSiblingAsync`). `ResolveSiblingByType` hands out the sibling's copy under patch tracking, so the sibling's mutations to the shared state land in the diff instead of bypassing the wrapper.
 - **Opt out** with `[MetaService(PatchTracking = false)]` when a body can't be expressed in the copy-compatible style (see the wrapper-typed-helper rule under *Deep Desync*). Opting out generates no copy and **rejects** force-patch clients at negotiation (method-level → `Rejected`; config-boundary → subscribe rejected with a `FeatureRequirement`) rather than shipping an empty patch. Opt-out does not suppress the copy when a *sibling* on the same state forces tracking — the copy is still needed to track that service; opt-out only governs the per-method negotiation verdict.
@@ -1448,7 +1448,7 @@ public partial class ProfileService : IProfileService
 
 **Contract:**
 - Return type must be `void`, `Task` or `ValueTask` — no `Task<T>` / `ValueTask<T>` (there is no return value)
-- `GenerateClientApi = false` is implicit — clients never originate Notifications. Enforced on both sides since 0.35.0: no client API is generated, the dispatcher rejects a client-originated call, and negotiation marks the method `Rejected` while still mapping server→client so broadcasts replay normally. Before 0.35.0 only the client-side suppression happened, so a forged packet carrying the method id reached the body.
+- `GenerateClientApi = false` is implicit — clients never originate Notifications. Enforced on both sides since 0.35.0: no client API is generated, the dispatcher rejects a client-originated call, and negotiation marks the method `Rejected` while still mapping server→client so broadcasts replay normally. Subscribers replay the body, so a changed body needs a `Version` bump like any replayed method (§20 *Changing a body without changing its arguments*). Before 0.35.0 only the client-side suppression happened, so a forged packet carrying the method id reached the body.
 - Cannot combine with `Sync`, `SkipServerOnFalse`, `ForcePersist`
 - Cannot be overridden at runtime — structural trait
 **Server routing:** caller-grain dispatches via `IEntityGrain.HandleCallFromEntityOneWayAsync` (marked Orleans `[OneWay]`). Source grain does not wait for the target; a failed send is logged by the source grain. The target grain processes the call body normally (state mutates, broadcasts to its own subscribers, persists if `ForcePersist` was set on the impl method) but the `EntityCallResult` is discarded. No `CrossEntityCallInfo` is recorded into the caller's replay payload, so client-side replay reads nothing for this call site.
@@ -4801,8 +4801,8 @@ public enum MethodStatus : byte { Ok, ForceServerPatch, Rejected }
 
 **What the per-method `Statuses[clientId]` verdict can be:**
 - `Ok` (default) — the client's `Version` exactly matches a version the server still declares; call proceeds normally on the wire.
-- `ForceServerPatch` — the client's `Version` isn't declared on the server but falls back to a higher arg-compatible body at/above `MinCompatibleVersion`, **and the service can produce a patch** (`PatchTrackingAvailable`); the client's local body would diverge, so it downgrades to ServerPatch (server runs the authoritative body, ships a diff). Self-clears once the client ships at the declared version.
-- `Rejected` — method missing on the server, flagged `GenerateClientApi = false`, no arg-compatible body (`ArgHash` mismatch), the client's `Version` is below the fallback entry's `MinCompatibleVersion`, **or** the fallback would force ServerPatch but the service opted out of patch tracking (`[MetaService(PatchTracking = false)]` → `PatchTrackingAvailable = false`, no copy, can't ship a diff). Client gate throws `IncompatibleFeatureException` locally without going to the wire. (Config-boundary force-patch on a patch-tracking-disabled service rejects at *subscribe* instead — `EntityGrain` throws `IncompatibleFeatureException` with a `FeatureRequirement` before any state mutation.)
+- `ForceServerPatch` — the client's `Version` isn't declared on the server but falls back to a higher arg-compatible body at/above `MinCompatibleVersion`, **and the service can produce a patch** (`PatchTrackingAvailable`); the client's local body would diverge, so it downgrades to ServerPatch (server runs the authoritative body, ships a diff). Self-clears once the client ships at the declared version. For a fallback that is `GenerateClientApi = false` / `Notification` only the broadcast direction applies: the client gets patches instead of replaying, and a call from it is still refused.
+- `Rejected` — method missing on the server, an exact version flagged `GenerateClientApi = false` (its broadcasts still map and replay), no arg-compatible body (`ArgHash` mismatch), the client's `Version` is below the fallback entry's `MinCompatibleVersion`, **or** the fallback would force ServerPatch but the service opted out of patch tracking (`[MetaService(PatchTracking = false)]` → `PatchTrackingAvailable = false`, no copy, can't ship a diff). Client gate throws `IncompatibleFeatureException` locally without going to the wire. (Config-boundary force-patch on a patch-tracking-disabled service rejects at *subscribe* instead — `EntityGrain` throws `IncompatibleFeatureException` with a `FeatureRequirement` before any state mutation.)
 
 **Tracing the handshake:** both sides log INFO entries at every phase transition. Run client + server with logging enabled to verify they understand each other:
 ```
@@ -4834,6 +4834,32 @@ Each version is a separate dispatcher case, so the server routes an old client's
 
 1. **Signature negotiation** catches accidental breaking changes at connection time
 2. **Method versions** enable intentional coexistence of old and new method signatures
+
+#### Changing a body without changing its arguments
+
+To fix or change what a method does while old clients stay connected, replace the body and raise `Version`; do **not** keep the old version declared:
+
+```csharp
+// was: [MetaMethod(Mode = ExecutionMode.Server)]   (Version 0)
+[MetaMethod(Mode = ExecutionMode.Server, Version = 1)]
+int ClaimReward(string rewardId);   // same arguments, new body
+```
+
+A client still at version 0 finds no exact match, falls back to version 1 (same `ArgHash`, at/above `MinCompatibleVersion`) and gets `ForceServerPatch`: the server runs the new body and sends that client a diff instead of a replay. Keeping version 0 declared would give the old client `Ok`, and it would replay its old body.
+
+| Mode | Raise `Version` when the body changes? |
+|---|---|
+| `Optimistic` / `Server` / `CrossOptimistic` | Yes — the client runs the body locally or replays it |
+| `Notification`, any mode with `GenerateClientApi = false` | Yes — subscribers replay its broadcasts; an old client gets patches, and still cannot call it |
+| `ServerPatch` / `ServerReplace` | No — clients only apply the diff / snapshot |
+| `Query` / `Signal` | No — nothing is replayed |
+
+- Arguments must stay the same; a different `ArgHash` rejects the old client. To change arguments, declare a new version next to the old one (example above).
+- The service needs patch tracking (the default); with `[MetaService(PatchTracking = false)]` the old client is rejected instead.
+- `MinCompatibleVersion = N` on the new version rejects clients below `N` instead of patching them.
+- Code naming the id (`GameMethodIds.IFoo_ClaimReward_v0`, e.g. in `SetMode`) must move to `_v1`.
+- When a `CrossOptimistic` method A calls a versioned method B on another entity, raise A's `Version` too: an old client runs B's old body inside A, and the caller is excluded from B's broadcast. With A force-patched, the client sends A as a plain call and receives B's patch.
+- A change of config structure, not of code, is covered by `[MetaConfigStructureBoundary]` on the config instead.
 
 ### Several Service Assemblies (`[MetaMethodIdRange]`)
 

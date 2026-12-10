@@ -1103,6 +1103,8 @@ The build tells you where the patch is coarser than it could be — it is still 
 
 Opt a service out with `[MetaService(PatchTracking = false)]`; force-patch clients are then refused instead of being served an empty patch.
 
+**Fixing a method while old builds are live:** keep its arguments, replace the body and raise `[MetaMethod(Version = …)]`, without keeping the old version. Old builds then receive the new result as a patch until they update. This applies to every method clients run or replay, server-only and `Notification` methods included; `ServerPatch` / `ServerReplace` methods need no bump.
+
 ---
 
 ## Calling a Service from Server Code (0.35.0+)

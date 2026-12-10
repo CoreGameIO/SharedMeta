@@ -573,16 +573,15 @@ namespace SharedMeta.Server.Core.Grains
             };
             _subscriberRefs[playerId] = sessionManager;
 
-            // Force-patch declarations come from the silo-local annotation cache. Walk Statuses[]
-            // for ForceServerPatch entries and translate each client method id to its server-side
-            // counterpart; the translation drops anything the server doesn't know
-            // (clientToServer[i] == ushort.MaxValue), so foreign entries can't false-trigger.
+            // Force-patch declarations come from the silo-local annotation cache. Walk
+            // ServerToClient[serverId] → clientId and check Statuses[clientId] == ForceServerPatch.
+            // Walking ServerToClient (rather than clientToServer) covers both client-callable
+            // methods and server-only broadcast methods (Notification / GenerateClientApi=false),
+            // whose clientToServer entries stay at ushort.MaxValue to block forged client RPCs.
             ClientSignatureAnnotated? annotated = null;
-            ushort[]? clientToServer = null;
             if (clientSignatureHash != 0 && _signatureRegistry != null)
             {
                 annotated = await _signatureRegistry.TryGetAnnotatedAsync(clientSignatureHash);
-                clientToServer = await _signatureRegistry.TryGetClientToServerMapAsync(clientSignatureHash);
             }
 
             // Always drop prior contributions unconditionally — even when the new list is
@@ -593,17 +592,19 @@ namespace SharedMeta.Server.Core.Grains
                 foreach (var id in prior)
                     DecrementMethodRef(id);
             }
-            if (annotated != null && clientToServer != null && _serverSignature != null)
+            if (annotated != null && _serverSignature != null)
             {
                 EnsureForcePatchRefs();
                 var contributions = new List<ushort>();
                 var statuses = annotated.Statuses;
-                int max = statuses.Length < clientToServer.Length ? statuses.Length : clientToServer.Length;
-                for (ushort clientId = 0; clientId < max; clientId++)
+                var serverToClient = annotated.ServerToClient;
+                for (int i = 0; i < serverToClient.Length; i++)
                 {
+                    var clientId = serverToClient[i];
+                    if (clientId == ClientSignatureAnnotated.UnknownClientMethodId || clientId >= statuses.Length)
+                        continue;
                     if (statuses[clientId] != MethodStatus.ForceServerPatch) continue;
-                    var serverId = clientToServer[clientId];
-                    if (serverId == ushort.MaxValue) continue;  // signature drift — server doesn't know this method
+                    var serverId = (ushort)i;
                     contributions.Add(serverId);
                     IncrementMethodRef(serverId);
                 }
@@ -2033,7 +2034,7 @@ namespace SharedMeta.Server.Core.Grains
                 for (int i = 0; i < svc.Count; i++)
                     if (svc[i] == serviceName) return true;
             }
-            if (methodId != 0 && _subscriberForcePatchContributions.TryGetValue(playerId, out var meth))
+            if (_subscriberForcePatchContributions.TryGetValue(playerId, out var meth))
             {
                 for (int i = 0; i < meth.Count; i++)
                     if (meth[i] == methodId) return true;

@@ -20,6 +20,9 @@ public class ClientSignatureAnnotatedShapeTests
 
         public ClientSignatureAnnotated ComputeAnnotatedForTest(MetaClientSignature sig)
             => ComputeAnnotatedAndMap(sig).Item1;
+
+        public (ClientSignatureAnnotated Annotated, ushort[] ClientToServer) ComputeAnnotatedAndMapForTest(MetaClientSignature sig)
+            => ComputeAnnotatedAndMap(sig);
     }
 
     private static MetaServerSignature ServerSig(ulong hash, params ServerMethodEntry[] methods)
@@ -320,5 +323,76 @@ public class ClientSignatureAnnotatedShapeTests
 
         Assert.Equal(a.Statuses, b.Statuses);
         Assert.Equal(a.ServerToClient, b.ServerToClient);
+    }
+
+    [Fact]
+    public void ExactMatch_GenerateClientApiFalse_ArgHashMismatch_RejectedAndSentinel()
+    {
+        // Exact (Service, Alias, Version) on a server-only method, but arg shape drifted —
+        // broadcast must not map to a handler that would fail deserializing wire arguments.
+        var server = ServerSig(0xA, SM("ISvc", "Notify", 0, 0, argHash: 0xAA, genClientApi: false));
+        var client = ClientSig(0xB, CM("ISvc", "Notify", 0, 0, argHash: 0xBB));
+
+        var (ann, c2s) = new TestableRegistry(server).ComputeAnnotatedAndMapForTest(client);
+
+        Assert.Equal(MethodStatus.Rejected, ann.Statuses[0]);
+        Assert.Equal(ClientSignatureAnnotated.UnknownClientMethodId, ann.ServerToClient[0]);
+        Assert.Equal(ushort.MaxValue, c2s[0]);
+    }
+
+    [Fact]
+    public void Fallback_GenerateClientApiFalse_ForceServerPatch_ServerToClientMapped_ClientToServerBlocked()
+    {
+        // Server bumped a Notification / GenerateClientApi=false method to v1 (floor 0).
+        // Old v0 client gets ForceServerPatch + ServerToClient translation so broadcasts ship
+        // patches instead of dropping, while clientToServer stays ushort.MaxValue so forged
+        // client RPCs remain rejected.
+        var server = ServerSig(0xA, SM("ISvc", "Notify", 1, 0, argHash: 0xAA, genClientApi: false, patchTracking: true));
+        var client = ClientSig(0xB, CM("ISvc", "Notify", 0, 0, argHash: 0xAA));
+
+        var (ann, c2s) = new TestableRegistry(server).ComputeAnnotatedAndMapForTest(client);
+
+        Assert.Equal(MethodStatus.ForceServerPatch, ann.Statuses[0]);
+        Assert.Equal((ushort)0, ann.ServerToClient[0]);
+        Assert.Equal(ushort.MaxValue, c2s[0]);
+    }
+
+    [Fact]
+    public void Fallback_GenerateClientApiFalse_ArgHashMismatch_RejectedAndSentinel()
+    {
+        var server = ServerSig(0xA, SM("ISvc", "Notify", 1, 0, argHash: 0xAA, genClientApi: false, patchTracking: true));
+        var client = ClientSig(0xB, CM("ISvc", "Notify", 0, 0, argHash: 0xBB));
+
+        var (ann, c2s) = new TestableRegistry(server).ComputeAnnotatedAndMapForTest(client);
+
+        Assert.Equal(MethodStatus.Rejected, ann.Statuses[0]);
+        Assert.Equal(ClientSignatureAnnotated.UnknownClientMethodId, ann.ServerToClient[0]);
+        Assert.Equal(ushort.MaxValue, c2s[0]);
+    }
+
+    [Fact]
+    public void Fallback_GenerateClientApiFalse_OptedOutPatchTracking_RejectedAndSentinel()
+    {
+        var server = ServerSig(0xA, SM("ISvc", "Notify", 1, 0, argHash: 0xAA, genClientApi: false, patchTracking: false));
+        var client = ClientSig(0xB, CM("ISvc", "Notify", 0, 0, argHash: 0xAA));
+
+        var (ann, c2s) = new TestableRegistry(server).ComputeAnnotatedAndMapForTest(client);
+
+        Assert.Equal(MethodStatus.Rejected, ann.Statuses[0]);
+        Assert.Equal(ClientSignatureAnnotated.UnknownClientMethodId, ann.ServerToClient[0]);
+        Assert.Equal(ushort.MaxValue, c2s[0]);
+    }
+
+    [Fact]
+    public void Fallback_GenerateClientApiFalse_BelowMinCompatibleVersion_RejectedAndSentinel()
+    {
+        var server = ServerSig(0xA, SM("ISvc", "Notify", 2, 0, argHash: 0xAA, minCompat: 1, genClientApi: false, patchTracking: true));
+        var client = ClientSig(0xB, CM("ISvc", "Notify", 0, 0, argHash: 0xAA));
+
+        var (ann, c2s) = new TestableRegistry(server).ComputeAnnotatedAndMapForTest(client);
+
+        Assert.Equal(MethodStatus.Rejected, ann.Statuses[0]);
+        Assert.Equal(ClientSignatureAnnotated.UnknownClientMethodId, ann.ServerToClient[0]);
+        Assert.Equal(ushort.MaxValue, c2s[0]);
     }
 }

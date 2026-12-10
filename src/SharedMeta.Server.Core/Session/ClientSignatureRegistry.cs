@@ -281,6 +281,15 @@ namespace SharedMeta.Server.Core.Session
                 // ── Exact match: client's declared version is a live server surface ──────────
                 if (serverByKey.TryGetValue(exactKey, out var exact))
                 {
+                    if (clientMethod.ArgHash != exact.ArgHash)
+                    {
+                        // Same (Service, Alias, Version) but the wire arg-shape drifted (build
+                        // skew / hash collision) — can't safely round-trip or deserialize
+                        // broadcast arguments. Leave serverToClient at sentinel and reject.
+                        statuses[clientIdx] = MethodStatus.Rejected;
+                        continue;
+                    }
+
                     if (!exact.GenerateClientApi)
                     {
                         // GenerateClientApi=false forbids the CLIENT-INITIATED direction only:
@@ -298,14 +307,6 @@ namespace SharedMeta.Server.Core.Session
                         continue;
                     }
 
-                    if (clientMethod.ArgHash != exact.ArgHash)
-                    {
-                        // Same (Service, Alias, Version) but the wire arg-shape drifted (build
-                        // skew / hash collision) — can't safely round-trip. Reject.
-                        statuses[clientIdx] = MethodStatus.Rejected;
-                        continue;
-                    }
-
                     // Exact version + arg-compatible + client-callable → run locally as declared.
                     // No MinCompatibleVersion gate here: declaring this exact version IS the
                     // statement "clients at this version run it locally." The floor only governs
@@ -317,12 +318,16 @@ namespace SharedMeta.Server.Core.Session
                 }
 
                 // ── Version fallback: no exact version, find the newest arg-compatible body ──
+                // Includes GenerateClientApi=false (and Notification) methods: subscribers still
+                // replay their broadcasts locally, so a version-bumped server-only method must
+                // fall back to ForceServerPatch on broadcasts rather than dropping to sentinel.
+                // ArgHash match is still required because generated broadcast handlers unpack
+                // ArgsBytes before branching on PatchBytes.
                 ServerMethodEntry? fallback = null;
                 if (serverByAlias.TryGetValue((clientMethod.ServiceName, clientMethod.Alias), out var candidates))
                 {
                     foreach (var cand in candidates) // highest Version first
                     {
-                        if (!cand.GenerateClientApi) continue;
                         if (cand.ArgHash != clientMethod.ArgHash) continue;
                         fallback = cand;
                         break;
@@ -358,10 +363,13 @@ namespace SharedMeta.Server.Core.Session
                     continue;
                 }
 
-                // Force ServerPatch: route the client's RPC to the fallback (authoritative) body
-                // and translate its broadcasts back to the client's local handler, which applies
-                // the patch.
-                clientToServer[clientIdx] = fallback.GlobalIndex;
+                // Force ServerPatch: translate broadcasts back to the client's local handler
+                // (which applies the patch instead of replaying its stale body) and, when the
+                // target is client-callable, route inbound client RPCs to the fallback body.
+                // For GenerateClientApi=false / Notification targets, leave clientToServer at
+                // ushort.MaxValue so forged client RPCs are still rejected at MetaConnectionHandler.
+                if (fallback.GenerateClientApi)
+                    clientToServer[clientIdx] = fallback.GlobalIndex;
                 serverToClient[fallback.GlobalIndex] = clientIdx;
                 statuses[clientIdx] = MethodStatus.ForceServerPatch;
             }
