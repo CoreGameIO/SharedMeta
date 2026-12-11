@@ -56,7 +56,7 @@ public sealed class MetaInspectorEvent
     public int? MethodId { get; set; }
     public string? Service { get; set; }
     public string? Method { get; set; }
-    /// <summary>rpc / cross_entity / trigger / nested / query / signal / init.</summary>
+    /// <summary>rpc / cross_entity / trigger / nested / query / signal / init / server_service.</summary>
     public string? CallKind { get; set; }
 
     /// <summary>Player id the call ran for (client calls), or the server caller id.</summary>

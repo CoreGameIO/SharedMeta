@@ -420,6 +420,12 @@ namespace SharedMeta.Core
         /// </summary>
         System.Buffers.IBufferWriter<byte> AcquireArgsBufferWriter()
             => new System.Buffers.ArrayBufferWriter<byte>();
+
+        /// <summary>
+        /// Optional diagnostic tap for <c>[ServerMetaService]</c> Recorder wrappers.
+        /// Null when no inspector / tracer is attached, keeping the fast path allocation-free.
+        /// </summary>
+        Diagnostics.IServerServiceCallTap? ServerServiceTap => null;
     }
 
     /// <summary>

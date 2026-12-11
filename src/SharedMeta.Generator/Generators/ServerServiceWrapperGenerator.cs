@@ -51,6 +51,36 @@ namespace SharedMeta.Generator.Generators
         private static string Arguments(IMethodSymbol method)
             => string.Join(", ", method.Parameters.Select(p => RefPrefix(p) + "@" + p.Name));
 
+        private static string TypeParameters(IMethodSymbol method)
+            => method.TypeParameters.Length == 0
+                ? ""
+                : "<" + string.Join(", ", method.TypeParameters.Select(tp => tp.Name)) + ">";
+
+        private static string TypeConstraints(IMethodSymbol method)
+        {
+            if (method.TypeParameters.Length == 0) return "";
+            var sb = new StringBuilder();
+            foreach (var tp in method.TypeParameters)
+            {
+                var parts = new List<string>();
+                if (tp.HasReferenceTypeConstraint)
+                    parts.Add(tp.ReferenceTypeConstraintNullableAnnotation == NullableAnnotation.Annotated ? "class?" : "class");
+                else if (tp.HasUnmanagedTypeConstraint)
+                    parts.Add("unmanaged");
+                else if (tp.HasValueTypeConstraint)
+                    parts.Add("struct");
+                else if (tp.HasNotNullConstraint)
+                    parts.Add("notnull");
+                foreach (var ct in tp.ConstraintTypes)
+                    parts.Add(ct.ToDisplayString(TypeFormat));
+                if (tp.HasConstructorConstraint)
+                    parts.Add("new()");
+                if (parts.Count > 0)
+                    sb.Append(" where ").Append(tp.Name).Append(" : ").Append(string.Join(", ", parts));
+            }
+            return sb.ToString();
+        }
+
         private static string RefPrefix(IParameterSymbol p) => p.RefKind switch
         {
             RefKind.Ref => "ref ",
@@ -82,49 +112,454 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("        }");
             sb.AppendLine();
 
+            bool needsTaskVoid = false;
+            bool needsTaskResult = false;
+            bool needsValueTaskVoid = false;
+            bool needsValueTaskResult = false;
+
+            var methodIdx = 0;
+            var tracedHelpers = new StringBuilder();
+
             foreach (var method in methods)
-                GenerateRecorderMethod(sb, method, interfaceName);
+            {
+                if (Awaitables.TryUnwrap(method.ReturnType, out var result, out var isValueTask))
+                {
+                    if (isValueTask)
+                    {
+                        if (result == null) needsValueTaskVoid = true;
+                        else needsValueTaskResult = true;
+                    }
+                    else
+                    {
+                        if (result == null) needsTaskVoid = true;
+                        else needsTaskResult = true;
+                    }
+                }
+                GenerateRecorderMethod(sb, tracedHelpers, method, interfaceName, methodIdx++);
+            }
+
+            if (tracedHelpers.Length > 0) sb.Append(tracedHelpers);
+            EmitTapSafeHelpers(sb);
+            if (needsTaskVoid) EmitTaskVoidHelpers(sb);
+            if (needsTaskResult) EmitTaskResultHelpers(sb);
+            if (needsValueTaskVoid) EmitValueTaskVoidHelpers(sb);
+            if (needsValueTaskResult) EmitValueTaskResultHelpers(sb);
 
             sb.AppendLine("    }");
             sb.AppendLine("}");
             return sb.ToString();
         }
 
-        private static void GenerateRecorderMethod(StringBuilder sb, IMethodSymbol method, string interfaceName)
+        private static void GenerateRecorderMethod(StringBuilder sb, StringBuilder tracedHelpers, IMethodSymbol method, string interfaceName, int methodIdx)
         {
             var methodName = method.Name;
+            var typeParams = TypeParameters(method);
+            var typeConstraints = TypeConstraints(method);
             var returnType = method.ReturnType.ToDisplayString(TypeFormat);
-            var call = $"_real.{methodName}({Arguments(method)})";
-            var isAwaitable = Awaitables.TryUnwrap(method.ReturnType, out var result, out _);
+            var call = $"_real.{methodName}{typeParams}({Arguments(method)})";
+            var isAwaitable = Awaitables.TryUnwrap(method.ReturnType, out var result, out var isValueTask);
+            var inputParams = method.Parameters.Where(p => p.RefKind != RefKind.Out).ToList();
+            var debugName = $"{interfaceName}.{methodName}";
 
-            sb.AppendLine($"        public {(isAwaitable ? "async " : "")}{returnType} {methodName}({Parameters(method)})");
+            // Keep awaitable entry points non-async so the fast path pays zero traced-local bloat and
+            // methods with in/ref/out or ref-struct parameters compile cleanly on netstandard2.1.
+            sb.AppendLine($"        public {returnType} {methodName}{typeParams}({Parameters(method)}){typeConstraints}");
             sb.AppendLine("        {");
+            sb.AppendLine("            var __tap = _context.ServerServiceTap;");
 
-            if (isAwaitable && result == null)
+            if (isAwaitable)
             {
-                sb.AppendLine($"            await {call};");
-                sb.AppendLine($"            if (_context.DebugEnabled) _context.WriteDebugInfo(\"{interfaceName}.{methodName}() -> void\");");
-            }
-            else if (isAwaitable)
-            {
-                sb.AppendLine($"            var result = await {call};");
-                sb.AppendLine("            _context.Writer.Write(result);");
-                sb.AppendLine($"            if (_context.DebugEnabled) _context.WriteDebugInfo($\"{interfaceName}.{methodName}() -> {{result}}\");");
-                sb.AppendLine("            return result;");
-            }
-            else if (method.ReturnsVoid)
-            {
-                sb.AppendLine($"            {call};");
-                sb.AppendLine($"            if (_context.DebugEnabled) _context.WriteDebugInfo(\"{interfaceName}.{methodName}() -> void\");");
+                var canUseAsyncHelper = !method.Parameters.Any(p => p.RefKind != RefKind.None || p.Type.IsRefLikeType);
+                EmitAwaitableMethodBody(sb, tracedHelpers, method, interfaceName, methodIdx, call, debugName, returnType, result, isValueTask, inputParams, canUseAsyncHelper);
             }
             else
             {
-                sb.AppendLine($"            var result = {call};");
-                sb.AppendLine("            _context.Writer.Write(result);");
-                sb.AppendLine($"            if (_context.DebugEnabled) _context.WriteDebugInfo($\"{interfaceName}.{methodName}() -> {{result}}\");");
-                sb.AppendLine("            return result;");
+                sb.AppendLine("            var __captureArgs = false;");
+                sb.AppendLine($"            var __scope = __tap is {{ IsEnabled: true }} ? __TapBegin(__tap, \"{interfaceName}\", \"{methodName}\", out __captureArgs) : null;");
+                EmitSyncMethodBody(sb, call, debugName, returnType, method.ReturnsVoid, method.ReturnType.IsRefLikeType, inputParams);
             }
 
+            sb.AppendLine("        }");
+            sb.AppendLine();
+        }
+
+        private static void EmitAwaitableMethodBody(
+            StringBuilder sb, StringBuilder tracedHelpers, IMethodSymbol method, string interfaceName, int methodIdx,
+            string call, string debugName, string returnType, ITypeSymbol? result, bool isValueTask,
+            List<IParameterSymbol> inputParams, bool canUseAsyncHelper)
+        {
+            var outParams = method.Parameters.Where(p => p.RefKind == RefKind.Out).ToList();
+
+            // Fast path when tap is absent or disabled: no Begin call, no traced locals in state machine.
+            // Synchronous exceptions from _real are captured into a faulted Task/ValueTask to match
+            // async semantics (and the traced path) identically whether or not Inspector is active.
+            sb.AppendLine("            if (__tap is not { IsEnabled: true })");
+            sb.AppendLine("            {");
+            sb.AppendLine("                try");
+            sb.AppendLine("                {");
+            if (result == null)
+            {
+                sb.AppendLine($"                    var __fastTask = {call};");
+                sb.AppendLine("                    if (!_context.DebugEnabled) return __fastTask;");
+                sb.AppendLine(isValueTask
+                    ? $"                    return __AwaitValueTaskVoidAsync(__fastTask, \"{debugName}\");"
+                    : $"                    return __AwaitTaskVoidAsync(__fastTask, \"{debugName}\");");
+            }
+            else
+            {
+                var resultType = result.ToDisplayString(TypeFormat);
+                sb.AppendLine(isValueTask
+                    ? $"                    return __AwaitValueTaskResultAsync<{resultType}>({call}, \"{debugName}\");"
+                    : $"                    return __AwaitTaskResultAsync<{resultType}>({call}, \"{debugName}\");");
+            }
+            sb.AppendLine("                }");
+            sb.AppendLine("                catch (global::System.Exception __ex)");
+            sb.AppendLine("                {");
+            foreach (var p in outParams)
+                sb.AppendLine($"                    @{p.Name} = default!;");
+            sb.AppendLine($"                    return {FaultedReturnExpr(result, isValueTask)};");
+            sb.AppendLine("                }");
+            sb.AppendLine("            }");
+
+            if (canUseAsyncHelper)
+            {
+                // Delegate to a private async helper so Begin runs inside an async ExecutionContext copy
+                // (prevents AsyncLocal leakage across concurrent Task.WhenAll calls).
+                var typeParams = TypeParameters(method);
+                var typeConstraints = TypeConstraints(method);
+                var helperName = $"__Traced_{method.Name}_{methodIdx}";
+                var helperParams = method.Parameters.Length == 0
+                    ? "global::SharedMeta.Core.Diagnostics.IServerServiceCallTap __tap"
+                    : "global::SharedMeta.Core.Diagnostics.IServerServiceCallTap __tap, " + Parameters(method);
+                var helperArgs = method.Parameters.Length == 0
+                    ? "__tap"
+                    : "__tap, " + Arguments(method);
+
+                sb.AppendLine($"            return {helperName}{typeParams}({helperArgs});");
+
+                tracedHelpers.AppendLine($"        private async {returnType} {helperName}{typeParams}({helperParams}){typeConstraints}");
+                tracedHelpers.AppendLine("        {");
+                tracedHelpers.AppendLine("            var __captureArgs = false;");
+                tracedHelpers.AppendLine($"            var __scope = __TapBegin(__tap, \"{interfaceName}\", \"{method.Name}\", out __captureArgs);");
+                tracedHelpers.AppendLine("            if (__scope == null)");
+                tracedHelpers.AppendLine("            {");
+                if (result == null)
+                {
+                    tracedHelpers.AppendLine($"                await {call};");
+                    tracedHelpers.AppendLine($"                if (_context.DebugEnabled) _context.WriteDebugInfo(\"{debugName}() -> void\");");
+                    tracedHelpers.AppendLine("                return;");
+                }
+                else
+                {
+                    tracedHelpers.AppendLine($"                var __res = await {call};");
+                    tracedHelpers.AppendLine("                _context.Writer.Write(__res);");
+                    tracedHelpers.AppendLine($"                if (_context.DebugEnabled) _context.WriteDebugInfo($\"{debugName}() -> {{__res}}\");");
+                    tracedHelpers.AppendLine("                return __res;");
+                }
+                tracedHelpers.AppendLine("            }");
+                tracedHelpers.AppendLine("            global::System.Exception? __err = null;");
+                if (result == null)
+                {
+                    tracedHelpers.AppendLine("            try");
+                    tracedHelpers.AppendLine("            {");
+                    EmitSetArgsBlock(tracedHelpers, "                ", inputParams);
+                    tracedHelpers.AppendLine($"                await {call};");
+                    tracedHelpers.AppendLine("            }");
+                    tracedHelpers.AppendLine("            catch (global::System.Exception __ex) { __err = __ex; throw; }");
+                    tracedHelpers.AppendLine("            finally { __TapEnd(__tap, __scope, null, false, __err); }");
+                    tracedHelpers.AppendLine($"            if (_context.DebugEnabled) _context.WriteDebugInfo(\"{debugName}() -> void\");");
+                }
+                else
+                {
+                    var resultType = result.ToDisplayString(TypeFormat);
+                    tracedHelpers.AppendLine($"            {resultType} __result = default!;");
+                    tracedHelpers.AppendLine("            bool __hasResult = false;");
+                    tracedHelpers.AppendLine("            try");
+                    tracedHelpers.AppendLine("            {");
+                    EmitSetArgsBlock(tracedHelpers, "                ", inputParams);
+                    tracedHelpers.AppendLine($"                __result = await {call};");
+                    tracedHelpers.AppendLine("                __hasResult = true;");
+                    tracedHelpers.AppendLine("            }");
+                    tracedHelpers.AppendLine("            catch (global::System.Exception __ex) { __err = __ex; throw; }");
+                    tracedHelpers.AppendLine("            finally { __TapEnd(__tap, __scope, __hasResult ? (object?)__result : null, __hasResult, __err); }");
+                    tracedHelpers.AppendLine("            _context.Writer.Write(__result);");
+                    tracedHelpers.AppendLine($"            if (_context.DebugEnabled) _context.WriteDebugInfo($\"{debugName}() -> {{__result}}\");");
+                    tracedHelpers.AppendLine("            return __result;");
+                }
+                tracedHelpers.AppendLine("        }");
+                tracedHelpers.AppendLine();
+                return;
+            }
+
+            // Fallback for awaitable methods with in/ref/out or ref-struct parameters (cannot be async).
+            // Restore MetaCallContext.Current synchronously in finally after starting _real and the
+            // async trace tail (both have already captured the child context), so caller flow never
+            // inherits the child span.
+            sb.AppendLine("            var __prevCtx = global::SharedMeta.Core.Diagnostics.MetaCallContext.Current;");
+            sb.AppendLine("            var __captureArgs = false;");
+            sb.AppendLine($"            var __scope = __TapBegin(__tap, \"{interfaceName}\", \"{method.Name}\", out __captureArgs);");
+            sb.AppendLine("            if (__scope == null)");
+            sb.AppendLine("            {");
+            sb.AppendLine("                global::SharedMeta.Core.Diagnostics.MetaCallContext.Current = __prevCtx;");
+            sb.AppendLine("                try");
+            sb.AppendLine("                {");
+            if (result == null)
+            {
+                sb.AppendLine($"                    var __declinedTask = {call};");
+                sb.AppendLine("                    if (!_context.DebugEnabled) return __declinedTask;");
+                sb.AppendLine(isValueTask
+                    ? $"                    return __AwaitValueTaskVoidAsync(__declinedTask, \"{debugName}\");"
+                    : $"                    return __AwaitTaskVoidAsync(__declinedTask, \"{debugName}\");");
+            }
+            else
+            {
+                var resultType = result.ToDisplayString(TypeFormat);
+                sb.AppendLine(isValueTask
+                    ? $"                    return __AwaitValueTaskResultAsync<{resultType}>({call}, \"{debugName}\");"
+                    : $"                    return __AwaitTaskResultAsync<{resultType}>({call}, \"{debugName}\");");
+            }
+            sb.AppendLine("                }");
+            sb.AppendLine("                catch (global::System.Exception __ex)");
+            sb.AppendLine("                {");
+            foreach (var p in outParams)
+                sb.AppendLine($"                    @{p.Name} = default!;");
+            sb.AppendLine($"                    return {FaultedReturnExpr(result, isValueTask)};");
+            sb.AppendLine("                }");
+            sb.AppendLine("            }");
+            sb.AppendLine("            try");
+            sb.AppendLine("            {");
+            EmitSetArgsBlock(sb, "                ", inputParams);
+            sb.AppendLine($"                var __pending = {call};");
+            if (result == null)
+            {
+                sb.AppendLine(isValueTask
+                    ? $"                return __TraceValueTaskVoidAsync(__pending, __tap, __scope, \"{debugName}\");"
+                    : $"                return __TraceTaskVoidAsync(__pending, __tap, __scope, \"{debugName}\");");
+            }
+            else
+            {
+                var resultType = result.ToDisplayString(TypeFormat);
+                sb.AppendLine(isValueTask
+                    ? $"                return __TraceValueTaskResultAsync<{resultType}>(__pending, __tap, __scope, \"{debugName}\");"
+                    : $"                return __TraceTaskResultAsync<{resultType}>(__pending, __tap, __scope, \"{debugName}\");");
+            }
+            sb.AppendLine("            }");
+            sb.AppendLine("            catch (global::System.Exception __ex)");
+            sb.AppendLine("            {");
+            sb.AppendLine("                __TapEnd(__tap, __scope, null, false, __ex);");
+            foreach (var p in outParams)
+                sb.AppendLine($"                @{p.Name} = default!;");
+            sb.AppendLine($"                return {FaultedReturnExpr(result, isValueTask)};");
+            sb.AppendLine("            }");
+            sb.AppendLine("            finally");
+            sb.AppendLine("            {");
+            sb.AppendLine("                global::SharedMeta.Core.Diagnostics.MetaCallContext.Current = __prevCtx;");
+            sb.AppendLine("            }");
+        }
+
+        private static string FaultedReturnExpr(ITypeSymbol? result, bool isValueTask)
+        {
+            if (result == null)
+            {
+                return isValueTask
+                    ? "new global::System.Threading.Tasks.ValueTask(global::System.Threading.Tasks.Task.FromException(__ex))"
+                    : "global::System.Threading.Tasks.Task.FromException(__ex)";
+            }
+            var resultType = result.ToDisplayString(TypeFormat);
+            return isValueTask
+                ? $"new global::System.Threading.Tasks.ValueTask<{resultType}>(global::System.Threading.Tasks.Task.FromException<{resultType}>(__ex))"
+                : $"global::System.Threading.Tasks.Task.FromException<{resultType}>(__ex)";
+        }
+
+        private static void EmitSyncMethodBody(
+            StringBuilder sb, string call, string debugName, string returnType, bool returnsVoid, bool returnIsRefLike, List<IParameterSymbol> inputParams)
+        {
+            // Fast path when tap is inactive or declined
+            sb.AppendLine("            if (__scope == null)");
+            sb.AppendLine("            {");
+            if (returnsVoid)
+            {
+                sb.AppendLine($"                {call};");
+                sb.AppendLine($"                if (_context.DebugEnabled) _context.WriteDebugInfo(\"{debugName}() -> void\");");
+                sb.AppendLine("                return;");
+            }
+            else
+            {
+                sb.AppendLine($"                var __res = {call};");
+                sb.AppendLine("                _context.Writer.Write(__res);");
+                sb.AppendLine($"                if (_context.DebugEnabled) _context.WriteDebugInfo($\"{debugName}() -> {{__res}}\");");
+                sb.AppendLine("                return __res;");
+            }
+            sb.AppendLine("            }");
+
+            // Traced path
+            sb.AppendLine("            global::System.Exception? __err = null;");
+            if (returnsVoid)
+            {
+                sb.AppendLine("            try");
+                sb.AppendLine("            {");
+                EmitSetArgsBlock(sb, "                ", inputParams);
+                sb.AppendLine($"                {call};");
+                sb.AppendLine("            }");
+                sb.AppendLine("            catch (global::System.Exception __ex)");
+                sb.AppendLine("            {");
+                sb.AppendLine("                __err = __ex;");
+                sb.AppendLine("                throw;");
+                sb.AppendLine("            }");
+                sb.AppendLine("            finally");
+                sb.AppendLine("            {");
+                sb.AppendLine("                __TapEnd(__tap!, __scope, null, false, __err);");
+                sb.AppendLine("            }");
+                sb.AppendLine($"            if (_context.DebugEnabled) _context.WriteDebugInfo(\"{debugName}() -> void\");");
+            }
+            else
+            {
+                var endResultExpr = returnIsRefLike ? "\"(ref struct)\"" : "__hasResult ? (object?)__result : null";
+                sb.AppendLine($"            {returnType} __result = default!;");
+                sb.AppendLine("            bool __hasResult = false;");
+                sb.AppendLine("            try");
+                sb.AppendLine("            {");
+                EmitSetArgsBlock(sb, "                ", inputParams);
+                sb.AppendLine($"                __result = {call};");
+                sb.AppendLine("                __hasResult = true;");
+                sb.AppendLine("            }");
+                sb.AppendLine("            catch (global::System.Exception __ex)");
+                sb.AppendLine("            {");
+                sb.AppendLine("                __err = __ex;");
+                sb.AppendLine("                throw;");
+                sb.AppendLine("            }");
+                sb.AppendLine("            finally");
+                sb.AppendLine("            {");
+                sb.AppendLine($"                __TapEnd(__tap!, __scope, {endResultExpr}, __hasResult, __err);");
+                sb.AppendLine("            }");
+                sb.AppendLine("            _context.Writer.Write(__result);");
+                sb.AppendLine($"            if (_context.DebugEnabled) _context.WriteDebugInfo($\"{debugName}() -> {{__result}}\");");
+                sb.AppendLine("            return __result;");
+            }
+        }
+
+        private static void EmitSetArgsBlock(StringBuilder sb, string indent, List<IParameterSymbol> inputParams)
+        {
+            if (inputParams.Count == 0) return;
+            sb.AppendLine($"{indent}if (__captureArgs)");
+            sb.AppendLine($"{indent}{{");
+            sb.AppendLine($"{indent}    __TapSetArgs(__tap!, __scope, new global::System.Collections.Generic.KeyValuePair<string, object?>[]");
+            sb.AppendLine($"{indent}    {{");
+            foreach (var p in inputParams)
+            {
+                var valExpr = p.Type.IsRefLikeType ? "\"(ref struct)\"" : "@" + p.Name;
+                sb.AppendLine($"{indent}        new global::System.Collections.Generic.KeyValuePair<string, object?>(\"{p.Name}\", {valExpr}),");
+            }
+            sb.AppendLine($"{indent}    }});");
+            sb.AppendLine($"{indent}}}");
+        }
+
+        private static void EmitTapSafeHelpers(StringBuilder sb)
+        {
+            sb.AppendLine("        private static object? __TapBegin(global::SharedMeta.Core.Diagnostics.IServerServiceCallTap tap, string service, string method, out bool captureArgs)");
+            sb.AppendLine("        {");
+            sb.AppendLine("            try { return tap.Begin(service, method, out captureArgs); }");
+            sb.AppendLine("            catch { captureArgs = false; return null; }");
+            sb.AppendLine("        }");
+            sb.AppendLine();
+            sb.AppendLine("        private static void __TapSetArgs(global::SharedMeta.Core.Diagnostics.IServerServiceCallTap tap, object scope, global::System.Collections.Generic.KeyValuePair<string, object?>[] args)");
+            sb.AppendLine("        {");
+            sb.AppendLine("            try { tap.SetArgs(scope, args); }");
+            sb.AppendLine("            catch { }");
+            sb.AppendLine("        }");
+            sb.AppendLine();
+            sb.AppendLine("        private static void __TapEnd(global::SharedMeta.Core.Diagnostics.IServerServiceCallTap tap, object scope, object? result, bool hasResult, global::System.Exception? error)");
+            sb.AppendLine("        {");
+            sb.AppendLine("            try { tap.End(scope, result, hasResult, error); }");
+            sb.AppendLine("            catch { }");
+            sb.AppendLine("        }");
+            sb.AppendLine();
+        }
+
+        private static void EmitTaskVoidHelpers(StringBuilder sb)
+        {
+            sb.AppendLine("        private async global::System.Threading.Tasks.Task __AwaitTaskVoidAsync(global::System.Threading.Tasks.Task pending, string debugName)");
+            sb.AppendLine("        {");
+            sb.AppendLine("            await pending;");
+            sb.AppendLine("            if (_context.DebugEnabled) _context.WriteDebugInfo($\"{debugName}() -> void\");");
+            sb.AppendLine("        }");
+            sb.AppendLine();
+            sb.AppendLine("        private async global::System.Threading.Tasks.Task __TraceTaskVoidAsync(global::System.Threading.Tasks.Task pending, global::SharedMeta.Core.Diagnostics.IServerServiceCallTap tap, object scope, string debugName)");
+            sb.AppendLine("        {");
+            sb.AppendLine("            global::System.Exception? err = null;");
+            sb.AppendLine("            try { await pending; }");
+            sb.AppendLine("            catch (global::System.Exception ex) { err = ex; throw; }");
+            sb.AppendLine("            finally { __TapEnd(tap, scope, null, false, err); }");
+            sb.AppendLine("            if (_context.DebugEnabled) _context.WriteDebugInfo($\"{debugName}() -> void\");");
+            sb.AppendLine("        }");
+            sb.AppendLine();
+        }
+
+        private static void EmitTaskResultHelpers(StringBuilder sb)
+        {
+            sb.AppendLine("        private async global::System.Threading.Tasks.Task<TResult> __AwaitTaskResultAsync<TResult>(global::System.Threading.Tasks.Task<TResult> pending, string debugName)");
+            sb.AppendLine("        {");
+            sb.AppendLine("            var res = await pending;");
+            sb.AppendLine("            _context.Writer.Write(res);");
+            sb.AppendLine("            if (_context.DebugEnabled) _context.WriteDebugInfo($\"{debugName}() -> {res}\");");
+            sb.AppendLine("            return res;");
+            sb.AppendLine("        }");
+            sb.AppendLine();
+            sb.AppendLine("        private async global::System.Threading.Tasks.Task<TResult> __TraceTaskResultAsync<TResult>(global::System.Threading.Tasks.Task<TResult> pending, global::SharedMeta.Core.Diagnostics.IServerServiceCallTap tap, object scope, string debugName)");
+            sb.AppendLine("        {");
+            sb.AppendLine("            global::System.Exception? err = null;");
+            sb.AppendLine("            TResult res = default!;");
+            sb.AppendLine("            bool hasResult = false;");
+            sb.AppendLine("            try { res = await pending; hasResult = true; }");
+            sb.AppendLine("            catch (global::System.Exception ex) { err = ex; throw; }");
+            sb.AppendLine("            finally { __TapEnd(tap, scope, hasResult ? (object?)res : null, hasResult, err); }");
+            sb.AppendLine("            _context.Writer.Write(res);");
+            sb.AppendLine("            if (_context.DebugEnabled) _context.WriteDebugInfo($\"{debugName}() -> {res}\");");
+            sb.AppendLine("            return res;");
+            sb.AppendLine("        }");
+            sb.AppendLine();
+        }
+
+        private static void EmitValueTaskVoidHelpers(StringBuilder sb)
+        {
+            sb.AppendLine("        private async global::System.Threading.Tasks.ValueTask __AwaitValueTaskVoidAsync(global::System.Threading.Tasks.ValueTask pending, string debugName)");
+            sb.AppendLine("        {");
+            sb.AppendLine("            await pending;");
+            sb.AppendLine("            if (_context.DebugEnabled) _context.WriteDebugInfo($\"{debugName}() -> void\");");
+            sb.AppendLine("        }");
+            sb.AppendLine();
+            sb.AppendLine("        private async global::System.Threading.Tasks.ValueTask __TraceValueTaskVoidAsync(global::System.Threading.Tasks.ValueTask pending, global::SharedMeta.Core.Diagnostics.IServerServiceCallTap tap, object scope, string debugName)");
+            sb.AppendLine("        {");
+            sb.AppendLine("            global::System.Exception? err = null;");
+            sb.AppendLine("            try { await pending; }");
+            sb.AppendLine("            catch (global::System.Exception ex) { err = ex; throw; }");
+            sb.AppendLine("            finally { __TapEnd(tap, scope, null, false, err); }");
+            sb.AppendLine("            if (_context.DebugEnabled) _context.WriteDebugInfo($\"{debugName}() -> void\");");
+            sb.AppendLine("        }");
+            sb.AppendLine();
+        }
+
+        private static void EmitValueTaskResultHelpers(StringBuilder sb)
+        {
+            sb.AppendLine("        private async global::System.Threading.Tasks.ValueTask<TResult> __AwaitValueTaskResultAsync<TResult>(global::System.Threading.Tasks.ValueTask<TResult> pending, string debugName)");
+            sb.AppendLine("        {");
+            sb.AppendLine("            var res = await pending;");
+            sb.AppendLine("            _context.Writer.Write(res);");
+            sb.AppendLine("            if (_context.DebugEnabled) _context.WriteDebugInfo($\"{debugName}() -> {res}\");");
+            sb.AppendLine("            return res;");
+            sb.AppendLine("        }");
+            sb.AppendLine();
+            sb.AppendLine("        private async global::System.Threading.Tasks.ValueTask<TResult> __TraceValueTaskResultAsync<TResult>(global::System.Threading.Tasks.ValueTask<TResult> pending, global::SharedMeta.Core.Diagnostics.IServerServiceCallTap tap, object scope, string debugName)");
+            sb.AppendLine("        {");
+            sb.AppendLine("            global::System.Exception? err = null;");
+            sb.AppendLine("            TResult res = default!;");
+            sb.AppendLine("            bool hasResult = false;");
+            sb.AppendLine("            try { res = await pending; hasResult = true; }");
+            sb.AppendLine("            catch (global::System.Exception ex) { err = ex; throw; }");
+            sb.AppendLine("            finally { __TapEnd(tap, scope, hasResult ? (object?)res : null, hasResult, err); }");
+            sb.AppendLine("            _context.Writer.Write(res);");
+            sb.AppendLine("            if (_context.DebugEnabled) _context.WriteDebugInfo($\"{debugName}() -> {res}\");");
+            sb.AppendLine("            return res;");
             sb.AppendLine("        }");
             sb.AppendLine();
         }
@@ -163,7 +598,7 @@ namespace SharedMeta.Generator.Generators
             var returnType = method.ReturnType.ToDisplayString(TypeFormat);
             var isAwaitable = Awaitables.TryUnwrap(method.ReturnType, out var result, out var isValueTask);
 
-            sb.AppendLine($"        public {returnType} {method.Name}({Parameters(method)})");
+            sb.AppendLine($"        public {returnType} {method.Name}{TypeParameters(method)}({Parameters(method)}){TypeConstraints(method)}");
             sb.AppendLine("        {");
 
             // The recorder wrote exactly one value per result-bearing call; the replayer reads it
@@ -180,10 +615,10 @@ namespace SharedMeta.Generator.Generators
             else if (isAwaitable)
             {
                 var resultType = result!.ToDisplayString(TypeFormat);
-                sb.AppendLine($"            var result = _context.Reader.Read<{resultType}>();");
+                sb.AppendLine($"            var __res = _context.Reader.Read<{resultType}>();");
                 sb.AppendLine(isValueTask
-                    ? $"            return new global::System.Threading.Tasks.ValueTask<{resultType}>(result);"
-                    : "            return global::System.Threading.Tasks.Task.FromResult(result);");
+                    ? $"            return new global::System.Threading.Tasks.ValueTask<{resultType}>(__res);"
+                    : "            return global::System.Threading.Tasks.Task.FromResult(__res);");
             }
             else if (!method.ReturnsVoid)
             {

@@ -191,6 +191,7 @@ namespace SharedMeta.Generator.Generators
                 sb.AppendLine("                Payload = __argsBytes,");
                 sb.AppendLine("                ServerTimeTicks = DateTime.UtcNow.Ticks,");
                 sb.AppendLine("                CallerClientVersion = _callerClientVersion,");
+                sb.AppendLine("                TraceParent = global::SharedMeta.Core.Diagnostics.MetaCallContext.Current?.Trace.ToTraceParent(),");
                 sb.AppendLine("            });");
                 sb.AppendLine("        }");
 
@@ -228,6 +229,7 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("                Payload = __argsBytes,");
             sb.AppendLine("                ServerTimeTicks = DateTime.UtcNow.Ticks,");
             sb.AppendLine("                CallerClientVersion = _callerClientVersion,");
+            sb.AppendLine("                TraceParent = global::SharedMeta.Core.Diagnostics.MetaCallContext.Current?.Trace.ToTraceParent(),");
             sb.AppendLine("                CallChain = __callChain,");
             sb.AppendLine("            });");
             sb.AppendLine();

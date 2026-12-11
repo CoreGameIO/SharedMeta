@@ -115,6 +115,14 @@
             </div>
             <div class="toolbar-group">
               <button type="button" class="btn btn-sm" id="tl-watch-btn">Watch Full</button>
+              <label class="checkbox-inline tl-toggle" title="Collapse consecutive identical methods into one bubble with a count badge; click the bubble to expand">
+                <input type="checkbox" id="tl-group-repeats" checked />
+                <span>Group ×N</span>
+              </label>
+              <label class="checkbox-inline tl-toggle" title="Show Verified &amp; Synced replies as a compact green ✓ badge on the server method pill">
+                <input type="checkbox" id="tl-compact-verified" checked />
+                <span>Compact ✓</span>
+              </label>
               <select id="tl-zoom" class="input input-sm" title="Timeline zoom">
                 <option value="compact">Compact</option>
                 <option value="normal" selected>Normal</option>
@@ -202,6 +210,7 @@
                 <option value="query">query</option>
                 <option value="signal">signal</option>
                 <option value="init">init</option>
+                <option value="server_service">server_service</option>
               </select>
               <label class="checkbox-inline">
                 <input type="checkbox" id="st-errors-only" />
@@ -211,12 +220,51 @@
                 <input type="checkbox" id="st-payloads" checked />
                 <span>Payloads</span>
               </label>
+              <select id="st-limit" class="input input-xs" title="Max events fetched from server">
+                <option value="100">100</option>
+                <option value="250" selected>250</option>
+                <option value="500">500</option>
+                <option value="1000">1000</option>
+              </select>
               <button type="button" class="btn btn-sm btn-amber" id="st-load-btn">Query</button>
             </div>
             <div class="toolbar-group">
               <input type="text" id="st-call-id-input" class="input input-sm" placeholder="Lookup CallId (32-hex)…" />
               <button type="button" class="btn btn-sm btn-cyan" id="st-lookup-call-btn">Call Tree</button>
             </div>
+          </div>
+
+          <!-- OpenSearch-style Filter Pill Bar -->
+          <div class="st-filter-bar" id="st-filter-bar">
+            <div class="st-filter-pills" id="st-filter-pills"></div>
+            <div class="st-filter-actions">
+              <span class="st-filter-count" id="st-filter-count"></span>
+              <button type="button" class="btn btn-xs btn-cyan" id="st-add-filter-btn">+ Filter</button>
+              <button type="button" class="btn btn-xs" id="st-toggle-all-filters" hidden title="Temporarily bypass or restore all filters">Disable all</button>
+              <button type="button" class="btn btn-xs btn-danger" id="st-clear-filters" hidden title="Remove all filters">Clear</button>
+            </div>
+          </div>
+
+          <!-- Inline Add/Edit Filter Editor -->
+          <div class="st-filter-editor" id="st-filter-editor" hidden>
+            <select id="st-fe-field" class="input input-xs">
+              <option value="method">method</option>
+              <option value="entity">entity</option>
+              <option value="stateType">stateType</option>
+              <option value="callKind">callKind</option>
+              <option value="kind">kind</option>
+              <option value="caller">caller / target</option>
+              <option value="result">result</option>
+              <option value="silo">silo</option>
+            </select>
+            <select id="st-fe-op" class="input input-xs">
+              <option value="is">is (include)</option>
+              <option value="not">is not (exclude)</option>
+            </select>
+            <input type="text" id="st-fe-value" class="input input-sm" list="datalist-stream-values" placeholder="Value…" />
+            <datalist id="datalist-stream-values"></datalist>
+            <button type="button" class="btn btn-xs btn-amber" id="st-fe-save">Save</button>
+            <button type="button" class="btn btn-xs" id="st-fe-cancel">Cancel</button>
           </div>
 
           <div class="stream-split">

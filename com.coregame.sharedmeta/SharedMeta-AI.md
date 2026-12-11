@@ -1025,6 +1025,8 @@ public partial class ProfileService : IProfileService
 }
 ```
 
+Generic methods (with `where` constraints) and `in`/`ref`/`out`/`ref struct` parameters are supported on `[ServerMetaService]` interfaces. When `SharedMeta.Inspector` is attached, `{Iface}Recorder` automatically reports calls through `IServerRecordContext.ServerServiceTap` (`callKind: "server_service"`) and propagates `MetaCallContext` / `TraceParent` into downstream `{Service}ServerApi` calls; when capture is off, the fast path allocates nothing.
+
 ### `[ServerMetaService]` vs `[MetaService]` — when to pick which
 
 | Question                                | `[MetaService]` | `[ServerMetaService]` |

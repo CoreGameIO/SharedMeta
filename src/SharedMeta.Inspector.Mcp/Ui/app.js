@@ -8,6 +8,15 @@ const defaultMcpPath = mcpMeta?.getAttribute('content') || '/mcp';
 
 const mcp = new McpClient(defaultMcpPath);
 
+function safeStorageGet(storage, key) {
+  try { return storage.getItem(key); } catch { return null; }
+}
+function safeStorageSet(storage, key, val) {
+  try { storage.setItem(key, val); } catch { /* ignore restricted storage */ }
+}
+
+const _reqGen = { timeline: 0, graph: 0, stream: 0, callTree: 0, liveState: 0 };
+
 const state = {
   view: 'timeline',
   status: null,
@@ -30,8 +39,30 @@ const state = {
   activeCallTree: null,
   offlineTimeline: null,
   pendingInvoke: null,
-  skipInvokeConfirm: sessionStorage.getItem('sharedmeta.inspector.skipInvokeConfirm') === '1',
+  skipInvokeConfirm: safeStorageGet(sessionStorage, 'sharedmeta.inspector.skipInvokeConfirm') === '1',
+  streamFilters: loadSavedStreamFilters(),
+  streamFiltersPaused: safeStorageGet(localStorage, 'sharedmeta.inspector.streamFiltersPaused') === '1',
+  editingFilterId: null,
 };
+
+function loadSavedStreamFilters() {
+  try {
+    const raw = localStorage.getItem('sharedmeta.inspector.streamFilters');
+    const arr = raw ? JSON.parse(raw) : [];
+    if (!Array.isArray(arr)) return [];
+    return arr.filter(f => f && typeof f.field === 'string' && typeof f.value === 'string' && (f.op === 'is' || f.op === 'not'))
+      .map((f, i) => ({ id: f.id || `sf_${i}_${Date.now()}`, field: f.field, op: f.op, value: f.value, enabled: f.enabled !== false }));
+  } catch {
+    return [];
+  }
+}
+
+function saveStreamFilters() {
+  try {
+    localStorage.setItem('sharedmeta.inspector.streamFilters', JSON.stringify(state.streamFilters));
+    localStorage.setItem('sharedmeta.inspector.streamFiltersPaused', state.streamFiltersPaused ? '1' : '0');
+  } catch { /* ignore storage quota */ }
+}
 
 const $ = (id) => document.getElementById(id);
 
@@ -82,9 +113,10 @@ const timelineView = new TimelineView({
   scrubberEl: $('tl-scrubber'),
   callbacks: {
     onOpenCallTree: (callId) => openCallTree(callId),
-    onOpenEntity: (stateType, entityId) => openEntityTimeline(stateType, entityId),
+    onOpenEntity: (stateType, entityId, targetSeq = null, targetHint = null) => openEntityTimeline(stateType, entityId, targetSeq, targetHint),
     onSelectEvent: () => syncHash(),
     fetchStateAt: (stateType, entityId, seq) => state.offlineTimeline ? Promise.resolve(null) : mcp.entityStateAt(stateType, entityId, seq),
+    fetchCall: (callId) => state.offlineTimeline ? Promise.resolve(null) : mcp.getCall(callId, true),
   },
 });
 
@@ -99,6 +131,11 @@ const graphView = new GraphView({
     onOpenLiveState: (stateType, entityId) => openLiveState(stateType, entityId),
     onFilterPlayer: (playerId) => {
       $('st-player').value = playerId;
+      switchView('stream');
+      loadStream();
+    },
+    onFilterMethod: (methodName) => {
+      $('st-method').value = methodName;
       switchView('stream');
       loadStream();
     },
@@ -553,15 +590,30 @@ function renderSidebar() {
 
 // ── View 1: Timeline ─────────────────────────────────────────────────────────
 
-function openEntityTimeline(stateType, entityId) {
+function openEntityTimeline(stateType, entityId, targetSeq = null, targetHint = null) {
+  const prevSt = $('tl-state-type').value.trim();
+  const prevId = $('tl-entity-id').value.trim();
+  const nextSt = shortType(stateType);
+  const changed = prevSt !== nextSt || prevId !== entityId;
+  if (changed) {
+    $('tl-from-seq').value = '';
+    $('tl-to-seq').value = '';
+  } else if (targetSeq !== null && !Number.isNaN(targetSeq)) {
+    const f = $('tl-from-seq').value.trim();
+    const t = $('tl-to-seq').value.trim();
+    if ((f !== '' && targetSeq < Number(f)) || (t !== '' && targetSeq > Number(t))) {
+      $('tl-from-seq').value = '';
+      $('tl-to-seq').value = '';
+    }
+  }
   state.offlineTimeline = null;
-  $('tl-state-type').value = shortType(stateType);
+  $('tl-state-type').value = nextSt;
   $('tl-entity-id').value = entityId;
   switchView('timeline');
-  loadTimeline();
+  loadTimeline(false, targetSeq, targetHint);
 }
 
-async function loadTimeline(silent = false, targetSeq = null) {
+async function loadTimeline(silent = false, targetSeq = null, targetHint = null) {
   const stateType = $('tl-state-type').value.trim();
   const entityId = $('tl-entity-id').value.trim();
   if (!stateType || !entityId) {
@@ -572,6 +624,7 @@ async function loadTimeline(silent = false, targetSeq = null) {
   const fromSeqRaw = $('tl-from-seq').value.trim();
   const toSeqRaw = $('tl-to-seq').value.trim();
   const limit = Number($('tl-limit').value) || 200;
+  const gen = ++_reqGen.timeline;
 
   try {
     const res = await mcp.entityTimeline({
@@ -582,11 +635,13 @@ async function loadTimeline(silent = false, targetSeq = null) {
       limit,
       includePayloads: true,
     });
+    if (gen !== _reqGen.timeline) return;
+    if (silent && state.offlineTimeline) return;
     state.offlineTimeline = null;
     state.timelineMeta = res;
     timelineView.setData(res.entity || `${stateType}:${entityId}`, res.events || []);
     if (targetSeq !== null && !Number.isNaN(targetSeq)) {
-      timelineView.selectSequence(targetSeq);
+      timelineView.selectSequence(targetSeq, targetHint);
     }
     updateTimelineWatchButton();
     renderSidebar();
@@ -679,6 +734,32 @@ function updateTimelineWatchButton() {
 $('tl-load-btn').addEventListener('click', () => loadTimeline());
 $('tl-entity-id').addEventListener('change', () => updateTimelineWatchButton());
 $('tl-zoom').addEventListener('change', (e) => timelineView.setZoom(e.target.value));
+
+// Timeline display preferences (persisted in localStorage)
+const savedGroupRepeats = safeStorageGet(localStorage, 'sharedmeta.inspector.groupRepeats');
+const savedCompactVerified = safeStorageGet(localStorage, 'sharedmeta.inspector.compactVerified');
+if (savedGroupRepeats !== null) {
+  const val = savedGroupRepeats === '1';
+  $('tl-group-repeats').checked = val;
+  timelineView.groupRepeats = val;
+}
+if (savedCompactVerified !== null) {
+  const val = savedCompactVerified === '1';
+  $('tl-compact-verified').checked = val;
+  timelineView.compactVerified = val;
+}
+
+$('tl-group-repeats').addEventListener('change', (e) => {
+  const val = e.target.checked;
+  safeStorageSet(localStorage, 'sharedmeta.inspector.groupRepeats', val ? '1' : '0');
+  timelineView.setGroupRepeats(val);
+});
+
+$('tl-compact-verified').addEventListener('change', (e) => {
+  const val = e.target.checked;
+  safeStorageSet(localStorage, 'sharedmeta.inspector.compactVerified', val ? '1' : '0');
+  timelineView.setCompactVerified(val);
+});
 
 $('tl-watch-btn').addEventListener('click', async () => {
   const entityId = $('tl-entity-id').value.trim();
@@ -776,13 +857,15 @@ async function loadGraph(silent = false) {
   }
   const depth = Number($('g-depth').value) || 2;
   const windowSize = Number($('g-window').value) || 5000;
+  const gen = ++_reqGen.graph;
   try {
     const data = await mcp.entityGraph({ stateType, entityId, depth, window: windowSize });
+    if (gen !== _reqGen.graph) return;
     state.graphData = data;
     graphView.setData(data);
     syncHash();
   } catch (err) {
-    if (!silent) toast(err.message, 'error');
+    if (gen === _reqGen.graph && !silent) toast(err.message, 'error');
   }
 }
 
@@ -797,6 +880,320 @@ $('g-mermaid-btn').addEventListener('click', () => {
 
 // ── View 3: Live Event Stream & Call Tree ────────────────────────────────────
 
+let _nextFilterSeq = 1;
+
+function eventMethodLabel(ev) {
+  if (ev.service && ev.method) return `${ev.service}.${ev.method}`;
+  if (ev.callKind === 'init') return '[MetaInit]';
+  return ev.method || '';
+}
+
+function eventPartyFilterValue(ev) {
+  if (ev.targetEntity) return shortType(ev.targetEntity);
+  if (ev.callerEntity) return shortType(ev.callerEntity);
+  if (ev.callerId) return `player:${ev.callerId}`;
+  if (ev.targetPlayer) return `player:${ev.targetPlayer}`;
+  return '';
+}
+
+function matchesSingleStreamFilter(ev, f) {
+  const target = (f.value || '').trim().toLowerCase();
+  if (!target) return false;
+
+  switch (f.field) {
+    case 'kind':
+      return (ev.kind || '').toLowerCase() === target;
+    case 'callKind':
+      return (ev.callKind || '').toLowerCase() === target;
+    case 'stateType':
+      return (ev.stateType || '').toLowerCase() === target
+        || shortType(ev.stateType || '').toLowerCase() === target;
+    case 'entity':
+      return (ev.entityKey || '').toLowerCase() === target
+        || shortType(ev.entityKey || '').toLowerCase() === target
+        || (ev.entityId || '').toLowerCase() === target;
+    case 'method': {
+      const full = eventMethodLabel(ev).toLowerCase();
+      const shortM = (ev.method || '').toLowerCase();
+      return full === target || shortM === target;
+    }
+    case 'caller': {
+      const candidates = [
+        ev.callerId,
+        ev.callerId ? `player:${ev.callerId}` : null,
+        ev.targetPlayer,
+        ev.targetPlayer ? `player:${ev.targetPlayer}` : null,
+        ev.callerEntity,
+        ev.callerEntity ? shortType(ev.callerEntity) : null,
+        ev.targetEntity,
+        ev.targetEntity ? shortType(ev.targetEntity) : null,
+        ...(ev.targetPlayers || []).flatMap(p => [p, `player:${p}`]),
+      ];
+      return candidates.some(c => c && c.toLowerCase() === target);
+    }
+    case 'result':
+      return (ev.result || 'ok').toLowerCase() === target;
+    case 'silo':
+      return (ev.silo || '').toLowerCase() === target;
+    default:
+      return false;
+  }
+}
+
+function matchesStreamFilters(ev) {
+  if (state.streamFiltersPaused) return true;
+  const active = state.streamFilters.filter(f => f.enabled);
+  if (active.length === 0) return true;
+
+  // Exclusions (NOT) always win
+  for (const f of active) {
+    if (f.op === 'not' && matchesSingleStreamFilter(ev, f)) return false;
+  }
+
+  // Inclusions (IS): OR within the same field, AND across different fields
+  const byField = new Map();
+  for (const f of active) {
+    if (f.op !== 'is') continue;
+    if (!byField.has(f.field)) byField.set(f.field, []);
+    byField.get(f.field).push(f);
+  }
+  for (const list of byField.values()) {
+    if (!list.some(f => matchesSingleStreamFilter(ev, f))) return false;
+  }
+  return true;
+}
+
+function addOrUpdateStreamFilter(field, op, value) {
+  const cleanVal = String(value || '').trim();
+  if (!field || !cleanVal) return;
+
+  const existing = state.streamFilters.find(f =>
+    f.field === field && f.value.toLowerCase() === cleanVal.toLowerCase());
+  if (existing) {
+    existing.op = op;
+    existing.value = cleanVal;
+    existing.enabled = true;
+  } else {
+    state.streamFilters.push({
+      id: `sf_${Date.now()}_${_nextFilterSeq++}`,
+      field,
+      op,
+      value: cleanVal,
+      enabled: true,
+    });
+  }
+  saveStreamFilters();
+  renderStreamTable();
+  if (state.streamFiltersPaused) {
+    toast(`Saved ${op === 'not' ? 'NOT ' : ''}${field}: ${cleanVal} (filters are paused).`, 'info');
+  }
+}
+
+function openStreamFilterEditor(existingFilter = null) {
+  state.editingFilterId = existingFilter ? existingFilter.id : null;
+  $('st-fe-field').value = existingFilter ? existingFilter.field : 'method';
+  $('st-fe-op').value = existingFilter ? existingFilter.op : 'not';
+  $('st-fe-value').value = existingFilter ? existingFilter.value : '';
+  populateStreamFilterDatalist($('st-fe-field').value);
+  $('st-filter-editor').hidden = false;
+  $('st-fe-value').focus();
+}
+
+function closeStreamFilterEditor() {
+  state.editingFilterId = null;
+  $('st-filter-editor').hidden = true;
+}
+
+function populateStreamFilterDatalist(field) {
+  const vals = new Set();
+  for (const ev of state.streamEvents) {
+    if (field === 'kind' && ev.kind) vals.add(ev.kind);
+    else if (field === 'callKind' && ev.callKind) vals.add(ev.callKind);
+    else if (field === 'stateType' && ev.stateType) vals.add(shortType(ev.stateType));
+    else if (field === 'entity' && ev.entityKey) vals.add(shortType(ev.entityKey));
+    else if (field === 'method') { const m = eventMethodLabel(ev); if (m) vals.add(m); }
+    else if (field === 'caller') { const p = eventPartyFilterValue(ev); if (p) vals.add(p); }
+    else if (field === 'result') vals.add(ev.result || 'ok');
+    else if (field === 'silo' && ev.silo) vals.add(ev.silo);
+  }
+  if (field === 'method') {
+    for (const m of state.schema?.methods || []) vals.add(`${m.service}.${m.method}`);
+  } else if (field === 'stateType') {
+    for (const t of state.schema?.stateTypes || []) vals.add(shortType(t));
+  }
+  $('datalist-stream-values').innerHTML = [...vals].sort().map(v => `<option value="${escapeHtml(v)}"></option>`).join('');
+}
+
+function renderStreamFilterBar(visibleCount, totalCount) {
+  const bar = $('st-filter-bar');
+  const pillsEl = $('st-filter-pills');
+  const countEl = $('st-filter-count');
+  const toggleAllBtn = $('st-toggle-all-filters');
+  const clearBtn = $('st-clear-filters');
+  if (!bar || !pillsEl) return;
+
+  const filters = state.streamFilters;
+  const anyFilters = filters.length > 0;
+  const anyActive = !state.streamFiltersPaused && filters.some(f => f.enabled);
+
+  bar.classList.toggle('is-paused', state.streamFiltersPaused && anyFilters);
+  toggleAllBtn.hidden = !anyFilters;
+  clearBtn.hidden = !anyFilters;
+
+  if (anyFilters) {
+    const allDisabled = state.streamFiltersPaused || filters.every(f => !f.enabled);
+    toggleAllBtn.textContent = allDisabled ? 'Enable all' : 'Disable all';
+    toggleAllBtn.className = allDisabled ? 'btn btn-xs btn-amber' : 'btn btn-xs';
+  }
+
+  if (totalCount > 0) {
+    countEl.textContent = state.streamFiltersPaused && anyFilters
+      ? `Filters paused · ${totalCount} / ${totalCount}`
+      : anyActive
+        ? `Showing ${visibleCount} / ${totalCount}`
+        : `${totalCount} events`;
+  } else {
+    countEl.textContent = '';
+  }
+
+  if (!anyFilters) {
+    pillsEl.innerHTML = `<span class="st-filter-empty">Hover any cell in the table and click <strong>+</strong> / <strong>−</strong> to filter, or click <strong>+ Filter</strong>.</span>`;
+    return;
+  }
+
+  pillsEl.innerHTML = filters.map(f => {
+    const isDimmed = state.streamFiltersPaused || !f.enabled;
+    const isNot = f.op === 'not';
+    const toggleTitle = state.streamFiltersPaused
+      ? 'Filters are paused (click Enable all)'
+      : f.enabled ? 'Click to temporarily disable this filter' : 'Click to re-enable this filter';
+    return `
+      <div class="st-fpill ${isNot ? 'fpill-not' : 'fpill-is'} ${isDimmed ? 'is-disabled' : ''}" data-fid="${escapeHtml(f.id)}">
+        <button type="button" class="st-fpill-body" data-fpill-toggle="${escapeHtml(f.id)}" title="${escapeHtml(toggleTitle)}">
+          ${isNot ? `<span class="st-fpill-op">NOT</span>` : ''}
+          <span class="st-fpill-field">${escapeHtml(f.field)}:</span>
+          <span class="st-fpill-val" title="${escapeHtml(f.value)}">${escapeHtml(f.value)}</span>
+        </button>
+        <button type="button" class="st-fpill-btn" data-fpill-invert="${escapeHtml(f.id)}" title="Invert is / is not">⇄</button>
+        <button type="button" class="st-fpill-btn" data-fpill-edit="${escapeHtml(f.id)}" title="Edit filter">✎</button>
+        <button type="button" class="st-fpill-btn" data-fpill-del="${escapeHtml(f.id)}" title="Remove filter">✕</button>
+      </div>
+    `;
+  }).join('');
+
+  pillsEl.querySelectorAll('[data-fpill-toggle]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const f = state.streamFilters.find(x => x.id === btn.getAttribute('data-fpill-toggle'));
+      if (!f) return;
+      if (state.streamFiltersPaused) {
+        state.streamFiltersPaused = false;
+        f.enabled = true;
+      } else {
+        f.enabled = !f.enabled;
+      }
+      saveStreamFilters();
+      renderStreamTable();
+    });
+  });
+
+  pillsEl.querySelectorAll('[data-fpill-invert]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const f = state.streamFilters.find(x => x.id === btn.getAttribute('data-fpill-invert'));
+      if (!f) return;
+      f.op = f.op === 'not' ? 'is' : 'not';
+      saveStreamFilters();
+      renderStreamTable();
+    });
+  });
+
+  pillsEl.querySelectorAll('[data-fpill-edit]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const f = state.streamFilters.find(x => x.id === btn.getAttribute('data-fpill-edit'));
+      if (f) openStreamFilterEditor(f);
+    });
+  });
+
+  pillsEl.querySelectorAll('[data-fpill-del]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const id = btn.getAttribute('data-fpill-del');
+      state.streamFilters = state.streamFilters.filter(x => x.id !== id);
+      if (state.editingFilterId === id) closeStreamFilterEditor();
+      if (state.streamFilters.length === 0) state.streamFiltersPaused = false;
+      saveStreamFilters();
+      renderStreamTable();
+    });
+  });
+}
+
+$('st-add-filter-btn').addEventListener('click', () => openStreamFilterEditor(null));
+$('st-fe-cancel').addEventListener('click', () => closeStreamFilterEditor());
+$('st-fe-field').addEventListener('change', (e) => populateStreamFilterDatalist(e.target.value));
+
+function saveStreamFilterEditor() {
+  const field = $('st-fe-field').value;
+  const op = $('st-fe-op').value;
+  const value = $('st-fe-value').value.trim();
+  if (!value) { toast('Enter a filter value.', 'error'); return; }
+
+  if (state.editingFilterId) {
+    const f = state.streamFilters.find(x => x.id === state.editingFilterId);
+    if (f) {
+      // Remove any duplicate filter with the same (field, value)
+      state.streamFilters = state.streamFilters.filter(x =>
+        x.id === f.id || !(x.field === field && x.value.toLowerCase() === value.toLowerCase()));
+      f.field = field;
+      f.op = op;
+      f.value = value;
+      f.enabled = true;
+    }
+    saveStreamFilters();
+    closeStreamFilterEditor();
+    renderStreamTable();
+  } else {
+    closeStreamFilterEditor();
+    addOrUpdateStreamFilter(field, op, value);
+  }
+}
+
+$('st-fe-save').addEventListener('click', () => saveStreamFilterEditor());
+$('st-fe-value').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') saveStreamFilterEditor();
+  if (e.key === 'Escape') closeStreamFilterEditor();
+});
+
+$('st-toggle-all-filters').addEventListener('click', () => {
+  if (state.streamFilters.length === 0) return;
+  const allDisabled = state.streamFiltersPaused || state.streamFilters.every(f => !f.enabled);
+  if (allDisabled) {
+    state.streamFiltersPaused = false;
+    if (state.streamFilters.every(f => !f.enabled)) {
+      state.streamFilters.forEach(f => { f.enabled = true; });
+    }
+  } else {
+    state.streamFiltersPaused = true;
+  }
+  saveStreamFilters();
+  renderStreamTable();
+});
+
+$('st-clear-filters').addEventListener('click', () => {
+  state.streamFilters = [];
+  state.streamFiltersPaused = false;
+  closeStreamFilterEditor();
+  saveStreamFilters();
+  renderStreamTable();
+});
+
+function cellFilterButtons(field, value) {
+  if (!value || value === '—') return '';
+  return `
+    <span class="cell-f-actions">
+      <button type="button" class="cell-f-btn f-in" data-qf-field="${escapeHtml(field)}" data-qf-op="is" data-qf-val="${escapeHtml(value)}" title="Filter for ${escapeHtml(field)}: ${escapeHtml(value)}">+</button>
+      <button type="button" class="cell-f-btn f-out" data-qf-field="${escapeHtml(field)}" data-qf-op="not" data-qf-val="${escapeHtml(value)}" title="Exclude ${escapeHtml(field)}: ${escapeHtml(value)}">−</button>
+    </span>
+  `;
+}
+
 async function loadStream(silent = false) {
   const filter = {
     entityId: $('st-entity').value.trim() || undefined,
@@ -807,48 +1204,68 @@ async function loadStream(silent = false) {
     callKind: $('st-call-kind').value || undefined,
     errorsOnly: $('st-errors-only').checked || undefined,
     includePayloads: $('st-payloads').checked,
-    limit: 120,
+    limit: Number($('st-limit')?.value) || 250,
   };
+  const gen = ++_reqGen.stream;
   try {
     const res = await mcp.recentCalls(filter);
+    if (gen !== _reqGen.stream) return;
     state.streamEvents = res?.events || [];
     renderStreamTable();
   } catch (err) {
-    if (!silent) toast(err.message, 'error');
+    if (gen === _reqGen.stream && !silent) toast(err.message, 'error');
   }
 }
 
 function renderStreamTable() {
   const tbody = $('stream-tbody');
-  if (state.streamEvents.length === 0) {
+  const total = state.streamEvents.length;
+  const indexedVisible = [];
+  for (let i = 0; i < total; i++) {
+    const ev = state.streamEvents[i];
+    if (matchesStreamFilters(ev)) indexedVisible.push({ ev, rawIdx: i });
+  }
+  renderStreamFilterBar(indexedVisible.length, total);
+
+  if (total === 0) {
     tbody.innerHTML = `<tr><td colspan="10" class="muted-note">No matching events captured.</td></tr>`;
     return;
   }
 
-  tbody.innerHTML = state.streamEvents.map((ev, idx) => {
+  if (indexedVisible.length === 0) {
+    tbody.innerHTML = `<tr><td colspan="10" class="muted-note">All ${total} loaded events are hidden by the active filter pills. Click <strong>Disable all</strong> or edit filters above.</td></tr>`;
+    return;
+  }
+
+  tbody.innerHTML = indexedVisible.map(({ ev, rawIdx }) => {
     const isErr = ev.result && ev.result !== 'success';
     const selected = state.selectedStreamEvent?.id === ev.id;
     const entityLabel = ev.entityKey ? shortType(ev.entityKey) : '—';
     const methodLabel = ev.service && ev.method ? `${ev.service}.${ev.method}`
       : ev.callKind === 'init' ? `[MetaInit] v${ev.fromVersion}→v${ev.toVersion}` : (ev.method || '—');
+    const methodFilterVal = eventMethodLabel(ev);
+    const kindField = ev.callKind ? 'callKind' : 'kind';
+    const kindVal = ev.callKind || ev.kind;
     const party = ev.targetEntity ? `→ ${shortType(ev.targetEntity)}`
       : ev.callerEntity ? `${shortType(ev.callerEntity)} →`
       : ev.callerId ? `player:${ev.callerId}`
       : ev.targetPlayer ? `→ player:${ev.targetPlayer}`
       : ev.subscriberCount != null ? `×${ev.subscriberCount} subs` : '—';
+    const partyVal = eventPartyFilterValue(ev);
+    const resultVal = ev.result || 'ok';
     const shortCall = ev.callId ? ev.callId.slice(0, 10) + '…' : '—';
 
     return `
-      <tr data-idx="${idx}" class="${isErr ? 'is-error' : ''} ${selected ? 'is-selected' : ''}">
-        <td>${ev.id ?? ''}</td>
-        <td>${formatTime(ev.startedAtUtc)}</td>
-        <td><span class="badge ${kindBadgeClass(ev)}">${escapeHtml(ev.callKind || ev.kind)}</span></td>
-        <td>${escapeHtml(entityLabel)}</td>
-        <td>#${ev.entitySequence}.${ev.subOrder}</td>
-        <td>${escapeHtml(methodLabel)}</td>
-        <td>${escapeHtml(party)}</td>
-        <td><span class="badge ${isErr ? 'badge-error' : 'badge-ok'}">${escapeHtml(ev.result || 'ok')}</span></td>
-        <td>${formatMs(ev.durationMs)}</td>
+      <tr data-idx="${rawIdx}" class="${isErr ? 'is-error' : ''} ${selected ? 'is-selected' : ''}">
+        <td>${escapeHtml(ev.id ?? '')}</td>
+        <td>${escapeHtml(formatTime(ev.startedAtUtc))}</td>
+        <td><span class="cell-filterable"><span class="badge ${kindBadgeClass(ev)}" title="${escapeHtml(ev.kind)}">${escapeHtml(kindVal)}</span>${cellFilterButtons(kindField, kindVal)}</span></td>
+        <td><span class="cell-filterable"><span>${escapeHtml(entityLabel)}</span>${cellFilterButtons('entity', entityLabel)}</span></td>
+        <td>#${escapeHtml(ev.entitySequence)}.${escapeHtml(ev.subOrder)}</td>
+        <td><span class="cell-filterable"><span>${escapeHtml(methodLabel)}</span>${cellFilterButtons('method', methodFilterVal)}</span></td>
+        <td><span class="cell-filterable"><span>${escapeHtml(party)}</span>${cellFilterButtons('caller', partyVal)}</span></td>
+        <td><span class="cell-filterable"><span class="badge ${isErr ? 'badge-error' : 'badge-ok'}">${escapeHtml(resultVal)}</span>${cellFilterButtons('result', resultVal)}</span></td>
+        <td>${escapeHtml(formatMs(ev.durationMs))}</td>
         <td>${ev.callId ? `<button type="button" class="link-btn" data-call-id="${escapeHtml(ev.callId)}">${escapeHtml(shortCall)}</button>` : '—'}</td>
       </tr>
     `;
@@ -858,8 +1275,20 @@ function renderStreamTable() {
     tr.addEventListener('click', () => {
       const ev = state.streamEvents[Number(tr.dataset.idx)];
       state.selectedStreamEvent = ev;
-      renderStreamTable();
+      tbody.querySelectorAll('tr.is-selected').forEach(r => r.classList.remove('is-selected'));
+      tr.classList.add('is-selected');
       renderStreamDetail(ev);
+    });
+  });
+
+  tbody.querySelectorAll('[data-qf-field]').forEach(btn => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      addOrUpdateStreamFilter(
+        btn.getAttribute('data-qf-field'),
+        btn.getAttribute('data-qf-op'),
+        btn.getAttribute('data-qf-val')
+      );
     });
   });
 
@@ -875,6 +1304,17 @@ function renderStreamDetail(ev) {
   const el = $('stream-detail');
   if (!ev) return;
   const { stateType, entityId } = splitEntityKey(ev.entityKey || '');
+  const quickFields = [
+    ['kind', ev.kind],
+    ['callKind', ev.callKind],
+    ['stateType', ev.stateType ? shortType(ev.stateType) : null],
+    ['entity', ev.entityKey ? shortType(ev.entityKey) : null],
+    ['method', eventMethodLabel(ev)],
+    ['caller', eventPartyFilterValue(ev)],
+    ['result', ev.result || 'ok'],
+    ['silo', ev.silo],
+  ].filter(([, v]) => v);
+
   el.innerHTML = `
     <div class="kv-section">
       <div class="kv-title">${escapeHtml(ev.kind)} · ${escapeHtml(ev.callKind || '')}</div>
@@ -882,17 +1322,38 @@ function renderStreamDetail(ev) {
         ${ev.callId ? `<button type="button" class="btn btn-xs btn-cyan" id="sd-call-tree">Open Call Tree</button>` : ''}
         ${stateType && entityId ? `<button type="button" class="btn btn-xs btn-amber" id="sd-timeline">Open Entity Timeline</button>` : ''}
       </div>
+      <div class="sd-quick-filters">
+        ${quickFields.map(([field, val]) => `
+          <div class="sd-qf-row">
+            <span class="sd-qf-text" title="${escapeHtml(field + ': ' + val)}"><span class="sd-qf-field">${escapeHtml(field)}:</span>${escapeHtml(val)}</span>
+            <span class="sd-qf-btns">
+              <button type="button" class="cell-f-btn f-in" data-qf-field="${escapeHtml(field)}" data-qf-op="is" data-qf-val="${escapeHtml(val)}" title="Include ${escapeHtml(field)}: ${escapeHtml(val)}">+</button>
+              <button type="button" class="cell-f-btn f-out" data-qf-field="${escapeHtml(field)}" data-qf-op="not" data-qf-val="${escapeHtml(val)}" title="Exclude ${escapeHtml(field)}: ${escapeHtml(val)}">−</button>
+            </span>
+          </div>
+        `).join('')}
+      </div>
       <div class="kv-body" id="sd-json"></div>
     </div>
   `;
   renderJsonTree(el.querySelector('#sd-json'), ev, { maxDepthExpand: 3 });
   el.querySelector('#sd-call-tree')?.addEventListener('click', () => openCallTree(ev.callId));
   el.querySelector('#sd-timeline')?.addEventListener('click', () => openEntityTimeline(stateType, entityId));
+  el.querySelectorAll('[data-qf-field]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      addOrUpdateStreamFilter(
+        btn.getAttribute('data-qf-field'),
+        btn.getAttribute('data-qf-op'),
+        btn.getAttribute('data-qf-val')
+      );
+    });
+  });
 }
 
 function kindBadgeClass(ev) {
   if (ev.result && ev.result !== 'success') return 'badge-error';
   if (ev.kind === 'client_responded' || ev.kind === 'broadcast_sent') return 'badge-ok';
+  if (ev.callKind === 'server_service') return 'badge-teal';
   if (ev.kind === 'call_sent' || ev.callKind === 'cross_entity') return 'badge-amber';
   if (ev.callKind === 'trigger' || ev.callKind === 'nested' || ev.callKind === 'init') return 'badge-violet';
   return 'badge-cyan';
@@ -906,12 +1367,14 @@ $('st-lookup-call-btn').addEventListener('click', () => {
 });
 
 async function openCallTree(callId) {
+  const gen = ++_reqGen.callTree;
   try {
     const tree = await mcp.getCall(callId, true);
+    if (gen !== _reqGen.callTree) return;
     renderCallTreeModal(tree);
     syncHash();
   } catch (err) {
-    toast(err.message, 'error');
+    if (gen === _reqGen.callTree) toast(err.message, 'error');
   }
 }
 
@@ -927,7 +1390,25 @@ function renderCallTreeModal(tree, { offlineLabel = null } = {}) {
     treeEl.querySelectorAll('.ct-event-btn').forEach(b => b.classList.remove('is-selected'));
     btn.classList.add('is-selected');
     inspEl.innerHTML = '';
-    renderJsonTree(inspEl, ev, { maxDepthExpand: 3 });
+    if (ev.entityKey && !offlineLabel) {
+      const { stateType, entityId } = splitEntityKey(ev.entityKey);
+      const bar = document.createElement('div');
+      bar.className = 'card-actions';
+      bar.style.marginBottom = '8px';
+      const jumpBtn = document.createElement('button');
+      jumpBtn.type = 'button';
+      jumpBtn.className = 'btn btn-xs btn-amber';
+      jumpBtn.textContent = `Open Timeline → ${shortType(ev.entityKey)} (#${ev.entitySequence ?? 0})`;
+      jumpBtn.addEventListener('click', () => {
+        closeModals();
+        openEntityTimeline(stateType, entityId, ev.entitySequence ?? null, { spanId: ev.spanId, callId: ev.callId });
+      });
+      bar.appendChild(jumpBtn);
+      inspEl.appendChild(bar);
+    }
+    const jsonHost = document.createElement('div');
+    inspEl.appendChild(jsonHost);
+    renderJsonTree(jsonHost, ev, { maxDepthExpand: 3 });
   };
 
   let firstBtn = null;
@@ -943,14 +1424,15 @@ function renderCallTreeModal(tree, { offlineLabel = null } = {}) {
       btn.type = 'button';
       btn.className = 'ct-event-btn';
       const isErr = ev.result && ev.result !== 'success';
-      const title = `${ev.kind === 'call_sent' ? '→ ' : ''}${ev.service ? ev.service + '.' : ''}${ev.method || ev.kind}`;
+      const prefix = ev.kind === 'call_sent' ? '→ ' : ev.callKind === 'server_service' ? '⚙ ' : '';
+      const title = `${prefix}${ev.service ? ev.service + '.' : ''}${ev.method || ev.kind}`;
       btn.innerHTML = `
         <span>
           <span class="badge ${kindBadgeClass(ev)}">${escapeHtml(ev.callKind || ev.kind)}</span>
           <strong>${escapeHtml(title)}</strong>
-          <span class="muted-note">${escapeHtml(shortType(ev.entityKey || ''))} #${ev.entitySequence}</span>
+          <span class="muted-note">${escapeHtml(shortType(ev.entityKey || ''))} #${escapeHtml(ev.entitySequence)}</span>
         </span>
-        <span class="badge ${isErr ? 'badge-error' : 'badge-neutral'}">${formatMs(ev.durationMs)}</span>
+        <span class="badge ${isErr ? 'badge-error' : 'badge-neutral'}">${escapeHtml(formatMs(ev.durationMs))}</span>
       `;
       btn.addEventListener('click', () => selectSpanEv(btn, ev));
       wrap.appendChild(btn);
@@ -1032,8 +1514,8 @@ function renderEntitiesTables() {
           <tr>
             <td title="${escapeHtml(e.stateType)}">${escapeHtml(shortType(e.stateType))}</td>
             <td><strong>${escapeHtml(e.entityId)}</strong> ${watched ? `<span class="badge badge-amber">${escapeHtml(watched)}</span>` : ''}</td>
-            <td>#${e.lastSequence}</td>
-            <td>${formatTime(e.lastSeenUtc)}</td>
+            <td>#${escapeHtml(e.lastSequence)}</td>
+            <td>${escapeHtml(formatTime(e.lastSeenUtc))}</td>
             <td>
               <button type="button" class="btn btn-xs btn-amber" data-act="tl" data-st="${escapeHtml(e.stateType)}" data-id="${escapeHtml(e.entityId)}">Timeline</button>
               <button type="button" class="btn btn-xs btn-cyan" data-act="graph" data-st="${escapeHtml(e.stateType)}" data-id="${escapeHtml(e.entityId)}">Graph</button>
@@ -1073,7 +1555,7 @@ function renderEntitiesTables() {
             <td><strong>${escapeHtml(s.playerId)}</strong> ${watched ? `<span class="badge badge-cyan">${escapeHtml(watched)}</span>` : ''}</td>
             <td title="${escapeHtml(s.sessionId)}">${escapeHtml((s.sessionId || '').slice(0, 14))}…</td>
             <td>${escapeHtml(s.clientVersion || '—')} ${s.resumed ? '<span class="badge badge-neutral">resumed</span>' : ''}</td>
-            <td>${formatTime(s.startedAtUtc)}</td>
+            <td>${escapeHtml(formatTime(s.startedAtUtc))}</td>
             <td>
               <button type="button" class="btn btn-xs btn-cyan" data-sess-watch="${escapeHtml(s.playerId)}">${watched ? 'Unwatch' : 'Watch'}</button>
               <button type="button" class="btn btn-xs" data-sess-calls="${escapeHtml(s.playerId)}">Calls</button>
@@ -1117,8 +1599,10 @@ async function readLiveState() {
 
   const out = $('ls-result');
   out.innerHTML = `<div class="muted-note">Reading live grain state…</div>`;
+  const gen = ++_reqGen.liveState;
   try {
     const res = await mcp.getEntityState(stateType, entityId, path, activate);
+    if (gen !== _reqGen.liveState) return;
     out.innerHTML = `
       <div class="state-meta-row" style="margin-bottom:8px;">
         <span><code>${escapeHtml(res.entity)}</code> ${res.path ? `· path <code>${escapeHtml(res.path)}</code>` : ''}</span>
@@ -1139,7 +1623,7 @@ async function readLiveState() {
       readLiveState();
     });
   } catch (err) {
-    out.innerHTML = `<div class="card-error-box">${escapeHtml(err.message)}</div>`;
+    if (gen === _reqGen.liveState) out.innerHTML = `<div class="card-error-box">${escapeHtml(err.message)}</div>`;
   }
 }
 
@@ -1383,7 +1867,7 @@ async function executeInvoke(payload) {
     toast(`Invoked ${payload.service}.${payload.method}`, res.success ? 'ok' : 'error');
     refreshActiveView(true);
   } catch (err) {
-    out.innerHTML = `<div class="card-error-box">${escapeHtml(err.message)}</div>`;
+    if (gen === _reqGen.liveState) out.innerHTML = `<div class="card-error-box">${escapeHtml(err.message)}</div>`;
   }
 }
 

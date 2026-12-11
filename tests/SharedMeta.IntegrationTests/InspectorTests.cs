@@ -213,6 +213,97 @@ public class InspectorTests
         Assert.Contains(typeof(CounterState).FullName!, wrongState.Message);
     }
 
+    [Fact(Timeout = 60_000)]
+    public async Task ServerMetaService_IsTracedOnTimeline_AndLinksNestedEntityCallsInCallTree()
+    {
+        var a = $"insp_srv_a_{Guid.NewGuid():N}";
+        var b = $"insp_srv_b_{Guid.NewGuid():N}";
+        // Watch only the caller entity; the injected [ServerMetaService] and the entity it calls
+        // via ServerApi must both appear and link under one CallId / span hierarchy.
+        await _fixture.ResetAsync(s => s.WatchedEntities[a] = InspectorLevel.ArgsResult);
+
+        var apiA = _fixture.GrainFactory.GetServerApi<IPingPongService>(a);
+        var hits = await apiA.RelayViaServerAsync(b, "unused", 0);
+        Assert.Equal(1, hits);
+        await Flush();
+
+        var keyA = Key<PingPongState>(a);
+        var keyB = Key<PingPongState>(b);
+        var timelineA = Inspector.Timeline(keyA, null, null, 0, includePayloads: true);
+
+        var relay = Assert.Single(timelineA, e => e.Service == "IPingPongService" && e.Method == "RelayViaServer" && e.Kind == InspectorEventKinds.CallCompleted);
+        var bridge = Assert.Single(timelineA, e => e.CallKind == "server_service");
+        var sent = Assert.Single(timelineA, e => e.Kind == InspectorEventKinds.CallSent && e.TargetEntity == keyB);
+
+        Assert.Equal("ICycleBridge", bridge.Service);
+        Assert.Equal("Ping", bridge.Method);
+        Assert.Equal("success", bridge.Result);
+        Assert.Equal(relay.EntitySequence, bridge.EntitySequence);
+        Assert.True(bridge.SubOrder > relay.SubOrder);
+        Assert.Equal(relay.CallId, bridge.CallId);
+        Assert.Equal(relay.SpanId, bridge.ParentSpanId);
+        Assert.Equal(b, bridge.Args!["target"]!.GetValue<string>());
+        Assert.Equal("unused", bridge.Args!["back"]!.GetValue<string>());
+        Assert.Equal(0, bridge.Args!["depth"]!.GetValue<int>());
+        Assert.Equal(1, bridge.ResultValue!.GetValue<int>());
+        Assert.Null(bridge.State);
+
+        // The outgoing ServerApi call from inside ICycleBridge belongs to the bridge's span.
+        Assert.Equal(relay.CallId, sent.CallId);
+        Assert.Equal(bridge.SpanId, sent.SpanId);
+
+        // The target entity reached via ServerApi is captured with the bridge span as its parent.
+        var timelineB = Inspector.Timeline(keyB, null, null, 0, includePayloads: true);
+        var pingB = Assert.Single(timelineB, e => e.Service == "IPingPongService" && e.Method == "Ping" && e.Kind == InspectorEventKinds.CallCompleted);
+        Assert.Equal("cross_entity", pingB.CallKind);
+        Assert.Equal(keyA, pingB.CallerEntity);
+        Assert.Equal(relay.CallId, pingB.CallId);
+        Assert.Equal(bridge.SpanId, pingB.ParentSpanId);
+
+        // CallTree nests: RelayViaServer -> ICycleBridge.Ping (+ call_sent) -> PingPongState:b.Ping
+        var tree = Inspector.CallTree(relay.CallId!, includePayloads: true);
+        var rootNode = Assert.Single(tree["roots"]!.AsArray())!.AsObject();
+        Assert.Equal(relay.SpanId, rootNode["spanId"]!.GetValue<string>());
+
+        var bridgeNode = Assert.Single(rootNode["children"]!.AsArray())!.AsObject();
+        Assert.Equal(bridge.SpanId, bridgeNode["spanId"]!.GetValue<string>());
+        Assert.Contains(bridgeNode["events"]!.AsArray(), e => e!["callKind"]?.GetValue<string>() == "server_service");
+        Assert.Contains(bridgeNode["events"]!.AsArray(), e => e!["kind"]?.GetValue<string>() == InspectorEventKinds.CallSent);
+
+        var targetNode = Assert.Single(bridgeNode["children"]!.AsArray())!.AsObject();
+        Assert.Equal(pingB.SpanId, targetNode["spanId"]!.GetValue<string>());
+        Assert.Contains(targetNode["events"]!.AsArray(), e => e!["entityKey"]?.GetValue<string>() == keyB);
+
+        // Graph includes methodCounts, kinds, errors and deduplicates the hop cleanly.
+        var graph = Inspector.Graph(keyA, depth: 1, window: 5000);
+        var edge = Assert.Single(graph["edges"]!.AsArray(), e =>
+            e!["from"]!.GetValue<string>() == keyA && e["to"]!.GetValue<string>() == keyB)!.AsObject();
+        Assert.Equal(1, edge["count"]!.GetValue<int>());
+        Assert.Equal(0, edge["errors"]!.GetValue<int>());
+        Assert.Equal(1, edge["methodCounts"]!["IPingPongService.Ping"]!.GetValue<int>());
+        Assert.Contains(edge["kinds"]!.AsArray(), k => k!.GetValue<string>() == "cross_entity");
+
+        // TimelineMermaid emits outgoing arrow for server_service calls.
+        var mermaid = Inspector.TimelineMermaid(keyA, timelineA);
+        Assert.Contains("E->>", mermaid);
+        Assert.Contains("ICycleBridge", mermaid);
+    }
+
+    [Fact(Timeout = 60_000)]
+    public async Task ServerMetaService_FastPathWorksWithoutCapture()
+    {
+        await _fixture.ResetAsync();
+        var a = $"insp_srv_off_a_{Guid.NewGuid():N}";
+        var b = $"insp_srv_off_b_{Guid.NewGuid():N}";
+
+        var apiA = _fixture.GrainFactory.GetServerApi<IPingPongService>(a);
+        Assert.Equal(1, await apiA.RelayViaServerAsync(b, "unused", 0));
+        await Flush();
+
+        Assert.Empty(Inspector.Timeline(Key<PingPongState>(a), null, null, 0, false));
+        Assert.Empty(Inspector.Timeline(Key<PingPongState>(b), null, null, 0, false));
+    }
+
     private async Task BumpAsync(string entityId, int amount)
     {
         var bumpId = Ids.IForcePatchFixtureService_Bump_v1;

@@ -24,4 +24,10 @@
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
   </ItemGroup>
 
+  <!-- ModelContextProtocol pulls System.Text.Json 10.0.13 (DoS, CVE-2026-128145) as a package on net8.0;
+       on net10+ the framework copy is used and this reference is not needed. -->
+  <ItemGroup Condition="'$(TargetFramework)' == 'net8.0'">
+    <PackageReference Include="System.Text.Json" />
+  </ItemGroup>
+
 </Project>

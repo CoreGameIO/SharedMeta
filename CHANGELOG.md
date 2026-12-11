@@ -1,5 +1,29 @@
 # Changelog
 
+## [0.55.2] - 2026-12-11
+
+0.55.1 was published to NuGet by mistake and is skipped; use 0.55.2.
+
+Inspector traces `[ServerMetaService]` calls; Web Viewer Timeline, Live Stream and Graph upgrades; `System.Text.Json` security update. Rebuild Shared and Server projects to regenerate `*Recorder` / `*ServerApi`; the wire protocol is unchanged.
+
+### Added
+
+- `[ServerMetaService]` tracing: `IServerServiceCallTap` on `IServerRecordContext`; generated `*Recorder` wrappers record calls (args, result, duration, error) as child spans, `callKind: "server_service"`. No cost when Inspector is off.
+- Generated `*ServerApi` propagates the trace parent, so cross-entity calls made inside a `[ServerMetaService]` nest under its span.
+- Timeline: Group ×N for repeated methods, Compact ✓ for verified replies, `⚙` server-service pills, jump from an incoming `CROSS-ENTITY` call to its caller.
+- Live Stream: filter bar (add/exclude by value, pause, invert, saved in `localStorage`); `server_service` in the `callKind` filter.
+- Graph: `entity_graph` edges carry `methodCounts`, `kinds`, `errors`, plus client `signal` / `query` edges; redesigned view with edge details, zoom/pan and node dragging.
+
+### Fixed
+
+- Timeline: overlapping columns, lost scroll position on live updates, client events attached to the wrong span.
+- Web Viewer: stale out-of-order responses, unescaped HTML from imported snapshots, crashes when browser storage is blocked.
+- `[ServerMetaService]` wrappers compile for `result`-named parameters, constrained generics and `in`/`ref`/`out`/ref-struct parameters on awaitable methods; a synchronous throw from the service returns a faulted task whether or not Inspector is on.
+
+### Security
+
+- `System.Text.Json` DoS (CVE-2026-128145): Microsoft.Extensions.* and SignalR packages raised to 10.0.16; `Inspector.Mcp` on net8.0 references `System.Text.Json` 10.0.16 directly.
+
 ## [0.54.0] - 2026-12-10
 
 Raising `Version` on a `Notification` or `GenerateClientApi = false` method now patches old clients instead of silently desyncing them. Server-side: rebuild the server with 0.54.0; clients need no update.

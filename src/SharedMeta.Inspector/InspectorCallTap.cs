@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Text.Json.Nodes;
 using Orleans.Runtime;
 using SharedMeta.Core;
 using SharedMeta.Core.Diagnostics;
@@ -41,6 +42,10 @@ internal sealed class RawEvent
     public int ResultSkipped;
     public byte[]? StateBytes;
     public int StateSkipped;
+    public JsonNode? ArgsJson;
+    public int ArgsJsonBytes;
+    public JsonNode? ResultJson;
+    public int ResultJsonBytes;
     public int? FromVersion;
     public int? ToVersion;
     public string? SessionId;
@@ -57,7 +62,7 @@ internal sealed class RawEvent
 /// The inspector's <see cref="IMetaCallTap"/>. Runs on the grain turn: decides, copies the bytes it
 /// keeps, stamps causality, and queues. Everything else is the encoder's job.
 /// </summary>
-internal sealed class InspectorCallTap : IMetaCallTap, IMetaFailureTap
+internal sealed class InspectorCallTap : IMetaCallTap, IMetaFailureTap, IServerServiceCallTap
 {
     /// <summary>Orleans request-context key with the calling entity's key, set by the outgoing filter.</summary>
     internal const string CallerEntityKey = "sm.ie";
@@ -67,19 +72,38 @@ internal sealed class InspectorCallTap : IMetaCallTap, IMetaFailureTap
     public InspectorCallTap(InspectorRuntime runtime) => _runtime = runtime;
 
     /// <summary>
-    /// The dispatch in progress on this async flow, so the outgoing filter can place what the
-    /// entity sends inside the operation that sent it (sequence, order).
+    /// The dispatch in progress on this async flow, so the outgoing filter and server-service
+    /// recorders can place what the entity sends/calls inside the operation (sequence, order, span).
     /// </summary>
-    internal sealed class Frame(string entityKey, long sequence, EntityState state, Frame? previous)
+    internal sealed class Frame(
+        string entityKey, string stateType, string entityId, long sequence,
+        InspectorLevel level, string? callerId, ulong spanId, string? callId,
+        EntityState state, Frame? previous)
     {
         public readonly string EntityKey = entityKey;
+        public readonly string StateType = stateType;
+        public readonly string EntityId = entityId;
         public readonly long Sequence = sequence;
+        public readonly InspectorLevel Level = level;
+        public readonly string? CallerId = callerId;
+        public readonly ulong SpanId = spanId;
+        public readonly string? CallId = callId;
         public readonly EntityState State = state;
         public readonly Frame? Previous = previous;
         public volatile bool Ended;
     }
 
+    private sealed class ServerServiceScope(RawEvent raw, MetaCallContext childContext, MetaCallContext? previousContext, ServerServiceScope? previous)
+    {
+        public readonly RawEvent Raw = raw;
+        public readonly MetaCallContext ChildContext = childContext;
+        public readonly MetaCallContext? PreviousContext = previousContext;
+        public readonly ServerServiceScope? Previous = previous;
+        public volatile bool Ended;
+    }
+
     private static readonly AsyncLocal<Frame?> s_frame = new();
+    private static readonly AsyncLocal<ServerServiceScope?> s_serverScope = new();
 
     /// <summary>
     /// Innermost dispatch still running. Begin sets the frame on the caller's flow, but a call that
@@ -93,6 +117,18 @@ internal sealed class InspectorCallTap : IMetaCallTap, IMetaFailureTap
             var f = s_frame.Value;
             while (f is { Ended: true }) f = f.Previous;
             return f;
+        }
+    }
+
+    private static ServerServiceScope? CurrentServerScope
+    {
+        get
+        {
+            var curCtx = MetaCallContext.Current;
+            var s = s_serverScope.Value;
+            while (s != null && (s.Ended || !ReferenceEquals(s.ChildContext, curCtx)))
+                s = s.Previous;
+            return s;
         }
     }
 
@@ -136,7 +172,7 @@ internal sealed class InspectorCallTap : IMetaCallTap, IMetaFailureTap
         if (sequence != es.Sequence)
         {
             es.Sequence = sequence;
-            es.SubOrder = 0;
+            Interlocked.Exchange(ref es.SubOrder, 0);
         }
 
         var context = call.CallContext;
@@ -173,7 +209,7 @@ internal sealed class InspectorCallTap : IMetaCallTap, IMetaFailureTap
             StateType = target.StateTypeName,
             EntityId = target.EntityId,
             Sequence = sequence,
-            SubOrder = ++es.SubOrder,
+            SubOrder = Interlocked.Increment(ref es.SubOrder),
             StartedAtUtc = DateTime.UtcNow,
             StartTimestamp = Stopwatch.GetTimestamp(),
             MethodId = call.Kind == MetaDispatchKind.Init ? null : call.MethodId,
@@ -184,7 +220,17 @@ internal sealed class InspectorCallTap : IMetaCallTap, IMetaFailureTap
         if (level >= InspectorLevel.Args && !call.Payload.IsEmpty)
             _runtime.CopyPayload(call.Payload.Span, out raw.Payload, out raw.PayloadSkipped);
 
-        var frame = new Frame(MetaInspectorEvent.MakeEntityKey(target.StateTypeName, target.EntityId), sequence, es, CurrentFrame);
+        var frame = new Frame(
+            MetaInspectorEvent.MakeEntityKey(target.StateTypeName, target.EntityId),
+            target.StateTypeName,
+            target.EntityId,
+            sequence,
+            level,
+            call.CallerId,
+            spanId,
+            raw.CallId,
+            es,
+            CurrentFrame);
         s_frame.Value = frame;
         return new Scope(raw, target, frame);
     }
@@ -243,6 +289,149 @@ internal sealed class InspectorCallTap : IMetaCallTap, IMetaFailureTap
         CaptureState(s, s.Raw);
         _runtime.Enqueue(s.Raw);
     }
+
+    // ── [ServerMetaService] recorder calls ─────────────────────────────────────
+
+    object? IServerServiceCallTap.Begin(string serviceName, string methodName, out bool captureArgs)
+    {
+        captureArgs = false;
+        if (!_runtime.Rules.IsActive) return null;
+        var frame = CurrentFrame;
+        if (frame == null) return null;
+
+        try
+        {
+            var activeServer = CurrentServerScope;
+            var parentSpanId = activeServer != null ? activeServer.Raw.SpanId : frame.SpanId;
+            var callId = activeServer != null ? activeServer.Raw.CallId : frame.CallId;
+            var spanId = NewSpanId();
+
+            var prevCtx = MetaCallContext.Current;
+            MetaCallContext childCtx;
+            if (prevCtx != null && prevCtx.Trace.IsValid)
+            {
+                childCtx = prevCtx.With(
+                    trace: prevCtx.Trace.WithSpan(spanId),
+                    service: serviceName,
+                    method: methodName,
+                    parentSpanId: parentSpanId);
+                callId ??= childCtx.CallId;
+            }
+            else
+            {
+                var trace = MetaTraceContext.CreateRandom().WithSpan(spanId);
+                childCtx = new MetaCallContext(
+                    trace,
+                    op: "server_service",
+                    playerId: frame.CallerId,
+                    entityId: frame.EntityId,
+                    stateType: frame.StateType,
+                    service: serviceName,
+                    method: methodName,
+                    parentSpanId: parentSpanId);
+                callId ??= childCtx.CallId;
+            }
+
+            var raw = new RawEvent
+            {
+                Kind = InspectorEventKinds.CallCompleted,
+                Level = frame.Level,
+                CallId = string.IsNullOrEmpty(callId) ? null : callId,
+                SpanId = spanId,
+                ParentSpanId = parentSpanId,
+                StateType = frame.StateType,
+                EntityId = frame.EntityId,
+                Sequence = frame.Sequence,
+                SubOrder = Interlocked.Increment(ref frame.State.SubOrder),
+                StartedAtUtc = DateTime.UtcNow,
+                StartTimestamp = Stopwatch.GetTimestamp(),
+                Service = serviceName,
+                Method = methodName,
+                CallKind = "server_service",
+                CallerId = frame.CallerId,
+            };
+
+            var scope = new ServerServiceScope(raw, childCtx, prevCtx, activeServer);
+            s_serverScope.Value = scope;
+            MetaCallContext.Current = childCtx;
+            captureArgs = frame.Level >= InspectorLevel.Args;
+            return scope;
+        }
+        catch
+        {
+            captureArgs = false;
+            return null;
+        }
+    }
+
+    void IServerServiceCallTap.SetArgs(object scope, KeyValuePair<string, object?>[] args)
+    {
+        if (scope is not ServerServiceScope s || s.Raw.Level < InspectorLevel.Args || args.Length == 0)
+            return;
+        try
+        {
+            var obj = new JsonObject();
+            foreach (var kv in args)
+            {
+                obj[kv.Key] = _runtime.Json.IsRedacted(kv.Key)
+                    ? JsonValue.Create("***")
+                    : _runtime.Json.ToNode(kv.Value);
+            }
+            var size = EstimateJsonBytes(obj);
+            if (size > _runtime.Options.MaxPayloadBytes)
+            {
+                s.Raw.ArgsJson = new JsonObject { ["_skipped_bytes"] = size };
+                s.Raw.ArgsJsonBytes = 32;
+            }
+            else
+            {
+                s.Raw.ArgsJson = obj;
+                s.Raw.ArgsJsonBytes = size;
+            }
+        }
+        catch
+        {
+            // Never fail a game call because of diagnostic serialization.
+        }
+    }
+
+    void IServerServiceCallTap.End(object scope, object? result, bool hasResult, Exception? error)
+    {
+        if (scope is not ServerServiceScope s) return;
+        s.Ended = true;
+        s_serverScope.Value = s.Previous;
+        MetaCallContext.Current = s.PreviousContext;
+        try
+        {
+            Finish(s.Raw, error);
+            if (hasResult && error == null && s.Raw.Level >= InspectorLevel.ArgsResult)
+            {
+                var node = _runtime.Json.ToNode(result);
+                if (node != null)
+                {
+                    var size = EstimateJsonBytes(node);
+                    if (size > _runtime.Options.MaxPayloadBytes)
+                    {
+                        s.Raw.ResultJson = new JsonObject { ["_skipped_bytes"] = size };
+                        s.Raw.ResultJsonBytes = 32;
+                    }
+                    else
+                    {
+                        s.Raw.ResultJson = node;
+                        s.Raw.ResultJsonBytes = size;
+                    }
+                }
+            }
+            _runtime.Enqueue(s.Raw);
+        }
+        catch
+        {
+            // Never fail a game call because of diagnostic capture.
+        }
+    }
+
+    private static int EstimateJsonBytes(JsonNode node)
+        => System.Text.Encoding.UTF8.GetByteCount(node.ToJsonString());
 
     private static void Finish(RawEvent raw, Exception? error)
     {

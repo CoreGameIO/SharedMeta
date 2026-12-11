@@ -628,10 +628,12 @@ public sealed class InspectorRuntime : IAsyncDisposable
             e.Method ??= entry?.Alias ?? descriptor?.Alias;
         }
 
-        if (raw.Payload != null) e.Args = DecodeArgs(raw.MethodId, descriptor, raw.Payload);
+        if (raw.ArgsJson != null) e.Args = raw.ArgsJson;
+        else if (raw.Payload != null) e.Args = DecodeArgs(raw.MethodId, descriptor, raw.Payload);
         else if (raw.PayloadSkipped > 0) e.Args = Skipped(raw.PayloadSkipped);
 
-        if (raw.ResultBytes != null) e.ResultValue = DecodeResult(raw.MethodId, descriptor, raw.ResultBytes);
+        if (raw.ResultJson != null) e.ResultValue = raw.ResultJson;
+        else if (raw.ResultBytes != null) e.ResultValue = DecodeResult(raw.MethodId, descriptor, raw.ResultBytes);
         else if (raw.ResultSkipped > 0) e.ResultValue = Skipped(raw.ResultSkipped);
 
         if (raw.StateBytes != null) e.State = DecodeState(raw.StateType, raw.StateBytes);
@@ -741,8 +743,9 @@ public sealed class InspectorRuntime : IAsyncDisposable
     private static int Size(RawEvent raw, MetaInspectorEvent e)
     {
         long wire = (raw.Payload?.Length ?? 0) + (raw.ResultBytes?.Length ?? 0) + (raw.StateBytes?.Length ?? 0);
+        long jsonBytes = raw.ArgsJsonBytes + raw.ResultJsonBytes;
         long exception = (e.Exception?.Length ?? 0) * sizeof(char);
-        return (int)Math.Min(int.MaxValue, 400 + exception + wire * JsonTreeBytesPerWireByte);
+        return (int)Math.Min(int.MaxValue, 400 + exception + jsonBytes * 2 + wire * JsonTreeBytesPerWireByte);
     }
 
     // ── seen entities ──────────────────────────────────────────────────────────
