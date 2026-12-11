@@ -1907,6 +1907,11 @@ For every method on a `[ServerMetaService]` interface the generator produces two
   invocation. It calls the real impl, serialises the return value with the active
   `IMetaSerializer`, and appends it to the call's replay payload. Methods returning
   `Task` (no result) write a zero-byte marker so the Replayer keeps its stream in order.
+  Supports generic methods (with `where` constraints) and `in`/`ref`/`out`/`ref struct`
+  parameters. When `IServerRecordContext.ServerServiceTap` is attached (e.g. by
+  `SharedMeta.Inspector`), each call is also recorded as a `server_service` child span
+  with decoded args/results and trace propagation into downstream `{Service}ServerApi`
+  entity calls; when idle, the fast path adds zero allocations.
 - **`{Iface}Replayer`** — activated on the client during replay. Each call reads the
   next slot from the replay payload, deserialises the return value, and hands it
   back. Parameters are **ignored** — the value was decided on the server.

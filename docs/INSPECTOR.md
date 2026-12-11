@@ -97,8 +97,9 @@ The embedded SPA talks directly to `/mcp` using stateless MCP Streamable HTTP JS
 The **Timeline** tab (`entity_timeline` + `entity_state_at`) renders an interactive swimlane view of an entity's execution history:
 
 - **CLIENT TIMELINE** *(cyan / emerald)* — client RPC origins, `✓ Verified & Synced` replies, `📡 Broadcast ×N` fan-outs, and `subscribed` / `reclaimed` / `unsubscribed` events.
-- **SERVER TIMELINE (ORLEANS)** *(amber / violet)* — authoritative method dispatches, `[MetaInit]` schema migrations, chained `[Trigger]` / `nested` dispatches, and gold snapshot dots (`●`) whenever `Full` state was recorded.
-- **CROSS-ENTITY** *(orange)* — incoming cross-entity callers and outgoing `call_sent` hops with one-click jump to the target entity's timeline.
+- **SERVER TIMELINE (ORLEANS)** *(amber / violet / teal)* — authoritative method dispatches, `[MetaInit]` schema migrations, chained `[Trigger]` / `nested` dispatches, injected `[ServerMetaService]` calls (`⚙` teal pills with decoded args/results and outgoing cross-entity arrows when a bridge invokes another entity via `ServerApi`), and gold snapshot dots (`●`) whenever `Full` state was recorded.
+- **CROSS-ENTITY** *(orange)* — incoming cross-entity callers and outgoing `call_sent` hops anchored to their owning server pill. Clicking an incoming `CROSS-ENTITY` pill resolves the calling entity's actual method via `get_call(callId)` (showing a `CALLER · ...` card with `Jump → CallerEntity (#seq)` directly to that span), or displays an `INCOMING CALLER` summary when the caller was not captured.
+- **Density Toggles (persisted in `localStorage`)** — **Group ×N** collapses consecutive identical calls (within a column and across adjacent homogeneous columns) into expandable count bubbles; **Compact ✓** collapses `Verified & Synced` replies into a clickable green checkmark badge on the server pill.
 - **Left Inspector Card** — displays the selected operation's signature, decoded wire arguments, return value/error, metadata, full state snapshot, and an automatic **State Diff** comparing `#seq - 1 → #seq`.
 - **Sequence Scrubber** — step backward/forward (`◀ Prev` / `Next ▶`) across entity operations to watch state mutations evolve step by step, or export the server's **Mermaid** `sequenceDiagram`.
 
@@ -108,11 +109,11 @@ The **Timeline** tab (`entity_timeline` + `entity_state_at`) renders an interact
 
 ### Entity Dependency Graph
 
-The **Graph** tab (`entity_graph`) maps all entities and players connected to a focal entity via RPCs, cross-entity calls, and broadcasts within `depth` hops (1–6):
+The **Graph** tab (`entity_graph`) maps all entities and players connected to a focal entity via RPCs, signals, client queries, cross-entity calls, and broadcasts within `depth` hops (1–6):
 
-- Drag nodes freely to inspect dense subgraphs.
-- Click any entity or player node to view its incoming/outgoing methods and call counts (`×N`), re-center the graph, jump to its Timeline, read its Live State, or add a Watch.
-- Export as a **Mermaid** `flowchart LR` diagram.
+- **Readable Edge Pills & 2-Line Nodes** — edge labels strip `IService.` prefixes and sit directly on the curve midpoint in their link color (`Client RPC / Signal`, dashed `Broadcast`, `Cross-Entity / Query`, red for errors), with bidirectional arcs cleanly separated and a bottom-left legend.
+- **Clickable Edges & Hover Tooltips** — hover any node or edge for full IDs and per-method counts (`methodCounts`); click an edge to inspect its `FROM → TO` card, jump to either entity's Timeline, or click any method (`IService.Method ×N`) to filter it in **Live Stream**.
+- **Interactive Navigation** — drag nodes smoothly in place, pan the background, zoom with mouse wheel or `−` / `+` / `Fit` controls, or export as a **Mermaid** `flowchart LR` diagram.
 
 <p align="center">
   <img src="images/inspector-graph.png" alt="Entity Dependency Graph" width="900"/>
@@ -120,9 +121,10 @@ The **Graph** tab (`entity_graph`) maps all entities and players connected to a 
 
 ### Live Event Stream & Call Span Tree
 
-The **Live Stream** tab (`recent_calls`) lets you filter captured events by `entityId`, `stateType`, `playerId`, `method`, `kind`, `callKind`, and `errorsOnly`, with optional auto-polling (`● Live`).
+The **Live Stream** tab (`recent_calls`) lets you query captured events by `entityId`, `stateType`, `playerId`, `method`, `kind`, `callKind` (including `server_service`), and `errorsOnly`, with optional auto-polling (`● Live`).
 
-Clicking any 32-hex `CallId` opens the **Call Span Tree** modal (`get_call`), reconstructing the full causal hierarchy across entities, triggers, outgoing `call_sent` hops, broadcasts, and client replies with decoded JSON payloads:
+- **OpenSearch-Style Filter Pills** — add include (`IS`) / exclude (`NOT`) filters inline (`+ Filter`) or via hover `+`/`−` buttons in any table cell or detail panel. Pause individual filters, temporarily bypass all filters with **Disable all / Enable all**, invert (`⇄`), or edit (`✎`) pills; filters persist in `localStorage`.
+- **Call Span Tree (`get_call`)** — clicking any 32-hex `CallId` opens the **Call Span Tree** modal, reconstructing the full causal hierarchy across entities, injected `[ServerMetaService]` bridges (`⚙`), triggers, outgoing `call_sent` hops (including `ServerApi` calls made from inside a bridge), broadcasts, and client replies, with a one-click `Open Timeline → Entity (#seq)` jump button in the inspector pane:
 
 <p align="center">
   <img src="images/inspector-call-tree.png" alt="Call Span Tree Modal" width="900"/>

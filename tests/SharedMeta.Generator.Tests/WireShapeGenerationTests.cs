@@ -124,7 +124,36 @@ public class WireShapeGenerationTests
         Assert.True(result.Errors.Count == 0, result.ErrorText);
         var recorder = result.File("BridgeRecorder.g.cs");
         Assert.Contains("global::System.Collections.Generic.List<int> Ids(", recorder);
-        Assert.Contains("var result = await _real.Find(", recorder);
+        Assert.Contains("__AwaitValueTaskResultAsync<global::GenTest.Dto.Item?>(_real.Find(", recorder);
+    }
+
+    [Fact]
+    public void ServerMetaServiceBridge_EdgeCaseSignatures_Compile()
+    {
+        var result = RunShared(GenericHeader + """
+            namespace GenTest
+            {
+                [ServerMetaService]
+                public interface IComplexBridge
+                {
+                    int Echo(int result);
+                    void Notify(string result);
+                    System.Threading.Tasks.Task<bool> RecordAsync(int result);
+                    System.Threading.Tasks.ValueTask<int> ComputeAsync(in int result);
+                    System.Threading.Tasks.Task TouchWithSpanAsync(System.ReadOnlySpan<byte> data);
+                    System.Threading.Tasks.Task<bool> TryLoadAsync(string key, out int value);
+                    bool TryRead(string key, out int value);
+                    T Identity<T>(T result) where T : class;
+                }
+            }
+            """);
+
+        Assert.True(result.Errors.Count == 0, result.ErrorText);
+        var recorder = result.File("ComplexBridgeRecorder.g.cs");
+        Assert.Contains("public T Identity<T>(T @result) where T : class", recorder);
+        Assert.Contains("public global::System.Threading.Tasks.Task TouchWithSpanAsync(global::System.ReadOnlySpan<byte> @data)", recorder);
+        Assert.Contains("Task.FromException", recorder);
+        Assert.Contains("MetaCallContext.Current = __prevCtx;", recorder);
     }
 
     private const string TransformSource = GenericHeader + """

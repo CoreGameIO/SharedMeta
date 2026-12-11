@@ -425,44 +425,87 @@ public sealed class InspectorService
     public JsonObject Graph(string entityKey, int depth, int window)
     {
         var events = _runtime.Store.Query(new InspectorQuery { Limit = window > 0 ? window : 0 });
-        var edges = new Dictionary<(string From, string To), (int Count, HashSet<string> Methods)>();
+        var edges = new Dictionary<(string From, string To), EdgeAcc>();
 
-        void Edge(string? from, string? to, string? method)
+        void Edge(string? from, string? to, string? method, string kind, bool isError)
         {
             if (from == null || to == null || from == to) return;
             var key = (from, to);
-            if (!edges.TryGetValue(key, out var v)) v = (0, new HashSet<string>(StringComparer.Ordinal));
-            if (method != null) v.Methods.Add(method);
-            edges[key] = (v.Count + 1, v.Methods);
+            if (!edges.TryGetValue(key, out var v))
+                edges[key] = v = new EdgeAcc();
+            v.Count++;
+            if (isError) v.Errors++;
+            if (!string.IsNullOrEmpty(kind)) v.Kinds.Add(kind);
+            if (!string.IsNullOrEmpty(method))
+            {
+                v.MethodCounts.TryGetValue(method, out var mc);
+                v.MethodCounts[method] = mc + 1;
+            }
         }
 
         // A hop captured at both ends (call_sent on the sender, call_completed with CallerEntity on
         // the target) is one call: the sender's record counts, the target's only when it is alone.
-        var sentHops = new HashSet<(string Call, string From, string To)>();
+        // Key by (CallId, SpanId, From, To) when spans exist so multiple hops between the same pair
+        // in one call (or null-CallId events) never suppress each other.
+        var sentBySpan = new Dictionary<(string Call, string Span, string From, string To), int>();
+        var sentByCall = new Dictionary<(string Call, string From, string To), int>();
         foreach (var e in events)
         {
-            if (e.Kind == InspectorEventKinds.CallSent && e.EntityKey != null && e.TargetEntity != null)
-                sentHops.Add((e.CallId ?? "", e.EntityKey, e.TargetEntity));
+            if (e.Kind != InspectorEventKinds.CallSent || e.EntityKey == null || e.TargetEntity == null) continue;
+            if (!string.IsNullOrEmpty(e.CallId) && !string.IsNullOrEmpty(e.SpanId))
+            {
+                var k = (e.CallId!, e.SpanId!, e.EntityKey, e.TargetEntity);
+                sentBySpan.TryGetValue(k, out var n);
+                sentBySpan[k] = n + 1;
+            }
+            else if (!string.IsNullOrEmpty(e.CallId))
+            {
+                var k = (e.CallId!, e.EntityKey, e.TargetEntity);
+                sentByCall.TryGetValue(k, out var n);
+                sentByCall[k] = n + 1;
+            }
+        }
+
+        bool ConsumeSentHop(MetaInspectorEvent e)
+        {
+            if (string.IsNullOrEmpty(e.CallId) || e.CallerEntity == null || e.EntityKey == null) return false;
+            if (!string.IsNullOrEmpty(e.ParentSpanId))
+            {
+                var ks = (e.CallId!, e.ParentSpanId!, e.CallerEntity, e.EntityKey);
+                if (sentBySpan.TryGetValue(ks, out var n) && n > 0)
+                {
+                    sentBySpan[ks] = n - 1;
+                    return true;
+                }
+            }
+            var kc = (e.CallId!, e.CallerEntity, e.EntityKey);
+            if (sentByCall.TryGetValue(kc, out var m) && m > 0)
+            {
+                sentByCall[kc] = m - 1;
+                return true;
+            }
+            return false;
         }
 
         foreach (var e in events)
         {
             var method = e.Service != null ? e.Service + "." + e.Method : e.Method;
+            var isErr = e.Result != null && e.Result != "success";
             switch (e.Kind)
             {
                 case InspectorEventKinds.CallSent:
-                    Edge(e.EntityKey, e.TargetEntity, method);
+                    Edge(e.EntityKey, e.TargetEntity, method, e.CallKind ?? "cross_entity", isErr);
                     break;
-                case InspectorEventKinds.CallCompleted when e.CallKind == "rpc":
-                    Edge(Player(e.CallerId), e.EntityKey, method);
+                case InspectorEventKinds.CallCompleted when e.CallerEntity == null && e.CallKind is "rpc" or "signal" or "query":
+                    Edge(Player(e.CallerId), e.EntityKey, method, e.CallKind!, isErr);
                     break;
                 case InspectorEventKinds.CallCompleted when e.CallerEntity != null && e.EntityKey != null:
-                    if (!sentHops.Contains((e.CallId ?? "", e.CallerEntity, e.EntityKey)))
-                        Edge(e.CallerEntity, e.EntityKey, method);
+                    if (!ConsumeSentHop(e))
+                        Edge(e.CallerEntity, e.EntityKey, method, e.CallKind ?? "cross_entity", isErr);
                     break;
                 case InspectorEventKinds.BroadcastSent:
                     foreach (var p in e.TargetPlayers ?? (e.TargetPlayer != null ? new List<string> { e.TargetPlayer } : new()))
-                        Edge(e.EntityKey, Player(p), "broadcast " + method);
+                        Edge(e.EntityKey, Player(p), "broadcast " + method, "broadcast", isErr);
                     break;
             }
         }
@@ -488,23 +531,46 @@ public sealed class InspectorService
             mermaid.Append("  ").Append(ids[node]).Append(node.StartsWith("player:") ? "([\"" : "[\"").Append(Escape(Short(node)))
                 .Append(node.StartsWith("player:") ? "\"])" : "\"]").Append('\n');
         foreach (var (key, value) in kept)
-            mermaid.Append("  ").Append(ids[key.From]).Append(" -->|\"").Append(Escape(string.Join(", ", value.Methods.Take(3))))
+        {
+            var topMethods = value.MethodCounts.OrderByDescending(kv => kv.Value).ThenBy(kv => kv.Key, StringComparer.Ordinal).Select(kv => kv.Key).Take(3);
+            mermaid.Append("  ").Append(ids[key.From]).Append(" -->|\"").Append(Escape(string.Join(", ", topMethods)))
                 .Append(value.Count > 1 ? " ×" + value.Count : "").Append("\"| ").Append(ids[key.To]).Append('\n');
+        }
 
         return new JsonObject
         {
             ["center"] = entityKey,
             ["nodes"] = new JsonArray(reached.Select(n => (JsonNode)JsonValue.Create(n)!).ToArray()),
-            ["edges"] = new JsonArray(kept.Select(p => (JsonNode)new JsonObject
+            ["edges"] = new JsonArray(kept.Select(p =>
             {
-                ["from"] = p.Key.From,
-                ["to"] = p.Key.To,
-                ["count"] = p.Value.Count,
-                ["methods"] = new JsonArray(p.Value.Methods.Select(m => (JsonNode)JsonValue.Create(m)!).ToArray()),
+                var ordered = p.Value.MethodCounts
+                    .OrderByDescending(kv => kv.Value)
+                    .ThenBy(kv => kv.Key, StringComparer.Ordinal)
+                    .ToList();
+                var countsObj = new JsonObject();
+                foreach (var kv in ordered) countsObj[kv.Key] = kv.Value;
+                return (JsonNode)new JsonObject
+                {
+                    ["from"] = p.Key.From,
+                    ["to"] = p.Key.To,
+                    ["count"] = p.Value.Count,
+                    ["errors"] = p.Value.Errors,
+                    ["kinds"] = new JsonArray(p.Value.Kinds.OrderBy(k => k, StringComparer.Ordinal).Select(k => (JsonNode)JsonValue.Create(k)!).ToArray()),
+                    ["methods"] = new JsonArray(ordered.Select(kv => (JsonNode)JsonValue.Create(kv.Key)!).ToArray()),
+                    ["methodCounts"] = countsObj,
+                };
             }).ToArray()),
             ["mermaid"] = mermaid.ToString(),
             ["eventsScanned"] = events.Count,
         };
+    }
+
+    private sealed class EdgeAcc
+    {
+        public int Count;
+        public int Errors;
+        public readonly HashSet<string> Kinds = new(StringComparer.Ordinal);
+        public readonly Dictionary<string, int> MethodCounts = new(StringComparer.Ordinal);
     }
 
     /// <summary>Mermaid sequence diagram of an entity's timeline.</summary>
@@ -533,8 +599,13 @@ public sealed class InspectorService
             switch (e.Kind)
             {
                 case InspectorEventKinds.CallCompleted:
-                    var from = e.CallKind == "rpc" ? "player " + e.CallerId
-                        : e.CallerEntity != null ? Short(e.CallerEntity)
+                    if (e.CallKind == "server_service")
+                    {
+                        sb.Append("  ").Append(self).Append("->>").Append(Actor(e.Service ?? "server_service")).Append(": ").Append(Escape(note)).Append('\n');
+                        break;
+                    }
+                    var from = e.CallerEntity != null ? Short(e.CallerEntity)
+                        : e.CallKind is "rpc" or "signal" or "query" && e.CallerId != null ? "player " + e.CallerId
                         : e.CallKind is "trigger" or "nested" or "init" ? null
                         : "server";
                     if (from == null) sb.Append("  Note over ").Append(self).Append(": ").Append(Escape(note)).Append('\n');

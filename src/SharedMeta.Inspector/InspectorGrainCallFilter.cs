@@ -70,14 +70,16 @@ internal sealed class InspectorGrainCallFilter : IOutgoingGrainCallFilter
     {
         if (context.Request.GetArgument(0) is not RpcCall call) return context.Invoke();
         var rules = _runtime.Rules;
-        var source = SourceEntityKey(context);
+        var activeFrame = InspectorCallTap.CurrentFrame;
+        var source = SourceEntityKey(context) ?? activeFrame?.EntityKey;
         var targetStateType = StateTypeOfReference(context.Grain);
         var targetEntityId = context.TargetId.Key.ToString();
         var target = targetStateType != null ? MetaInspectorEvent.MakeEntityKey(targetStateType, targetEntityId) : targetEntityId;
 
         var methodLevel = rules.MethodLevel(call.MethodId);
         var targetLevel = rules.Resolve(methodLevel, targetEntityId, call.CallerId);
-        var level = CaptureRules.Max(targetLevel, rules.EntityLevel(InspectorCallTap.EntityIdOf(source)));
+        var frameLevel = activeFrame != null && activeFrame.EntityKey == source ? activeFrame.Level : InspectorLevel.Off;
+        var level = CaptureRules.Max(CaptureRules.Max(targetLevel, rules.EntityLevel(InspectorCallTap.EntityIdOf(source))), frameLevel);
         if (level == InspectorLevel.Off) return context.Invoke();
 
         // Tell the target who called: its tap needs it for its own events and to capture on behalf
@@ -112,7 +114,7 @@ internal sealed class InspectorGrainCallFilter : IOutgoingGrainCallFilter
         if (frame != null && frame.EntityKey == source)
         {
             raw.Sequence = frame.Sequence;
-            raw.SubOrder = ++frame.State.SubOrder;
+            raw.SubOrder = Interlocked.Increment(ref frame.State.SubOrder);
         }
         if (level >= InspectorLevel.Args && !call.Payload.IsEmpty)
             _runtime.CopyPayload(call.Payload.Span, out raw.Payload, out raw.PayloadSkipped);

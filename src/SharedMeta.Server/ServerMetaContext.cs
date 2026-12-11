@@ -244,6 +244,12 @@ namespace SharedMeta.Server
         public Func<Type, object>? ServiceResolver { get; set; }
 
         /// <summary>
+        /// Optional diagnostic tap for <c>[ServerMetaService]</c> Recorder wrappers.
+        /// Set by <c>MetaProviderBase</c> when a tap implementing <see cref="SharedMeta.Core.Diagnostics.IServerServiceCallTap"/> is registered.
+        /// </summary>
+        public SharedMeta.Core.Diagnostics.IServerServiceCallTap? ServerServiceTap { get; set; }
+
+        /// <summary>
         /// Handler for cross-entity method invocations.
         /// Set by the MetaProvider to enable calling other entities.
         /// Returns CrossEntityCallInfo with EntitySequenceNumber and ResultBytes.

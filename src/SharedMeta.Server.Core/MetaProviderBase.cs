@@ -253,6 +253,7 @@ public abstract class MetaProviderBase<TState> : IMetaProvider<TState>, SharedMe
         MetaContext.EntityCallOneWayHandler = EntityCallOneWayHandler;
         MetaContext.EntityStateHandler = EntityStateHandler;
         MetaContext.SaveStateHandler = SaveStateHandler;
+        MetaContext.ServerServiceTap = CallTap as SharedMeta.Core.Diagnostics.IServerServiceCallTap;
         // Sibling-service resolver: generated cross-entity accessors detect self-targeted
         // calls and dispatch directly on the cached sibling impl — no serialization, no
         // grain RPC, no re-entrancy deadlock.
@@ -533,8 +534,19 @@ public abstract class MetaProviderBase<TState> : IMetaProvider<TState>, SharedMe
 
     private static readonly string s_stateTypeName = typeof(TState).FullName ?? typeof(TState).Name;
 
+    private SharedMeta.Server.Core.Diagnostics.IMetaCallTap? _callTap;
+
     /// <summary>Tap set by the hosting grain; null when the host registered none.</summary>
-    public SharedMeta.Server.Core.Diagnostics.IMetaCallTap? CallTap { get; set; }
+    public SharedMeta.Server.Core.Diagnostics.IMetaCallTap? CallTap
+    {
+        get => _callTap;
+        set
+        {
+            _callTap = value;
+            if (MetaContext != null)
+                MetaContext.ServerServiceTap = value as SharedMeta.Core.Diagnostics.IServerServiceCallTap;
+        }
+    }
 
     /// <summary>True when the generated provider routes its dispatch through the tap.</summary>
     public virtual bool SupportsCallTap => false;

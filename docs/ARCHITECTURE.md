@@ -3,8 +3,8 @@
 > Single source of truth for architectural decisions, chosen technologies, and their rationale.
 > Maintained alongside the codebase. Check this document when evaluating consistency of new changes.
 
-**Current version:** 0.54.0  
-**Last updated:** 2026-12-10 (version history: 0.54.0; sections on 0.42–0.54 changes not yet written up)
+**Current version:** 0.55.2  
+**Last updated:** 2026-12-11 (version history: 0.55.2; sections on 0.42–0.54 changes not yet written up)
 
 ---
 
@@ -597,6 +597,7 @@ The same business code runs on Orleans server and local backend without modifica
 
 | Version | Architectural change |
 |---|---|
+| 0.55.2 | **`[ServerMetaService]` call tap & trace propagation.** Added `IServerServiceCallTap` (`SharedMeta.Core.Diagnostics`) and default property `IServerRecordContext.ServerServiceTap` (null when idle, zero-alloc fast path). Generated `{Service}Recorder` wrappers keep awaitable entry points non-`async` (preserving faulted-Task semantics for synchronous exceptions, supporting `in`/`ref`/`out`/`ref struct` and generic methods with constraints, and keeping traced locals out of fast-path async state machines). Generated `{Service}ServerApi` now forwards `MetaCallContext.Current?.Trace.ToTraceParent()`, so entity calls made from inside a `[ServerMetaService]` nest under the bridge's `server_service` span in `Inspector` timelines and `CallTree`. |
 | 0.54.0 | **Version fallback covers server-originated methods.** A method clients cannot call (`Notification`, `GenerateClientApi = false`) is still replayed by every subscriber, so a changed body diverges on old clients the same way a client-called one does. Negotiation now falls back for it like for any method: the server→client id is mapped and the method is `ForceServerPatch`, while the client→server entry stays empty so a call from the client is still refused. The entity grain reads force-patched methods from the server→client map, which covers both directions. Patch-tracking copy generation and config-boundary force-patch count these methods too. |
 | 0.53.0 | **Client metrics reporting.** Percentiles cannot be averaged, so clients do not compute them: each `MetaClient` counts samples into fixed buckets shared with the server (`ClientMetricBuckets`) and posts the delta since its last accepted report over plain HTTP (`POST /meta/client-metrics`, serialized by `IMetaSerializer`, not the game hub — it must work when connecting fails). The server adds the buckets of all clients and exports Prometheus classic histograms as cumulative observable counters, so `histogram_quantile` gives fleet-wide p50/p90/p99. Client data never becomes a label unchecked: a metric must be declared (`ClientMetricDefinition`, the allowlist), service / method fold through the server's own method table like server metrics, other tag values are capped, platform is a closed set, version is cut to major.minor, counts and sums are checked against the buckets. Raw data goes to `IClientMetricsSink`. Client calls now carry the execution mode they ran in (`MetaCallModes`, shared with server tags). |
 | 0.52.0 | **Synchronous Notification callers.** A `Mode = Notification` method returning no value gets `void X(...)` next to `Task XAsync(...)` on every cross-entity caller and on `{Service}ServerApi`. A fire-and-forget call site needs no discarded Task, and stops compiling if the method leaves Notification instead of silently becoming an unawaited request/response call. A same-entity call to an async body that has not completed throws; failed OneWay sends are logged by the source grain. |
