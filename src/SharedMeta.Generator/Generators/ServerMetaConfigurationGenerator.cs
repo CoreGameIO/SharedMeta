@@ -76,6 +76,12 @@ namespace SharedMeta.Generator.Generators
         public int EntityScopeValue { get; set; } = 0; // 0=Private, 1=Shared, 2=Global
 
         /// <summary>
+        /// Historical offline replay window in seconds from <c>[OfflineReplay]</c> on the state
+        /// class. 0 when absent or disabled.
+        /// </summary>
+        public int OfflineReplayWindowSeconds { get; set; } = 0;
+
+        /// <summary>
         /// True when the impl class carries <c>[MetaServiceImpl]</c> but its declared service interface
         /// is marked <c>[ServerMetaService]</c> (and NOT <c>[MetaService]</c>) — a category error that
         /// would otherwise produce a confusing CS0103 on the non-existent dispatcher type.
@@ -344,6 +350,8 @@ namespace SharedMeta.Generator.Generators
                     info.EntityScopeValue = scopeVal;
                 break; // single-attribute usage
             }
+
+            info.OfflineReplayWindowSeconds = OfflineReplayScopeValidator.ReadMaxWindowSeconds(stateType);
 
             // Get server dependencies from constructor arguments (params Type[])
             if (attr.ConstructorArguments.Length > 2)
@@ -759,6 +767,13 @@ namespace SharedMeta.Generator.Generators
                     sb.AppendLine("            => _configVersionResolver?.CurrentClientVersion ?? callerClientVersion;");
                     sb.AppendLine();
                 }
+            }
+
+            var offlineWindowSeconds = services.Select(s => s.OfflineReplayWindowSeconds).FirstOrDefault(w => w > 0);
+            if (offlineWindowSeconds > 0)
+            {
+                sb.AppendLine($"        public override int OfflineReplayWindowSeconds => {offlineWindowSeconds};");
+                sb.AppendLine();
             }
 
             // NamedRandomDescriptors override — union of [NamedRandom] attributes across services sharing this state.

@@ -39,5 +39,10 @@ namespace SharedMeta.Server.Core.Grains
         /// contains, read in the same turn as <see cref="StateBytes"/>. 0 when none.
         /// </summary>
         [Id(8)] public long AppliedCallCounter { get; set; }
+
+        /// <summary>
+        /// Effective <c>[OfflineReplay]</c> historical time window in ticks for this entity (0 = disabled).
+        /// </summary>
+        [Id(9)] public long OfflineTimeWindowTicks { get; set; }
     }
 }

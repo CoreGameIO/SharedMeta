@@ -466,6 +466,7 @@ namespace SharedMeta.Server.Core.Grains
                 ConfigVersions = BuildConfigVersionsList(clientVersion),
                 AugmentedCapabilities = augmentedCaps,
                 AppliedCallCounter = AppliedCallCounterFor(playerId, clientInstanceId),
+                OfflineTimeWindowTicks = EffectiveOfflineWindowTicks,
             };
             }
             catch
@@ -482,11 +483,29 @@ namespace SharedMeta.Server.Core.Grains
         private AppliedCallMarks AppliedMarks
             => _appliedCallMarks ??= AppliedCallMarks.Unpack(_persistentState.State.AppliedCallMarksBytes);
 
+        private long EffectiveOfflineWindowTicks =>
+            EntityGrainOptions.ComputeEffectiveOfflineWindowTicks(
+                _activeProviderBase?.OfflineReplayWindowSeconds ?? 0,
+                _options.MaxOfflineReplayWindowCap);
+
+        private TimeSpan EffectiveIdempotencyRetention
+        {
+            get
+            {
+                var windowTicks = EffectiveOfflineWindowTicks;
+                if (windowTicks <= 0) return _options.IdempotencyMarkRetention;
+                var minTicks = windowTicks + TimeSpan.FromHours(1).Ticks;
+                return minTicks > _options.IdempotencyMarkRetention.Ticks
+                    ? TimeSpan.FromTicks(minTicks)
+                    : _options.IdempotencyMarkRetention;
+            }
+        }
+
         private long AppliedCallCounterFor(string playerId, Guid clientInstanceId)
         {
             if (clientInstanceId == Guid.Empty) return 0;
             if (_appliedCallMarks == null && _persistentState.State.AppliedCallMarksBytes == null) return 0;
-            return AppliedMarks.AppliedCounter(playerId, clientInstanceId, DateTime.UtcNow.Ticks, _options.IdempotencyMarkRetention);
+            return AppliedMarks.AppliedCounter(playerId, clientInstanceId, DateTime.UtcNow.Ticks, EffectiveIdempotencyRetention);
         }
 
         private bool IsIdempotentCall(RpcCall call)
@@ -496,9 +515,16 @@ namespace SharedMeta.Server.Core.Grains
                && _activeProviderBase != null
                && _activeProviderBase.IsIdempotentMethod(call.MethodId);
 
-        private void RecordAppliedCall(RpcCall call)
+        // Small clock-sync jitter tolerance for online calls: prevents normal RTT re-sync shifts
+        // of a few milliseconds backwards from triggering a false monotonicity clamp or desync.
+        // Because LastClientTimeTicks only ever moves forward (Math.Max), this cannot be chained
+        // to rewind more than this fixed tolerance.
+        private static readonly long OfflineTimeJitterToleranceTicks = TimeSpan.FromSeconds(2).Ticks;
+
+        private void RecordAppliedCall(RpcCall call, long effectiveClientTimeTicks)
             => AppliedMarks.Record(call.CallerId!, call.ClientInstanceId, call.CallCounter,
-                DateTime.UtcNow.Ticks, _options.IdempotencyMarkRetention, _options.IdempotencyMaxCallers);
+                DateTime.UtcNow.Ticks, EffectiveIdempotencyRetention, _options.IdempotencyMaxCallers,
+                effectiveClientTimeTicks);
 
         // Called before every state write: whichever write persists a call's effect persists its
         // mark with it. Packed only when a mark changed — a deferred policy skips the work.
@@ -705,6 +731,7 @@ namespace SharedMeta.Server.Core.Grains
                             EntitySequenceNumber = state.EntitySequenceNumber,
                             StateTypeName = StateTypeName,
                             AugmentedCapabilities = augmentedCaps,
+                            OfflineTimeWindowTicks = EffectiveOfflineWindowTicks,
                         };
                     }
                 }
@@ -725,6 +752,7 @@ namespace SharedMeta.Server.Core.Grains
                     StateTypeName = StateTypeName,
                     AugmentedCapabilities = snapshot.AugmentedCapabilities,
                     AppliedCallCounter = snapshot.AppliedCallCounter,
+                    OfflineTimeWindowTicks = snapshot.OfflineTimeWindowTicks,
                 };
             }
             catch (EntityAccessDeniedException ex)
@@ -956,14 +984,34 @@ namespace SharedMeta.Server.Core.Grains
 
             // Before the sequence number: a repeat runs nothing and must not leave a number that
             // no subscriber ever receives an op for.
+            var effectiveOfflineWindowTicks = EffectiveOfflineWindowTicks;
             var idempotent = IsIdempotentCall(call);
             if (idempotent && AppliedMarks.IsApplied(call.CallerId!, call.ClientInstanceId, call.CallCounter,
-                    DateTime.UtcNow.Ticks, _options.IdempotencyMarkRetention))
+                    DateTime.UtcNow.Ticks, EffectiveIdempotencyRetention))
             {
                 _logger.LogInformation(
                     "[EntityGrain] Idempotent call already applied: entity={EntityId} player={PlayerId} counter={Counter}",
                     _entityId, call.CallerId, call.CallCounter);
                 return new EntityCallResult { AlreadyApplied = true };
+            }
+
+            // Per-player monotonic lower bound for historical offline timestamps: checked in the
+            // same grain turn as AppliedCallMarks so a client cannot rewind time before its own
+            // previously applied call, while server-originated notifications/cross-entity calls do
+            // not advance this player watermark. A small jitter tolerance absorbs normal online
+            // clock re-sync drift; genuine rewinds clamp minimally to lastClientTime (not now).
+            if (effectiveOfflineWindowTicks > 0 && call.CallerId != null && call.ServerTimeTicks > 0)
+            {
+                var lastClientTime = (_appliedCallMarks != null || state.AppliedCallMarksBytes != null)
+                    ? AppliedMarks.LastClientTimeTicks(call.CallerId)
+                    : 0;
+                if (lastClientTime > 0 && call.ServerTimeTicks < lastClientTime - OfflineTimeJitterToleranceTicks)
+                {
+                    _logger.ClientOfflineTimeRewound(
+                        call.CallerId, _entityId, call.MethodId,
+                        TimeSpan.FromTicks(lastClientTime - call.ServerTimeTicks).TotalSeconds);
+                    call.ServerTimeTicks = lastClientTime;
+                }
             }
 
             var operationSequence = ++state.EntitySequenceNumber;
@@ -1027,7 +1075,10 @@ namespace SharedMeta.Server.Core.Grains
                 }
 
                 PersistRandomBytes();
-                if (idempotent) RecordAppliedCall(call);
+                if (idempotent)
+                    RecordAppliedCall(call, effectiveOfflineWindowTicks > 0 ? call.ServerTimeTicks : 0);
+                else if (effectiveOfflineWindowTicks > 0 && call.CallerId != null && call.ServerTimeTicks > 0)
+                    AppliedMarks.RecordClientTime(call.CallerId, call.ServerTimeTicks, DateTime.UtcNow.Ticks, EffectiveIdempotencyRetention, _options.IdempotencyMaxCallers);
 
                 await DistributeBroadcasts(
                     replayPayload,

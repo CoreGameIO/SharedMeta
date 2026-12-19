@@ -134,6 +134,7 @@ namespace SharedMeta.Debug.Mux
                 AugmentedCapabilities = resp.AugmentedCapabilities,
                 AppliedCallCounter = resp.AppliedCallCounter,
                 LastDispatchedRequestId = resp.LastDispatchedRequestId,
+                OfflineTimeWindowTicks = resp.OfflineTimeWindowTicks,
             };
         }
 

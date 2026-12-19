@@ -64,4 +64,23 @@ public class EntityGrainOptions
     /// shared entities. A private entity holds one.
     /// </summary>
     public int IdempotencyMaxCallers { get; set; } = 256;
+
+    /// <summary>
+    /// Optional cluster-wide upper bound on <c>[OfflineReplay(MaxWindowSeconds = ...)]</c>.
+    /// Default <c>null</c> honors the attribute's declared window. Set to <see cref="TimeSpan.Zero"/>
+    /// as an emergency kill switch to disable historical offline timestamps without rebuilding.
+    /// </summary>
+    public TimeSpan? MaxOfflineReplayWindowCap { get; set; }
+
+    internal static long ComputeEffectiveOfflineWindowTicks(int attributeWindowSeconds, TimeSpan? cap)
+    {
+        if (attributeWindowSeconds <= 0) return 0;
+        long ticks = TimeSpan.FromSeconds(attributeWindowSeconds).Ticks;
+        if (cap.HasValue)
+        {
+            if (cap.Value <= TimeSpan.Zero) return 0;
+            if (cap.Value.Ticks < ticks) ticks = cap.Value.Ticks;
+        }
+        return ticks;
+    }
 }

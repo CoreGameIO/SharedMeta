@@ -104,7 +104,8 @@ public class TestClusterFixture : IAsyncLifetime
         MetaTransportOptions? transportOptions = null,
         IPlayerIdentityValidator? identityValidator = null,
         DeepDesyncMode deepDesyncMode = DeepDesyncMode.Forced,
-        SharedMeta.Server.Core.Telemetry.SharedMetaTelemetry? telemetry = null)
+        SharedMeta.Server.Core.Telemetry.SharedMetaTelemetry? telemetry = null,
+        TimeSpan? maxOfflineReplayWindowCap = null)
     {
         // 0.24.0+ Construct IClientSignatureRegistry + MetaServerSignature outside the silo
         // DI graph so MetaConnectionHandler can translate client→server MethodId on every RPC.
@@ -126,7 +127,11 @@ public class TestClusterFixture : IAsyncLifetime
             serverSignature: serverSignature,
             identityValidator: identityValidator,
             entityGrainOptions: Microsoft.Extensions.Options.Options.Create(
-                new EntityGrainOptions { DeepDesyncMode = deepDesyncMode }),
+                new EntityGrainOptions
+                {
+                    DeepDesyncMode = deepDesyncMode,
+                    MaxOfflineReplayWindowCap = maxOfflineReplayWindowCap,
+                }),
             // Same store the silo's gate reads, so the connect-time set a client receives and the
             // set the server enforces against cannot disagree.
             entitlements: new SharedMeta.Server.Core.Permissions.GrainPlayerEntitlements(GrainFactory),

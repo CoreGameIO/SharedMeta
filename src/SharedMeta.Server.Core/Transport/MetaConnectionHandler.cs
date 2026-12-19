@@ -148,8 +148,11 @@ namespace SharedMeta.Server.Core.Transport
             _serverSignature = serverSignature;
             _identityValidator = identityValidator;
             _deepDesyncMode = entityGrainOptions?.Value.DeepDesyncMode ?? Grains.DeepDesyncMode.PerPlayer;
+            _maxOfflineReplayWindowCap = entityGrainOptions?.Value.MaxOfflineReplayWindowCap;
             _entitlements = entitlements;
         }
+
+        private readonly TimeSpan? _maxOfflineReplayWindowCap;
 
         private readonly SharedMetaTelemetry _telemetry;
 
@@ -369,6 +372,7 @@ namespace SharedMeta.Server.Core.Transport
                                   ?? ClientSignatureAnnotated.UnknownClientStateTypeId,
                     AugmentedCapabilities = v.AugmentedCapabilities,
                     AppliedCallCounter = v.AppliedCallCounter,
+                    OfflineTimeWindowTicks = v.OfflineTimeWindowTicks,
                 });
             }
             return wire;
@@ -750,6 +754,7 @@ namespace SharedMeta.Server.Core.Transport
                     AugmentedCapabilities = result.AugmentedCapabilities,
                     AppliedCallCounter = result.AppliedCallCounter,
                     LastDispatchedRequestId = result.LastDispatchedRequestId,
+                    OfflineTimeWindowTicks = result.OfflineTimeWindowTicks,
                 };
             }
             catch (Exception ex)
@@ -871,21 +876,6 @@ namespace SharedMeta.Server.Core.Transport
                         $"Method '{resolvedService}.{resolvedMethod}' (v{resolvedVersion}) is rejected for this client signature.");
                 }
 
-                var call = new RpcCall
-                {
-                    MethodId = serverMethodId,
-                    CallerId = PlayerId,
-                    CallerClientVersion = _clientVersion,
-                    Payload = request.Payload,
-                    IsCrossOptimistic = request.IsCrossOptimistic,
-                    ServerTimeTicks = ClampClientTime(request.ServerTimeTicks, serverMethodId),
-                    DeepDesyncActive = DeepDesyncActive,
-                    CallerPermissions = _permissionNames,
-                    Debug = request.Debug,  // 0.26.6+ piggybacked PayloadDebug (deep-state CRCs)
-                    ClientInstanceId = _clientInstanceId,
-                    CallCounter = _clientInstanceId == Guid.Empty ? 0 : request.CallCounter,
-                };
-
                 var stateTypeName = await ResolveClientStateTypeAsync(request.StateTypeId, _clientSignatureHash);
                 if (stateTypeName == null)
                 {
@@ -893,6 +883,32 @@ namespace SharedMeta.Server.Core.Transport
                     return await Refuse(
                         $"State type id {request.StateTypeId} is unknown to this server for the client's signature.");
                 }
+
+                var effectiveCallCounter = _clientInstanceId == Guid.Empty ? 0 : request.CallCounter;
+                // Only genuinely Optimistic + Idempotent methods may use an entity's [OfflineReplay]
+                // historical time window; Server barriers and non-idempotent methods always stay
+                // strictly bounded by MaxClientTimeSkew regardless of client-supplied flags.
+                var methodEntry = _serverSignature?.GetMethodEntry(serverMethodId);
+                var isOfflineTimeEligible = methodEntry != null
+                    && methodEntry.Mode == SharedMeta.Core.ExecutionMode.Optimistic
+                    && methodEntry.Idempotent;
+                var allowOfflineWindow = isOfflineTimeEligible
+                    && (request.PreserveOfflineTime || effectiveCallCounter > 0);
+                var call = new RpcCall
+                {
+                    MethodId = serverMethodId,
+                    CallerId = PlayerId,
+                    CallerClientVersion = _clientVersion,
+                    Payload = request.Payload,
+                    IsCrossOptimistic = request.IsCrossOptimistic,
+                    ServerTimeTicks = ClampClientTime(request.ServerTimeTicks, serverMethodId, stateTypeName, allowOfflineWindow),
+                    DeepDesyncActive = DeepDesyncActive,
+                    CallerPermissions = _permissionNames,
+                    Debug = request.Debug,  // 0.26.6+ piggybacked PayloadDebug (deep-state CRCs)
+                    ClientInstanceId = _clientInstanceId,
+                    CallCounter = effectiveCallCounter,
+                    PreserveOfflineTime = isOfflineTimeEligible && request.PreserveOfflineTime,
+                };
 
                 var grain = SessionManagerGrainOrThrow;
 
@@ -1597,13 +1613,34 @@ namespace SharedMeta.Server.Core.Transport
         /// the client's optimistic result diverging from the server's is exactly what the desync
         /// channel already reports.
         /// </remarks>
-        private long ClampClientTime(long clientTicks, ushort serverMethodId)
+        private long ClampClientTime(long clientTicks, ushort serverMethodId, string? stateTypeName, bool allowOfflineWindow)
         {
             var skew = _transportOptions?.MaxClientTimeSkew ?? MetaTransportOptions.DefaultMaxClientTimeSkew;
             if (skew <= TimeSpan.Zero) return clientTicks;
 
             var now = DateTime.UtcNow.Ticks;
             var delta = clientTicks - now;
+
+            if (allowOfflineWindow && _serverSignature != null)
+            {
+                var offlineWindowSeconds = _serverSignature.GetOfflineReplayWindowSeconds(stateTypeName);
+                var offlineWindowTicks = Grains.EntityGrainOptions.ComputeEffectiveOfflineWindowTicks(
+                    offlineWindowSeconds, _maxOfflineReplayWindowCap);
+                if (offlineWindowTicks > 0)
+                {
+                    // Historical offline timestamps may trail silo time up to offlineWindowTicks,
+                    // while future timestamps remain strictly bounded by MaxClientTimeSkew.
+                    if (delta <= skew.Ticks && -delta <= offlineWindowTicks)
+                        return clientTicks;
+
+                    var reportedWindowSeconds = delta > 0 ? skew.TotalSeconds : TimeSpan.FromTicks(offlineWindowTicks).TotalSeconds;
+                    _logger.ClientTimeClamped(
+                        PlayerId ?? _connectionId, serverMethodId,
+                        TimeSpan.FromTicks(delta).TotalSeconds, reportedWindowSeconds);
+                    return now;
+                }
+            }
+
             if (Math.Abs(delta) <= skew.Ticks) return clientTicks;
 
             _logger.ClientTimeClamped(

@@ -109,12 +109,15 @@ namespace SharedMeta.Core.Transport
             var states = new SortedSet<string>(System.StringComparer.Ordinal);
             var boundaries = new List<ConfigBoundaryEntry>();
             var seenBoundaries = new HashSet<(string, string)>();
+            var offlineWindows = new Dictionary<string, int>(System.StringComparer.Ordinal);
             var hashes = new List<ulong>();
             foreach (var part in parts)
             {
                 foreach (var s in part.StateTypes) states.Add(s);
                 foreach (var b in part.ConfigBoundaries)
                     if (seenBoundaries.Add((b.ConfigTypeFullName, b.MinConfigVersion))) boundaries.Add(b);
+                foreach (var kv in part.OfflineReplayWindows)
+                    if (kv.Value > 0) offlineWindows[kv.Key] = kv.Value;
                 hashes.Add(part.SignatureHash);
             }
             boundaries.Sort((a, b) =>
@@ -128,6 +131,7 @@ namespace SharedMeta.Core.Transport
                 Methods = methods,
                 StateTypes = new List<string>(states),
                 ConfigBoundaries = boundaries,
+                OfflineReplayWindows = offlineWindows,
                 SignatureHash = SignatureHashes.Combine(hashes),
             };
         }
@@ -169,6 +173,26 @@ namespace SharedMeta.Core.Transport
         /// <summary>Server state-type id of the service owning a method; unknown sentinel when none.</summary>
         public ushort StateTypeIdOfMethod(ushort methodId)
             => StateTypeIdOrUnknown(GetMethodEntry(methodId)?.StateTypeName);
+
+        private static readonly Dictionary<string, int> EmptyOfflineWindows = new();
+        private readonly IReadOnlyDictionary<string, int> _offlineReplayWindows = EmptyOfflineWindows;
+
+        /// <summary>
+        /// Per-state-type <c>[OfflineReplay(MaxWindowSeconds = N)]</c> values (only states with N &gt; 0).
+        /// Server-side time validation policy; not folded into <see cref="SignatureHash"/>.
+        /// </summary>
+        public IReadOnlyDictionary<string, int> OfflineReplayWindows
+        {
+            get => _offlineReplayWindows;
+            init => _offlineReplayWindows = value ?? EmptyOfflineWindows;
+        }
+
+        /// <summary>
+        /// Configured <c>[OfflineReplay]</c> window in seconds for <paramref name="stateTypeName"/>,
+        /// or 0 when not enabled.
+        /// </summary>
+        public int GetOfflineReplayWindowSeconds(string? stateTypeName)
+            => stateTypeName != null && _offlineReplayWindows.TryGetValue(stateTypeName, out var s) && s > 0 ? s : 0;
 
         /// <summary>
         /// <c>[MetaConfigStructureBoundary]</c> declarations harvested from every
@@ -331,5 +355,12 @@ namespace SharedMeta.Core.Transport
         /// Read by the server's method telemetry table; not folded into the signature hash.
         /// </summary>
         public SharedMeta.Core.MetaMetrics Metrics { get; init; }
+
+        /// <summary>
+        /// Resolved <c>[MetaMethod(Idempotent = true)]</c> (or inherited from <c>[MetaService]</c>).
+        /// Server-side dispatch policy metadata (gates <c>[OfflineReplay]</c> historical timestamps
+        /// in <c>MetaConnectionHandler</c>); not folded into the signature hash.
+        /// </summary>
+        public bool Idempotent { get; init; }
     }
 }

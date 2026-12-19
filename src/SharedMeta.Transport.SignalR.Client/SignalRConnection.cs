@@ -203,6 +203,7 @@ namespace SharedMeta.Transport.SignalR
                 AugmentedCapabilities = response.AugmentedCapabilities,
                 AppliedCallCounter = response.AppliedCallCounter,
                 LastDispatchedRequestId = response.LastDispatchedRequestId,
+                OfflineTimeWindowTicks = response.OfflineTimeWindowTicks,
             };
         }
 

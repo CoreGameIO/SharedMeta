@@ -227,6 +227,7 @@ namespace SharedMeta.Client.Network
                 AugmentedCapabilities = response.AugmentedCapabilities,
                 AppliedCallCounter = response.AppliedCallCounter,
                 LastDispatchedRequestId = response.LastDispatchedRequestId,
+                OfflineTimeWindowTicks = response.OfflineTimeWindowTicks,
             };
         }
 

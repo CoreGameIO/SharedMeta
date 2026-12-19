@@ -314,5 +314,11 @@ namespace SharedMeta.Core.Transport
         /// snapshot. 0 when none, or the entity's mark belongs to another client instance.
         /// </summary>
         [Id(15), Key(15)] public long AppliedCallCounter { get; set; }
+
+        /// <summary>
+        /// Effective <c>[OfflineReplay]</c> historical time window in ticks for this entity.
+        /// 0 when historical offline replay is disabled (or server does not support it).
+        /// </summary>
+        [Id(16), Key(16)] public long OfflineTimeWindowTicks { get; set; }
     }
 }

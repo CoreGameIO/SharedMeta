@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Net.Http;
 using System.Net.Http.Json;
 #endif
+using System.Threading;
 using System.Threading.Tasks;
 using SharedMeta.Core;
 using SharedMeta.Core.Auth;
@@ -98,13 +99,33 @@ namespace SharedMeta.Client
         /// </summary>
         public IMetaSessionRecoveryHandler? SessionRecoveryHandler { get; set; }
 
+        private PendingOnSessionLost _pendingOnSessionLost = PendingOnSessionLost.Fail;
+        internal bool PendingOnSessionLostExplicitlySet { get; private set; }
+
         /// <summary>
         /// What happens to calls still pending when the session is lost. Default
         /// <see cref="SharedMeta.Client.PendingOnSessionLost.Fail"/>;
         /// <see cref="SharedMeta.Client.PendingOnSessionLost.ResendIdempotent"/> keeps
         /// <c>[MetaMethod(Idempotent = true)]</c> calls and delivers them in the new session.
+        /// Automatically defaults to <see cref="SharedMeta.Client.PendingOnSessionLost.ResendIdempotent"/>
+        /// when <see cref="Offline"/> has <see cref="OfflineQueueOptions.HoldUnsentCallsAcrossSessionLoss"/>
+        /// enabled unless set explicitly here.
         /// </summary>
-        public PendingOnSessionLost PendingOnSessionLost { get; set; } = PendingOnSessionLost.Fail;
+        public PendingOnSessionLost PendingOnSessionLost
+        {
+            get => _pendingOnSessionLost;
+            set
+            {
+                _pendingOnSessionLost = value;
+                PendingOnSessionLostExplicitlySet = true;
+            }
+        }
+
+        /// <summary>
+        /// Optional configuration for queueing Optimistic calls and holding unsent Server barriers
+        /// across transient disconnects and session loss. Default: null (opt-in disabled).
+        /// </summary>
+        public OfflineQueueOptions? Offline { get; set; }
 
         /// <summary>
         /// 0.26.7+ When true (default), <see cref="MetaClient"/> auto-subscribes a handler that
@@ -211,6 +232,28 @@ namespace SharedMeta.Client
         public bool IsSessionConnected => _dispatcher.IsSessionConnected;
 
         /// <summary>
+        /// True when transport reconnect attempts were exhausted while offline queue mode is enabled
+        /// and the client is sleeping/probing for network recovery.
+        /// </summary>
+        public bool IsWaitingForNetwork => _dispatcher.IsWaitingForNetwork;
+
+        /// <summary>
+        /// Trigger an immediate reconnect attempt (e.g. from <c>OnApplicationFocus</c> or
+        /// reachability change while in <see cref="ConnectionStatus.WaitingForNetwork"/>).
+        /// Returns true if the session is now connected.
+        /// </summary>
+        public Task<bool> TryReconnectNowAsync() => _dispatcher.TryReconnectNowAsync();
+
+        /// <summary>
+        /// Scopes a <see cref="CancellationToken"/> to non-Optimistic (blocking Server) RPC calls
+        /// issued on the current async flow. If neither the call nor any later call has begun
+        /// transmission when the token fires, it is removed from the queue without being sent.
+        /// Ignored for Optimistic calls, whose bodies already executed locally.
+        /// </summary>
+        public IDisposable WithCallCancellation(CancellationToken cancellationToken)
+            => _dispatcher.WithCallCancellation(cancellationToken);
+
+        /// <summary>
         /// Fired when session is superseded by a new connection with the same player ID.
         /// </summary>
         public event Action<string>? OnSessionSuperseded;
@@ -308,7 +351,9 @@ namespace SharedMeta.Client
             _dispatcher.ExecutedConfigsPrefetch = (op, stateTypeName) => _resolver?.PrefetchExecutedConfigs(op, stateTypeName);
             _dispatcher.RestartHandler = RestartSessionAsync;
             _dispatcher.ImmediateMode = options.ImmediateMode;
-            _dispatcher.PendingOnSessionLost = options.PendingOnSessionLost;
+            _dispatcher.OfflineOptions = options.Offline;
+            if (options.PendingOnSessionLostExplicitlySet)
+                _dispatcher.PendingOnSessionLost = options.PendingOnSessionLost;
             _dispatcher.RepredictHandler = (entityId, stateTypeName, methodId, payload, serverTimeTicks)
                 => _resolver?.Repredict(entityId, stateTypeName, methodId, payload, serverTimeTicks) ?? false;
 
@@ -330,6 +375,7 @@ namespace SharedMeta.Client
                             break;
                         case SharedMeta.Core.Transport.ConnectionStatus.Reconnecting:
                         case SharedMeta.Core.Transport.ConnectionStatus.Disconnected:
+                        case SharedMeta.Core.Transport.ConnectionStatus.WaitingForNetwork:
                             SharedMeta.Core.Logging.MetaLog.Warning(msg);
                             break;
                         default:

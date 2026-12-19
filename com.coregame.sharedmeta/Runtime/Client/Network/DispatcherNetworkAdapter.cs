@@ -1,4 +1,5 @@
 using System;
+using System.Threading;
 using System.Threading.Tasks;
 using SharedMeta.Core;
 using SharedMeta.Core.Network;
@@ -278,14 +279,16 @@ namespace SharedMeta.Client.Network
 
         // Wire round trip of one call, reported once it settles. The call context was set by the
         // generated API client on this flow before the call reached the adapter.
-        private async Task<SessionOp> SendTrackedAsync(RpcCall call, RpcCallFlags flags = RpcCallFlags.None)
+        private async Task<SessionOp> SendTrackedAsync(RpcCall call, RpcCallFlags flags = RpcCallFlags.None, CancellationToken cancellationToken = default)
         {
             var context = SharedMeta.Core.Diagnostics.MetaCallContext.Current;
             long start = System.Diagnostics.Stopwatch.GetTimestamp();
             SessionOp sessionOp;
             try
             {
-                sessionOp = await _dispatcher.SendAsync(_entityId, call, _stateTypeName, flags);
+                sessionOp = cancellationToken.CanBeCanceled
+                    ? await _dispatcher.SendAsync(_entityId, call, _stateTypeName, flags, cancellationToken)
+                    : await _dispatcher.SendAsync(_entityId, call, _stateTypeName, flags);
             }
             catch
             {
@@ -357,7 +360,10 @@ namespace SharedMeta.Client.Network
             }
         }
 
-        public async Task<CallResponse<T>> CallAsync<T>(ushort methodId, ReadOnlyMemory<byte> args, bool isCrossOptimistic = false, long serverTimeTicks = 0, PayloadDebug? debug = null, RpcCallFlags flags = RpcCallFlags.None)
+        public Task<CallResponse<T>> CallAsync<T>(ushort methodId, ReadOnlyMemory<byte> args, bool isCrossOptimistic = false, long serverTimeTicks = 0, PayloadDebug? debug = null, RpcCallFlags flags = RpcCallFlags.None)
+            => CallAsync<T>(methodId, args, isCrossOptimistic, serverTimeTicks, debug, flags, CancellationToken.None);
+
+        public async Task<CallResponse<T>> CallAsync<T>(ushort methodId, ReadOnlyMemory<byte> args, bool isCrossOptimistic, long serverTimeTicks, PayloadDebug? debug, RpcCallFlags flags, CancellationToken cancellationToken)
         {
             ThrowIfDisposed(methodId);
 
@@ -376,7 +382,7 @@ namespace SharedMeta.Client.Network
                 Debug = debug
             };
 
-            var sessionOp = await SendTrackedAsync(call, flags);
+            var sessionOp = await SendTrackedAsync(call, flags, cancellationToken);
 
             if (sessionOp.HasError)
             {
@@ -416,7 +422,10 @@ namespace SharedMeta.Client.Network
             };
         }
 
-        public async Task<VoidCallResponse> CallVoidAsync(ushort methodId, ReadOnlyMemory<byte> args, bool isCrossOptimistic = false, long serverTimeTicks = 0, PayloadDebug? debug = null, RpcCallFlags flags = RpcCallFlags.None)
+        public Task<VoidCallResponse> CallVoidAsync(ushort methodId, ReadOnlyMemory<byte> args, bool isCrossOptimistic = false, long serverTimeTicks = 0, PayloadDebug? debug = null, RpcCallFlags flags = RpcCallFlags.None)
+            => CallVoidAsync(methodId, args, isCrossOptimistic, serverTimeTicks, debug, flags, CancellationToken.None);
+
+        public async Task<VoidCallResponse> CallVoidAsync(ushort methodId, ReadOnlyMemory<byte> args, bool isCrossOptimistic, long serverTimeTicks, PayloadDebug? debug, RpcCallFlags flags, CancellationToken cancellationToken)
         {
             ThrowIfDisposed(methodId);
 
@@ -430,7 +439,7 @@ namespace SharedMeta.Client.Network
                 Debug = debug
             };
 
-            var sessionOp = await SendTrackedAsync(call, flags);
+            var sessionOp = await SendTrackedAsync(call, flags, cancellationToken);
 
             if (sessionOp.HasError)
             {
@@ -462,7 +471,10 @@ namespace SharedMeta.Client.Network
             };
         }
 
-        public async Task<ByteCallResponse> CallBytesAsync(ushort methodId, ReadOnlyMemory<byte> args, bool isCrossOptimistic = false, long serverTimeTicks = 0, PayloadDebug? debug = null, RpcCallFlags flags = RpcCallFlags.None)
+        public Task<ByteCallResponse> CallBytesAsync(ushort methodId, ReadOnlyMemory<byte> args, bool isCrossOptimistic = false, long serverTimeTicks = 0, PayloadDebug? debug = null, RpcCallFlags flags = RpcCallFlags.None)
+            => CallBytesAsync(methodId, args, isCrossOptimistic, serverTimeTicks, debug, flags, CancellationToken.None);
+
+        public async Task<ByteCallResponse> CallBytesAsync(ushort methodId, ReadOnlyMemory<byte> args, bool isCrossOptimistic, long serverTimeTicks, PayloadDebug? debug, RpcCallFlags flags, CancellationToken cancellationToken)
         {
             ThrowIfDisposed(methodId);
 
@@ -476,7 +488,7 @@ namespace SharedMeta.Client.Network
                 Debug = debug
             };
 
-            var sessionOp = await SendTrackedAsync(call, flags);
+            var sessionOp = await SendTrackedAsync(call, flags, cancellationToken);
 
             if (sessionOp.HasError)
             {

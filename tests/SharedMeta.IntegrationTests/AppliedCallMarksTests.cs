@@ -113,4 +113,84 @@ public class AppliedCallMarksTests
         badString[5] = 0xFF;
         AppliedCallMarks.Unpack(badString);
     }
+
+    [Fact]
+    public void FormatV2_RoundTripsLastClientTimeTicks_AndPreservesAcrossInstanceRestart()
+    {
+        var marks = new AppliedCallMarks();
+        var first = Guid.NewGuid();
+        var second = Guid.NewGuid();
+        var now = DateTime.UtcNow.Ticks;
+        var t1 = now - TimeSpan.FromMinutes(20).Ticks;
+        var t2 = now - TimeSpan.FromMinutes(10).Ticks;
+
+        marks.Record("p1", first, 1, now, Retention, 256, clientTimeTicks: t1);
+        Assert.Equal(t1, marks.LastClientTimeTicks("p1"));
+
+        // Restarting client (new instance id) resets HighestCounter but preserves LastClientTimeTicks watermark.
+        marks.Record("p1", second, 1, now, Retention, 256, clientTimeTicks: t1 - 5000);
+        Assert.Equal(t1, marks.LastClientTimeTicks("p1"));
+        Assert.Equal(1, marks.AppliedCounter("p1", second, now, Retention));
+
+        // RecordClientTime advances watermark without changing counter.
+        marks.RecordClientTime("p1", t2, now, Retention, 256);
+        Assert.Equal(t2, marks.LastClientTimeTicks("p1"));
+        Assert.Equal(1, marks.AppliedCounter("p1", second, now, Retention));
+
+        var bytes = marks.Pack();
+        var restored = AppliedCallMarks.Unpack(bytes);
+        Assert.Equal(t2, restored.LastClientTimeTicks("p1"));
+        Assert.Equal(1, restored.AppliedCounter("p1", second, now, Retention));
+    }
+
+    [Fact]
+    public void FormatV1_UnpacksBackwardCompatibly_WithZeroLastClientTimeTicks()
+    {
+        var instance = Guid.NewGuid();
+        var now = DateTime.UtcNow.Ticks;
+
+        // Synthesize a format v1 payload (no LastClientTimeTicks field).
+        using var ms = new MemoryStream();
+        using (var w = new BinaryWriter(ms, System.Text.Encoding.UTF8, leaveOpen: true))
+        {
+            w.Write((byte)1);
+            w.Write(1);
+            w.Write("p1");
+            w.Write(instance.ToByteArray());
+            w.Write(42L);
+            w.Write(now);
+        }
+
+        var restored = AppliedCallMarks.Unpack(ms.ToArray());
+        Assert.Equal(1, restored.Count);
+        Assert.Equal(42, restored.AppliedCounter("p1", instance, now, Retention));
+        Assert.Equal(0, restored.LastClientTimeTicks("p1"));
+    }
+
+    [Fact]
+    public void Pack_UsesV1Format_WhenNoSlotHasClientTimeTicks_AndV2WhenPresent()
+    {
+        var marks = new AppliedCallMarks();
+        var instance = Guid.NewGuid();
+        var now = DateTime.UtcNow.Ticks;
+
+        // Rolling-deploy compatibility: no LastClientTimeTicks recorded -> writes v1.
+        marks.Record("p1", instance, 5, now, Retention, 256);
+        var v1Bytes = marks.Pack()!;
+        Assert.Equal((byte)1, v1Bytes[0]);
+
+        var restoredV1 = AppliedCallMarks.Unpack(v1Bytes);
+        Assert.Equal(5, restoredV1.AppliedCounter("p1", instance, now, Retention));
+        Assert.Equal(0, restoredV1.LastClientTimeTicks("p1"));
+
+        // Once any slot records a non-zero clientTimeTicks -> writes v2.
+        var tClient = now - TimeSpan.FromMinutes(10).Ticks;
+        marks.Record("p1", instance, 6, now, Retention, 256, clientTimeTicks: tClient);
+        var v2Bytes = marks.Pack()!;
+        Assert.Equal((byte)2, v2Bytes[0]);
+
+        var restoredV2 = AppliedCallMarks.Unpack(v2Bytes);
+        Assert.Equal(6, restoredV2.AppliedCounter("p1", instance, now, Retention));
+        Assert.Equal(tClient, restoredV2.LastClientTimeTicks("p1"));
+    }
 }

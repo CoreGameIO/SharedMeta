@@ -86,5 +86,12 @@ namespace SharedMeta.Core.Transport
         /// <see cref="SessionConnectResponse.SupportsIdempotentCalls"/>.
         /// </summary>
         [Id(13), Key(13)] public long CallCounter { get; set; }
+
+        /// <summary>
+        /// When true, the client asks the server to honor the historical <see cref="ServerTimeTicks"/>
+        /// within the target entity's <c>[OfflineReplay]</c> window instead of clamping to
+        /// <c>MaxClientTimeSkew</c>. Ignored on entities without <c>[OfflineReplay]</c>.
+        /// </summary>
+        [Id(14), Key(14)] public bool PreserveOfflineTime { get; set; }
     }
 }

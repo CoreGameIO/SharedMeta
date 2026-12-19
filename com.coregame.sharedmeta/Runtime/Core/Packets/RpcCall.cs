@@ -108,5 +108,11 @@ namespace SharedMeta.Core
 
         /// <summary>Idempotency key from the client; 0 = not idempotent.</summary>
         [Id(13), Key(13)] public long CallCounter { get; set; }
+
+        /// <summary>
+        /// True when the client requested historical offline timestamp preservation within the
+        /// entity's <c>[OfflineReplay]</c> window.
+        /// </summary>
+        [Id(14), Key(14)] public bool PreserveOfflineTime { get; set; }
     }
 }

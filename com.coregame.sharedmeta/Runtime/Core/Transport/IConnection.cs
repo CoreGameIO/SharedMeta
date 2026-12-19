@@ -331,5 +331,8 @@ namespace SharedMeta.Core.Transport
 
         /// <summary>Mirror of <c>SubscribeResponse.LastDispatchedRequestId</c>; 0 when not mapped.</summary>
         public long LastDispatchedRequestId { get; set; }
+
+        /// <summary>Mirror of <c>SubscribeResponse.OfflineTimeWindowTicks</c>; 0 when not mapped.</summary>
+        public long OfflineTimeWindowTicks { get; set; }
     }
 }

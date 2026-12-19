@@ -42,5 +42,8 @@ namespace SharedMeta.Server.Core.Session
 
         /// <summary>Highest RequestId the session had applied when the snapshot was taken.</summary>
         [Id(12)] public long LastDispatchedRequestId { get; set; }
+
+        /// <summary>See <see cref="EntitySnapshot.OfflineTimeWindowTicks"/>.</summary>
+        [Id(13)] public long OfflineTimeWindowTicks { get; set; }
     }
 }

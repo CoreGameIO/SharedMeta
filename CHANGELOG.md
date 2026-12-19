@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.56.0] - Unreleased
+
+Opt-in offline play: Optimistic calls keep working without a network, unsent calls survive session loss, and `[OfflineReplay]` states replay offline calls at their original time. Off by default; with `MetaClientOptions.Offline = null` and no `[OfflineReplay]`, behaviour is unchanged. Rebuild Shared and Server projects; new wire fields are optional in both directions.
+
+### Added
+
+- `MetaClientOptions.Offline` (`OfflineQueueOptions`): connection health counts only blocking (non-Optimistic) calls; no auto-retry into a dead transport; `MaxQueuedCalls` with `IOfflineSyncListener.OnQueueLimitReached` (`RejectWhenQueueFull` applies to non-Optimistic calls only).
+- Unsent calls, Server-mode ones included, survive session loss and run in the new session in their original order; a Server call queued behind a lost, already-sent non-idempotent call on the same entity fails with `SessionLostException`. Enabling the option defaults `PendingOnSessionLost` to `ResendIdempotent`.
+- `ConnectionStatus.WaitingForNetwork`: after reconnect attempts run out, the client probes every `NetworkWaitProbeIntervalMs`; `MetaClient.TryReconnectNowAsync()` reconnects on demand (refreshes the JWT via `AuthRecoveryHandler`). A server refusal ends the wait with `Failed`.
+- Cancelling unsent non-Optimistic calls: `IClientDispatcher.SendAsync(..., CancellationToken)`, `INetwork.Call*Async(..., CancellationToken)`, `MetaClient.WithCallCancellation(ct)`. Optimistic calls ignore the token.
+- `[OfflineReplay(MaxWindowSeconds = 86_400)]` on a Private state: idempotent Optimistic calls keep their client time within the window (future still bounded by `MaxClientTimeSkew`); a per-player watermark in `AppliedCallMarks` stops time running backwards (2 s jitter allowed). `SHMETA_OFFLINE_REPLAY_SCOPE` error on Shared/Global states.
+- `EntityGrainOptions.MaxOfflineReplayWindowCap` caps the window cluster-wide; `TimeSpan.Zero` turns it off without a rebuild. Idempotency mark retention on such entities is raised to at least window + 1 h.
+
+### Compatibility
+
+- `AppliedCallMarks` is written in format v2 only once a slot carries offline time (`[OfflineReplay]` entities); rolling back to 0.55.x drops those entities' marks, i.e. their duplicate-resend protection.
+
 ## [0.55.2] - 2026-12-11
 
 0.55.1 was published to NuGet by mistake and is skipped; use 0.55.2.

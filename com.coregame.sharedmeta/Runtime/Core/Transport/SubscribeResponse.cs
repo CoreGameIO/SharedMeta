@@ -68,5 +68,11 @@ namespace SharedMeta.Core.Transport
         /// above it are not in <see cref="StateBytes"/>. 0 when unknown.
         /// </summary>
         [Id(14), Key(14)] public long LastDispatchedRequestId { get; set; }
+
+        /// <summary>
+        /// Effective <c>[OfflineReplay]</c> historical time window in ticks for this entity.
+        /// 0 when historical offline replay is disabled (or server does not support it).
+        /// </summary>
+        [Id(15), Key(15)] public long OfflineTimeWindowTicks { get; set; }
     }
 }

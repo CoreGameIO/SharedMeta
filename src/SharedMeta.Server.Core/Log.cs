@@ -189,6 +189,9 @@ internal static partial class Log
     [LoggerMessage(EventId = 4006, EventName = "ClientTimeClamped", Level = LogLevel.Warning, Message = "Client time for {PlayerId} on methodId={MethodId} was off by {DeltaSeconds:F1}s (window {WindowSeconds:F0}s) — overridden with the silo clock")]
     public static partial void ClientTimeClamped(this ILogger logger, string playerId, ushort methodId, double deltaSeconds, double windowSeconds);
 
+    [LoggerMessage(EventId = 4019, EventName = "ClientOfflineTimeRewound", Level = LogLevel.Warning, Message = "Offline client time for {PlayerId} on entity={EntityId} methodId={MethodId} went backwards by {RewindSeconds:F1}s (below player watermark) — clamped forward")]
+    public static partial void ClientOfflineTimeRewound(this ILogger logger, string playerId, string entityId, ushort methodId, double rewindSeconds);
+
     [LoggerMessage(EventId = 4007, EventName = "HandlerSessionConnectError", Level = LogLevel.Error, Message = "SessionConnect error")]
     public static partial void HandlerSessionConnectError(this ILogger logger, Exception ex);
 

@@ -2967,6 +2967,35 @@ var client = new MetaClient(connection, serializer, new MetaClientOptions
 - Marks are kept `EntityGrainOptions.IdempotencyMarkRetention` (2 h) and for at most `IdempotencyMaxCallers` (256) players per entity; a client that held its queue longer can see a call applied twice.
 - A `Refreshed` snapshot on a live session (Resume after a sequence gap, or a reload after a lost subscription) also erases local predictions: calls the session had not dispatched are re-predicted on it, idempotent or not. Re-predicted calls skip their desync checks.
 
+### Offline Optimistic Queue & Historical Replay (`MetaClientOptions.Offline`, `[OfflineReplay]`)
+
+Games that want players to keep making `Optimistic` moves while offline and naturally stop on `Server` barriers (e.g. end-of-level reward claim) can opt into `MetaClientOptions.Offline`:
+
+```csharp
+var client = new MetaClient(connection, serializer, new MetaClientOptions
+{
+    Offline = new OfflineQueueOptions
+    {
+        CountOptimisticInBlockingHealth = false, // Optimistic calls don't trigger Unresponsive dialogs
+        HoldUnsentCallsAcrossSessionLoss = true, // Holds unsent Server barriers + activates ResendIdempotent
+        WaitForNetworkOnExhaustedReconnect = true, // Sleep in WaitingForNetwork and probe periodically
+        NetworkWaitProbeIntervalMs = 15_000,
+        MaxQueuedCalls = 2000,
+        SyncListener = myOfflineUiListener,
+    }
+});
+```
+
+- While disconnected, auto-retries pause on the dead transport and unsent calls are queued locally without throwing into a closed socket. Calling `client.TryReconnectNowAsync()` (e.g. on app focus or reachability change) triggers an immediate reconnect probe.
+- Unsent **non-Optimistic** (`Server`) barriers can be cancelled via `IClientDispatcher.SendAsync(..., ct)` or `using (client.WithCallCancellation(ct))` provided neither that call nor any later call in the session's `RequestId` stream has started transmission. Cancellation and `RejectWhenQueueFull` are intentionally ignored for `Optimistic` calls (whose bodies already executed locally) so local state never silently diverges from the server; `MaxQueuedCalls` still notifies `OnQueueLimitReached`.
+- **Live-session `Resume` without `[OfflineReplay]`:** if an outage lasts longer than `MaxClientTimeSkew` (default 30 s) while the server session stays alive (`Resume` succeeds with `Continued`), queued calls on states without `[OfflineReplay]` keep their original timestamps and are clamped to server `now` by `MetaConnectionHandler`, which will flag a desync on time-dependent methods. For time-dependent offline gameplay, either annotate the `Private` state with `[OfflineReplay]` or avoid reading `Context.ServerTimeTicks` in offline-queued `Optimistic` methods.
+- For timer-based mechanics on single-owner `EntityScope.Private` states (e.g. start building at `10:05`, collect at `10:20`, reconnect at `10:30`), decorate the state class with `[OfflineReplay(MaxWindowSeconds = 86_400)]` (`SHMETA_OFFLINE_REPLAY_SCOPE` error on `Shared` / `Global` states).
+  - Historical timestamps are honored **only** for `Optimistic` methods with `Idempotent = true`; `Server` barriers and non-idempotent methods always remain strictly bounded by `MaxClientTimeSkew`.
+  - The server validates historical timestamps in two tiers: stateless window check (`t <= now + MaxClientTimeSkew` and `now - t <= Window`) in `MetaConnectionHandler`, plus a per-player monotonic watermark (`t >= LastClientTimeTicks`, with a 2 s clock-sync jitter tolerance) inside `EntityGrain`. Genuine rewinds clamp minimally to `LastClientTimeTicks` with a warning.
+  - `EntityGrainOptions.MaxOfflineReplayWindowCap` can cap or disable (`TimeSpan.Zero`) the window cluster-wide without rebuilding.
+  - **Two devices:** if Device B plays online at `10:25` while Device A is offline, Device B advances the player's `LastClientTimeTicks` watermark to `10:25`. When Device A reconnects and replays calls stamped `10:05–10:20`, the server clamps them forward to `10:25` (the minimal shift) and normal desync/resync reconciles the view.
+  - **Negative time deltas after soft conflicts:** `LastClientTimeTicks` tracks only client-originated calls of that player — server-originated notifications or cross-entity calls (e.g. a server gift delivered at `10:15`) do not advance it. When the player later replays an offline call stamped `10:05`, `Context.ServerTimeTicks` inside the method body can be **smaller** than a timestamp written by that `10:15` server event. Always guard elapsed-time calculations on `[OfflineReplay]` states against negative deltas (e.g. `Math.Max(0, Context.ServerTimeTicks - state.LastEventTicks)`).
+
 ### RPC Ordering Baseline Persistence (0.24.0+)
 
 After silo restart, the grain rehydrates the persisted `RpcOrderingBuffer.LastDispatchedRequestId` from `SessionManagerGrainState`. Without this baseline, the buffer would reset to 0 and the client's re-sent RequestIds would be misclassified `OutOfOrder` against a stale baseline, stashed forever, producing infinite client retry loops.
