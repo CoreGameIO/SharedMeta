@@ -438,12 +438,24 @@ namespace SharedMeta.Client
         /// reacquire credentials (e.g. a cached token rejected because the server's signing key changed)
         /// and the connect is retried a single time.
         /// </summary>
+        /// <remarks>
+        /// Completing without an exception does not always mean online. With
+        /// <see cref="OfflineQueueOptions.Storage"/> and <see cref="OfflineQueueOptions.WaitForNetworkOnExhaustedReconnect"/>
+        /// set, a transient server failure while re-subscribing entities that have a persisted offline WAL
+        /// leaves the client in <see cref="ConnectionStatus.WaitingForNetwork"/> with
+        /// <see cref="IsSessionConnected"/> = <c>false</c>; the WAL stays on disk and is sent on the next reconnect.
+        /// Check <see cref="IsSessionConnected"/> after the call.
+        /// </remarks>
         public Task ConnectAsync() => ConnectAsync(CancellationToken.None);
 
         /// <summary>
         /// Connect transport and establish session with the server, honoring
         /// <paramref name="cancellationToken"/> between connect phases.
         /// </summary>
+        /// <remarks>
+        /// Can complete without an exception and without a session, in
+        /// <see cref="ConnectionStatus.WaitingForNetwork"/>, as described on <see cref="ConnectAsync()"/>.
+        /// </remarks>
         public async Task ConnectAsync(CancellationToken cancellationToken)
         {
             try

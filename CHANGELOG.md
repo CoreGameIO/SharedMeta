@@ -16,6 +16,10 @@ Opt-in offline play: Optimistic calls keep working without a network, unsent cal
 - App-upgrade WAL draining (`OfflineWalDrainer`, `WalVersionMismatchPolicy.DrainWithOldSignature` / `Discard`) plus `IOfflineSyncListener.OnWalDiscardedVersionMismatch`, `OnWalEntryDropped`, and `OnWalExpired`.
 - `EntityGrainOptions.PrivateIdempotencyMarkRetention` (default `null` — non-expiring owner marks on `EntityScope.Private` entities for multi-day disk WAL deduplication), `SubscribeResponse.IsPermanentFailure`, and `SessionConnectResponse.SupportsPersistentOfflineWal`.
 
+### Fixed
+
+- `EntityAccessDeniedException` gets an Orleans codec: on a multi-silo cluster a denied subscribe arrived as a generic codec error, so it was not reported as access denied.
+
 ### Compatibility
 
 - `AppliedCallMarks` is written in format v2 only once a slot carries offline time (`[OfflineReplay]` entities); rolling back to 0.55.x drops those entities' marks, i.e. their duplicate-resend protection.

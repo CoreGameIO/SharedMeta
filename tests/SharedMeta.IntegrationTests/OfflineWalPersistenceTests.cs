@@ -1,5 +1,7 @@
 using System.Collections.Concurrent;
 using MemoryPack;
+using Orleans;
+using Orleans.Core.Internal;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.Extensions.DependencyInjection;
 using SharedMeta.Client;
@@ -1176,7 +1178,7 @@ public class OfflineWalPersistenceTests : IDisposable
     }
 
     [Fact(Timeout = 30_000)]
-    public async Task ServerSubscribeFailureClassification_AccessDeniedIsPermanent_AndUnconnectedSessionIsTransient()
+    public async Task ServerSubscribeFailureClassification_AccessDeniedIsPermanent_UnconnectedSessionAndGrainFaultAreTransient()
     {
         var server = new InProcessServer(_fixture.CreateHandlerFactory());
         var vaultTypeId = TestStateTypeIds.Of<PrivateVaultState>();
@@ -1210,7 +1212,85 @@ public class OfflineWalPersistenceTests : IDisposable
 
             var deniedSub = await connBob.SubscribeAsync($"alice-{Guid.NewGuid():N}", vaultTypeId);
             Assert.False(deniedSub.Success);
-            Assert.True(deniedSub.IsPermanentFailure);
+            Assert.True(deniedSub.IsPermanentFailure, deniedSub.Error);
+
+            // 3. Any other exception out of the entity grain (here: its storage read fails on
+            //    activation) -> transient, and the same subscribe succeeds once storage is back.
+            var faultyEntityId = $"base-{Guid.NewGuid():N}";
+            var baseTypeId = TestStateTypeIds.Of<OfflineBaseState>();
+            CountingGrainStorage.FailReads(faultyEntityId);
+            try
+            {
+                var faultSub = await connBob.SubscribeAsync(faultyEntityId, baseTypeId);
+                Assert.False(faultSub.Success);
+                Assert.False(faultSub.IsPermanentFailure);
+            }
+            finally
+            {
+                CountingGrainStorage.StopFailingReads(faultyEntityId);
+            }
+            var recoveredSub = await connBob.SubscribeAsync(faultyEntityId, baseTypeId);
+            Assert.True(recoveredSub.Success, recoveredSub.Error);
+        }
+    }
+
+    [Fact(Timeout = 30_000)]
+    public async Task OnlineBootWalDrain_GrainStorageFaultOnServer_KeepsWal_ConnectAsyncReturnsIntoWaitingForNetwork()
+    {
+        var dir = NewStorageDir();
+        var playerId = $"onlinedrain-grainfault-{Guid.NewGuid():N}";
+        var entityId = $"base-{Guid.NewGuid():N}";
+        var server = new InProcessServer(_fixture.CreateHandlerFactory());
+        var listener = new RecordingWalListener();
+
+        // Seed checkpoint + 2 WAL calls offline.
+        using (var storage1 = new FileOfflineStorage(dir))
+        {
+            var conn1 = new WalControllableConnection(server.CreateConnection());
+            await using var client1 = CreateClient(conn1, playerId, storage1);
+            await client1.ConnectAsync();
+            var api1 = await client1.GetServiceAsync<OfflineBaseServiceApiClient>(entityId);
+            conn1.SimulateReconnectExhausted();
+            await api1.RecordProgressAsync(6);
+            await api1.RecordProgressAsync(9);
+        }
+
+        // Next activation of the entity grain fails to read its storage.
+        await _fixture.GrainFactory.GetGrain<IEntityGrain<OfflineBaseState>>(entityId)
+            .Cast<IGrainManagementExtension>().DeactivateOnIdle();
+        await Task.Delay(200);
+        CountingGrainStorage.FailReads(entityId);
+        try
+        {
+            using var storage2 = new FileOfflineStorage(dir);
+            var conn2 = new WalControllableConnection(server.CreateConnection());
+            await using var client2 = CreateClient(conn2, playerId, storage2, listener: listener);
+
+            // The server reports the grain fault as transient: ConnectAsync returns without an
+            // exception, but with no session — the client waits for the network, WAL intact.
+            await client2.ConnectAsync();
+            Assert.False(client2.IsSessionConnected);
+            Assert.True(client2.IsWaitingForNetwork);
+            Assert.Empty(listener.Dropped);
+            Assert.Equal(2, storage2.LoadWalEntries(playerId).Count);
+
+            _ = await client2.GetServiceAsync<OfflineBaseServiceApiClient>(entityId);
+            Assert.Equal(15, client2.GetState<OfflineBaseState>(entityId).CompletedBuilds);
+
+            CountingGrainStorage.StopFailingReads(entityId);
+            Assert.True(await client2.TryReconnectNowAsync());
+            await WaitUntilAsync(() => ((ClientDispatcher)client2.Dispatcher).PendingRequestCount == 0);
+
+            var serverState = await ReadBaseStateAsync(entityId);
+            Assert.Equal(15, serverState.CompletedBuilds);
+            Assert.Equal(new[] { "prog:6", "prog:9" }, serverState.EventLog);
+            Assert.Empty(listener.Dropped);
+            Assert.Null(storage2.LoadHeader(playerId));
+            Assert.Empty(storage2.LoadWalEntries(playerId));
+        }
+        finally
+        {
+            CountingGrainStorage.StopFailingReads(entityId);
         }
     }
 
