@@ -488,16 +488,22 @@ namespace SharedMeta.Server.Core.Grains
                 _activeProviderBase?.OfflineReplayWindowSeconds ?? 0,
                 _options.MaxOfflineReplayWindowCap);
 
-        private TimeSpan EffectiveIdempotencyRetention
+        private TimeSpan? EffectiveIdempotencyRetention
         {
             get
             {
+                var isPrivate = _activeProviderBase == null || _activeProviderBase.Scope == EntityScope.Private;
+                var baseRetention = isPrivate
+                    ? _options.PrivateIdempotencyMarkRetention
+                    : (TimeSpan?)_options.IdempotencyMarkRetention;
+                if (!baseRetention.HasValue) return null; // Non-expiring (Private default)
+
                 var windowTicks = EffectiveOfflineWindowTicks;
-                if (windowTicks <= 0) return _options.IdempotencyMarkRetention;
+                if (windowTicks <= 0) return baseRetention;
                 var minTicks = windowTicks + TimeSpan.FromHours(1).Ticks;
-                return minTicks > _options.IdempotencyMarkRetention.Ticks
+                return minTicks > baseRetention.Value.Ticks
                     ? TimeSpan.FromTicks(minTicks)
-                    : _options.IdempotencyMarkRetention;
+                    : baseRetention;
             }
         }
 

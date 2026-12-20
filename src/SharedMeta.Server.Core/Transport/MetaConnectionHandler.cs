@@ -512,9 +512,10 @@ namespace SharedMeta.Server.Core.Transport
                 Guid effectiveSessionId = request.Mode == SessionConnectMode.StartNew
                     ? Guid.NewGuid()
                     : request.SessionId ?? Guid.Empty;
+                var previousSessionId = SessionId;
                 var previousSessionText = _sessionIdText;
                 var previousSessionStart = _sessionStartTimestamp;
-                if (request.Mode == SessionConnectMode.StartNew && SessionId != Guid.Empty && SessionId != effectiveSessionId)
+                if (request.Mode == SessionConnectMode.StartNew && previousSessionId != Guid.Empty && previousSessionId != effectiveSessionId)
                     _expectSelfSupersede = true;
 
                 // The grain attaches the observer inside ConnectAsync, so broadcasts can reach this
@@ -535,10 +536,14 @@ namespace SharedMeta.Server.Core.Transport
 
                 if (result.Success)
                 {
-                    var restarted = previousSessionText.Length > 0 && result.SessionId != SessionId;
+                    var restarted = previousSessionText.Length > 0 && result.SessionId.ToString() != previousSessionText;
                     if (restarted)
-                        _telemetry.SessionEnded(request.PlayerId, previousSessionText, MetaSessionEndReason.Superseded,
+                    {
+                        var recordedPrev = Volatile.Read(ref _endReason);
+                        var prevReason = recordedPrev >= 0 ? (MetaSessionEndReason)recordedPrev : MetaSessionEndReason.Superseded;
+                        _telemetry.SessionEnded(_sessionPlayerId.Length > 0 ? _sessionPlayerId : request.PlayerId, previousSessionText, prevReason,
                             Stopwatch.GetElapsedTime(previousSessionStart).TotalMilliseconds);
+                    }
 
                     SessionId = result.SessionId;
                     _sessionIdText = result.SessionId.ToString();
@@ -626,6 +631,7 @@ namespace SharedMeta.Server.Core.Transport
                     // Only with an instance id: a transport that did not forward one leaves every
                     // call unkeyed, and the client must not count on resends being recognised.
                     SupportsIdempotentCalls = request.ClientInstanceId != Guid.Empty,
+                    SupportsPersistentOfflineWal = true,
                     LastDispatchedRequestId = result.LastDispatchedRequestId,
                 };
                 return __scResponse;
@@ -715,17 +721,17 @@ namespace SharedMeta.Server.Core.Transport
             try
             {
                 if (!TryEnsureSessionConnected("Subscribe"))
-                    return new SubscribeResponse { Success = false, Error = "Session not connected — please re-handshake." };
+                    return new SubscribeResponse { Success = false, Error = "Session not connected — please re-handshake.", IsPermanentFailure = false };
 
                 if (string.IsNullOrEmpty(request.EntityId))
                 {
-                    return new SubscribeResponse { Success = false, Error = "EntityId is required" };
+                    return new SubscribeResponse { Success = false, Error = "EntityId is required", IsPermanentFailure = true };
                 }
 
                 var stateTypeName = await ResolveClientStateTypeAsync(request.StateTypeId, _clientSignatureHash);
                 if (stateTypeName == null)
                 {
-                    return new SubscribeResponse { Success = false, Error = $"State type id {request.StateTypeId} is unknown to this server for the client's signature" };
+                    return new SubscribeResponse { Success = false, Error = $"State type id {request.StateTypeId} is unknown to this server for the client's signature", IsPermanentFailure = true };
                 }
 
                 var grain = SessionManagerGrainOrThrow;
@@ -755,12 +761,13 @@ namespace SharedMeta.Server.Core.Transport
                     AppliedCallCounter = result.AppliedCallCounter,
                     LastDispatchedRequestId = result.LastDispatchedRequestId,
                     OfflineTimeWindowTicks = result.OfflineTimeWindowTicks,
+                    IsPermanentFailure = result.IsPermanentFailure || result.FeatureRequirement != null,
                 };
             }
             catch (Exception ex)
             {
                 _logger.HandlerSubscribeError(ex);
-                return new SubscribeResponse { Success = false, Error = ex.Message };
+                return new SubscribeResponse { Success = false, Error = ex.Message, IsPermanentFailure = false };
             }
         }
 
@@ -1479,6 +1486,13 @@ namespace SharedMeta.Server.Core.Transport
                 catch (Exception ex)
                 {
                     _logger.HandlerGracefulDisconnectError(ex);
+                }
+                finally
+                {
+                    // Unbind handler session state so a follow-up SessionConnectAsync on this same
+                    // transport connection (e.g. after OfflineWalDrainer or transient-subscribe
+                    // rollback) does not falsely arm _expectSelfSupersede or dispatch stray calls.
+                    ReleaseSession();
                 }
             }
         }

@@ -285,6 +285,9 @@ namespace SharedMeta.Core.Transport
         /// client does not re-predict pending calls on a Refreshed snapshot — today's behaviour.
         /// </summary>
         public long LastDispatchedRequestId { get; set; }
+
+        /// <summary>Mirror of <c>SessionConnectResponse.SupportsPersistentOfflineWal</c>.</summary>
+        public bool SupportsPersistentOfflineWal { get; set; }
     }
 
     /// <summary>
@@ -334,5 +337,8 @@ namespace SharedMeta.Core.Transport
 
         /// <summary>Mirror of <c>SubscribeResponse.OfflineTimeWindowTicks</c>; 0 when not mapped.</summary>
         public long OfflineTimeWindowTicks { get; set; }
+
+        /// <summary>Mirror of <c>SubscribeResponse.IsPermanentFailure</c>; false (transient) when not mapped.</summary>
+        public bool IsPermanentFailure { get; set; }
     }
 }

@@ -747,10 +747,25 @@ namespace SharedMeta.Server.Core.Session
                 {
                     snapshot = await existing.GrainRef.SubscribeAsync(_playerId, this.AsReference<ISessionManagerReference>(), clientVersion, clientSignatureHash, clientInstanceId);
                 }
+                catch (SharedMeta.Core.IncompatibleFeatureException incompat)
+                {
+                    AbandonSnapshot(entityId, stateTypeName);
+                    return new EntitySubscriptionResult { Success = false, Error = incompat.Message, FeatureRequirement = incompat.Requirement, IsPermanentFailure = true };
+                }
+                catch (EntityAccessDeniedException denied)
+                {
+                    AbandonSnapshot(entityId, stateTypeName);
+                    return new EntitySubscriptionResult { Success = false, Error = denied.Message, IsPermanentFailure = true };
+                }
+                catch (UnauthorizedAccessException denied)
+                {
+                    AbandonSnapshot(entityId, stateTypeName);
+                    return new EntitySubscriptionResult { Success = false, Error = denied.Message, IsPermanentFailure = true };
+                }
                 catch (Exception ex)
                 {
                     AbandonSnapshot(entityId, stateTypeName);
-                    return new EntitySubscriptionResult { Success = false, Error = ex.Message };
+                    return new EntitySubscriptionResult { Success = false, Error = ex.Message, IsPermanentFailure = false };
                 }
 
                 await AdoptSnapshotSequenceAsync(entityId, stateTypeName, snapshot.CurrentSequenceNumber);
@@ -779,7 +794,8 @@ namespace SharedMeta.Server.Core.Session
                     return new EntitySubscriptionResult
                     {
                         Success = false,
-                        Error = $"Could not resolve entity grain for type {stateTypeName}"
+                        Error = $"Could not resolve entity grain for type {stateTypeName}",
+                        IsPermanentFailure = true,
                     };
                 }
 
@@ -835,6 +851,27 @@ namespace SharedMeta.Server.Core.Session
                     Success = false,
                     Error = incompat.Message,
                     FeatureRequirement = incompat.Requirement,
+                    IsPermanentFailure = true,
+                };
+            }
+            catch (EntityAccessDeniedException denied)
+            {
+                _logger.ErrorSubscribing(denied, entityId);
+                return new EntitySubscriptionResult
+                {
+                    Success = false,
+                    Error = denied.Message,
+                    IsPermanentFailure = true,
+                };
+            }
+            catch (UnauthorizedAccessException denied)
+            {
+                _logger.ErrorSubscribing(denied, entityId);
+                return new EntitySubscriptionResult
+                {
+                    Success = false,
+                    Error = denied.Message,
+                    IsPermanentFailure = true,
                 };
             }
             catch (Exception ex)
@@ -843,7 +880,8 @@ namespace SharedMeta.Server.Core.Session
                 return new EntitySubscriptionResult
                 {
                     Success = false,
-                    Error = ex.Message
+                    Error = ex.Message,
+                    IsPermanentFailure = false,
                 };
             }
         }

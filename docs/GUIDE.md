@@ -2996,6 +2996,47 @@ var client = new MetaClient(connection, serializer, new MetaClientOptions
   - **Two devices:** if Device B plays online at `10:25` while Device A is offline, Device B advances the player's `LastClientTimeTicks` watermark to `10:25`. When Device A reconnects and replays calls stamped `10:05–10:20`, the server clamps them forward to `10:25` (the minimal shift) and normal desync/resync reconciles the view.
   - **Negative time deltas after soft conflicts:** `LastClientTimeTicks` tracks only client-originated calls of that player — server-originated notifications or cross-entity calls (e.g. a server gift delivered at `10:15`) do not advance it. When the player later replays an offline call stamped `10:05`, `Context.ServerTimeTicks` inside the method body can be **smaller** than a timestamp written by that `10:15` server event. Always guard elapsed-time calculations on `[OfflineReplay]` states against negative deltas (e.g. `Math.Max(0, Context.ServerTimeTicks - state.LastEventTicks)`).
 
+#### Persistent Offline WAL & Cold Offline Start (`FileOfflineStorage`, `StartOfflineFirstAsync`)
+
+To let players kill/restart the app while offline and keep playing from local checkpoints + an append-only WAL (e.g. Tycoon / base-builder offline play), attach an `IOfflineStorage` to `OfflineQueueOptions.Storage`:
+
+```csharp
+var storage = new FileOfflineStorage(OfflineStoragePath.GetDefaultDirectory());
+
+var client = new MetaClient(connection, serializer, new MetaClientOptions
+{
+    PlayerId = tokens.PlayerId, // falls back to storage.TryGetLastPlayerId() when offline
+    ClientAppVersion = "1.2.0",
+    Offline = new OfflineQueueOptions
+    {
+        Storage = storage,
+        VersionMismatchPolicy = WalVersionMismatchPolicy.DrainWithOldSignature,
+        SyncListener = myOfflineUiListener,
+    }
+});
+
+// Recommended: instant cold offline boot from local checkpoints while reconnecting in the background
+var boot = await client.StartOfflineFirstAsync();
+if (boot == OfflineConnectResult.NoOfflineCache || boot == OfflineConnectResult.RequiresOnlineDrainForUpgrade)
+{
+    // First launch (no cache yet) or binary upgraded with unsynced WAL -> connect online once
+    await client.ConnectAsync();
+}
+
+// Or bounded online-first boot with automatic offline fallback (default 8 s timeout):
+// var boot = await client.ConnectOrStartOfflineAsync(TimeSpan.FromSeconds(8));
+```
+
+- **Server 0.56+ required for multi-day WAL:** persistent WAL deduplication on `EntityScope.Private` entities relies on server 0.56+ (`EntityGrainOptions.PrivateIdempotencyMarkRetention = null` and structured `SubscribeResponse.IsPermanentFailure`). Connecting a client with `Offline.Storage` enabled to a pre-0.56 server logs a warning because Private marks still expire after 2 hours on older servers.
+- **`EntityScope.Private` by default:** when `CheckpointStateTypes` is `null` (default), **only `EntityScope.Private`** entities are written to WAL and saved as checkpoints; `Shared` and `Global` entities stay in-memory only. Opting a `Shared` or `Global` state type into `CheckpointStateTypes` additionally requires setting `OfflineQueueOptions.MaxWalAge` strictly below the server's `IdempotencyMarkRetention` (default 2 h) to prevent duplicate execution.
+- **Pause / quit hook:** call `await client.SaveOfflineCheckpointsAsync()` in `OnApplicationPause(true)` and `OnApplicationQuit()` — **both online and offline** — so local checkpoints stay fresh (not only from rare subscribe snapshots) and buffered WAL frames are `fsync`ed (runs synchronously on the calling thread so OS suspension waits for persistence). Checkpointing skips any entity that has pending unjournaled mutations (non-idempotent `Optimistic` or `CrossOptimistic` calls) and logs a warning.
+- **Write performance & ephemeral `ClientInstanceId`:** idempotent `Optimistic` calls append CRC32-framed entries to an open `wal.bin` via plain buffered `write()` (survives OS/OOM kills without blocking the game loop on `fsync`). The ephemeral `header.bin` carrying `ClientInstanceId` is written buffered once per process and deleted on explicit pause / flush / dispose once all WAL entries settle (never churned on the 30 s background timer). `OfflineStoragePath.GetDefaultDirectory()` stores files outside cloud backups (`iOS` `SetNoBackupFlag`, `Android` `Context.getNoBackupFilesDir()` via `AndroidJavaObject`, desktop `LocalApplicationData`).
+- **Process lock:** `FileOfflineStorage` takes an exclusive lock on `storage.lock` (`FileShare.None`). If another process holds the directory (e.g. Unity Editor + standalone build), `IsAvailable` degrades safely to `false` (in-memory-only mode) with a warning instead of sharing one `ClientInstanceId` (note: advisory file locking on some Unix/macOS Unity Mono builds may not block sibling processes).
+- **WebGL:** `FileOfflineStorage` is not supported on WebGL (synchronous file writes do not persist across page reloads without `FS.syncfs`); `OfflineStoragePath.GetDefaultDirectory()` throws `PlatformNotSupportedException` on WebGL.
+- **Non-expiring `Private` idempotency marks:** by default `EntityGrainOptions.PrivateIdempotencyMarkRetention` is `null` (marks on `EntityScope.Private` entities do not expire by age, preventing duplicate replay after multi-day offline sessions). Configure `OfflineQueueOptions.MaxWalAge` if you want the client to drop stale WAL entries locally and notify `IOfflineSyncListener.OnWalExpired`.
+- **Clock rewind while offline:** if the device clock is turned backward between or during offline sessions, `ClientDispatcher.ServerTimeTicks` freezes at the highest persisted WAL timestamp until the real clock catches up, preserving monotonicity.
+- **App upgrades with unsynced WAL:** under `WalVersionMismatchPolicy.DrainWithOldSignature` (default), an online `ConnectAsync()` automatically runs `OfflineWalDrainer` under the persisted old `(ClientAppVersion, MetaClientSignature, ClientInstanceId)` to flush raw WAL bytes before connecting under the new version (falling back to `Discard` + `OnWalDiscardedVersionMismatch` if the server rejects the old build). Offline launches under a new build return `OfflineConnectResult.RequiresOnlineDrainForUpgrade` while preserving the WAL.
+
 ### RPC Ordering Baseline Persistence (0.24.0+)
 
 After silo restart, the grain rehydrates the persisted `RpcOrderingBuffer.LastDispatchedRequestId` from `SessionManagerGrainState`. Without this baseline, the buffer would reset to 0 and the client's re-sent RequestIds would be misclassified `OutOfOrder` against a stale baseline, stashed forever, producing infinite client retry loops.

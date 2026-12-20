@@ -41,6 +41,20 @@ namespace SharedMeta.Test.Meta1
 
         [MetaMethod(Alias = "ReceiveServerGift", Mode = ExecutionMode.Server, GenerateClientApi = false)]
         void ReceiveServerGift(int amount);
+
+        [MetaMethod(Alias = "ServerRejectIfNegative", Mode = ExecutionMode.Optimistic)]
+        void ServerRejectIfNegative(int code);
+    }
+
+    /// <summary>
+    /// Second service on <see cref="OfflineBaseState"/> used to verify multi-service cold offline
+    /// WAL re-prediction when only the first service's API client is requested after restart.
+    /// </summary>
+    [MetaService(StateType = typeof(OfflineBaseState), Idempotent = true)]
+    public interface IOfflineBaseBonusService : IMetaService
+    {
+        [MetaMethod(Alias = "AddBonus", Mode = ExecutionMode.Optimistic)]
+        void AddBonus(int bonus);
     }
 
     [MetaServiceImpl(typeof(IOfflineBaseService), typeof(OfflineBaseState))]
@@ -99,5 +113,48 @@ namespace SharedMeta.Test.Meta1
             State.LastGiftTicks = Context.ServerTimeTicks;
             State.EventLog.Add($"gift:{amount}");
         }
+
+        public void ServerRejectIfNegative(int code)
+        {
+            if (Context.IsServer && code < 0)
+                throw new InvalidOperationException($"Permanent server error for code {code}");
+            State.CompletedBuilds += 1;
+            State.EventLog.Add($"srvchk:{code}");
+        }
+    }
+
+    [MetaServiceImpl(typeof(IOfflineBaseBonusService), typeof(OfflineBaseState))]
+    public partial class OfflineBaseBonusService : IOfflineBaseBonusService
+    {
+        public void AddBonus(int bonus)
+        {
+            State.CompletedBuilds += bonus;
+            State.EventLog.Add($"bonus:{bonus}");
+        }
+    }
+
+    /// <summary>
+    /// <see cref="EntityScope.Shared"/> state with an idempotent Optimistic method — used to verify
+    /// that non-Private entities are excluded from persistent WAL/checkpoints by default and require
+    /// an explicit <c>MaxWalAge</c> below server mark retention when opted in.
+    /// </summary>
+    [MemoryPackable]
+    [EntityScope(EntityScope.Shared)]
+    public partial class OfflineSharedClanState : ISharedState
+    {
+        [MemoryPackOrder(0)] public int Score { get; set; }
+    }
+
+    [MetaService(StateType = typeof(OfflineSharedClanState), Idempotent = true)]
+    public interface IOfflineSharedClanService : IMetaService
+    {
+        [MetaMethod(Alias = "Contribute", Mode = ExecutionMode.Optimistic)]
+        void Contribute(int amount);
+    }
+
+    [MetaServiceImpl(typeof(IOfflineSharedClanService), typeof(OfflineSharedClanState))]
+    public partial class OfflineSharedClanService : IOfflineSharedClanService
+    {
+        public void Contribute(int amount) => State.Score += amount;
     }
 }

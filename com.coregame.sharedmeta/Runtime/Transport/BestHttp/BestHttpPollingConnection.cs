@@ -136,8 +136,15 @@ namespace SharedMeta.Transport.BestHttp
         {
             if (!_isSessionConnected) return;
 
+            _isSessionConnected = false;
+            StopPollLoop();
             try { await PostRawAsync("/graceful-disconnect", null); }
             catch { /* best effort */ }
+            finally
+            {
+                if (_isConnected)
+                    _connectionId = Guid.NewGuid().ToString("N").Substring(0, 12);
+            }
         }
 
         public Task<ConnectionSessionConnectResult> SessionConnectAsync(string playerId, Guid? sessionId = null, long lastAcknowledgedSequence = 0, string? clientAppVersion = null, ulong clientSignatureHash = 0, SessionConnectMode mode = SessionConnectMode.StartNew, long lastCompletedRequestId = 0, List<SubscriptionClaim>? claimedSubscriptions = null)
@@ -194,6 +201,7 @@ namespace SharedMeta.Transport.BestHttp
                 SupportsTraceContext = response.SupportsTraceContext,
                 SupportsIdempotentCalls = response.SupportsIdempotentCalls,
                 LastDispatchedRequestId = response.LastDispatchedRequestId,
+                SupportsPersistentOfflineWal = response.SupportsPersistentOfflineWal,
                 Permissions = response.Permissions,
             };
         }
@@ -228,6 +236,7 @@ namespace SharedMeta.Transport.BestHttp
                 AppliedCallCounter = response.AppliedCallCounter,
                 LastDispatchedRequestId = response.LastDispatchedRequestId,
                 OfflineTimeWindowTicks = response.OfflineTimeWindowTicks,
+                IsPermanentFailure = response.IsPermanentFailure,
             };
         }
 

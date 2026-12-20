@@ -149,6 +149,8 @@ namespace SharedMeta.Transport.BestHttp
 
         public Task ConnectAsync()
         {
+            _disconnectRequested = false;
+            _disconnectedEmitted = false;
             var tcs = new TaskCompletionSource<bool>();
 
             var hubOptions = new HubOptions
@@ -316,6 +318,7 @@ namespace SharedMeta.Transport.BestHttp
                 SupportsTraceContext = response.SupportsTraceContext,
                 SupportsIdempotentCalls = response.SupportsIdempotentCalls,
                 LastDispatchedRequestId = response.LastDispatchedRequestId,
+                SupportsPersistentOfflineWal = response.SupportsPersistentOfflineWal,
                 Permissions = response.Permissions,
             };
         }
@@ -357,6 +360,7 @@ namespace SharedMeta.Transport.BestHttp
                 AppliedCallCounter = response.AppliedCallCounter,
                 LastDispatchedRequestId = response.LastDispatchedRequestId,
                 OfflineTimeWindowTicks = response.OfflineTimeWindowTicks,
+                IsPermanentFailure = response.IsPermanentFailure,
             };
         }
 

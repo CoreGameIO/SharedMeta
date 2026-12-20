@@ -166,6 +166,7 @@ namespace SharedMeta.Transport.SignalR
                 SupportsTraceContext = response.SupportsTraceContext,
                 SupportsIdempotentCalls = response.SupportsIdempotentCalls,
                 LastDispatchedRequestId = response.LastDispatchedRequestId,
+                SupportsPersistentOfflineWal = response.SupportsPersistentOfflineWal,
                 Permissions = response.Permissions,
             };
         }
@@ -204,6 +205,7 @@ namespace SharedMeta.Transport.SignalR
                 AppliedCallCounter = response.AppliedCallCounter,
                 LastDispatchedRequestId = response.LastDispatchedRequestId,
                 OfflineTimeWindowTicks = response.OfflineTimeWindowTicks,
+                IsPermanentFailure = response.IsPermanentFailure,
             };
         }
 

@@ -96,6 +96,8 @@ namespace SharedMeta.Transport.HttpPolling
             if (!_isSessionConnected) return;
 
             MetaLog.Debug("[HttpPoll] GracefulDisconnectAsync called");
+            _isSessionConnected = false;
+            StopPollLoop();
             try
             {
                 using var request = await CreateRequestAsync(HttpMethod.Post, "/graceful-disconnect");
@@ -104,6 +106,14 @@ namespace SharedMeta.Transport.HttpPolling
             catch (Exception ex)
             {
                 MetaLog.Debug($"[HttpPoll] GracefulDisconnect failed (ok): {ex.Message}");
+            }
+            finally
+            {
+                // Server HandleGracefulDisconnect removes the previous ConnectionId; rotate id so
+                // a follow-up SessionConnectAsync on this connection (e.g. after OfflineWalDrainer)
+                // binds a fresh server handler without colliding with cancelled polls.
+                if (_isConnected)
+                    _connectionId = Guid.NewGuid().ToString("N")[..12];
             }
         }
 
@@ -162,6 +172,7 @@ namespace SharedMeta.Transport.HttpPolling
                 SupportsTraceContext = response.SupportsTraceContext,
                 SupportsIdempotentCalls = response.SupportsIdempotentCalls,
                 LastDispatchedRequestId = response.LastDispatchedRequestId,
+                SupportsPersistentOfflineWal = response.SupportsPersistentOfflineWal,
                 Permissions = response.Permissions,
             };
         }
@@ -198,6 +209,7 @@ namespace SharedMeta.Transport.HttpPolling
                 AppliedCallCounter = response.AppliedCallCounter,
                 LastDispatchedRequestId = response.LastDispatchedRequestId,
                 OfflineTimeWindowTicks = response.OfflineTimeWindowTicks,
+                IsPermanentFailure = response.IsPermanentFailure,
             };
         }
 

@@ -124,6 +124,7 @@ namespace SharedMeta.Debug.InProcess
                 SupportsTraceContext = response.SupportsTraceContext,
                 SupportsIdempotentCalls = response.SupportsIdempotentCalls,
                 LastDispatchedRequestId = response.LastDispatchedRequestId,
+                SupportsPersistentOfflineWal = response.SupportsPersistentOfflineWal,
                 Permissions = response.Permissions,
             };
         }
@@ -152,6 +153,7 @@ namespace SharedMeta.Debug.InProcess
                 AppliedCallCounter = response.AppliedCallCounter,
                 LastDispatchedRequestId = response.LastDispatchedRequestId,
                 OfflineTimeWindowTicks = response.OfflineTimeWindowTicks,
+                IsPermanentFailure = response.IsPermanentFailure,
             };
         }
 

@@ -104,6 +104,7 @@ namespace SharedMeta.Debug.Mux
                 SupportsTraceContext = resp.SupportsTraceContext,
                 SupportsIdempotentCalls = resp.SupportsIdempotentCalls,
                 LastDispatchedRequestId = resp.LastDispatchedRequestId,
+                SupportsPersistentOfflineWal = resp.SupportsPersistentOfflineWal,
                 Permissions = resp.Permissions,
             };
         }
@@ -135,6 +136,7 @@ namespace SharedMeta.Debug.Mux
                 AppliedCallCounter = resp.AppliedCallCounter,
                 LastDispatchedRequestId = resp.LastDispatchedRequestId,
                 OfflineTimeWindowTicks = resp.OfflineTimeWindowTicks,
+                IsPermanentFailure = resp.IsPermanentFailure,
             };
         }
 

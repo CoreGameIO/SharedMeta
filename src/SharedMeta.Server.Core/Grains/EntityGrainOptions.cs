@@ -51,12 +51,19 @@ public class EntityGrainOptions
     public System.Func<string, string, string>? FreshRandomSeedFactory { get; set; }
 
     /// <summary>
-    /// How long an entity remembers a player's last applied idempotent call
-    /// (<c>[MetaMethod(Idempotent = true)]</c>). A client whose process kept a queue of such calls
-    /// longer than this — offline, without a restart — may have one of them applied twice on resend.
-    /// The queue lives only in the client's memory, so outages plus reconnects, not days, set the scale.
+    /// How long a <see cref="Core.EntityScope.Shared"/> or <see cref="Core.EntityScope.Global"/>
+    /// entity remembers a player's last applied idempotent call (<c>[MetaMethod(Idempotent = true)]</c>).
+    /// Default: 2 hours.
     /// </summary>
     public TimeSpan IdempotencyMarkRetention { get; set; } = TimeSpan.FromHours(2);
+
+    /// <summary>
+    /// How long an <see cref="Core.EntityScope.Private"/> entity remembers its owner's last applied
+    /// idempotent call. Default <c>null</c> means no time-based expiry: a Private entity holds at
+    /// most one owner slot (~56 bytes), so keeping it indefinitely prevents duplicate execution
+    /// when a client replays a multi-day disk WAL after an applied-but-reply-lost crash.
+    /// </summary>
+    public TimeSpan? PrivateIdempotencyMarkRetention { get; set; }
 
     /// <summary>
     /// Players whose idempotency marks one entity keeps; the least recently active are dropped past

@@ -12,10 +12,14 @@ Opt-in offline play: Optimistic calls keep working without a network, unsent cal
 - Cancelling unsent non-Optimistic calls: `IClientDispatcher.SendAsync(..., CancellationToken)`, `INetwork.Call*Async(..., CancellationToken)`, `MetaClient.WithCallCancellation(ct)`. Optimistic calls ignore the token.
 - `[OfflineReplay(MaxWindowSeconds = 86_400)]` on a Private state: idempotent Optimistic calls keep their client time within the window (future still bounded by `MaxClientTimeSkew`); a per-player watermark in `AppliedCallMarks` stops time running backwards (2 s jitter allowed). `SHMETA_OFFLINE_REPLAY_SCOPE` error on Shared/Global states.
 - `EntityGrainOptions.MaxOfflineReplayWindowCap` caps the window cluster-wide; `TimeSpan.Zero` turns it off without a rebuild. Idempotency mark retention on such entities is raised to at least window + 1 h.
+- Persistent offline WAL and cold offline start (`OfflineQueueOptions.Storage`, `IOfflineStorage`, `FileOfflineStorage`, `OfflineStoragePath`): append-only CRC32-framed WAL for idempotent `Optimistic` calls, atomic per-entity checkpoints (`SaveOfflineCheckpointsAsync`, `FlushOfflineStorageAsync`), exclusive `storage.lock` fallback, and instant cold boot via `MetaClient.StartOfflineFirstAsync()` or `ConnectOrStartOfflineAsync()`.
+- App-upgrade WAL draining (`OfflineWalDrainer`, `WalVersionMismatchPolicy.DrainWithOldSignature` / `Discard`) plus `IOfflineSyncListener.OnWalDiscardedVersionMismatch`, `OnWalEntryDropped`, and `OnWalExpired`.
+- `EntityGrainOptions.PrivateIdempotencyMarkRetention` (default `null` — non-expiring owner marks on `EntityScope.Private` entities for multi-day disk WAL deduplication), `SubscribeResponse.IsPermanentFailure`, and `SessionConnectResponse.SupportsPersistentOfflineWal`.
 
 ### Compatibility
 
 - `AppliedCallMarks` is written in format v2 only once a slot carries offline time (`[OfflineReplay]` entities); rolling back to 0.55.x drops those entities' marks, i.e. their duplicate-resend protection.
+- `OfflineQueueOptions.Storage` needs a 0.56+ server: a 0.55 server expires Private-entity marks after 2 h, so a call whose reply was lost can be applied twice after a longer offline period. The client logs a warning when the server does not report `SupportsPersistentOfflineWal`; set `MaxWalAge` below 2 h until the server is upgraded.
 
 ## [0.55.2] - 2026-12-11
 

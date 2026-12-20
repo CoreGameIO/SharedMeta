@@ -45,5 +45,8 @@ namespace SharedMeta.Server.Core.Session
 
         /// <summary>See <see cref="EntitySnapshot.OfflineTimeWindowTicks"/>.</summary>
         [Id(13)] public long OfflineTimeWindowTicks { get; set; }
+
+        /// <summary>See <see cref="SubscribeResponse.IsPermanentFailure"/>.</summary>
+        [Id(14)] public bool IsPermanentFailure { get; set; }
     }
 }

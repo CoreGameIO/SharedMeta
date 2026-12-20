@@ -80,9 +80,9 @@ namespace SharedMeta.Transport.HttpPolling
 
         private static async Task<IResult> HandleSessionConnect(
             HttpContext ctx,
-            HttpPollingConnectionManager mgr,
-            MetaTransportOptions? transportOptions = null)
+            HttpPollingConnectionManager mgr)
         {
+            var transportOptions = ctx.RequestServices.GetService<MetaTransportOptions>();
             var connectionId = GetConnectionId(ctx);
             if (connectionId == null)
                 return Results.BadRequest("Missing X-Connection-Id header");
@@ -222,9 +222,9 @@ namespace SharedMeta.Transport.HttpPolling
 
         private static async Task<IResult> HandleSetDebugOptions(
             HttpContext ctx,
-            HttpPollingConnectionManager mgr,
-            MetaTransportOptions? transportOptions = null)
+            HttpPollingConnectionManager mgr)
         {
+            var transportOptions = ctx.RequestServices.GetService<MetaTransportOptions>();
             if (transportOptions?.AllowDebugApi != true)
                 return Results.Json(
                     new DebugOptionsResponse { Success = false, Error = "Debug API disabled" },
@@ -242,9 +242,9 @@ namespace SharedMeta.Transport.HttpPolling
 
         private static async Task<IResult> HandleSendDesyncReport(
             HttpContext ctx,
-            HttpPollingConnectionManager mgr,
-            MetaTransportOptions? transportOptions = null)
+            HttpPollingConnectionManager mgr)
         {
+            var transportOptions = ctx.RequestServices.GetService<MetaTransportOptions>();
             if (transportOptions?.DesyncReportingEnabled != true)
                 return Results.Json(
                     new DesyncReportResponse { Status = "disabled" },
@@ -307,9 +307,9 @@ namespace SharedMeta.Transport.HttpPolling
 
         private static async Task<IResult> HandleConfigDownloadUrl(
             HttpContext ctx,
-            HttpPollingConnectionManager mgr,
-            IConfigDownloadUrlResolver? configUrlResolver = null)
+            HttpPollingConnectionManager mgr)
         {
+            var configUrlResolver = ctx.RequestServices.GetService<IConfigDownloadUrlResolver>();
             var (state, error) = GetExistingConnection(ctx, mgr);
             if (state == null) return error!;
 
@@ -338,9 +338,9 @@ namespace SharedMeta.Transport.HttpPolling
         /// </summary>
         private static async Task<IResult> HandleResolveStatelessConfigVersion(
             HttpContext ctx,
-            HttpPollingConnectionManager mgr,
-            IConfigVersionResolutionSource? configVersionSource = null)
+            HttpPollingConnectionManager mgr)
         {
+            var configVersionSource = ctx.RequestServices.GetService<IConfigVersionResolutionSource>();
             var (state, error) = GetExistingConnection(ctx, mgr);
             if (state == null) return error!;
 

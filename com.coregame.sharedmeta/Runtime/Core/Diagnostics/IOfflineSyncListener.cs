@@ -62,5 +62,23 @@ namespace SharedMeta.Core.Diagnostics
         /// May be invoked on the calling thread of <c>SendAsync</c>.
         /// </summary>
         void OnQueueLimitReached(int queuedCount, int maxQueuedCalls) { }
+
+        /// <summary>
+        /// Called when a persisted WAL from an older app build could not be drained (or
+        /// <c>WalVersionMismatchPolicy.Discard</c> is configured) and was discarded.
+        /// </summary>
+        void OnWalDiscardedVersionMismatch(string reason, int discardedCount) { }
+
+        /// <summary>
+        /// Called when a persisted WAL entry was permanently dropped (business error from the
+        /// server, rejected method on upgrade drain, or permanent entity subscribe refusal).
+        /// </summary>
+        void OnWalEntryDropped(string entityId, ushort methodId, string reason) { }
+
+        /// <summary>
+        /// Called when persisted WAL entries older than <c>OfflineQueueOptions.MaxWalAge</c>
+        /// were dropped on startup.
+        /// </summary>
+        void OnWalExpired(int expiredCount) { }
     }
 }

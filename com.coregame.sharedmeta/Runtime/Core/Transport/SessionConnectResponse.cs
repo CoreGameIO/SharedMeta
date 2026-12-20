@@ -149,6 +149,13 @@ namespace SharedMeta.Core.Transport
         [Id(21), Key(21)] public long LastDispatchedRequestId { get; set; }
 
         /// <summary>
+        /// True when the server supports long-lived idempotency marks on <c>EntityScope.Private</c>
+        /// entities and structured permanent/transient subscribe failures (server 0.56+). False on
+        /// older servers, where Private marks still expire after 2 hours.
+        /// </summary>
+        [Id(22), Key(22)] public bool SupportsPersistentOfflineWal { get; set; }
+
+        /// <summary>
         /// The canonical shape of an authentication rejection. Both server transports answer with
         /// this, and clients synthesize it when a 401 arrives with no body (an ASP.NET
         /// authorization-middleware rejection carries none) — so the dispatcher sees one shape

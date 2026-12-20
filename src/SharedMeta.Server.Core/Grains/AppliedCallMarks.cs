@@ -33,15 +33,19 @@ public sealed class AppliedCallMarks
     public int Count => _slots.Count;
 
     /// <summary>The call was applied here and its mark is still kept.</summary>
-    public bool IsApplied(string playerId, Guid clientInstanceId, long counter, long nowTicks, TimeSpan retention)
+    public bool IsApplied(string playerId, Guid clientInstanceId, long counter, long nowTicks, TimeSpan? retention)
         => counter > 0 && AppliedCounter(playerId, clientInstanceId, nowTicks, retention) >= counter;
 
-    /// <summary>Highest applied counter of this client instance, or 0 (none, expired, another instance).</summary>
-    public long AppliedCounter(string playerId, Guid clientInstanceId, long nowTicks, TimeSpan retention)
+    /// <summary>
+    /// Highest applied counter of this client instance, or 0 (none, expired, another instance).
+    /// When <paramref name="retention"/> is <c>null</c>, marks do not expire by age (used for
+    /// single-owner <c>EntityScope.Private</c> entities).
+    /// </summary>
+    public long AppliedCounter(string playerId, Guid clientInstanceId, long nowTicks, TimeSpan? retention)
     {
         if (clientInstanceId == Guid.Empty || !_slots.TryGetValue(playerId, out var slot)) return 0;
         if (slot.ClientInstanceId != clientInstanceId) return 0;
-        if (nowTicks - slot.LastAppliedTicks > retention.Ticks) return 0;
+        if (retention.HasValue && nowTicks - slot.LastAppliedTicks > retention.Value.Ticks) return 0;
         return slot.HighestCounter;
     }
 
@@ -63,7 +67,7 @@ public sealed class AppliedCallMarks
         Guid clientInstanceId,
         long counter,
         long nowTicks,
-        TimeSpan retention,
+        TimeSpan? retention,
         int maxCallers,
         long clientTimeTicks = 0)
     {
@@ -95,7 +99,7 @@ public sealed class AppliedCallMarks
     /// Advances a player's monotonic client-time watermark for non-idempotent client calls on an
     /// <c>[OfflineReplay]</c> entity without altering their idempotency counter.
     /// </summary>
-    public void RecordClientTime(string playerId, long clientTimeTicks, long nowTicks, TimeSpan retention, int maxCallers)
+    public void RecordClientTime(string playerId, long clientTimeTicks, long nowTicks, TimeSpan? retention, int maxCallers)
     {
         if (clientTimeTicks <= 0) return;
         maxCallers = Math.Max(1, maxCallers);
@@ -122,16 +126,19 @@ public sealed class AppliedCallMarks
     }
 
     // Runs only past the cap, so a hot shared entity does not scan its slots on every call.
-    private void Evict(long nowTicks, TimeSpan retention, int maxCallers)
+    private void Evict(long nowTicks, TimeSpan? retention, int maxCallers)
     {
-        List<string>? drop = null;
-        foreach (var (playerId, slot) in _slots)
+        if (retention.HasValue)
         {
-            if (nowTicks - slot.LastAppliedTicks > retention.Ticks)
-                (drop ??= new List<string>()).Add(playerId);
+            List<string>? drop = null;
+            foreach (var (playerId, slot) in _slots)
+            {
+                if (nowTicks - slot.LastAppliedTicks > retention.Value.Ticks)
+                    (drop ??= new List<string>()).Add(playerId);
+            }
+            if (drop != null)
+                foreach (var playerId in drop) _slots.Remove(playerId);
         }
-        if (drop != null)
-            foreach (var playerId in drop) _slots.Remove(playerId);
 
         var excess = _slots.Count - maxCallers;
         if (excess <= 0) return;

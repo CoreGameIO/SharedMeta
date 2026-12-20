@@ -283,6 +283,7 @@ namespace SharedMeta.Client
             // (e.g. await tokens.GetTokenAsync()) so AccessTokenSource.PlayerId is populated.
             PlayerId = options.PlayerId
                 ?? options.AccessTokenSource?.PlayerId
+                ?? options.Offline?.Storage?.TryGetLastPlayerId()
                 ?? Guid.NewGuid().ToString("N")[..8];
             ClientAppVersion = options.ClientAppVersion;
             // Explicit hook wins; otherwise a configured token source gives the built-in default:
@@ -352,10 +353,12 @@ namespace SharedMeta.Client
             _dispatcher.RestartHandler = RestartSessionAsync;
             _dispatcher.ImmediateMode = options.ImmediateMode;
             _dispatcher.OfflineOptions = options.Offline;
+            _dispatcher.Serializer = Serializer;
             if (options.PendingOnSessionLostExplicitlySet)
                 _dispatcher.PendingOnSessionLost = options.PendingOnSessionLost;
             _dispatcher.RepredictHandler = (entityId, stateTypeName, methodId, payload, serverTimeTicks)
                 => _resolver?.Repredict(entityId, stateTypeName, methodId, payload, serverTimeTicks) ?? false;
+            _dispatcher.StateScopeLookup = stateTypeName => _resolver?.GetStateScope(stateTypeName);
 
             // 0.26.7+ Default connection-status logger — routes Reconnecting/Disconnected/Failed
             // transitions to MetaLog so noisy boilerplate doesn't show up in every game's startup
@@ -388,7 +391,8 @@ namespace SharedMeta.Client
             _resolver = new MetaServiceResolver(
                 async (entityId, stateTypeName) =>
                 {
-                    var connectResponse = await _dispatcher.SubscribeAsync(entityId, stateTypeName);
+                    var (connectResponse, isOfflineCheckpoint, offlineAppliedCounter, coldWalCalls) =
+                        await _dispatcher.SubscribeWithOfflineInfoAsync(entityId, stateTypeName);
                     var network = new DispatcherNetworkAdapter(_dispatcher, Serializer, entityId, () => _dispatcher.ServerTimeTicks, stateTypeName)
                     {
                         PlayerId = PlayerId,
@@ -405,7 +409,10 @@ namespace SharedMeta.Client
                         StateBytes = connectResponse.StateBytes,
                         OptimisticRandomBytes = connectResponse.OptimisticRandomBytes,
                         NamedRandomsBytes = connectResponse.NamedRandomsBytes,
-                        ConfigVersions = connectResponse.ConfigVersions
+                        ConfigVersions = connectResponse.ConfigVersions,
+                        IsOfflineCheckpoint = isOfflineCheckpoint,
+                        OfflineCheckpointAppliedCallCounter = offlineAppliedCounter,
+                        ColdOfflineWalCalls = coldWalCalls,
                     };
                 },
                 Serializer,
@@ -413,6 +420,8 @@ namespace SharedMeta.Client
                 diagnostics,
                 (entityId, stateTypeName) => _dispatcher.UnsubscribeAsync(entityId, stateTypeName)
             );
+            _resolver.ColdOfflineWalProvider = (entityId, stateTypeName, afterCallCounter)
+                => _dispatcher.GetPendingWalForColdReplay(entityId, stateTypeName, afterCallCounter);
         }
 
         /// <summary>
@@ -429,13 +438,23 @@ namespace SharedMeta.Client
         /// reacquire credentials (e.g. a cached token rejected because the server's signing key changed)
         /// and the connect is retried a single time.
         /// </summary>
-        public async Task ConnectAsync()
+        public Task ConnectAsync() => ConnectAsync(CancellationToken.None);
+
+        /// <summary>
+        /// Connect transport and establish session with the server, honoring
+        /// <paramref name="cancellationToken"/> between connect phases.
+        /// </summary>
+        public async Task ConnectAsync(CancellationToken cancellationToken)
         {
             try
             {
-                await ConnectCoreAsync();
+                await ConnectCoreAsync(cancellationToken);
             }
-            catch (Exception ex) when (_onConnectAuthFailedAsync != null)
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex) when (_onConnectAuthFailedAsync != null && !cancellationToken.IsCancellationRequested)
             {
                 bool retry = false;
                 try { retry = await _onConnectAuthFailedAsync(ex); }
@@ -445,15 +464,17 @@ namespace SharedMeta.Client
                 }
                 if (!retry) throw; // rethrow the original connect failure
 
+                cancellationToken.ThrowIfCancellationRequested();
                 SharedMeta.Core.Logging.MetaLog.Info("[MetaClient] Reauthenticated after connect failure — retrying connect once.");
                 // Reconnect the transport so a provider-sourced token is re-read with the fresh
                 // credentials (SignalR reads the token at the handshake), then retry the session connect.
                 try { await Connection.DisconnectAsync(); } catch { /* best effort */ }
-                await ConnectCoreAsync();
+                cancellationToken.ThrowIfCancellationRequested();
+                await ConnectCoreAsync(cancellationToken);
             }
         }
 
-        private async Task ConnectCoreAsync()
+        private async Task ConnectCoreAsync(CancellationToken cancellationToken = default)
         {
 #if SHAREDMETA_CLIENT_TELEMETRY
             SharedMeta.Client.Telemetry.SharedMetaClientMeters.ConnectionStateTransition.Add(1,
@@ -465,17 +486,81 @@ namespace SharedMeta.Client
             long connectStart = System.Diagnostics.Stopwatch.GetTimestamp();
             try
             {
-                await Connection.ConnectAsync();
+                cancellationToken.ThrowIfCancellationRequested();
+                if (!Connection.IsConnected)
+                    await Connection.ConnectAsync();
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    try { await Connection.DisconnectAsync(); } catch { /* best effort */ }
+                    cancellationToken.ThrowIfCancellationRequested();
+                }
 
                 _dispatcher.PlayerId = PlayerId;
+
+                List<(string EntityId, string StateTypeName)>? walEntitiesToDrain = null;
+                var offline = _dispatcher.OfflineOptions;
+                if (offline?.Storage is { IsAvailable: true } storage)
+                {
+                    var header = storage.LoadHeader(PlayerId);
+                    var walEntries = storage.LoadWalEntries(PlayerId);
+                    if (walEntries.Count > 0)
+                    {
+                        var effectiveSig = GetEffectiveClientSignature();
+                        var curSigHash = effectiveSig?.SignatureHash ?? 0UL;
+                        var checkpoints = storage.LoadAllCheckpoints(PlayerId);
+                        header ??= TryRecoverMissingWalHeader(storage, walEntries, checkpoints, effectiveSig, curSigHash);
+                        var versionMatch = header != null
+                            && header.ClientSignatureHash == curSigHash
+                            && string.Equals(header.ClientAppVersion ?? "", ClientAppVersion ?? "", StringComparison.Ordinal);
+
+                        if (!versionMatch)
+                        {
+                            cancellationToken.ThrowIfCancellationRequested();
+                            var drained = await OfflineWalDrainer.DrainAsync(
+                                Connection,
+                                Serializer,
+                                storage,
+                                PlayerId,
+                                header ?? new OfflineWalHeader { PlayerId = PlayerId },
+                                walEntries,
+                                offline.VersionMismatchPolicy,
+                                offline.SyncListener);
+                            if (!drained)
+                                throw new System.IO.IOException("Failed to drain previous-version offline WAL due to a transient transport error.");
+                        }
+                        else
+                        {
+                            cancellationToken.ThrowIfCancellationRequested();
+                            walEntitiesToDrain = _dispatcher.InitializeFromOfflineStorage(
+                                header,
+                                walEntries,
+                                checkpoints,
+                                ClientAppVersion,
+                                enterWaitingForNetwork: false);
+                        }
+                    }
+                }
+
+                cancellationToken.ThrowIfCancellationRequested();
+
                 // 0.24.0+ Fresh app launch — explicit StartNew; server allocates the SessionId.
                 // Pass Guid.Empty + Mode=StartNew so dispatcher's default-mode logic doesn't
                 // misclassify the seed Guid as a resume attempt.
-                var sessionResult = await _dispatcher.ConnectSessionAsync(Guid.Empty, 0, ClientAppVersion, SessionConnectMode.StartNew);
+                var sessionResult = await _dispatcher.ConnectSessionAsync(Guid.Empty, 0, ClientAppVersion, SessionConnectMode.StartNew, cancellationToken);
+
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    try { await Connection.GracefulDisconnectAsync(); } catch { /* best effort */ }
+                    try { await Connection.DisconnectAsync(); } catch { /* best effort */ }
+                    cancellationToken.ThrowIfCancellationRequested();
+                }
 
                 // The catch below records connecting → failed for this throw too.
                 if (!sessionResult.Success)
                     throw new MetaSessionConnectException(sessionResult.FailureReason, sessionResult.Error);
+
+                if (walEntitiesToDrain is { Count: > 0 })
+                    await _dispatcher.CompleteOnlineBootWalDrainAsync(walEntitiesToDrain);
 #if SHAREDMETA_CLIENT_TELEMETRY
                 SharedMeta.Client.Telemetry.SharedMetaClientMeters.ConnectionStateTransition.Add(1,
                     new KeyValuePair<string, object?>("from", "connecting"),
@@ -485,6 +570,10 @@ namespace SharedMeta.Client
             }
             catch
             {
+                if (!_dispatcher.IsSessionConnected && !_dispatcher.IsWaitingForNetwork && Connection.IsConnected)
+                {
+                    try { await Connection.DisconnectAsync(); } catch { /* best effort */ }
+                }
 #if SHAREDMETA_CLIENT_TELEMETRY
                 SharedMeta.Client.Telemetry.SharedMetaClientMeters.ConnectionStateTransition.Add(1,
                     new KeyValuePair<string, object?>("from", "connecting"),
@@ -521,6 +610,234 @@ namespace SharedMeta.Client
             if (ex is MetaSessionConnectException sce)
                 return sce.FailureReason == SessionConnectFailureReason.AuthenticationRequired;
             return SharedMeta.Core.Auth.AuthFailureHeuristic.LooksLikeAuthFailure(ex);
+        }
+
+        private MetaClientSignature? GetEffectiveClientSignature()
+            => _dispatcher.ClientSignature
+               ?? (!_dispatcher.DisableClientSignatureNegotiation ? ClientSignatureDefault.Value : null);
+
+        /// <summary>
+        /// Reconstructs <see cref="OfflineWalHeader"/> when sudden power loss wiped an un-fsynced
+        /// <c>header.bin</c> while <c>wal.bin</c> survived: recovers <c>ClientInstanceId</c> from
+        /// WAL v2 entries and build metadata from the latest persisted checkpoint (or the current
+        /// build when no checkpoint exists).
+        /// </summary>
+        private OfflineWalHeader? TryRecoverMissingWalHeader(
+            IOfflineStorage storage,
+            List<OfflineWalEntry> walEntries,
+            List<OfflineEntityCheckpoint> checkpoints,
+            MetaClientSignature? currentSignature,
+            ulong currentSignatureHash)
+        {
+            Guid recoveredInstanceId = Guid.Empty;
+            long maxCounter = 0;
+            long maxServerTicks = 0;
+            for (int i = 0; i < walEntries.Count; i++)
+            {
+                var e = walEntries[i];
+                if (e.CallCounter > maxCounter) maxCounter = e.CallCounter;
+                if (e.ServerTimeTicks > maxServerTicks) maxServerTicks = e.ServerTimeTicks;
+                if (e.ClientInstanceId != Guid.Empty) recoveredInstanceId = e.ClientInstanceId;
+            }
+
+            OfflineEntityCheckpoint? latestCp = null;
+            for (int i = 0; i < checkpoints.Count; i++)
+            {
+                var cp = checkpoints[i];
+                if (latestCp == null || cp.SavedUtcTicks >= latestCp.SavedUtcTicks)
+                    latestCp = cp;
+            }
+
+            if (recoveredInstanceId == Guid.Empty && latestCp == null)
+                return null;
+
+            var sigHash = latestCp?.ClientSignatureHash ?? currentSignatureHash;
+            var appVer = latestCp != null ? latestCp.ClientAppVersion : ClientAppVersion;
+            var matchesCurrent = sigHash == currentSignatureHash
+                && string.Equals(appVer ?? "", ClientAppVersion ?? "", StringComparison.Ordinal);
+
+            byte[]? sigBytes = null;
+            if (matchesCurrent && currentSignature != null)
+            {
+                try { sigBytes = Serializer.Pack(currentSignature).ToArray(); }
+                catch { /* best effort */ }
+            }
+
+            var recovered = new OfflineWalHeader
+            {
+                ClientInstanceId = recoveredInstanceId != Guid.Empty ? recoveredInstanceId : Guid.NewGuid(),
+                LastCallCounter = maxCounter,
+                PlayerId = PlayerId,
+                ClientAppVersion = appVer,
+                ClientSignatureHash = sigHash,
+                ClientSignatureBytes = sigBytes,
+                LastServerTimeTicks = latestCp is { LastServerTimeTicks: > 0 } ? latestCp.LastServerTimeTicks : maxServerTicks,
+                SavedUtcTicks = latestCp is { SavedUtcTicks: > 0 } ? latestCp.SavedUtcTicks : DateTime.UtcNow.Ticks,
+            };
+
+            if (matchesCurrent)
+            {
+                try { storage.SaveHeader(PlayerId, recovered); }
+                catch { /* best effort */ }
+            }
+
+            return recovered;
+        }
+
+        /// <summary>
+        /// Cold offline-first boot: immediately hydrates local state from persisted checkpoints and
+        /// WAL without waiting for network I/O, and starts background reconnect probes in
+        /// <see cref="ConnectionStatus.WaitingForNetwork"/>.
+        /// </summary>
+        public Task<OfflineConnectResult> StartOfflineFirstAsync()
+        {
+            var offline = _dispatcher.OfflineOptions;
+            var storage = offline?.Storage;
+            if (storage is not { IsAvailable: true })
+                return Task.FromResult(OfflineConnectResult.NoOfflineCache);
+
+            _dispatcher.PlayerId = PlayerId;
+            var effectiveSig = GetEffectiveClientSignature();
+            var curSigHash = effectiveSig?.SignatureHash ?? 0UL;
+
+            var header = storage.LoadHeader(PlayerId);
+            var walEntries = storage.LoadWalEntries(PlayerId);
+            var allCheckpoints = storage.LoadAllCheckpoints(PlayerId);
+            if (walEntries.Count > 0)
+            {
+                header ??= TryRecoverMissingWalHeader(storage, walEntries, allCheckpoints, effectiveSig, curSigHash);
+                var versionMatch = header != null
+                    && header.ClientSignatureHash == curSigHash
+                    && string.Equals(header.ClientAppVersion ?? "", ClientAppVersion ?? "", StringComparison.Ordinal);
+
+                if (!versionMatch)
+                {
+                    if (offline!.VersionMismatchPolicy == WalVersionMismatchPolicy.DrainWithOldSignature)
+                        return Task.FromResult(OfflineConnectResult.RequiresOnlineDrainForUpgrade);
+
+                    storage.ClearWalAndHeader(PlayerId);
+                    storage.DeleteAllCheckpoints(PlayerId);
+                    try { offline.SyncListener?.OnWalDiscardedVersionMismatch("WalVersionMismatchPolicy.Discard", walEntries.Count); }
+                    catch (Exception ex) { SharedMeta.Core.Logging.MetaLog.Error($"[MetaClient] OfflineSyncListener.OnWalDiscardedVersionMismatch threw: {ex.Message}", ex); }
+                    return Task.FromResult(OfflineConnectResult.NoOfflineCache);
+                }
+            }
+
+            var compatibleCheckpoints = new List<OfflineEntityCheckpoint>(allCheckpoints.Count);
+            foreach (var cp in allCheckpoints)
+            {
+                if (cp.ClientSignatureHash == curSigHash
+                    && string.Equals(cp.ClientAppVersion ?? "", ClientAppVersion ?? "", StringComparison.Ordinal))
+                {
+                    compatibleCheckpoints.Add(cp);
+                }
+            }
+
+            if (compatibleCheckpoints.Count == 0)
+                return Task.FromResult(OfflineConnectResult.NoOfflineCache);
+
+            _dispatcher.InitializeFromOfflineStorage(
+                header,
+                walEntries,
+                compatibleCheckpoints,
+                ClientAppVersion,
+                enterWaitingForNetwork: true);
+
+            // Kick off an immediate non-blocking background reconnect probe so connectivity
+            // is picked up as soon as the network is available without blocking cold boot.
+            _ = _dispatcher.TryReconnectNowAsync();
+
+            return Task.FromResult(OfflineConnectResult.Offline);
+        }
+
+        /// <summary>
+        /// Attempts an online <see cref="ConnectAsync(CancellationToken)"/> bounded by
+        /// <paramref name="connectTimeout"/> (default 8 seconds), cancelling the connect attempt
+        /// and falling back cleanly to <see cref="StartOfflineFirstAsync"/> on timeout or transient
+        /// network failure.
+        /// </summary>
+        public async Task<OfflineConnectResult> ConnectOrStartOfflineAsync(TimeSpan? connectTimeout = null)
+        {
+            var timeout = connectTimeout ?? TimeSpan.FromSeconds(8);
+            using var timeoutCts = new CancellationTokenSource();
+            try
+            {
+                var connectTask = ConnectAsync(timeoutCts.Token);
+                if (timeout > TimeSpan.Zero && timeout != Timeout.InfiniteTimeSpan)
+                {
+                    var delayTask = Task.Delay(timeout, timeoutCts.Token);
+                    var completed = await Task.WhenAny(connectTask, delayTask);
+                    if (completed != connectTask)
+                    {
+                        timeoutCts.Cancel();
+                        try { await Connection.DisconnectAsync(); } catch { /* best effort */ }
+                        // Wait briefly for the cancelled connect task to wind down cleanly so it
+                        // cannot race with StartOfflineFirstAsync over dispatcher / WAL state.
+                        try { await Task.WhenAny(connectTask, Task.Delay(500)); } catch { /* ignore */ }
+                        _ = connectTask.ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+                        return await StartOfflineFirstAsync();
+                    }
+                    timeoutCts.Cancel(); // stop the delay timer
+                }
+                await connectTask;
+                // CompleteOnlineBootWalDrainAsync may have transitioned cleanly into WaitingForNetwork
+                // on a transient subscribe failure (with WAL already loaded and queued for retry).
+                if (!IsSessionConnected && IsWaitingForNetwork)
+                    return OfflineConnectResult.Offline;
+                return OfflineConnectResult.Online;
+            }
+            catch (OperationCanceledException) when (timeoutCts.IsCancellationRequested)
+            {
+                return await StartOfflineFirstAsync();
+            }
+            catch (Exception ex) when (_dispatcher.IsTransientError(ex))
+            {
+                return await StartOfflineFirstAsync();
+            }
+        }
+
+        /// <summary>
+        /// Captures local state checkpoints for all currently subscribed eligible entities (online
+        /// and offline) and fsyncs the offline WAL to disk. Call from <c>OnApplicationPause(true)</c>
+        /// and <c>OnApplicationQuit()</c>. Entities carrying pending unjournaled mutations
+        /// (non-idempotent Optimistic or CrossOptimistic calls) are skipped with a warning.
+        /// <para>
+        /// Runs synchronously (including <c>fsync</c>) on the calling thread and returns a completed
+        /// <see cref="Task"/> so mobile OS pause/quit hooks finish persisting before suspension.
+        /// </para>
+        /// </summary>
+        public Task SaveOfflineCheckpointsAsync()
+        {
+            var storage = _dispatcher.OfflineOptions?.Storage;
+            if (storage is not { IsAvailable: true })
+                return Task.CompletedTask;
+
+            var effectiveSig = GetEffectiveClientSignature();
+            var checkpoints = _resolver.CaptureLocalCheckpoints(
+                _dispatcher.EvaluateLocalCheckpointEligibility,
+                effectiveSig?.SignatureHash ?? 0UL,
+                ClientAppVersion,
+                _dispatcher.ServerTimeTicks);
+
+            foreach (var cp in checkpoints)
+                storage.SaveCheckpoint(PlayerId, cp);
+
+            _dispatcher.FlushOfflineStorage(flushToDisk: true, allowDeleteHeaderWhenEmpty: true);
+            return Task.CompletedTask;
+        }
+
+        /// <summary>
+        /// Flushes and fsyncs pending offline WAL bytes to disk, or deletes <c>wal.bin</c> and the
+        /// ephemeral <c>header.bin</c> (<c>ClientInstanceId</c>) when no unsettled calls remain.
+        /// <para>
+        /// Runs synchronously (including <c>fsync</c>) on the calling thread and returns a completed
+        /// <see cref="Task"/>.
+        /// </para>
+        /// </summary>
+        public Task FlushOfflineStorageAsync()
+        {
+            _dispatcher.FlushOfflineStorage(flushToDisk: true, allowDeleteHeaderWhenEmpty: true);
+            return Task.CompletedTask;
         }
 
         /// <summary>

@@ -193,4 +193,24 @@ public class AppliedCallMarksTests
         Assert.Equal(6, restoredV2.AppliedCounter("p1", instance, now, Retention));
         Assert.Equal(tClient, restoredV2.LastClientTimeTicks("p1"));
     }
+
+    [Fact]
+    public void NullRetention_NeverExpiresByAge()
+    {
+        var marks = new AppliedCallMarks();
+        var instance = Guid.NewGuid();
+        var t0 = DateTime.UtcNow.Ticks;
+
+        marks.Record("p1", instance, 17, t0, retention: null, maxCallers: 256);
+
+        // 30 days later — still recognized when retention is null (default for EntityScope.Private).
+        var thirtyDaysLater = t0 + TimeSpan.FromDays(30).Ticks;
+        Assert.Equal(17, marks.AppliedCounter("p1", instance, thirtyDaysLater, retention: null));
+        Assert.True(marks.IsApplied("p1", instance, 17, thirtyDaysLater, retention: null));
+        Assert.False(marks.IsApplied("p1", instance, 18, thirtyDaysLater, retention: null));
+
+        // Recording another player still does not evict p1 while under maxCallers.
+        marks.Record("p2", Guid.NewGuid(), 1, thirtyDaysLater, retention: null, maxCallers: 256);
+        Assert.Equal(17, marks.AppliedCounter("p1", instance, thirtyDaysLater, retention: null));
+    }
 }

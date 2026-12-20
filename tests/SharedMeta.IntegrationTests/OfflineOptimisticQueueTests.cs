@@ -37,14 +37,24 @@ public class OfflineQueueWireCompatTests
             MessagePack.MessagePackSerializer.Serialize(new TelemetryWireCompatTests.OldRpcCallRequest { EntityId = "e1", RequestId = 5 }, Msgpack), Msgpack);
         Assert.False(fromOldReq.PreserveOfflineTime);
 
-        var sub = new SubscribeResponse { Success = true, OfflineTimeWindowTicks = TimeSpan.FromHours(24).Ticks };
+        var sub = new SubscribeResponse { Success = true, OfflineTimeWindowTicks = TimeSpan.FromHours(24).Ticks, IsPermanentFailure = true };
         var roundTripJson = System.Text.Json.JsonSerializer.Deserialize<SubscribeResponse>(
             System.Text.Json.JsonSerializer.Serialize(sub, Json), Json)!;
         Assert.Equal(TimeSpan.FromHours(24).Ticks, roundTripJson.OfflineTimeWindowTicks);
+        Assert.True(roundTripJson.IsPermanentFailure);
 
         var fromOldSubJson = System.Text.Json.JsonSerializer.Deserialize<SubscribeResponse>(
             """{"success":true}""", Json)!;
         Assert.Equal(0, fromOldSubJson.OfflineTimeWindowTicks);
+        Assert.False(fromOldSubJson.IsPermanentFailure);
+
+        var connResp = new SessionConnectResponse { Success = true, SupportsPersistentOfflineWal = true };
+        var roundTripConn = System.Text.Json.JsonSerializer.Deserialize<SessionConnectResponse>(
+            System.Text.Json.JsonSerializer.Serialize(connResp, Json), Json)!;
+        Assert.True(roundTripConn.SupportsPersistentOfflineWal);
+        var fromOldConn = System.Text.Json.JsonSerializer.Deserialize<SessionConnectResponse>(
+            """{"success":true}""", Json)!;
+        Assert.False(fromOldConn.SupportsPersistentOfflineWal);
 
         var verdict = new SubscriptionResult { EntityId = "e1", Status = SubscriptionStatus.Refreshed, OfflineTimeWindowTicks = 12345 };
         var roundTripVerdict = MessagePack.MessagePackSerializer.Deserialize<SubscriptionResult>(
@@ -865,6 +875,60 @@ public class OfflineOptimisticQueueTests
             PreserveOfflineTime = true,
         });
         Assert.Equal(t5m, (await ReadBaseStateAsync(entityId)).LastClientCallTicks);
+    }
+
+    [Fact(Timeout = 30_000)]
+    public async Task M2_RepredictPending_FastDeviceClockAndMinorRewind_ClampsWithoutDesync()
+    {
+        var entityId = $"off_m2_fastclk_{Guid.NewGuid():N}";
+        var server = new InProcessServer(_fixture.CreateHandlerFactory(
+            new MetaTransportOptions { MaxClientTimeSkew = TimeSpan.FromSeconds(30) }));
+        var conn = new ControllableConnection(server.CreateConnection());
+        var issues = new List<string>();
+
+        await using var client = CreateOfflineClient(conn, $"alice-{Guid.NewGuid():N}",
+            new OfflineQueueOptions
+            {
+                HoldUnsentCallsAcrossSessionLoss = true,
+                WaitForNetworkOnExhaustedReconnect = true,
+                NetworkWaitProbeIntervalMs = 0,
+            },
+            diagnostics: new RecordingDesyncDiagnostics(issues));
+
+        await client.ConnectAsync();
+        var api = await client.GetServiceAsync<OfflineBaseServiceApiClient>(entityId);
+
+        conn.SimulateReconnectExhausted();
+        await LoseSessionAsync(client);
+
+        var disp = (ClientDispatcher)client.Dispatcher;
+        var stateTypeName = typeof(OfflineBaseState).FullName!;
+        var optIdem = RpcCallFlags.Optimistic | RpcCallFlags.Idempotent;
+        var now = DateTime.UtcNow.Ticks;
+
+        // 1. Historical call at now - 10m, followed by minor NTP rewind (now - 10m - 200ms),
+        //    followed by a call at now - 5m, followed by a fast-clock call +2 hours in the future.
+        var t10m = now - TimeSpan.FromMinutes(10).Ticks;
+        var tRewind = t10m - TimeSpan.FromMilliseconds(200).Ticks;
+        var t5m = now - TimeSpan.FromMinutes(5).Ticks;
+        var tFuture = now + TimeSpan.FromHours(2).Ticks;
+
+        var c1 = disp.SendAsync(entityId, new RpcCall { MethodId = RecordProgressId, Payload = MemoryPackSerializer.Serialize(1), ServerTimeTicks = t10m }, stateTypeName, optIdem);
+        var c2 = disp.SendAsync(entityId, new RpcCall { MethodId = RecordProgressId, Payload = MemoryPackSerializer.Serialize(2), ServerTimeTicks = tRewind }, stateTypeName, optIdem);
+        var c3 = disp.SendAsync(entityId, new RpcCall { MethodId = RecordProgressId, Payload = MemoryPackSerializer.Serialize(3), ServerTimeTicks = t5m }, stateTypeName, optIdem);
+        var c4 = disp.SendAsync(entityId, new RpcCall { MethodId = RecordProgressId, Payload = MemoryPackSerializer.Serialize(4), ServerTimeTicks = tFuture }, stateTypeName, optIdem);
+
+        conn.NetworkAvailable = true;
+        Assert.True(await client.TryReconnectNowAsync());
+        await Task.WhenAll(c1, c2, c3, c4);
+
+        var serverState = await ReadBaseStateAsync(entityId);
+        Assert.Equal(10, serverState.CompletedBuilds);
+        Assert.Equal(10, api.State.CompletedBuilds);
+        // Client Repredict and server ClampClientTime must agree on the clamped timestamp (<= now + skew, NOT +2h!).
+        Assert.True(api.State.LastClientCallTicks < now + TimeSpan.FromSeconds(30).Ticks);
+        Assert.Equal(serverState.LastClientCallTicks, api.State.LastClientCallTicks);
+        Assert.Empty(issues);
     }
 
     // ── Helpers ──────────────────────────────────────────────────────────
