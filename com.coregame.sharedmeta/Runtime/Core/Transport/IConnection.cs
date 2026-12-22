@@ -338,6 +338,9 @@ namespace SharedMeta.Core.Transport
         /// <summary>Mirror of <c>SubscribeResponse.OfflineTimeWindowTicks</c>; 0 when not mapped.</summary>
         public long OfflineTimeWindowTicks { get; set; }
 
+        /// <summary>Mirror of <c>SubscribeResponse.LastClientTimeTicks</c>; 0 when not mapped.</summary>
+        public long LastClientTimeTicks { get; set; }
+
         /// <summary>Mirror of <c>SubscribeResponse.IsPermanentFailure</c>; false (transient) when not mapped.</summary>
         public bool IsPermanentFailure { get; set; }
     }

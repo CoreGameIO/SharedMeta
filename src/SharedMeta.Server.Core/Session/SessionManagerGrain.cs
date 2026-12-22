@@ -782,6 +782,7 @@ namespace SharedMeta.Server.Core.Session
                     AppliedCallCounter = snapshot.AppliedCallCounter,
                     LastDispatchedRequestId = _orderingBuffer.LastDispatchedRequestId,
                     OfflineTimeWindowTicks = snapshot.OfflineTimeWindowTicks,
+                    LastClientTimeTicks = snapshot.LastClientTimeTicks,
                 };
             }
 
@@ -839,6 +840,7 @@ namespace SharedMeta.Server.Core.Session
                     AppliedCallCounter = snapshot.AppliedCallCounter,
                     LastDispatchedRequestId = _orderingBuffer.LastDispatchedRequestId,
                     OfflineTimeWindowTicks = snapshot.OfflineTimeWindowTicks,
+                    LastClientTimeTicks = snapshot.LastClientTimeTicks,
                 };
             }
             catch (SharedMeta.Core.IncompatibleFeatureException incompat)

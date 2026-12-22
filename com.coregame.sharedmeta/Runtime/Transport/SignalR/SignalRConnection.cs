@@ -58,8 +58,24 @@ namespace SharedMeta.Client.Network
             _clientVersion = clientVersion;
         }
 
+        // A hub that is still retrying on its own would report its reconnect or its end as if it were
+        // the new connection.
+        private async Task CloseReplacedHubAsync(HubConnection hub)
+        {
+            hub.Closed -= OnConnectionClosed;
+            hub.Reconnecting -= HandleReconnecting;
+            hub.Reconnected -= HandleReconnected;
+            try { await hub.DisposeAsync(); }
+            catch (Exception ex) { MetaLog.Debug($"[SignalR] Closing the replaced connection failed (ok): {ex.Message}"); }
+        }
+
         public async Task ConnectAsync()
         {
+            var previous = _hubConnection;
+            _hubConnection = null;
+            _hub = null;
+            if (previous != null) _ = CloseReplacedHubAsync(previous);
+
             var builder = new HubConnectionBuilder()
                 .WithUrl(_serverUrl, options =>
                 {
@@ -70,29 +86,35 @@ namespace SharedMeta.Client.Network
                 })
                 .WithAutomaticReconnect(new SignalRRetryPolicy());
 
-            _hubConnection = builder.Build();
+            var hub = builder.Build();
+            _hubConnection = hub;
+
+            // A replaced hub is disposed in the background and can still deliver what the server sent
+            // to the old connection, such as the notice that its session was replaced.
+            bool IsCurrent() => ReferenceEquals(hub, _hubConnection);
 
             // Register for typed broadcast events from server
-            _hubConnection.On<SessionResponse>(nameof(IMetaHubClient.ReceiveBroadcast), OnReceiveBroadcast);
-            _hubConnection.On<SessionNotice>(nameof(IMetaHubClient.ReceiveNotice), notice => OnNotice?.Invoke(notice));
-            _hubConnection.On<string>(nameof(IMetaHubClient.SessionTerminated), msg => OnSessionTerminated?.Invoke(msg));
-            _hubConnection.On<string>(nameof(IMetaHubClient.EntityDeactivating), OnEntityDeactivating);
-            _hubConnection.On<string>(nameof(IMetaHubClient.RequireSessionReconnect), msg => OnRequireSessionReconnect?.Invoke(msg));
+            hub.On<SessionResponse>(nameof(IMetaHubClient.ReceiveBroadcast), response => { if (IsCurrent()) OnReceiveBroadcast(response); });
+            hub.On<SessionNotice>(nameof(IMetaHubClient.ReceiveNotice), notice => { if (IsCurrent()) OnNotice?.Invoke(notice); });
+            hub.On<string>(nameof(IMetaHubClient.SessionTerminated), msg => { if (IsCurrent()) OnSessionTerminated?.Invoke(msg); });
+            hub.On<string>(nameof(IMetaHubClient.EntityDeactivating), entityId => { if (IsCurrent()) OnEntityDeactivating(entityId); });
+            hub.On<string>(nameof(IMetaHubClient.RequireSessionReconnect), msg => { if (IsCurrent()) OnRequireSessionReconnect?.Invoke(msg); });
 
             // Connection lifecycle events
-            _hubConnection.Closed += OnConnectionClosed;
-            _hubConnection.Reconnecting += HandleReconnecting;
-            _hubConnection.Reconnected += HandleReconnected;
+            hub.Closed += OnConnectionClosed;
+            hub.Reconnecting += HandleReconnecting;
+            hub.Reconnected += HandleReconnected;
 
 #if DEBUG || UNITY_EDITOR
-            _hubConnection.ServerTimeout = TimeSpan.FromMinutes(30);
-            _hubConnection.KeepAliveInterval = TimeSpan.FromMinutes(15);
+            hub.ServerTimeout = TimeSpan.FromMinutes(30);
+            hub.KeepAliveInterval = TimeSpan.FromMinutes(15);
 #endif
 
-            await _hubConnection.StartAsync();
-            _connectionId = _hubConnection.ConnectionId ?? Guid.NewGuid().ToString("N").Substring(0, 8);
+            await hub.StartAsync();
+            if (!IsCurrent()) throw new System.IO.IOException("The connection was closed or replaced while it was starting.");
+            _connectionId = hub.ConnectionId ?? Guid.NewGuid().ToString("N").Substring(0, 8);
 
-            _hub = new MetaHubProxy(_hubConnection);
+            _hub = new MetaHubProxy(hub);
 
             MetaLog.Info($"[SignalR] Connected with ID: {_connectionId}");
         }
@@ -210,6 +232,7 @@ namespace SharedMeta.Client.Network
                 AppliedCallCounter = response.AppliedCallCounter,
                 LastDispatchedRequestId = response.LastDispatchedRequestId,
                 OfflineTimeWindowTicks = response.OfflineTimeWindowTicks,
+                LastClientTimeTicks = response.LastClientTimeTicks,
                 IsPermanentFailure = response.IsPermanentFailure,
             };
         }

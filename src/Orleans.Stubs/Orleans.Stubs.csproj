@@ -3,7 +3,8 @@
   <PropertyGroup>
     <TargetFramework>netstandard2.1</TargetFramework>
     <Nullable>enable</Nullable>
-    <LangVersion>latest</LangVersion>
+    <!-- Unity compiles these sources too. -->
+    <LangVersion>9.0</LangVersion>
     <IsPackable>false</IsPackable>
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
     <!-- The MessagePack stubs are for Unity (UPM source) only. This DLL ships inside the Core

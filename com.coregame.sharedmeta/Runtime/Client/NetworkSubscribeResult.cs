@@ -32,10 +32,10 @@ namespace SharedMeta.Client
         internal long OfflineCheckpointAppliedCallCounter { get; init; }
 
         /// <summary>
-        /// Un-repredicted WAL tail (<c>CallCounter &gt; OfflineCheckpointAppliedCallCounter</c>)
-        /// captured atomically under the dispatcher's lock when hydrating an offline checkpoint,
-        /// so a concurrent background reconnect cannot settle/remove entries before replay runs.
+        /// Queued Optimistic calls that <see cref="StateBytes"/> does not contain, to run on it before
+        /// the game sees the entity. Captured under the dispatcher's lock, so a concurrent background
+        /// reconnect cannot settle/remove them before the replay runs.
         /// </summary>
-        internal IReadOnlyList<(ushort MethodId, System.ReadOnlyMemory<byte> Payload, long ServerTimeTicks)>? ColdOfflineWalCalls { get; init; }
+        internal IReadOnlyList<(ushort MethodId, System.ReadOnlyMemory<byte> Payload, long ServerTimeTicks)>? CallsToReplay { get; init; }
     }
 }

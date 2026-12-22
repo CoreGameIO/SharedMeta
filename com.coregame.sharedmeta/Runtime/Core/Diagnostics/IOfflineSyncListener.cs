@@ -71,7 +71,8 @@ namespace SharedMeta.Core.Diagnostics
 
         /// <summary>
         /// Called when a persisted WAL entry was permanently dropped (business error from the
-        /// server, rejected method on upgrade drain, or permanent entity subscribe refusal).
+        /// server, rejected method on upgrade drain, permanent entity subscribe refusal, or
+        /// <c>MetaClient.DiscardOfflineProgressAsync</c>).
         /// </summary>
         void OnWalEntryDropped(string entityId, ushort methodId, string reason) { }
 

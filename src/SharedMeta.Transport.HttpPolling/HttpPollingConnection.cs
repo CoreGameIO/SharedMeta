@@ -209,6 +209,7 @@ namespace SharedMeta.Transport.HttpPolling
                 AppliedCallCounter = response.AppliedCallCounter,
                 LastDispatchedRequestId = response.LastDispatchedRequestId,
                 OfflineTimeWindowTicks = response.OfflineTimeWindowTicks,
+                LastClientTimeTicks = response.LastClientTimeTicks,
                 IsPermanentFailure = response.IsPermanentFailure,
             };
         }

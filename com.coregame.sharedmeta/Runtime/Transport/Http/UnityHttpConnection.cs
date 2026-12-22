@@ -236,6 +236,7 @@ namespace SharedMeta.Client.Network
                 AppliedCallCounter = response.AppliedCallCounter,
                 LastDispatchedRequestId = response.LastDispatchedRequestId,
                 OfflineTimeWindowTicks = response.OfflineTimeWindowTicks,
+                LastClientTimeTicks = response.LastClientTimeTicks,
                 IsPermanentFailure = response.IsPermanentFailure,
             };
         }
@@ -520,7 +521,7 @@ namespace SharedMeta.Client.Network
                 else if (unauthorizedAnswer)
                     tcs.TrySetResult(text ?? "");
                 else if (result != UnityWebRequest.Result.Success)
-                    tcs.TrySetException(new Exception($"HTTP {responseCode}: {error}"));
+                    tcs.TrySetException(new System.IO.IOException($"HTTP {responseCode}: {error}"));
                 else
                     tcs.TrySetResult(text ?? "");
             };
@@ -551,7 +552,7 @@ namespace SharedMeta.Client.Network
     /// <summary>
     /// Thrown when server returns HTTP 410 Gone (connection expired).
     /// </summary>
-    internal class HttpGoneException : Exception
+    internal class HttpGoneException : System.IO.IOException
     {
         public HttpGoneException() : base("Server returned 410 Gone") { }
     }

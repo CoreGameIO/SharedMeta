@@ -117,6 +117,137 @@ public class OfflineWalStorageTests : IDisposable
         }
     }
 
+    // The disk fills up in the middle of a frame and is freed later.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AppendFailsHalfway_NoEntryIsLost(bool truncateFailsToo)
+    {
+        var dir = _tempDir;
+        var disk = new FakeDisk();
+        using (var storage = new FileOfflineStorage(dir, disk.Open))
+        {
+            storage.AppendWalEntry("p", Entry(1));
+            disk.Full = true;
+            disk.TruncateFails = truncateFailsToo;
+            storage.AppendWalEntry("p", Entry(2));
+            storage.AppendWalEntry("p", Entry(3));
+            Assert.Equal(new long[] { 1, 2, 3 }, storage.LoadWalEntries("p").Select(e => e.CallCounter));
+            storage.AppendWalEntry("p", Entry(4));
+            disk.Full = disk.TruncateFails = false;
+            storage.AppendWalEntry("p", Entry(5));
+        }
+        using var reopened = new FileOfflineStorage(dir);
+        Assert.Equal(new long[] { 1, 2, 3, 4, 5 }, reopened.LoadWalEntries("p").Select(e => e.CallCounter));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void UnwrittenEntries_AreWrittenOnFlush_AndForgottenOnRewrite(bool rewrite)
+    {
+        var dir = _tempDir;
+        var disk = new FakeDisk();
+        using (var storage = new FileOfflineStorage(dir, disk.Open))
+        {
+            storage.AppendWalEntry("p", Entry(1));
+            disk.Full = true;
+            storage.AppendWalEntry("p", Entry(2));
+            disk.Full = false;
+            if (rewrite) storage.RewriteWalEntries("p", new[] { Entry(2) });
+            storage.Flush(flushToDisk: true);
+            using var copy = new FileStream(Directory.GetFiles(dir, "wal.bin", SearchOption.AllDirectories).Single(),
+                FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            Assert.Equal(storage.GetWalByteLength("p"), copy.Length);
+        }
+        using var reopened = new FileOfflineStorage(dir);
+        Assert.Equal(rewrite ? new long[] { 2 } : new long[] { 1, 2 }, reopened.LoadWalEntries("p").Select(e => e.CallCounter));
+    }
+
+    // Without the header the next start does not know which build and client instance the calls belong to.
+    [Theory]
+    [InlineData("flush")]
+    [InlineData("append")]
+    [InlineData("dispose")]
+    public void HeaderThatCouldNotBeSaved_IsWrittenLater(string by)
+    {
+        var instanceId = Guid.NewGuid();
+        using (var storage = new FileOfflineStorage(_tempDir))
+        {
+            storage.AppendWalEntry("p", Entry(1));
+            var obstacle = Path.Combine(Directory.GetDirectories(_tempDir).Single(), "header.bin.tmp");
+            Directory.CreateDirectory(obstacle);
+            storage.SaveHeader("p", new OfflineWalHeader { PlayerId = "p", ClientInstanceId = instanceId, LastCallCounter = 1 });
+            Assert.Empty(Directory.GetFiles(_tempDir, "header.bin", SearchOption.AllDirectories));
+            Assert.Equal(instanceId, storage.LoadHeader("p")!.ClientInstanceId);
+            storage.AppendWalEntry("p", Entry(2));
+
+            Directory.Delete(obstacle);
+            if (by == "flush") storage.Flush(flushToDisk: true);
+            if (by == "append") storage.AppendWalEntry("p", Entry(3));
+            if (by != "dispose") Assert.Single(Directory.GetFiles(_tempDir, "header.bin", SearchOption.AllDirectories));
+        }
+        using var reopened = new FileOfflineStorage(_tempDir);
+        Assert.Equal(instanceId, reopened.LoadHeader("p")!.ClientInstanceId);
+        Assert.Equal(by == "append" ? new long[] { 1, 2, 3 } : new long[] { 1, 2 }, reopened.LoadWalEntries("p").Select(e => e.CallCounter));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void HeaderThatCouldNotBeSaved_IsNotWrittenAfterItWasDeleted(bool clearAll)
+    {
+        using var storage = new FileOfflineStorage(_tempDir);
+        storage.AppendWalEntry("p", Entry(1));
+        var obstacle = Path.Combine(Directory.GetDirectories(_tempDir).Single(), "header.bin.tmp");
+        Directory.CreateDirectory(obstacle);
+        storage.SaveHeader("p", new OfflineWalHeader { PlayerId = "p", LastCallCounter = 1 });
+        if (clearAll) storage.ClearWalAndHeader("p");
+        else storage.DeleteHeader("p");
+        Directory.Delete(obstacle);
+        storage.Flush(flushToDisk: true);
+        Assert.Null(storage.LoadHeader("p"));
+    }
+
+    private static OfflineWalEntry Entry(long counter) => new()
+    {
+        CallCounter = counter,
+        EntityId = "e",
+        StateTypeName = "T",
+        Payload = new byte[] { 1, 2, 3, 4 },
+    };
+
+    private sealed class FakeDisk
+    {
+        public bool Full;
+        public bool TruncateFails;
+        public Stream Open(string path)
+            => new DiskStream(this, new FileStream(path, FileMode.OpenOrCreate, FileAccess.Write, FileShare.ReadWrite, bufferSize: 1));
+
+        private sealed class DiskStream(FakeDisk disk, FileStream file) : Stream
+        {
+            public override void Write(byte[] buffer, int offset, int count)
+            {
+                file.Write(buffer, offset, disk.Full ? count / 2 : count);
+                if (disk.Full) throw new IOException("There is not enough space on the disk");
+            }
+            public override void SetLength(long value)
+            {
+                if (disk.TruncateFails) throw new IOException("I/O error");
+                file.SetLength(value);
+            }
+            public override void Flush() => file.Flush();
+            public override long Seek(long offset, SeekOrigin origin) => file.Seek(offset, origin);
+            public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+            public override bool CanRead => false;
+            public override bool CanSeek => true;
+            public override bool CanWrite => true;
+            public override long Length => file.Length;
+            public override long Position { get => file.Position; set => file.Position = value; }
+            protected override void Dispose(bool disposing) { if (disposing) file.Dispose(); base.Dispose(disposing); }
+        }
+    }
+
     [Fact]
     public void ExclusiveLock_SecondInstanceDegradesToInMemoryOnly()
     {
@@ -723,8 +854,12 @@ public class OfflineWalPersistenceTests : IDisposable
         }
     }
 
-    [Fact(Timeout = 30_000)]
-    public async Task AppUpgrade_ServerRejectsOldBuild_FallsBackToDiscardAndNotifiesListener()
+    // A server before 0.56 sends no reason for a version refusal, only the version limits.
+    [Theory(Timeout = 30_000)]
+    [InlineData(SessionConnectFailureReason.ClientRejected, null)]
+    [InlineData(SessionConnectFailureReason.None, "2.0.0")]
+    public async Task AppUpgrade_ServerRejectsOldBuild_FallsBackToDiscardAndNotifiesListener(
+        SessionConnectFailureReason reason, string? minVersion)
     {
         var dir = NewStorageDir();
         var playerId = $"upgrade-rej-{Guid.NewGuid():N}";
@@ -752,6 +887,8 @@ public class OfflineWalPersistenceTests : IDisposable
             var connV2 = new WalControllableConnection(server.CreateConnection())
             {
                 RejectClientVersion = "1.0.0",
+                ClientVersionRejection = reason,
+                RejectionMinVersion = minVersion,
             };
             await using var clientV2 = CreateClient(connV2, playerId, storageV2,
                 clientAppVersion: "2.0.0",
@@ -768,6 +905,313 @@ public class OfflineWalPersistenceTests : IDisposable
             var serverState = await ReadBaseStateAsync(entityId);
             Assert.Equal(1, serverState.CompletedBuilds);
         }
+    }
+
+    [Fact(Timeout = 30_000)]
+    public async Task AppUpgrade_ServerErrorDuringDrain_KeepsWalForTheNextConnect()
+    {
+        var dir = NewStorageDir();
+        var playerId = $"upgrade-err-{Guid.NewGuid():N}";
+        var entityId = $"base-{Guid.NewGuid():N}";
+        var server = new InProcessServer(_fixture.CreateHandlerFactory());
+        var listener = new RecordingWalListener();
+
+        using (var storageV1 = new FileOfflineStorage(dir))
+        {
+            var connV1 = new WalControllableConnection(server.CreateConnection());
+            await using var clientV1 = CreateClient(connV1, playerId, storageV1, clientAppVersion: "1.0.0");
+            await clientV1.ConnectAsync();
+            var apiV1 = await clientV1.GetServiceAsync<OfflineBaseServiceApiClient>(entityId);
+            connV1.SimulateReconnectExhausted();
+            await apiV1.RecordProgressAsync(11);
+            await apiV1.RecordProgressAsync(22);
+        }
+
+        using var storageV2 = new FileOfflineStorage(dir);
+        var connV2 = new WalControllableConnection(server.CreateConnection())
+        {
+            RejectClientVersion = "1.0.0",
+            ClientVersionRejection = SessionConnectFailureReason.None,
+        };
+        await using var clientV2 = CreateClient(connV2, playerId, storageV2, clientAppVersion: "2.0.0", listener: listener);
+        ((ClientDispatcher)clientV2.Dispatcher).OfflineOptions!.DrainAttempts = 1;
+
+        var ex = await Assert.ThrowsAsync<OfflineWalDrainException>(() => clientV2.ConnectAsync());
+        Assert.True(ex.ServerResponded);
+        Assert.Equal(2, ex.UnconfirmedCalls);
+        Assert.Empty(listener.Discarded);
+        Assert.Equal(2, storageV2.LoadWalEntries(playerId).Count);
+
+        connV2.RejectClientVersion = null;
+        await clientV2.ConnectAsync();
+        Assert.Equal(33, (await ReadBaseStateAsync(entityId)).CompletedBuilds);
+        Assert.Empty(storageV2.LoadWalEntries(playerId));
+    }
+
+    [Fact(Timeout = 30_000)]
+    public async Task AppUpgrade_TemporaryServerError_IsRetriedWithinOneConnect()
+    {
+        var (dir, playerId, entityId, server) = await SaveOfflineCallsAsync("1.0.0", 11, 22);
+        using var storage = new FileOfflineStorage(dir);
+        var conn = new WalControllableConnection(server.CreateConnection()) { TransientFailSubscribeEntityId = entityId };
+        conn.OnTransientSubscribeFailure = () => conn.TransientFailSubscribeEntityId = null;
+        await using var client = CreateClient(conn, playerId, storage, clientAppVersion: "2.0.0");
+
+        await client.ConnectAsync();
+
+        Assert.True(client.IsSessionConnected);
+        Assert.Equal(new[] { "1.0.0", "1.0.0", "2.0.0" }, conn.SessionConnectVersions);
+        Assert.Equal(33, (await ReadBaseStateAsync(entityId)).CompletedBuilds);
+        Assert.Empty(storage.LoadWalEntries(playerId));
+    }
+
+    [Fact(Timeout = 30_000)]
+    public async Task AppUpgrade_DrainInterrupted_SettledCallsAreNotReportedAgain()
+    {
+        var (dir, playerId, entityId, server) = await SaveOfflineCallsAsync("1.0.0", -7, 11, 22);
+        using var storage = new FileOfflineStorage(dir);
+        var listener = new RecordingWalListener();
+        var conn = new WalControllableConnection(server.CreateConnection()) { RetryableFromRequestId = 3 };
+        await using var client = CreateClient(conn, playerId, storage, clientAppVersion: "2.0.0", listener: listener);
+        ((ClientDispatcher)client.Dispatcher).OfflineOptions!.DrainAttempts = 1;
+
+        var ex = await Assert.ThrowsAsync<OfflineWalDrainException>(() => client.ConnectAsync());
+        Assert.Equal(1, ex.UnconfirmedCalls);
+        Assert.Single(listener.Dropped);
+        Assert.Single(storage.LoadWalEntries(playerId));
+
+        conn.RetryableFromRequestId = 0;
+        await client.ConnectAsync();
+        Assert.Single(listener.Dropped);
+        Assert.Equal(33, (await ReadBaseStateAsync(entityId)).CompletedBuilds);
+        Assert.Empty(storage.LoadWalEntries(playerId));
+    }
+
+    // Past MaxWalAge the server may no longer remember that it applied the call.
+    [Theory(Timeout = 30_000)]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task AppUpgrade_CallsOlderThanMaxWalAge_AreNotSent(int expired)
+    {
+        var (dir, playerId, entityId, server) = await SaveOfflineCallsAsync("1.0.0", 11, 22);
+        using var storage = new FileOfflineStorage(dir);
+        var entries = storage.LoadWalEntries(playerId);
+        for (int i = 0; i < expired; i++) entries[i].CreatedAtUtcTicks = DateTime.UtcNow.AddHours(-3).Ticks;
+        storage.RewriteWalEntries(playerId, entries);
+        var listener = new RecordingWalListener();
+        await using var client = CreateClient(new WalControllableConnection(server.CreateConnection()), playerId, storage,
+            clientAppVersion: "2.0.0", listener: listener, maxWalAge: TimeSpan.FromHours(1));
+
+        await client.ConnectAsync();
+
+        Assert.Equal(new[] { expired }, listener.Expired);
+        var api = await client.GetServiceAsync<OfflineBaseServiceApiClient>(entityId);
+        Assert.Equal(expired == 1 ? new[] { "prog:22" } : Array.Empty<string>(), api.State.EventLog);
+        Assert.Empty(storage.LoadWalEntries(playerId));
+    }
+
+    // The unsent calls alone exceed the limit, so a rewrite after each confirmed call frees nothing.
+    [Fact(Timeout = 30_000)]
+    public async Task OversizedWal_IsNotRewrittenForEveryConfirmedCall()
+    {
+        var dir = NewStorageDir();
+        var playerId = $"compact-{Guid.NewGuid():N}";
+        var entityId = $"base-{Guid.NewGuid():N}";
+        var server = new InProcessServer(_fixture.CreateHandlerFactory());
+        using var file = new FileOfflineStorage(dir);
+        using var storage = new GatedCheckpointStorage(file);
+        var conn = new WalControllableConnection(server.CreateConnection());
+        await using var client = CreateClient(conn, playerId, storage);
+        ((ClientDispatcher)client.Dispatcher).OfflineOptions!.MaxWalFileBytes = 1;
+        await client.ConnectAsync();
+        var api = await client.GetServiceAsync<OfflineBaseServiceApiClient>(entityId);
+        conn.SimulateReconnectExhausted();
+        for (int i = 0; i < 200; i++) await api.RecordProgressAsync(1);
+
+        conn.NetworkAvailable = true;
+        Assert.True(await client.TryReconnectNowAsync());
+        await WaitUntilAsync(() => ((ClientDispatcher)client.Dispatcher).PendingRequestCount == 0, 15000);
+
+        Assert.InRange(storage.RewriteCount, 0, 5);
+        Assert.Equal(200, (await ReadBaseStateAsync(entityId)).CompletedBuilds);
+        await client.SaveOfflineCheckpointsAsync();
+        Assert.Empty(storage.LoadWalEntries(playerId));
+    }
+
+    [Fact(Timeout = 30_000)]
+    public async Task AppUpgrade_ConnectionLostDuringDrain_IsNotRetried_AndReportedAsNetwork()
+    {
+        var (dir, playerId, _, server) = await SaveOfflineCallsAsync("1.0.0", 11, 22);
+        using var storage = new FileOfflineStorage(dir);
+        var conn = new WalControllableConnection(server.CreateConnection()) { SwallowRpcRepliesAfterServerExecution = true };
+        await using var client = CreateClient(conn, playerId, storage, clientAppVersion: "2.0.0");
+
+        var ex = await Assert.ThrowsAsync<OfflineWalDrainException>(() => client.ConnectAsync());
+
+        Assert.False(ex.ServerResponded);
+        Assert.Equal(new[] { "1.0.0" }, conn.SessionConnectVersions);
+        Assert.Equal(2, storage.LoadWalEntries(playerId).Count);
+    }
+
+    [Fact(Timeout = 30_000)]
+    public async Task DiscardOfflineProgress_PreviousBuildWal_NextConnectStartsWithoutIt()
+    {
+        var (dir, playerId, entityId, server) = await SaveOfflineCallsAsync("1.0.0", 11, 22);
+        using var storage = new FileOfflineStorage(dir);
+        var listener = new RecordingWalListener();
+        var conn = new WalControllableConnection(server.CreateConnection()) { TransientFailSubscribeEntityId = entityId };
+        await using var client = CreateClient(conn, playerId, storage, clientAppVersion: "2.0.0", listener: listener);
+        ((ClientDispatcher)client.Dispatcher).OfflineOptions!.DrainAttempts = 1;
+        await Assert.ThrowsAsync<OfflineWalDrainException>(() => client.ConnectAsync());
+
+        Assert.Equal(2, await client.DiscardOfflineProgressAsync());
+
+        Assert.Equal(2, listener.Dropped.Count);
+        Assert.Empty(storage.LoadWalEntries(playerId));
+        Assert.Empty(storage.LoadAllCheckpoints(playerId));
+        conn.TransientFailSubscribeEntityId = null;
+        await client.ConnectAsync();
+        var api = await client.GetServiceAsync<OfflineBaseServiceApiClient>(entityId);
+        Assert.Equal(0, api.State.CompletedBuilds);
+        await api.RecordProgressAsync(5);
+        await WaitUntilAsync(() => ((ClientDispatcher)client.Dispatcher).PendingRequestCount == 0);
+        Assert.Equal(5, (await ReadBaseStateAsync(entityId)).CompletedBuilds);
+    }
+
+    // The stuck WAL of the current build: the client waits with the calls loaded in memory.
+    [Theory(Timeout = 30_000)]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DiscardOfflineProgress_CurrentBuildWal_DropsQueueAndProbing(bool coldOfflineStart)
+    {
+        var (dir, playerId, entityId, server) = await SaveOfflineCallsAsync("1.0.0", 11, 22);
+        using var storage = new FileOfflineStorage(dir);
+        var listener = new RecordingWalListener();
+        var conn = new WalControllableConnection(server.CreateConnection())
+        {
+            TransientFailSubscribeEntityId = entityId,
+            NetworkAvailable = !coldOfflineStart,
+        };
+        await using var client = CreateClient(conn, playerId, storage, listener: listener);
+        ((ClientDispatcher)client.Dispatcher).OfflineOptions!.NetworkWaitProbeIntervalMs = 30;
+        OfflineBaseServiceApiClient? oldApi = null;
+        if (coldOfflineStart)
+        {
+            Assert.Equal(OfflineConnectResult.Offline, await client.StartOfflineFirstAsync());
+            oldApi = await client.GetServiceAsync<OfflineBaseServiceApiClient>(entityId);
+            Assert.Equal(33, oldApi.State.CompletedBuilds);
+            conn.NetworkAvailable = true;
+        }
+        else
+        {
+            await client.ConnectAsync();
+        }
+        Assert.True(client.IsWaitingForNetwork);
+        client.Dispatcher.ProcessPendingBroadcasts();
+        Assert.True(listener.States[^1].IsWaitingForNetwork);
+
+        Assert.Equal(2, await client.DiscardOfflineProgressAsync());
+
+        Assert.False(client.IsWaitingForNetwork);
+        Assert.Equal(0, ((ClientDispatcher)client.Dispatcher).PendingRequestCount);
+        client.Dispatcher.ProcessPendingBroadcasts();
+        Assert.Equal(default, listener.States[^1]);
+        var connects = conn.SessionConnectVersions.Count;
+        await Task.Delay(150);
+        Assert.Equal(connects, conn.SessionConnectVersions.Count);
+
+        conn.TransientFailSubscribeEntityId = null;
+        await client.ConnectAsync();
+        Assert.True(client.IsSessionConnected);
+        var api = await client.GetServiceAsync<OfflineBaseServiceApiClient>(entityId);
+        Assert.NotSame(oldApi, api);
+        Assert.Equal(0, api.State.CompletedBuilds);
+        await api.RecordProgressAsync(5);
+        await WaitUntilAsync(() => ((ClientDispatcher)client.Dispatcher).PendingRequestCount == 0);
+        Assert.Equal(5, (await ReadBaseStateAsync(entityId)).CompletedBuilds);
+        await client.SaveOfflineCheckpointsAsync();
+        Assert.Empty(storage.LoadWalEntries(playerId));
+    }
+
+    [Fact(Timeout = 30_000)]
+    public async Task DiscardOfflineProgress_EverythingConfirmed_ReportsNothingDropped()
+    {
+        var playerId = $"nodrop-{Guid.NewGuid():N}";
+        var entityId = $"base-{Guid.NewGuid():N}";
+        var server = new InProcessServer(_fixture.CreateHandlerFactory());
+        using var storage = new FileOfflineStorage(NewStorageDir());
+        var listener = new RecordingWalListener();
+        await using var client = CreateClient(new WalControllableConnection(server.CreateConnection()), playerId, storage, listener: listener);
+        await client.ConnectAsync();
+        var api = await client.GetServiceAsync<OfflineBaseServiceApiClient>(entityId);
+        await api.RecordProgressAsync(7);
+        await WaitUntilAsync(() => ((ClientDispatcher)client.Dispatcher).PendingRequestCount == 0);
+
+        Assert.Equal(0, await client.DiscardOfflineProgressAsync());
+        Assert.Empty(listener.Dropped);
+
+        await client.ConnectAsync();
+        api = await client.GetServiceAsync<OfflineBaseServiceApiClient>(entityId);
+        Assert.Equal(7, api.State.CompletedBuilds);
+    }
+
+    // Plays offline and exits, leaving the calls and a checkpoint of the entity (0 builds) on disk.
+    // A negative amount is a call that fails on the server.
+    private async Task<(string Dir, string PlayerId, string EntityId, InProcessServer Server)> SaveOfflineCallsAsync(
+        string appVersion, params int[] amounts)
+    {
+        var dir = NewStorageDir();
+        var playerId = $"saved-{Guid.NewGuid():N}";
+        var entityId = $"base-{Guid.NewGuid():N}";
+        var server = new InProcessServer(_fixture.CreateHandlerFactory());
+        using var storage = new FileOfflineStorage(dir);
+        var conn = new WalControllableConnection(server.CreateConnection());
+        await using var client = CreateClient(conn, playerId, storage, clientAppVersion: appVersion);
+        await client.ConnectAsync();
+        var api = await client.GetServiceAsync<OfflineBaseServiceApiClient>(entityId);
+        await client.SaveOfflineCheckpointsAsync();
+        conn.SimulateReconnectExhausted();
+        foreach (var amount in amounts)
+        {
+            if (amount < 0) await api.ServerRejectIfNegativeAsync(amount);
+            else await api.RecordProgressAsync(amount);
+        }
+        return (dir, playerId, entityId, server);
+    }
+
+    [Fact(Timeout = 30_000)]
+    public async Task AppliedCallsInWal_PlayedOnAnotherDeviceMeanwhile_AreNotRunAgain()
+    {
+        var dir = NewStorageDir();
+        var playerId = $"twodev-{Guid.NewGuid():N}";
+        var entityId = $"base-{Guid.NewGuid():N}";
+        var server = new InProcessServer(_fixture.CreateHandlerFactory());
+
+        var storageA = new FileOfflineStorage(dir);
+        await using (var a = CreateClient(new WalControllableConnection(server.CreateConnection()), playerId, storageA))
+        {
+            await a.ConnectAsync();
+            var api = await a.GetServiceAsync<OfflineBaseServiceApiClient>(entityId);
+            for (int i = 0; i < 3; i++) await api.RecordProgressAsync(10);
+            await WaitUntilAsync(() => ((ClientDispatcher)a.Dispatcher).PendingRequestCount == 0);
+            storageA.Dispose();
+        }
+
+        using (var storageB = new FileOfflineStorage(NewStorageDir()))
+        {
+            await using var b = CreateClient(new WalControllableConnection(server.CreateConnection()), playerId, storageB);
+            await b.ConnectAsync();
+            var api = await b.GetServiceAsync<OfflineBaseServiceApiClient>(entityId);
+            await api.RecordProgressAsync(1);
+            await WaitUntilAsync(() => ((ClientDispatcher)b.Dispatcher).PendingRequestCount == 0);
+        }
+
+        using var storageA2 = new FileOfflineStorage(dir);
+        Assert.Equal(3, storageA2.LoadWalEntries(playerId).Count);
+        await using var a2 = CreateClient(new WalControllableConnection(server.CreateConnection()), playerId, storageA2);
+        await a2.ConnectAsync();
+        await WaitUntilAsync(() => ((ClientDispatcher)a2.Dispatcher).PendingRequestCount == 0);
+        Assert.Equal(31, (await ReadBaseStateAsync(entityId)).CompletedBuilds);
     }
 
     [Fact(Timeout = 30_000)]
@@ -1696,6 +2140,66 @@ public class OfflineWalPersistenceTests : IDisposable
         }
     }
 
+    // ── Call counters across a process kill ──────────────────────────────
+
+    // Disposing the storage first stands for the kill: nothing the client does afterwards reaches the disk.
+    [Fact(Timeout = 30_000)]
+    public async Task ProcessKilled_CountersOfUnjournaledCalls_AreNotReused()
+    {
+        var dir = NewStorageDir();
+        var playerId = $"counter-{Guid.NewGuid():N}";
+        var entityId = $"base-{Guid.NewGuid():N}";
+        var clanId = $"clan-{Guid.NewGuid():N}";
+        var server = new InProcessServer(_fixture.CreateHandlerFactory());
+
+        var storage1 = new FileOfflineStorage(dir);
+        await using (var client1 = CreateClient(new WalControllableConnection(server.CreateConnection()), playerId, storage1))
+        {
+            await client1.ConnectAsync();
+            var api1 = await client1.GetServiceAsync<OfflineBaseServiceApiClient>(entityId);
+            for (int i = 0; i < 3; i++) await api1.RecordProgressAsync(1);
+            var clan1 = await client1.GetServiceAsync<OfflineSharedClanServiceApiClient>(clanId);
+            for (int i = 0; i < 7; i++) await clan1.ContributeAsync(1);
+            await WaitUntilAsync(() => ((ClientDispatcher)client1.Dispatcher).PendingRequestCount == 0);
+            storage1.Dispose();
+        }
+
+        using var storage2 = new FileOfflineStorage(dir);
+        await using var client2 = CreateClient(new WalControllableConnection(server.CreateConnection()), playerId, storage2);
+        await client2.ConnectAsync();
+        var clan2 = await client2.GetServiceAsync<OfflineSharedClanServiceApiClient>(clanId);
+        await clan2.ContributeAsync(1);
+        await WaitUntilAsync(() => ((ClientDispatcher)client2.Dispatcher).PendingRequestCount == 0);
+
+        var bytes = await _fixture.GrainFactory.GetGrain<IEntityGrain<OfflineSharedClanState>>(clanId).GetEntityStateAsync();
+        Assert.Equal(8, _fixture.Serializer.Unpack<OfflineSharedClanState>(bytes!)!.Score);
+        Assert.Equal(3, (await ReadBaseStateAsync(entityId)).CompletedBuilds);
+    }
+
+    [Fact(Timeout = 30_000)]
+    public async Task OversizedWalClearedOnline_HeaderKeepsHighestUsedCounter()
+    {
+        var dir = NewStorageDir();
+        var playerId = $"shrink-{Guid.NewGuid():N}";
+        var server = new InProcessServer(_fixture.CreateHandlerFactory());
+        using var storage = new FileOfflineStorage(dir);
+        var conn = new WalControllableConnection(server.CreateConnection());
+        await using var client = CreateClient(conn, playerId, storage);
+        await client.ConnectAsync();
+        var dispatcher = (ClientDispatcher)client.Dispatcher;
+        dispatcher.OfflineOptions!.MaxWalFileBytes = 1;
+
+        var api = await client.GetServiceAsync<OfflineBaseServiceApiClient>($"base-{Guid.NewGuid():N}");
+
+        for (int i = 0; i < 4; i++) await api.RecordProgressAsync(1);
+        await WaitUntilAsync(() => dispatcher.PendingRequestCount == 0);
+
+        dispatcher.FlushOfflineStorage(flushToDisk: false, allowDeleteHeaderWhenEmpty: false);
+
+        Assert.Empty(storage.LoadWalEntries(playerId));
+        Assert.Equal(4, storage.LoadHeader(playerId)!.LastCallCounter);
+    }
+
     // ── Helpers ──────────────────────────────────────────────────────────
 
     private static MetaClient CreateClient(
@@ -1794,6 +2298,7 @@ public class OfflineWalPersistenceTests : IDisposable
         public GatedCheckpointStorage(IOfflineStorage inner) => _inner = inner;
 
         public volatile bool GateLoadCheckpoint;
+        public int RewriteCount;
         public ManualResetEventSlim LoadCheckpointEntered { get; } = new(false);
         public void ReleaseLoadCheckpoint() => _release.Set();
 
@@ -1814,7 +2319,11 @@ public class OfflineWalPersistenceTests : IDisposable
         public void DeleteHeader(string playerId) => _inner.DeleteHeader(playerId);
         public List<OfflineWalEntry> LoadWalEntries(string playerId) => _inner.LoadWalEntries(playerId);
         public void AppendWalEntry(string playerId, OfflineWalEntry entry) => _inner.AppendWalEntry(playerId, entry);
-        public void RewriteWalEntries(string playerId, IReadOnlyList<OfflineWalEntry> remainingEntries) => _inner.RewriteWalEntries(playerId, remainingEntries);
+        public void RewriteWalEntries(string playerId, IReadOnlyList<OfflineWalEntry> remainingEntries)
+        {
+            Interlocked.Increment(ref RewriteCount);
+            _inner.RewriteWalEntries(playerId, remainingEntries);
+        }
         public void ClearWalAndHeader(string playerId) => _inner.ClearWalAndHeader(playerId);
         public long GetWalByteLength(string playerId) => _inner.GetWalByteLength(playerId);
         public void Flush(bool flushToDisk) => _inner.Flush(flushToDisk);
@@ -1840,9 +2349,13 @@ public class OfflineWalPersistenceTests : IDisposable
         public bool NetworkAvailable = true;
         public bool SwallowRpcRepliesAfterServerExecution;
         public bool ForceRpcSuperseded;
+        public long RetryableFromRequestId;
         public string? RefuseSubscribeEntityId;
         public string? TransientFailSubscribeEntityId;
+        public Action? OnTransientSubscribeFailure;
         public string? RejectClientVersion;
+        public SessionConnectFailureReason ClientVersionRejection = SessionConnectFailureReason.ClientRejected;
+        public string? RejectionMinVersion;
         public int ConnectDelayMs;
         public int SessionConnectDelayMs;
         public bool FailAfterFirstConnect;
@@ -1899,6 +2412,8 @@ public class OfflineWalPersistenceTests : IDisposable
                     ErrorKind = SessionErrorKind.SessionSuperseded,
                 };
             }
+            if (RetryableFromRequestId > 0 && request.RequestId >= RetryableFromRequestId)
+                return new SessionResponse { Error = "silo busy", ErrorKind = SessionErrorKind.Retryable };
             var response = await _inner.RpcCallAsync(request).ConfigureAwait(false);
             if (SwallowRpcRepliesAfterServerExecution)
                 throw new IOException("Simulated reply loss after server execution");
@@ -1927,7 +2442,8 @@ public class OfflineWalPersistenceTests : IDisposable
                 {
                     Success = false,
                     Error = $"Client version {clientAppVersion} is no longer supported.",
-                    FailureReason = SessionConnectFailureReason.None,
+                    FailureReason = ClientVersionRejection,
+                    MinClientVersion = RejectionMinVersion,
                 };
             }
             return await _inner.SessionConnectAsync(playerId, sessionId, lastAcknowledgedSequence, clientAppVersion,
@@ -1950,6 +2466,7 @@ public class OfflineWalPersistenceTests : IDisposable
             }
             if (TransientFailSubscribeEntityId != null && entityId == TransientFailSubscribeEntityId)
             {
+                OnTransientSubscribeFailure?.Invoke();
                 return Task.FromResult(new ConnectionSubscribeResult
                 {
                     Success = false,

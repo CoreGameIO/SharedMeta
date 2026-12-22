@@ -153,6 +153,7 @@ namespace SharedMeta.Debug.InProcess
                 AppliedCallCounter = response.AppliedCallCounter,
                 LastDispatchedRequestId = response.LastDispatchedRequestId,
                 OfflineTimeWindowTicks = response.OfflineTimeWindowTicks,
+                LastClientTimeTicks = response.LastClientTimeTicks,
                 IsPermanentFailure = response.IsPermanentFailure,
             };
         }

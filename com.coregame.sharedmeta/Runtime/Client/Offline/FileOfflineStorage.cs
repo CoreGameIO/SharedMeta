@@ -14,8 +14,10 @@ namespace SharedMeta.Client
     /// (<c>netstandard2.1</c>).
     /// <para>
     /// <b>Write model:</b> keeps <c>wal.bin</c> open and appends CRC32-framed entries via plain
-    /// buffered <c>write()</c> (OS page cache survives process / OOM kills with microsecond
-    /// overhead). <see cref="Flush"/> with <c>flushToDisk: true</c> runs <c>fsync</c> on app pause
+    /// <c>write()</c> (OS page cache survives process / OOM kills with microsecond overhead). An
+    /// entry that could not be written (disk full) is kept in memory and written before the next one;
+    /// a header that could not be written is retried with the next entry or flush.
+    /// <see cref="Flush"/> with <c>flushToDisk: true</c> runs <c>fsync</c> on app pause
     /// / quit / periodic flush. Headers and checkpoints are written atomically via <c>.tmp</c> +
     /// move.
     /// </para>
@@ -46,10 +48,16 @@ namespace SharedMeta.Client
         private readonly ReaderWriterLockSlim _walLifecycleLock = new(LockRecursionPolicy.NoRecursion);
         private readonly string _rootDir;
         private FileStream? _lockStream;
-        private FileStream? _walStream;
+        private readonly Func<string, Stream> _openWal;
+        private Stream? _walStream;
         private string? _walStreamPlayerId;
+        // Loading stops at the first broken frame, so a frame appended after one is lost.
+        private (string PlayerId, long ValidLength)? _tornWal;
+        private readonly List<byte[]> _unwrittenFrames = new();
+        private string? _unwrittenPlayerId;
         private string? _lastRecordedPlayerId;
         private string? _dirtyHeaderPlayerId;
+        private (string PlayerId, byte[] Payload)? _unwrittenHeader;
         private bool _disposed;
 
         /// <inheritdoc />
@@ -58,8 +66,13 @@ namespace SharedMeta.Client
         /// <summary>Root directory used by this storage instance.</summary>
         public string RootDirectory => _rootDir;
 
-        public FileOfflineStorage(string rootDirectory)
+        public FileOfflineStorage(string rootDirectory) : this(rootDirectory, OpenWalFile)
         {
+        }
+
+        internal FileOfflineStorage(string rootDirectory, Func<string, Stream> openWal)
+        {
+            _openWal = openWal;
             if (string.IsNullOrWhiteSpace(rootDirectory))
                 throw new ArgumentException("Offline storage directory is required.", nameof(rootDirectory));
 
@@ -107,15 +120,22 @@ namespace SharedMeta.Client
             {
                 if (!IsAvailable || _disposed || string.IsNullOrEmpty(playerId)) return null;
                 var path = HeaderPath(playerId);
-                EnsureRecoveredFromTmp(path);
-                if (!File.Exists(path)) return null;
+                byte[] payload;
                 try
                 {
-                    var raw = File.ReadAllBytes(path);
-                    if (!TryVerifyChecksummedBlob(raw, out var payload))
+                    if (_unwrittenHeader is { } unwritten && unwritten.PlayerId == playerId)
                     {
-                        MetaLog.Warning($"[FileOfflineStorage] Corrupt header at '{path}' — ignoring.");
-                        return null;
+                        payload = unwritten.Payload;
+                    }
+                    else
+                    {
+                        EnsureRecoveredFromTmp(path);
+                        if (!File.Exists(path)) return null;
+                        if (!TryVerifyChecksummedBlob(File.ReadAllBytes(path), out payload))
+                        {
+                            MetaLog.Warning($"[FileOfflineStorage] Corrupt header at '{path}' — ignoring.");
+                            return null;
+                        }
                     }
                     using var reader = new BinaryReader(new MemoryStream(payload), Encoding.UTF8);
                     var ver = reader.ReadByte();
@@ -152,7 +172,6 @@ namespace SharedMeta.Client
                     if (!IsAvailable || _disposed || string.IsNullOrEmpty(playerId) || header == null) return;
                     try
                     {
-                        EnsurePlayerDir(playerId);
                         using var ms = new MemoryStream(256);
                         using (var writer = new BinaryWriter(ms, Encoding.UTF8, leaveOpen: true))
                         {
@@ -166,11 +185,8 @@ namespace SharedMeta.Client
                             writer.Write(header.LastServerTimeTicks);
                             writer.Write(header.SavedUtcTicks);
                         }
-                        // Write buffered (OS page cache survives process / OOM kills without stalling
-                        // the game thread on fsync); Flush(flushToDisk: true) fsyncs for power-loss safety.
-                        WriteAtomicChecksummed(HeaderPath(playerId), ms.ToArray(), flushToDisk: false);
-                        _dirtyHeaderPlayerId = playerId;
-                        RecordLastPlayerLocked(playerId);
+                        _unwrittenHeader = (playerId, ms.ToArray());
+                        WriteUnwrittenHeaderLocked();
                     }
                     catch (Exception ex)
                     {
@@ -192,7 +208,7 @@ namespace SharedMeta.Client
                 lock (_ioLock)
                 {
                     if (!IsAvailable || _disposed || string.IsNullOrEmpty(playerId)) return;
-                    if (_dirtyHeaderPlayerId == playerId) _dirtyHeaderPlayerId = null;
+                    ForgetHeaderLocked(playerId);
                     TryDeleteFileWithTmp(HeaderPath(playerId));
                 }
             }
@@ -214,7 +230,11 @@ namespace SharedMeta.Client
                     CloseWalStreamLocked();
                     var path = WalPath(playerId);
                     EnsureRecoveredFromTmp(path);
-                    if (!File.Exists(path)) return result;
+                    if (!File.Exists(path))
+                    {
+                        AddUnwrittenEntriesLocked(playerId, result);
+                        return result;
+                    }
 
                     long validOffset = 0;
                     try
@@ -252,14 +272,17 @@ namespace SharedMeta.Client
 
                         if (validOffset < bytes.Length)
                         {
+                            _tornWal = (playerId, validOffset);
                             using var trunc = new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.None);
                             trunc.SetLength(validOffset);
                         }
+                        if (_tornWal?.PlayerId == playerId) _tornWal = null;
                     }
                     catch (Exception ex)
                     {
                         MetaLog.Warning($"[FileOfflineStorage] Error reading WAL '{path}': {ex.Message}");
                     }
+                    AddUnwrittenEntriesLocked(playerId, result);
                 }
             }
             finally
@@ -279,17 +302,19 @@ namespace SharedMeta.Client
                     if (!IsAvailable || _disposed || string.IsNullOrEmpty(playerId) || entry == null) return;
                     try
                     {
-                        var stream = GetOrOpenWalStreamLocked(playerId);
-                        var payload = EncodeWalEntry(entry);
-                        var frame = BuildFrame(payload);
-                        // Plain write() into the OS page cache (survives OS kill / OOM without blocking game thread on fsync).
-                        stream.Write(frame, 0, frame.Length);
-                        stream.Flush(flushToDisk: false);
+                        if (_unwrittenPlayerId != playerId)
+                        {
+                            _unwrittenFrames.Clear();
+                            _unwrittenPlayerId = playerId;
+                        }
+                        _unwrittenFrames.Add(BuildFrame(EncodeWalEntry(entry)));
+                        WriteUnwrittenFramesLocked();
                     }
                     catch (Exception ex)
                     {
                         MetaLog.Warning($"[FileOfflineStorage] Failed to append WAL entry (counter={entry.CallCounter}): {ex.Message}");
                     }
+                    TryWriteUnwrittenHeaderLocked();
                 }
             }
             finally
@@ -313,6 +338,7 @@ namespace SharedMeta.Client
                         if (remainingEntries == null || remainingEntries.Count == 0)
                         {
                             TryDeleteFileWithTmp(path);
+                            ForgetUnwrittenLocked(playerId);
                             return;
                         }
 
@@ -328,6 +354,7 @@ namespace SharedMeta.Client
                             fs.Flush(flushToDisk: true);
                         }
                         ReplaceFile(tmp, path);
+                        ForgetUnwrittenLocked(playerId);
                     }
                     catch (Exception ex)
                     {
@@ -350,8 +377,9 @@ namespace SharedMeta.Client
                 {
                     if (!IsAvailable || _disposed || string.IsNullOrEmpty(playerId)) return;
                     CloseWalStreamLocked();
-                    if (_dirtyHeaderPlayerId == playerId) _dirtyHeaderPlayerId = null;
+                    ForgetHeaderLocked(playerId);
                     TryDeleteFileWithTmp(WalPath(playerId));
+                    ForgetUnwrittenLocked(playerId);
                     TryDeleteFileWithTmp(HeaderPath(playerId));
                 }
             }
@@ -383,9 +411,10 @@ namespace SharedMeta.Client
                 lock (_ioLock)
                 {
                     if (!IsAvailable || _disposed) return;
+                    TryWriteUnwrittenFramesLocked();
+                    TryWriteUnwrittenHeaderLocked();
                     try
                     {
-                        _walStream?.Flush(flushToDisk: false);
                         if (flushToDisk)
                         {
                             if (_walStream != null && _walStreamPlayerId != null)
@@ -530,6 +559,11 @@ namespace SharedMeta.Client
                 lock (_ioLock)
                 {
                     if (_disposed) return;
+                    if (IsAvailable)
+                    {
+                        TryWriteUnwrittenFramesLocked();
+                        TryWriteUnwrittenHeaderLocked();
+                    }
                     _disposed = true;
                     CloseWalStreamLocked();
                     try { _lockStream?.Dispose(); } catch { /* ignore */ }
@@ -610,24 +644,124 @@ namespace SharedMeta.Client
             }
         }
 
-        private FileStream GetOrOpenWalStreamLocked(string playerId)
+        // Unbuffered: a buffer would keep the bytes of a failed write and put them into the file later.
+        // Not FileMode.Append: that mode does not allow cutting off a torn frame.
+        private static Stream OpenWalFile(string path)
+            => new FileStream(path, FileMode.OpenOrCreate, FileAccess.Write, FileShare.ReadWrite, bufferSize: 1);
+
+        private Stream GetOrOpenWalStreamLocked(string playerId)
         {
-            if (_walStream != null && _walStreamPlayerId == playerId)
-                return _walStream;
-            CloseWalStreamLocked();
-            EnsurePlayerDir(playerId);
-            var path = WalPath(playerId);
-            EnsureRecoveredFromTmp(path);
-            _walStream = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite);
-            _walStreamPlayerId = playerId;
+            if (_walStream == null || _walStreamPlayerId != playerId)
+            {
+                CloseWalStreamLocked();
+                EnsurePlayerDir(playerId);
+                var path = WalPath(playerId);
+                EnsureRecoveredFromTmp(path);
+                _walStream = _openWal(path);
+                _walStreamPlayerId = playerId;
+                _walStream.Seek(0, SeekOrigin.End);
+            }
+            if (_tornWal is { } torn && torn.PlayerId == playerId)
+            {
+                _walStream.SetLength(torn.ValidLength);
+                _walStream.Seek(0, SeekOrigin.End);
+                _tornWal = null;
+            }
             return _walStream;
+        }
+
+        // Throws when a frame cannot be written; it and the ones after it stay queued.
+        private void WriteUnwrittenFramesLocked()
+        {
+            var playerId = _unwrittenPlayerId!;
+            int written = 0;
+            try
+            {
+                while (written < _unwrittenFrames.Count)
+                {
+                    var stream = GetOrOpenWalStreamLocked(playerId);
+                    var frame = _unwrittenFrames[written];
+                    var validLength = stream.Position;
+                    try
+                    {
+                        // Into the OS page cache: survives OS kill / OOM without blocking the game thread on fsync.
+                        stream.Write(frame, 0, frame.Length);
+                        stream.Flush();
+                    }
+                    catch
+                    {
+                        _tornWal = (playerId, validLength);
+                        throw;
+                    }
+                    written++;
+                }
+            }
+            catch
+            {
+                // Cut the partial frame off now if the disk allows it, otherwise before the next write.
+                try { if (_walStream != null) GetOrOpenWalStreamLocked(playerId); }
+                catch { CloseWalStreamLocked(); }
+                throw;
+            }
+            finally
+            {
+                _unwrittenFrames.RemoveRange(0, written);
+            }
+        }
+
+        private void TryWriteUnwrittenFramesLocked()
+        {
+            if (_unwrittenFrames.Count == 0) return;
+            try { WriteUnwrittenFramesLocked(); }
+            catch (Exception ex)
+            {
+                MetaLog.Warning($"[FileOfflineStorage] {_unwrittenFrames.Count} WAL entries still not written: {ex.Message}");
+            }
+        }
+
+        private void WriteUnwrittenHeaderLocked()
+        {
+            if (_unwrittenHeader is not { } header) return;
+            EnsurePlayerDir(header.PlayerId);
+            // Write buffered (OS page cache survives process / OOM kills without stalling
+            // the game thread on fsync); Flush(flushToDisk: true) fsyncs for power-loss safety.
+            WriteAtomicChecksummed(HeaderPath(header.PlayerId), header.Payload, flushToDisk: false);
+            _dirtyHeaderPlayerId = header.PlayerId;
+            RecordLastPlayerLocked(header.PlayerId);
+            _unwrittenHeader = null;
+        }
+
+        // Silent: the failed save was logged, and this runs with every entry until the disk recovers.
+        private void TryWriteUnwrittenHeaderLocked()
+        {
+            try { WriteUnwrittenHeaderLocked(); }
+            catch { /* kept for the next attempt */ }
+        }
+
+        private void ForgetHeaderLocked(string playerId)
+        {
+            if (_dirtyHeaderPlayerId == playerId) _dirtyHeaderPlayerId = null;
+            if (_unwrittenHeader?.PlayerId == playerId) _unwrittenHeader = null;
+        }
+
+        private void AddUnwrittenEntriesLocked(string playerId, List<OfflineWalEntry> entries)
+        {
+            if (_unwrittenPlayerId != playerId) return;
+            foreach (var frame in _unwrittenFrames)
+                if (DecodeWalEntry(frame, 8, frame.Length - 8) is { } entry)
+                    entries.Add(entry);
+        }
+
+        private void ForgetUnwrittenLocked(string playerId)
+        {
+            if (_unwrittenPlayerId == playerId) _unwrittenFrames.Clear();
+            if (_tornWal?.PlayerId == playerId) _tornWal = null;
         }
 
         private void CloseWalStreamLocked()
         {
             if (_walStream != null)
             {
-                try { _walStream.Flush(flushToDisk: false); } catch { /* ignore */ }
                 try { _walStream.Dispose(); } catch { /* ignore */ }
                 _walStream = null;
                 _walStreamPlayerId = null;

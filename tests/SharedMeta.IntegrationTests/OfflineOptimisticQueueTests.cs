@@ -37,15 +37,17 @@ public class OfflineQueueWireCompatTests
             MessagePack.MessagePackSerializer.Serialize(new TelemetryWireCompatTests.OldRpcCallRequest { EntityId = "e1", RequestId = 5 }, Msgpack), Msgpack);
         Assert.False(fromOldReq.PreserveOfflineTime);
 
-        var sub = new SubscribeResponse { Success = true, OfflineTimeWindowTicks = TimeSpan.FromHours(24).Ticks, IsPermanentFailure = true };
+        var sub = new SubscribeResponse { Success = true, OfflineTimeWindowTicks = TimeSpan.FromHours(24).Ticks, LastClientTimeTicks = 777, IsPermanentFailure = true };
         var roundTripJson = System.Text.Json.JsonSerializer.Deserialize<SubscribeResponse>(
             System.Text.Json.JsonSerializer.Serialize(sub, Json), Json)!;
         Assert.Equal(TimeSpan.FromHours(24).Ticks, roundTripJson.OfflineTimeWindowTicks);
+        Assert.Equal(777, roundTripJson.LastClientTimeTicks);
         Assert.True(roundTripJson.IsPermanentFailure);
 
         var fromOldSubJson = System.Text.Json.JsonSerializer.Deserialize<SubscribeResponse>(
             """{"success":true}""", Json)!;
         Assert.Equal(0, fromOldSubJson.OfflineTimeWindowTicks);
+        Assert.Equal(0, fromOldSubJson.LastClientTimeTicks);
         Assert.False(fromOldSubJson.IsPermanentFailure);
 
         var connResp = new SessionConnectResponse { Success = true, SupportsPersistentOfflineWal = true };
@@ -56,10 +58,11 @@ public class OfflineQueueWireCompatTests
             """{"success":true}""", Json)!;
         Assert.False(fromOldConn.SupportsPersistentOfflineWal);
 
-        var verdict = new SubscriptionResult { EntityId = "e1", Status = SubscriptionStatus.Refreshed, OfflineTimeWindowTicks = 12345 };
+        var verdict = new SubscriptionResult { EntityId = "e1", Status = SubscriptionStatus.Refreshed, OfflineTimeWindowTicks = 12345, LastClientTimeTicks = 678 };
         var roundTripVerdict = MessagePack.MessagePackSerializer.Deserialize<SubscriptionResult>(
             MessagePack.MessagePackSerializer.Serialize(verdict, Msgpack), Msgpack);
         Assert.Equal(12345, roundTripVerdict.OfflineTimeWindowTicks);
+        Assert.Equal(678, roundTripVerdict.LastClientTimeTicks);
     }
 }
 
@@ -469,12 +472,12 @@ public class OfflineOptimisticQueueTests
         conn.SimulateReconnectExhausted();
         Assert.True(client.IsWaitingForNetwork);
 
-        // Server rejects session connect (e.g. client version too old / IdentityUnknown) — not a network drop.
+        // Server refuses the client build — not a network drop.
         conn.ForcedSessionConnectResult = new ConnectionSessionConnectResult
         {
             Success = false,
             Error = "Client version 1.0.0 is below minimum 2.0.0",
-            FailureReason = SessionConnectFailureReason.None,
+            FailureReason = SessionConnectFailureReason.ClientRejected,
         };
         conn.NetworkAvailable = true;
 
@@ -624,6 +627,34 @@ public class OfflineOptimisticQueueTests
         Assert.Empty(issues);
     }
 
+    // Taken as an old time, a missing one would run the call at the start of the offline window.
+    [Theory(Timeout = 30_000)]
+    [InlineData(0L)]
+    [InlineData(long.MinValue)]
+    public async Task M2_OfflineReplay_NoClientTime_RunsAtTheServerTime(long clientTicks)
+    {
+        var entityId = $"off_m2_zero_{Guid.NewGuid():N}";
+        var server = new InProcessServer(_fixture.CreateHandlerFactory(
+            new MetaTransportOptions { MaxClientTimeSkew = TimeSpan.FromSeconds(30) }));
+        var conn = new ControllableConnection(server.CreateConnection());
+        await using var client = CreateOfflineClient(conn, $"alice-{Guid.NewGuid():N}", ManualProbe());
+        await client.ConnectAsync();
+        await client.GetServiceAsync<OfflineBaseServiceApiClient>(entityId);
+
+        var before = DateTime.UtcNow.Ticks;
+        await conn.RpcCallAsync(new RpcCallRequest
+        {
+            EntityId = entityId,
+            StateTypeId = TestStateTypeIds.Of<OfflineBaseState>(),
+            RequestId = 1,
+            MethodId = StartBuildId,
+            Payload = MemoryPackSerializer.Serialize(1L),
+            ServerTimeTicks = clientTicks,
+            PreserveOfflineTime = true,
+        });
+        Assert.InRange((await ReadBaseStateAsync(entityId)).LastClientCallTicks, before, DateTime.UtcNow.Ticks);
+    }
+
     [Fact(Timeout = 30_000)]
     public async Task M2_OfflineReplay_FutureForward_ExpiredPast_AndRewindBelowWatermark_AreClamped()
     {
@@ -686,9 +717,8 @@ public class OfflineOptimisticQueueTests
         var afterRewindState = await ReadBaseStateAsync(entityId);
         Assert.Equal(afterFutureState.LastClientCallTicks, afterRewindState.LastClientCallTicks);
 
-        // 4. Expired offline timestamp (> 24h window) -> clamped to silo now!
+        // 4. Expired offline timestamp (> 24h window) -> start of the window, then up to the watermark.
         var expiredTicks = DateTime.UtcNow.AddHours(-30).Ticks;
-        var beforeExpired = DateTime.UtcNow.Ticks;
         await client.Connection.RpcCallAsync(new RpcCallRequest
         {
             EntityId = entityId,
@@ -700,9 +730,25 @@ public class OfflineOptimisticQueueTests
             CallCounter = 4,
             PreserveOfflineTime = true,
         });
-        var afterExpired = DateTime.UtcNow.Ticks;
         var afterExpiredState = await ReadBaseStateAsync(entityId);
-        Assert.InRange(afterExpiredState.LastClientCallTicks, beforeExpired, afterExpired);
+        Assert.Equal(afterFutureState.LastClientCallTicks, afterExpiredState.LastClientCallTicks);
+
+        // 5. The same call on an entity without a watermark -> start of the window.
+        var freshId = $"off_m2_clamp_{Guid.NewGuid():N}";
+        await client.CreateResolver().GetServiceAsync<OfflineBaseServiceApiClient>(freshId);
+        var beforeFresh = DateTime.UtcNow.AddHours(-24).Ticks;
+        await client.Connection.RpcCallAsync(new RpcCallRequest
+        {
+            EntityId = freshId,
+            StateTypeId = stateTypeId,
+            RequestId = ++reqId,
+            MethodId = RecordProgressId,
+            Payload = MemoryPackSerializer.Serialize(1),
+            ServerTimeTicks = expiredTicks,
+            CallCounter = 5,
+            PreserveOfflineTime = true,
+        });
+        Assert.InRange((await ReadBaseStateAsync(freshId)).LastClientCallTicks, beforeFresh, DateTime.UtcNow.AddHours(-24).Ticks);
     }
 
     [Fact(Timeout = 30_000)]
@@ -931,12 +977,222 @@ public class OfflineOptimisticQueueTests
         Assert.Empty(issues);
     }
 
+    // The server never runs a call earlier than the player's previous one, whichever device made it.
+    [Fact(Timeout = 30_000)]
+    public async Task OfflineCalls_AfterThePlayerPlayedOnAnotherDevice_RunAtTheSameTimeOnBothSides()
+    {
+        var entityId = $"base-{Guid.NewGuid():N}";
+        var playerId = $"devices-{Guid.NewGuid():N}";
+        var server = new InProcessServer(_fixture.CreateHandlerFactory());
+        var conn = new ControllableConnection(server.CreateConnection());
+        var issues = new List<string>();
+        await using var client = CreateOfflineClient(conn, playerId, ManualProbe(), diagnostics: new RecordingDesyncDiagnostics(issues));
+        await client.ConnectAsync();
+        var api = await client.GetServiceAsync<OfflineBaseServiceApiClient>(entityId);
+        conn.SimulateReconnectExhausted();
+        await LoseSessionAsync(client);
+        var c1 = QueueProgress(client, entityId, 1, TimeSpan.FromMinutes(10));
+        var c2 = QueueProgress(client, entityId, 2, TimeSpan.FromMinutes(5));
+
+        await using (var other = CreateOfflineClient(new ControllableConnection(server.CreateConnection()), playerId, null))
+        {
+            await other.ConnectAsync();
+            await (await other.GetServiceAsync<OfflineBaseServiceApiClient>(entityId)).RecordProgressAsync(10);
+            await WaitForDrainAsync(other);
+        }
+        var otherDeviceTicks = (await ReadBaseStateAsync(entityId)).LastClientCallTicks;
+
+        conn.NetworkAvailable = true;
+        Assert.True(await client.TryReconnectNowAsync());
+        await Task.WhenAll(c1, c2);
+
+        var serverState = await ReadBaseStateAsync(entityId);
+        Assert.Equal(13, serverState.CompletedBuilds);
+        Assert.Equal(otherDeviceTicks, serverState.LastClientCallTicks);
+        Assert.Equal(serverState.LastClientCallTicks, api.State.LastClientCallTicks);
+        Assert.Equal(serverState.EventLog, api.State.EventLog);
+        Assert.Empty(issues);
+    }
+
+    [Theory(Timeout = 30_000)]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task OfflineCallOlderThanTheWindow_RunsAtTheWindowStartOnBothSides(bool sessionLost)
+    {
+        var entityId = $"base-{Guid.NewGuid():N}";
+        var server = new InProcessServer(_fixture.CreateHandlerFactory());
+        var conn = new ControllableConnection(server.CreateConnection());
+        var issues = new List<string>();
+        await using var client = CreateOfflineClient(conn, $"window-{Guid.NewGuid():N}", ManualProbe(), diagnostics: new RecordingDesyncDiagnostics(issues));
+        await client.ConnectAsync();
+        var api = await client.GetServiceAsync<OfflineBaseServiceApiClient>(entityId);
+        conn.SimulateReconnectExhausted();
+        if (sessionLost) await LoseSessionAsync(client);
+        var before = DateTime.UtcNow.AddHours(-24).AddSeconds(-1).Ticks;
+        var call = QueueProgress(client, entityId, 7, TimeSpan.FromHours(30));
+
+        conn.NetworkAvailable = true;
+        Assert.True(await client.TryReconnectNowAsync());
+        await call;
+
+        var serverState = await ReadBaseStateAsync(entityId);
+        Assert.InRange(serverState.LastClientCallTicks, before, DateTime.UtcNow.AddHours(-24).AddSeconds(1).Ticks);
+        // A Resume that keeps the subscription replays nothing, so only a new snapshot is re-predicted.
+        if (sessionLost) Assert.Equal(serverState.LastClientCallTicks, api.State.LastClientCallTicks);
+        Assert.Empty(issues);
+    }
+
+    // A Server call runs at the current time, and no call after it can run earlier.
+    [Fact(Timeout = 30_000)]
+    public async Task OfflineCallBehindAServerCall_RunsAtTheSameTimeOnBothSides()
+    {
+        var entityId = $"base-{Guid.NewGuid():N}";
+        var server = new InProcessServer(_fixture.CreateHandlerFactory());
+        var conn = new ControllableConnection(server.CreateConnection());
+        var issues = new List<string>();
+        await using var client = CreateOfflineClient(conn, $"barrier-{Guid.NewGuid():N}", ManualProbe(), diagnostics: new RecordingDesyncDiagnostics(issues));
+        await client.ConnectAsync();
+        var api = await client.GetServiceAsync<OfflineBaseServiceApiClient>(entityId);
+        conn.SimulateReconnectExhausted();
+        await LoseSessionAsync(client);
+        var c1 = QueueProgress(client, entityId, 1, TimeSpan.FromMinutes(10));
+        var claim = api.ClaimRewardAsync();
+        // Does not change what the reward is computed from: it runs locally before the claim's reply.
+        var c2 = QueueCall(client, entityId, CollectBuildId, ReadOnlyMemory<byte>.Empty, TimeSpan.FromMinutes(5));
+
+        conn.NetworkAvailable = true;
+        Assert.True(await client.TryReconnectNowAsync());
+        await Task.WhenAll(c1, c2, claim);
+
+        var serverState = await ReadBaseStateAsync(entityId);
+        Assert.True(serverState.LastClientCallTicks >= serverState.LastServerBarrierTicks);
+        Assert.Equal(serverState.LastClientCallTicks, api.State.LastClientCallTicks);
+        Assert.Equal(new[] { "prog:1", "claim:10", "not_ready" }, serverState.EventLog);
+        Assert.Empty(issues);
+    }
+
+    private static OfflineQueueOptions ManualProbe() => new()
+    {
+        HoldUnsentCallsAcrossSessionLoss = true,
+        WaitForNetworkOnExhaustedReconnect = true,
+        NetworkWaitProbeIntervalMs = 0,
+    };
+
+    private static Task QueueProgress(MetaClient client, string entityId, int amount, TimeSpan ago)
+        => QueueCall(client, entityId, RecordProgressId, MemoryPackSerializer.Serialize(amount), ago);
+
+    private static Task QueueCall(MetaClient client, string entityId, ushort methodId, ReadOnlyMemory<byte> payload, TimeSpan ago)
+        => ((ClientDispatcher)client.Dispatcher).SendAsync(entityId, new RpcCall
+        {
+            MethodId = methodId,
+            Payload = payload,
+            ServerTimeTicks = DateTime.UtcNow.Ticks - ago.Ticks,
+        }, typeof(OfflineBaseState).FullName!, RpcCallFlags.Optimistic | RpcCallFlags.Idempotent);
+
+    private static async Task WaitForDrainAsync(MetaClient client)
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        while (((ClientDispatcher)client.Dispatcher).PendingRequestCount > 0 && DateTime.UtcNow < deadline)
+            await Task.Delay(15);
+    }
+
+    // An internal server error answers without a reason; the queue must outlive it on both paths:
+    // resuming the old session and starting a new one after the old was lost.
+    [Theory(Timeout = 30_000)]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ServerErrorOnReconnect_KeepsQueueAndRetries(bool sessionLost)
+    {
+        var entityId = $"base-{Guid.NewGuid():N}";
+        var server = new InProcessServer(_fixture.CreateHandlerFactory());
+        var conn = new ControllableConnection(server.CreateConnection());
+        await using var client = CreateOfflineClient(conn, $"err-{Guid.NewGuid():N}", new OfflineQueueOptions
+        {
+            HoldUnsentCallsAcrossSessionLoss = true,
+            WaitForNetworkOnExhaustedReconnect = true,
+            NetworkWaitProbeIntervalMs = 0,
+        });
+        var statuses = new ConcurrentQueue<ConnectionStatus>();
+        client.OnConnectionStatusChanged += (s, _) => statuses.Enqueue(s);
+
+        await client.ConnectAsync();
+        var api = await client.GetServiceAsync<OfflineBaseServiceApiClient>(entityId);
+        if (sessionLost) await LoseSessionAsync(client);
+        conn.SimulateReconnectExhausted();
+        await api.RecordProgressAsync(4);
+        await api.RecordProgressAsync(5);
+
+        conn.NetworkAvailable = true;
+        conn.StartNewFailsOnly = sessionLost;
+        conn.ForcedSessionConnectResult = new ConnectionSessionConnectResult { Success = false, Error = "Storage timeout" };
+        Assert.False(await client.TryReconnectNowAsync());
+        Assert.False(await client.TryReconnectNowAsync());
+        Assert.True(client.IsWaitingForNetwork);
+        Assert.DoesNotContain(ConnectionStatus.Failed, statuses);
+
+        conn.ForcedSessionConnectResult = null;
+        Assert.True(await client.TryReconnectNowAsync());
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        while (((ClientDispatcher)client.Dispatcher).PendingRequestCount > 0 && DateTime.UtcNow < deadline)
+            await Task.Delay(15);
+        Assert.Equal(9, (await ReadBaseStateAsync(entityId)).CompletedBuilds);
+        Assert.Equal(9, api.State.CompletedBuilds);
+    }
+
+    // ── Session recovery with an entity the server cannot load ───────────
+
+    [Theory(Timeout = 30_000)]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SessionRecovery_OneEntityUnavailable_KeepsSessionForTheOthers(bool offlineEnabled)
+    {
+        var playerId = $"recover-{Guid.NewGuid():N}";
+        var healthyId = $"base-{Guid.NewGuid():N}";
+        var brokenId = $"base-{Guid.NewGuid():N}";
+        var server = new InProcessServer(_fixture.CreateHandlerFactory());
+        var conn = new ControllableConnection(server.CreateConnection());
+        await using var client = CreateOfflineClient(conn, playerId, offlineEnabled
+            ? new OfflineQueueOptions
+            {
+                HoldUnsentCallsAcrossSessionLoss = true,
+                WaitForNetworkOnExhaustedReconnect = true,
+                NetworkWaitProbeIntervalMs = 0,
+            }
+            : null);
+        var statuses = new List<ConnectionStatus>();
+        client.Dispatcher.OnConnectionStatusChanged += (s, _) => statuses.Add(s);
+
+        await client.ConnectAsync();
+        var healthy = await client.GetServiceAsync<OfflineBaseServiceApiClient>(healthyId);
+        await client.GetServiceAsync<OfflineBaseServiceApiClient>(brokenId);
+
+        await LoseSessionAsync(client);
+        conn.UnavailableEntityId = brokenId;
+        await client.ResumeSessionAsync();
+
+        Assert.True(client.IsSessionConnected);
+        Assert.Equal(ConnectionStatus.Connected, statuses[^1]);
+        Assert.DoesNotContain(ConnectionStatus.Failed, statuses);
+        Assert.False(client.IsWaitingForNetwork);
+
+        // The dropped entity is not claimed again: a plain Resume keeps the same session.
+        var sessionId = ((ClientDispatcher)client.Dispatcher).SessionId;
+        await client.ResumeSessionAsync();
+        Assert.Equal(sessionId, ((ClientDispatcher)client.Dispatcher).SessionId);
+
+        await healthy.RecordProgressAsync(5);
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        while (((ClientDispatcher)client.Dispatcher).PendingRequestCount > 0 && DateTime.UtcNow < deadline)
+            await Task.Delay(15);
+        Assert.Equal(5, (await ReadBaseStateAsync(healthyId)).CompletedBuilds);
+    }
+
     // ── Helpers ──────────────────────────────────────────────────────────
 
     private static MetaClient CreateOfflineClient(
         IConnection connection,
         string playerId,
-        OfflineQueueOptions offline,
+        OfflineQueueOptions? offline,
         IConnectionHealthListener? health = null,
         ConnectionHealthOptions? healthOptions = null,
         IDesyncDiagnostics? diagnostics = null)
@@ -1033,8 +1289,10 @@ public class OfflineOptimisticQueueTests
 
         public bool NetworkAvailable = true;
         public bool DropRpcCalls;
+        public string? UnavailableEntityId;
         public bool RejectConnectWith401;
         public ConnectionSessionConnectResult? ForcedSessionConnectResult;
+        public bool StartNewFailsOnly;
         private int _sessionConnectCount;
         public int RpcSendCount => Volatile.Read(ref _rpcSendCount);
         public int SessionConnectCount => Volatile.Read(ref _sessionConnectCount);
@@ -1089,7 +1347,7 @@ public class OfflineOptimisticQueueTests
             List<SubscriptionClaim>? claimedSubscriptions, Guid clientInstanceId)
         {
             Interlocked.Increment(ref _sessionConnectCount);
-            if (ForcedSessionConnectResult != null)
+            if (ForcedSessionConnectResult != null && (!StartNewFailsOnly || mode == SessionConnectMode.StartNew))
                 return Task.FromResult(ForcedSessionConnectResult);
             return _inner.SessionConnectAsync(playerId, sessionId, lastAcknowledgedSequence, clientAppVersion,
                 clientSignatureHash, mode, lastCompletedRequestId, claimedSubscriptions, clientInstanceId);
@@ -1098,7 +1356,9 @@ public class OfflineOptimisticQueueTests
         public Task<RegisterClientSignatureResponse> RegisterClientSignatureAsync(Guid sessionId, MetaClientSignature signature)
             => _inner.RegisterClientSignatureAsync(sessionId, signature);
         public Task<ConnectionSubscribeResult> SubscribeAsync(string entityId, ushort stateTypeId)
-            => _inner.SubscribeAsync(entityId, stateTypeId);
+            => entityId == UnavailableEntityId
+                ? Task.FromResult(new ConnectionSubscribeResult { Success = false, Error = "State failed to load" })
+                : _inner.SubscribeAsync(entityId, stateTypeId);
         public Task<bool> UnsubscribeAsync(string entityId, ushort stateTypeId) => _inner.UnsubscribeAsync(entityId, stateTypeId);
         public Task<QueryCallResponse> QueryCallAsync(QueryCallRequest request) => _inner.QueryCallAsync(request);
         public Task SignalCallAsync(SignalCallRequest request) => _inner.SignalCallAsync(request);

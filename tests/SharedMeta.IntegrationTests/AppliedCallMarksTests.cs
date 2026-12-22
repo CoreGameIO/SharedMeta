@@ -25,7 +25,7 @@ public class AppliedCallMarksTests
     }
 
     [Fact]
-    public void NewInstance_ReplacesThePlayersSlot()
+    public void NewInstance_KeepsThePreviousInstancesMark()
     {
         var marks = new AppliedCallMarks();
         var now = DateTime.UtcNow.Ticks;
@@ -36,8 +36,56 @@ public class AppliedCallMarksTests
         marks.Record("p1", second, 1, now, Retention, 256);
 
         Assert.Equal(1, marks.Count);
-        Assert.Equal(0, marks.AppliedCounter("p1", first, now, Retention));
+        Assert.Equal(10, marks.AppliedCounter("p1", first, now, Retention));
         Assert.Equal(1, marks.AppliedCounter("p1", second, now, Retention));
+    }
+
+    [Fact]
+    public void PastTheInstanceCap_LeastRecentlyActiveInstanceIsDropped()
+    {
+        var marks = new AppliedCallMarks();
+        var now = DateTime.UtcNow.Ticks;
+        var ids = Enumerable.Range(0, AppliedCallMarks.MaxInstancesPerPlayer + 1).Select(_ => Guid.NewGuid()).ToArray();
+
+        for (int i = 0; i < ids.Length - 1; i++)
+            marks.Record("p1", ids[i], i + 1, now + i, null, 256);
+        // The oldest instance becomes the most recent one, so the second oldest goes.
+        marks.Record("p1", ids[0], 50, now + 100, null, 256);
+        marks.Record("p1", ids[^1], 1, now + 101, null, 256);
+
+        Assert.Equal(50, marks.AppliedCounter("p1", ids[0], now + 101, null));
+        Assert.Equal(0, marks.AppliedCounter("p1", ids[1], now + 101, null));
+        Assert.Equal(3, marks.AppliedCounter("p1", ids[2], now + 101, null));
+        Assert.Equal(1, marks.AppliedCounter("p1", ids[^1], now + 101, null));
+        Assert.Equal(1, marks.Count);
+    }
+
+    [Fact]
+    public void FormatV3_WrittenOnlyForSeveralInstances_RoundTrips_AndDamageNeverThrows()
+    {
+        var marks = new AppliedCallMarks();
+        var now = DateTime.UtcNow.Ticks;
+        var first = Guid.NewGuid();
+        var second = Guid.NewGuid();
+
+        marks.Record("p1", first, 10, now, null, 256, clientTimeTicks: now - 5);
+        marks.RecordClientTime("p2", now - 7, now, null, 256);
+        Assert.Equal((byte)2, marks.Pack()![0]);
+
+        marks.Record("p1", second, 4, now + 1, null, 256);
+        var bytes = marks.Pack()!;
+        Assert.Equal((byte)3, bytes[0]);
+
+        var restored = AppliedCallMarks.Unpack(bytes);
+        Assert.Equal(2, restored.Count);
+        Assert.Equal(10, restored.AppliedCounter("p1", first, now, null));
+        Assert.Equal(4, restored.AppliedCounter("p1", second, now, null));
+        Assert.Equal(now - 5, restored.LastClientTimeTicks("p1"));
+        Assert.Equal(now - 7, restored.LastClientTimeTicks("p2"));
+        Assert.Equal(bytes, restored.Pack());
+
+        for (int length = 0; length < bytes.Length; length++)
+            Assert.Equal(0, AppliedCallMarks.Unpack(bytes.Take(length).ToArray()).Count);
     }
 
     [Fact]

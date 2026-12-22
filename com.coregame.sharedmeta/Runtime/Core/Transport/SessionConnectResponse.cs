@@ -175,7 +175,11 @@ namespace SharedMeta.Core.Transport
     [GenerateSerializer]
     public enum SessionConnectFailureReason : byte
     {
-        /// <summary>Connect succeeded; the response carries SessionId / Annotated / etc.</summary>
+        /// <summary>
+        /// Connect succeeded; the response carries SessionId / Annotated / etc. On a failed
+        /// response: the server could not complete the connect (an internal error), and the same
+        /// request may succeed later.
+        /// </summary>
         None = 0,
         /// <summary>
         /// <see cref="SessionConnectRequest.Mode"/> was <see cref="SessionConnectMode.Resume"/>
@@ -221,6 +225,13 @@ namespace SharedMeta.Core.Transport
         /// </para>
         /// </summary>
         AuthenticationRequired = 4,
+
+        /// <summary>
+        /// The server refuses this client build: its version is outside the accepted range or below
+        /// the one the player last used, or it sent no signature where one is required. Retrying
+        /// with the same build cannot succeed. Servers before 0.56 answer <see cref="None"/> here.
+        /// </summary>
+        ClientRejected = 5,
     }
 
     /// <summary>
@@ -327,5 +338,12 @@ namespace SharedMeta.Core.Transport
         /// 0 when historical offline replay is disabled (or server does not support it).
         /// </summary>
         [Id(16), Key(16)] public long OfflineTimeWindowTicks { get; set; }
+
+        /// <summary>
+        /// Latest client time the server accepted from this player on this entity, from any device.
+        /// Calls sent with an earlier time run at this one. 0 when none, or when historical offline
+        /// replay is disabled.
+        /// </summary>
+        [Id(17), Key(17)] public long LastClientTimeTicks { get; set; }
     }
 }

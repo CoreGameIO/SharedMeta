@@ -83,5 +83,8 @@ namespace SharedMeta.Core.Transport
         /// <see cref="FeatureRequirement"/>) is set; transient failures keep the WAL intact for retry.
         /// </summary>
         [Id(16), Key(16)] public bool IsPermanentFailure { get; set; }
+
+        /// <summary>See <see cref="SubscriptionResult.LastClientTimeTicks"/>.</summary>
+        [Id(17), Key(17)] public long LastClientTimeTicks { get; set; }
     }
 }

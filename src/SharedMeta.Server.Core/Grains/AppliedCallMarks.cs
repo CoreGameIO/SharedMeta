@@ -3,24 +3,36 @@ using System.Text;
 namespace SharedMeta.Server.Core.Grains;
 
 /// <summary>
-/// Per player, the highest idempotent call an entity applied: one slot keyed by the server-set
-/// caller id, holding the client process it came from and that process's call counter.
+/// Per player, the highest idempotent call an entity applied from each of the player's recent
+/// client instances: one slot keyed by the server-set caller id, holding a call counter per instance.
 /// </summary>
 /// <remarks>
-/// One number per player is enough because a client's calls to one entity are applied in counter
+/// One number per instance is enough because a client's calls to one entity are applied in counter
 /// order — the session's ordering buffer serialises them, and a resend after a lost session replays
-/// the queue in counter order. Keying by player rather than by the client-supplied instance id keeps
-/// a player to one slot however often its app restarts, and lets no client evict another's mark.
+/// the queue in counter order. Several instances are kept because a client with a persisted offline
+/// queue resends under its old instance id after a restart, possibly after the player has played on
+/// another device. The instance id is client-supplied, so their number is bounded per player and a
+/// client can evict only its own player's marks.
 /// </remarks>
 public sealed class AppliedCallMarks
 {
-    private const byte FormatVersionV1 = 1;
-    private const byte FormatVersion = 2;
+    /// <summary>Client instances remembered per player; the least recently active is dropped past it.</summary>
+    public const int MaxInstancesPerPlayer = 8;
 
-    private struct Slot
+    private const byte FormatVersionV1 = 1;
+    private const byte FormatVersionV2 = 2;
+    private const byte FormatVersionV3 = 3;
+
+    private struct Instance
     {
-        public Guid ClientInstanceId;
+        public Guid Id;
         public long HighestCounter;
+        public long LastAppliedTicks;
+    }
+
+    private sealed class Slot
+    {
+        public readonly List<Instance> Instances = new(1);
         public long LastAppliedTicks;
         public long LastClientTimeTicks;
     }
@@ -37,30 +49,30 @@ public sealed class AppliedCallMarks
         => counter > 0 && AppliedCounter(playerId, clientInstanceId, nowTicks, retention) >= counter;
 
     /// <summary>
-    /// Highest applied counter of this client instance, or 0 (none, expired, another instance).
+    /// Highest applied counter of this client instance, or 0 (none, expired, unknown instance).
     /// When <paramref name="retention"/> is <c>null</c>, marks do not expire by age (used for
     /// single-owner <c>EntityScope.Private</c> entities).
     /// </summary>
     public long AppliedCounter(string playerId, Guid clientInstanceId, long nowTicks, TimeSpan? retention)
     {
         if (clientInstanceId == Guid.Empty || !_slots.TryGetValue(playerId, out var slot)) return 0;
-        if (slot.ClientInstanceId != clientInstanceId) return 0;
-        if (retention.HasValue && nowTicks - slot.LastAppliedTicks > retention.Value.Ticks) return 0;
-        return slot.HighestCounter;
+        var index = IndexOf(slot, clientInstanceId);
+        if (index < 0) return 0;
+        var instance = slot.Instances[index];
+        return IsExpired(instance.LastAppliedTicks, nowTicks, retention) ? 0 : instance.HighestCounter;
     }
 
     /// <summary>
     /// Highest effective <c>ServerTimeTicks</c> of client-originated calls by this player, or 0
-    /// when none has been recorded. Preserved across client restarts so a new instance id cannot
+    /// when none has been recorded. Shared by all the player's instances so a new instance id cannot
     /// rewind time backwards.
     /// </summary>
     public long LastClientTimeTicks(string playerId)
         => _slots.TryGetValue(playerId, out var slot) ? slot.LastClientTimeTicks : 0;
 
     /// <summary>
-    /// Records an applied call. A different instance id means the player's client restarted: its
-    /// old queue died with the process, so the counter starts over for the new one while preserving
-    /// the player's monotonic <see cref="LastClientTimeTicks"/> watermark.
+    /// Records an applied call. A new instance id (restarted client, another device) counts from
+    /// its own zero and leaves the marks of the player's other recent instances in place.
     /// </summary>
     public void Record(
         string playerId,
@@ -71,73 +83,85 @@ public sealed class AppliedCallMarks
         int maxCallers,
         long clientTimeTicks = 0)
     {
-        maxCallers = Math.Max(1, maxCallers);
-        if (_slots.TryGetValue(playerId, out var slot) && slot.ClientInstanceId == clientInstanceId)
+        if (!_slots.TryGetValue(playerId, out var slot))
+            _slots[playerId] = slot = new Slot();
+
+        var index = IndexOf(slot, clientInstanceId);
+        if (index >= 0)
         {
-            if (counter > slot.HighestCounter) slot.HighestCounter = counter;
-            slot.LastAppliedTicks = nowTicks;
-            if (clientTimeTicks > slot.LastClientTimeTicks) slot.LastClientTimeTicks = clientTimeTicks;
+            var instance = slot.Instances[index];
+            if (counter > instance.HighestCounter) instance.HighestCounter = counter;
+            instance.LastAppliedTicks = nowTicks;
+            slot.Instances[index] = instance;
         }
         else
         {
-            var prevClientTime = slot.LastClientTimeTicks;
-            slot = new Slot
+            slot.Instances.RemoveAll(i => IsExpired(i.LastAppliedTicks, nowTicks, retention));
+            if (slot.Instances.Count >= MaxInstancesPerPlayer)
+                slot.Instances.RemoveAt(LeastRecentlyActive(slot.Instances));
+            slot.Instances.Add(new Instance
             {
-                ClientInstanceId = clientInstanceId,
+                Id = clientInstanceId,
                 HighestCounter = counter,
                 LastAppliedTicks = nowTicks,
-                LastClientTimeTicks = Math.Max(prevClientTime, clientTimeTicks),
-            };
+            });
         }
-        _slots[playerId] = slot;
+
+        slot.LastAppliedTicks = nowTicks;
+        if (clientTimeTicks > slot.LastClientTimeTicks) slot.LastClientTimeTicks = clientTimeTicks;
         Dirty = true;
 
+        maxCallers = Math.Max(1, maxCallers);
         if (_slots.Count > maxCallers) Evict(nowTicks, retention, maxCallers);
     }
 
     /// <summary>
     /// Advances a player's monotonic client-time watermark for non-idempotent client calls on an
-    /// <c>[OfflineReplay]</c> entity without altering their idempotency counter.
+    /// <c>[OfflineReplay]</c> entity without altering their idempotency counters.
     /// </summary>
     public void RecordClientTime(string playerId, long clientTimeTicks, long nowTicks, TimeSpan? retention, int maxCallers)
     {
         if (clientTimeTicks <= 0) return;
-        maxCallers = Math.Max(1, maxCallers);
-        if (_slots.TryGetValue(playerId, out var slot))
-        {
-            if (clientTimeTicks <= slot.LastClientTimeTicks) return;
-            slot.LastClientTimeTicks = clientTimeTicks;
-            slot.LastAppliedTicks = nowTicks;
-            _slots[playerId] = slot;
-            Dirty = true;
+        if (!_slots.TryGetValue(playerId, out var slot))
+            _slots[playerId] = slot = new Slot();
+        else if (clientTimeTicks <= slot.LastClientTimeTicks)
             return;
-        }
 
-        _slots[playerId] = new Slot
-        {
-            ClientInstanceId = Guid.Empty,
-            HighestCounter = 0,
-            LastAppliedTicks = nowTicks,
-            LastClientTimeTicks = clientTimeTicks,
-        };
+        slot.LastClientTimeTicks = clientTimeTicks;
+        slot.LastAppliedTicks = nowTicks;
         Dirty = true;
 
+        maxCallers = Math.Max(1, maxCallers);
         if (_slots.Count > maxCallers) Evict(nowTicks, retention, maxCallers);
     }
+
+    private static int IndexOf(Slot slot, Guid clientInstanceId)
+    {
+        for (int i = 0; i < slot.Instances.Count; i++)
+            if (slot.Instances[i].Id == clientInstanceId) return i;
+        return -1;
+    }
+
+    private static int LeastRecentlyActive(List<Instance> instances)
+    {
+        var oldest = 0;
+        for (int i = 1; i < instances.Count; i++)
+            if (instances[i].LastAppliedTicks < instances[oldest].LastAppliedTicks) oldest = i;
+        return oldest;
+    }
+
+    private static bool IsExpired(long lastAppliedTicks, long nowTicks, TimeSpan? retention)
+        => retention.HasValue && nowTicks - lastAppliedTicks > retention.Value.Ticks;
 
     // Runs only past the cap, so a hot shared entity does not scan its slots on every call.
     private void Evict(long nowTicks, TimeSpan? retention, int maxCallers)
     {
         if (retention.HasValue)
         {
-            List<string>? drop = null;
-            foreach (var (playerId, slot) in _slots)
-            {
-                if (nowTicks - slot.LastAppliedTicks > retention.Value.Ticks)
-                    (drop ??= new List<string>()).Add(playerId);
-            }
-            if (drop != null)
-                foreach (var playerId in drop) _slots.Remove(playerId);
+            foreach (var playerId in _slots
+                         .Where(kv => IsExpired(kv.Value.LastAppliedTicks, nowTicks, retention))
+                         .Select(kv => kv.Key).ToList())
+                _slots.Remove(playerId);
         }
 
         var excess = _slots.Count - maxCallers;
@@ -151,41 +175,71 @@ public sealed class AppliedCallMarks
         Dirty = false;
         if (_slots.Count == 0) return null;
 
-        // Rolling-deploy compatibility: emit v1 whenever no slot carries a LastClientTimeTicks
-        // watermark (i.e. all entities without [OfflineReplay]), so older 0.55 silos still read
-        // their idempotency marks intact during rollout or rollback.
-        bool writeV2 = false;
+        // An older silo reads only the versions it knows and drops the marks of any other, so the
+        // oldest version able to carry the data is written: v1 has one instance per player, v2 adds
+        // the client-time watermark, v3 several instances.
+        var version = FormatVersionV1;
         foreach (var slot in _slots.Values)
         {
-            if (slot.LastClientTimeTicks > 0)
+            if (slot.Instances.Count > 1)
             {
-                writeV2 = true;
+                version = FormatVersionV3;
                 break;
             }
+            if (slot.LastClientTimeTicks > 0) version = FormatVersionV2;
         }
 
-        byte version = writeV2 ? FormatVersion : FormatVersionV1;
-        using var stream = new MemoryStream(1 + 4 + _slots.Count * (writeV2 ? 56 : 48));
+        using var stream = new MemoryStream(1 + 4 + _slots.Count * 64);
         using (var writer = new BinaryWriter(stream, Encoding.UTF8, leaveOpen: true))
         {
             writer.Write(version);
             writer.Write(_slots.Count);
-            Span<byte> guid = stackalloc byte[16];
             foreach (var (playerId, slot) in _slots)
             {
                 writer.Write(playerId);
-                slot.ClientInstanceId.TryWriteBytes(guid);
-                writer.Write(guid);
-                writer.Write(slot.HighestCounter);
-                writer.Write(slot.LastAppliedTicks);
-                if (writeV2) writer.Write(slot.LastClientTimeTicks);
+                if (version == FormatVersionV3)
+                {
+                    writer.Write(slot.LastAppliedTicks);
+                    writer.Write(slot.LastClientTimeTicks);
+                    writer.Write((byte)slot.Instances.Count);
+                    foreach (var instance in slot.Instances) WriteInstance(writer, instance);
+                }
+                else
+                {
+                    // A slot holding only a watermark has no instance.
+                    WriteInstance(writer, slot.Instances.Count > 0
+                        ? slot.Instances[0]
+                        : new Instance { LastAppliedTicks = slot.LastAppliedTicks });
+                    if (version == FormatVersionV2) writer.Write(slot.LastClientTimeTicks);
+                }
             }
         }
         return stream.ToArray();
     }
 
+    private static void WriteInstance(BinaryWriter writer, in Instance instance)
+    {
+        Span<byte> guid = stackalloc byte[16];
+        instance.Id.TryWriteBytes(guid);
+        writer.Write(guid);
+        writer.Write(instance.HighestCounter);
+        writer.Write(instance.LastAppliedTicks);
+    }
+
+    private static Instance ReadInstance(BinaryReader reader)
+    {
+        var guidBytes = reader.ReadBytes(16);
+        if (guidBytes.Length != 16) throw new EndOfStreamException();
+        return new Instance
+        {
+            Id = new Guid(guidBytes),
+            HighestCounter = reader.ReadInt64(),
+            LastAppliedTicks = reader.ReadInt64(),
+        };
+    }
+
     /// <summary>
-    /// Reads packed marks (v1 or v2). An unknown format or a damaged record yields no marks: losing
+    /// Reads packed marks (v1–v3). An unknown format or a damaged record yields no marks: losing
     /// them costs only the protection against a duplicate resend, never the entity.
     /// </summary>
     public static AppliedCallMarks Unpack(byte[]? bytes)
@@ -193,29 +247,34 @@ public sealed class AppliedCallMarks
         var marks = new AppliedCallMarks();
         if (bytes == null || bytes.Length == 0) return marks;
         var version = bytes[0];
-        if (version != FormatVersionV1 && version != FormatVersion) return marks;
+        if (version is not (FormatVersionV1 or FormatVersionV2 or FormatVersionV3)) return marks;
         try
         {
             using var reader = new BinaryReader(new MemoryStream(bytes, 1, bytes.Length - 1), Encoding.UTF8);
             var count = reader.ReadInt32();
-            // Each v1 slot takes at least 33 bytes (empty id + guid + two longs); v2 takes 41 (+ LastClientTimeTicks).
-            var minSlotBytes = version == FormatVersionV1 ? 33 : 41;
+            // Smallest slot, with an empty player id: v1 guid + two longs, v2 one long more,
+            // v3 two longs and an instance count of zero.
+            var minSlotBytes = version switch { FormatVersionV1 => 33, FormatVersionV2 => 41, _ => 18 };
             if (count < 0 || count > (bytes.Length - 5) / minSlotBytes) return marks;
             for (int i = 0; i < count; i++)
             {
                 var playerId = reader.ReadString();
-                var guidBytes = reader.ReadBytes(16);
-                if (guidBytes.Length != 16) throw new EndOfStreamException();
-                var counter = reader.ReadInt64();
-                var ticks = reader.ReadInt64();
-                var lastClientTimeTicks = version == FormatVersion ? reader.ReadInt64() : 0;
-                marks._slots[playerId] = new Slot
+                var slot = new Slot();
+                if (version == FormatVersionV3)
                 {
-                    ClientInstanceId = new Guid(guidBytes),
-                    HighestCounter = counter,
-                    LastAppliedTicks = ticks,
-                    LastClientTimeTicks = lastClientTimeTicks,
-                };
+                    slot.LastAppliedTicks = reader.ReadInt64();
+                    slot.LastClientTimeTicks = reader.ReadInt64();
+                    var instances = reader.ReadByte();
+                    for (int n = 0; n < instances; n++) slot.Instances.Add(ReadInstance(reader));
+                }
+                else
+                {
+                    var instance = ReadInstance(reader);
+                    slot.LastAppliedTicks = instance.LastAppliedTicks;
+                    if (instance.Id != Guid.Empty) slot.Instances.Add(instance);
+                    if (version == FormatVersionV2) slot.LastClientTimeTicks = reader.ReadInt64();
+                }
+                marks._slots[playerId] = slot;
             }
         }
         catch (Exception ex) when (ex is IOException or FormatException or ArgumentException or OverflowException)

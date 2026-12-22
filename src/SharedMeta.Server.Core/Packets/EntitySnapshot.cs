@@ -44,5 +44,8 @@ namespace SharedMeta.Server.Core.Grains
         /// Effective <c>[OfflineReplay]</c> historical time window in ticks for this entity (0 = disabled).
         /// </summary>
         [Id(9)] public long OfflineTimeWindowTicks { get; set; }
+
+        /// <summary>See <see cref="SubscriptionResult.LastClientTimeTicks"/>.</summary>
+        [Id(10)] public long LastClientTimeTicks { get; set; }
     }
 }

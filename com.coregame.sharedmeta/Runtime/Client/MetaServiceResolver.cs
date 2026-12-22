@@ -556,8 +556,8 @@ namespace SharedMeta.Client
         private async Task<EntityConnection> CreateConnectionAsync(string entityId, MetaServiceConfig config, PendingSubscribe? pending = null)
         {
             var subResult = await _networkFactory(entityId, StateKey(config.StateType));
-            if (subResult.IsOfflineCheckpoint && pending != null)
-                pending.IsOfflineCheckpoint = true;
+            if (pending != null && (subResult.IsOfflineCheckpoint || subResult.CallsToReplay is { Count: > 0 }))
+                pending.ReplaysQueuedCalls = true;
 
             object initialState;
             if (subResult.StateBytes != null && subResult.StateBytes.Length > 0)
@@ -607,25 +607,21 @@ namespace SharedMeta.Client
             // receive every state update.
             connection.SubscribeBroadcasts(_serializer, ResolvePatchApplier(config), LookupConfigByMethodId, this, InstallStateResync, SharesEntityId);
 
-            if (subResult.IsOfflineCheckpoint)
-            {
-                var walCalls = subResult.ColdOfflineWalCalls
-                    ?? ColdOfflineWalProvider?.Invoke(entityId, StateKey(config.StateType), subResult.OfflineCheckpointAppliedCallCounter);
-                if (walCalls is { Count: > 0 })
-                {
-                    ReplayColdOfflineWal(connection, walCalls);
-                }
-            }
+            var queuedCalls = subResult.CallsToReplay;
+            if (queuedCalls == null && subResult.IsOfflineCheckpoint)
+                queuedCalls = ColdOfflineWalProvider?.Invoke(entityId, StateKey(config.StateType), subResult.OfflineCheckpointAppliedCallCounter);
+            if (queuedCalls is { Count: > 0 })
+                ReplayQueuedCalls(connection, queuedCalls);
 
             return connection;
         }
 
         // Materializes every registered API client for connection.StateType so a multi-service
-        // entity can Repredict all of its persisted WAL calls in strict CallCounter order before
-        // the connection is exposed to game code.
-        private void ReplayColdOfflineWal(
+        // entity can Repredict all of its queued calls in the order they were made before the
+        // connection is exposed to game code.
+        private void ReplayQueuedCalls(
             EntityConnection connection,
-            IReadOnlyList<(ushort MethodId, ReadOnlyMemory<byte> Payload, long ServerTimeTicks)> walCalls)
+            IReadOnlyList<(ushort MethodId, ReadOnlyMemory<byte> Payload, long ServerTimeTicks)> calls)
         {
             List<(Type ApiClientType, MetaServiceConfig Config)> stateServices;
             lock (_lock)
@@ -676,8 +672,8 @@ namespace SharedMeta.Client
             }
 
             Core.Logging.MetaLog.Info(
-                $"[MetaServiceResolver] Replaying {walCalls.Count} persisted WAL call(s) on offline checkpoint of {connection.EntityId} ({connection.StateType.Name})");
-            foreach (var (methodId, payload, serverTimeTicks) in walCalls)
+                $"[MetaServiceResolver] Replaying {calls.Count} queued call(s) on the initial state of {connection.EntityId} ({connection.StateType.Name})");
+            foreach (var (methodId, payload, serverTimeTicks) in calls)
             {
                 bool handled = false;
                 foreach (var client in repredictors)
@@ -693,7 +689,7 @@ namespace SharedMeta.Client
                     catch (Exception ex)
                     {
                         Core.Logging.MetaLog.Error(
-                            $"[MetaServiceResolver] Cold offline WAL replay of methodId={methodId} on {connection.EntityId} threw: {ex.Message}", ex);
+                            $"[MetaServiceResolver] Replay of queued methodId={methodId} on {connection.EntityId} threw: {ex.Message}", ex);
                         handled = true;
                         break;
                     }
@@ -701,7 +697,7 @@ namespace SharedMeta.Client
                 if (!handled)
                 {
                     Core.Logging.MetaLog.Warning(
-                        $"[MetaServiceResolver] No API client of {connection.EntityId} ({connection.StateType.Name}) handled cold offline WAL methodId={methodId}");
+                        $"[MetaServiceResolver] No API client of {connection.EntityId} ({connection.StateType.Name}) handled queued methodId={methodId}");
                 }
             }
         }
@@ -747,7 +743,7 @@ namespace SharedMeta.Client
                         : null;
 
                     List<ConfigVersionEntry>? configVersions = null;
-                    if (connection.Configs is { Entries.Count: > 0 } cfg)
+                    if (connection.Configs is { Entries: { Count: > 0 } } cfg)
                     {
                         var entries = cfg.Entries;
                         configVersions = new List<ConfigVersionEntry>(entries.Count);
@@ -1233,10 +1229,10 @@ namespace SharedMeta.Client
         /// </summary>
         public async Task ApplySubscriptionVerdictsAsync(List<Core.Transport.SubscriptionResult> verdicts)
         {
-            // If a background reconnect finishes while an entity is mid-hydration from a local
-            // offline checkpoint (awaiting cached config loading), let that local hydration land
-            // in _connections first so the server's Refreshed snapshot and subsequent Repredict
-            // apply on top of it rather than racing and leaving stale offline state installed.
+            // If a background reconnect finishes while an entity is mid-hydration with queued calls
+            // to replay or from a local offline checkpoint (awaiting config loading), let that local
+            // hydration land in _connections first so the server's Refreshed snapshot and subsequent
+            // Repredict apply on top of it rather than racing and leaving stale state installed.
             List<Task>? inFlightOfflineHydrations = null;
             lock (_lock)
             {
@@ -1249,7 +1245,7 @@ namespace SharedMeta.Client
                             || !_byStateTypeName.TryGetValue(v.StateTypeName, out var stateEntry))
                             continue;
                         if (_pendingSubscribes.TryGetValue((v.EntityId, stateEntry.Config.StateType), out var pendingSub)
-                            && pendingSub.IsOfflineCheckpoint)
+                            && pendingSub.ReplaysQueuedCalls)
                         {
                             (inFlightOfflineHydrations ??= new List<Task>()).Add(pendingSub.Completion.Task);
                         }
@@ -1724,8 +1720,8 @@ namespace SharedMeta.Client
                 new TaskCompletionSource<EntityConnection>(TaskCreationOptions.RunContinuationsAsynchronously);
             // DisconnectAsync ends the server-side subscription too; a session restart has none left to end.
             public bool UnsubscribeOnCancel;
-            // True once _networkFactory returned a local offline checkpoint (no wire await pending).
-            public volatile bool IsOfflineCheckpoint;
+            // Set once _networkFactory returned state on which queued calls are replayed locally.
+            public volatile bool ReplaysQueuedCalls;
         }
 
         private class EntityConnection : IDisposable

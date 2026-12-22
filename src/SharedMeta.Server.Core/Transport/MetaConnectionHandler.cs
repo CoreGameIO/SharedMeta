@@ -373,6 +373,7 @@ namespace SharedMeta.Server.Core.Transport
                     AugmentedCapabilities = v.AugmentedCapabilities,
                     AppliedCallCounter = v.AppliedCallCounter,
                     OfflineTimeWindowTicks = v.OfflineTimeWindowTicks,
+                    LastClientTimeTicks = v.LastClientTimeTicks,
                 });
             }
             return wire;
@@ -435,6 +436,7 @@ namespace SharedMeta.Server.Core.Transport
                     return new SessionConnectResponse
                     {
                         Success = false,
+                        FailureReason = SessionConnectFailureReason.ClientRejected,
                         Error = "ClientSignature is required (server rejects Hash=0). Wire the generated " +
                                 "MetaClientSignature on MetaClientOptions.ClientSignature."
                     };
@@ -459,6 +461,7 @@ namespace SharedMeta.Server.Core.Transport
                         return new SessionConnectResponse
                         {
                             Success = false,
+                            FailureReason = SessionConnectFailureReason.ClientRejected,
                             Error = versionResult.Error,
                             ServerVersion = versionResult.ServerVersion,
                             MinClientVersion = versionResult.MinClientVersion,
@@ -487,6 +490,7 @@ namespace SharedMeta.Server.Core.Transport
                         return new SessionConnectResponse
                         {
                             Success = false,
+                            FailureReason = SessionConnectFailureReason.ClientRejected,
                             Error = $"Your profile was last used on a newer client version " +
                                     $"({versionCheck.MaxVersion}). Please upgrade your app to continue.",
                             MinClientVersion = versionCheck.MaxVersion
@@ -761,6 +765,7 @@ namespace SharedMeta.Server.Core.Transport
                     AppliedCallCounter = result.AppliedCallCounter,
                     LastDispatchedRequestId = result.LastDispatchedRequestId,
                     OfflineTimeWindowTicks = result.OfflineTimeWindowTicks,
+                    LastClientTimeTicks = result.LastClientTimeTicks,
                     IsPermanentFailure = result.IsPermanentFailure || result.FeatureRequirement != null,
                 };
             }
@@ -1633,6 +1638,9 @@ namespace SharedMeta.Server.Core.Transport
             if (skew <= TimeSpan.Zero) return clientTicks;
 
             var now = DateTime.UtcNow.Ticks;
+            // No time was sent. Read as an old time, it would run an offline-replay call at the start
+            // of the window.
+            if (clientTicks <= 0) return now;
             var delta = clientTicks - now;
 
             if (allowOfflineWindow && _serverSignature != null)
@@ -1643,15 +1651,19 @@ namespace SharedMeta.Server.Core.Transport
                 if (offlineWindowTicks > 0)
                 {
                     // Historical offline timestamps may trail silo time up to offlineWindowTicks,
-                    // while future timestamps remain strictly bounded by MaxClientTimeSkew.
-                    if (delta <= skew.Ticks && -delta <= offlineWindowTicks)
+                    // while future timestamps remain strictly bounded by MaxClientTimeSkew. The skew
+                    // extends the window too: the client moves older calls to the start of the window
+                    // before sending them, and the window moves on while they travel.
+                    if (delta <= skew.Ticks && -delta <= offlineWindowTicks + skew.Ticks)
                         return clientTicks;
 
                     var reportedWindowSeconds = delta > 0 ? skew.TotalSeconds : TimeSpan.FromTicks(offlineWindowTicks).TotalSeconds;
                     _logger.ClientTimeClamped(
                         PlayerId ?? _connectionId, serverMethodId,
                         TimeSpan.FromTicks(delta).TotalSeconds, reportedWindowSeconds);
-                    return now;
+                    // Not "now" for an old call: later calls cannot run before it, so all of them
+                    // would lose the time that passed between them.
+                    return delta > 0 ? now : now - offlineWindowTicks;
                 }
             }
 

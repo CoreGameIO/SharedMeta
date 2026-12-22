@@ -161,33 +161,44 @@ namespace SharedMeta.Transport.BestHttp
 
             var protocol = _options.Protocol ?? new JsonProtocol(new LitJsonEncoder());
 
-            _hub = new HubConnection(new Uri(_options.ServerUrl), protocol, hubOptions);
+            // A hub that is still retrying on its own would report its reconnect or its end as if it
+            // were the new connection.
+            var previous = _hub;
+            var hub = new HubConnection(new Uri(_options.ServerUrl), protocol, hubOptions);
+            _hub = hub;
+            bool IsCurrent() => ReferenceEquals(hub, _hub);
+            previous?.StartClose();
 
             // Configure automatic reconnect with delays
             if (_options.MaxReconnectAttempts > 0)
             {
-                _hub.ReconnectPolicy = new DefaultRetryPolicy(_options.ReconnectDelays);
+                hub.ReconnectPolicy = new DefaultRetryPolicy(_options.ReconnectDelays);
             }
 
             if (_options.AccessTokenProvider != null)
             {
-                _hub.AuthenticationProvider = new BestHttpTokenAuthProvider(_options.AccessTokenProvider);
+                hub.AuthenticationProvider = new BestHttpTokenAuthProvider(_options.AccessTokenProvider);
             }
             else if (!string.IsNullOrEmpty(_options.AccessToken))
             {
-                _hub.AuthenticationProvider = new BestHttpTokenAuthProvider(_options.AccessToken!);
+                hub.AuthenticationProvider = new BestHttpTokenAuthProvider(_options.AccessToken!);
             }
 
             // Subscribe to hub events from server
-            _hub.On<SessionResponse>(nameof(IMetaHubClient.ReceiveBroadcast), OnReceiveBroadcast);
-            _hub.On<SessionNotice>(nameof(IMetaHubClient.ReceiveNotice), notice => OnNotice?.Invoke(notice));
-            _hub.On<string>(nameof(IMetaHubClient.SessionTerminated), msg => OnSessionTerminated?.Invoke(msg));
-            _hub.On<string>(nameof(IMetaHubClient.EntityDeactivating), OnEntityDeactivating);
-            _hub.On<string>(nameof(IMetaHubClient.RequireSessionReconnect), msg => OnRequireSessionReconnect?.Invoke(msg));
+            hub.On<SessionResponse>(nameof(IMetaHubClient.ReceiveBroadcast), response => { if (IsCurrent()) OnReceiveBroadcast(response); });
+            hub.On<SessionNotice>(nameof(IMetaHubClient.ReceiveNotice), notice => { if (IsCurrent()) OnNotice?.Invoke(notice); });
+            hub.On<string>(nameof(IMetaHubClient.SessionTerminated), msg => { if (IsCurrent()) OnSessionTerminated?.Invoke(msg); });
+            hub.On<string>(nameof(IMetaHubClient.EntityDeactivating), entityId => { if (IsCurrent()) OnEntityDeactivating(entityId); });
+            hub.On<string>(nameof(IMetaHubClient.RequireSessionReconnect), msg => { if (IsCurrent()) OnRequireSessionReconnect?.Invoke(msg); });
 
             // Lifecycle events
-            _hub.OnConnected += hub =>
+            hub.OnConnected += _ =>
             {
+                if (!IsCurrent())
+                {
+                    tcs.TrySetException(new Exception("SignalR connection was replaced by a newer one"));
+                    return;
+                }
                 _connectionId = hub.NegotiationResult?.ConnectionId
                     ?? Guid.NewGuid().ToString("N").Substring(0, 8);
                 _proxy = new BestHttpMetaHubProxy(hub);
@@ -195,10 +206,11 @@ namespace SharedMeta.Transport.BestHttp
                 tcs.TrySetResult(true);
             };
 
-            _hub.OnError += (hub, error) =>
+            hub.OnError += (_, error) =>
             {
-                MetaLog.Error($"[BestHttpSignalR] Error: {error}");
                 tcs.TrySetException(new Exception($"SignalR connection failed: {error}"));
+                if (!IsCurrent()) return;
+                MetaLog.Error($"[BestHttpSignalR] Error: {error}");
 
                 // 0.26.3+: Safety net — BestHTTP's "No more reconnect attempt!" path doesn't
                 // always fire OnClosed; the hub transitions to ConnectionStates.Closed and only
@@ -212,8 +224,11 @@ namespace SharedMeta.Transport.BestHttp
                 }
             };
 
-            _hub.OnClosed += hub =>
+            hub.OnClosed += _ =>
             {
+                // Closed while still connecting: nothing else completes the task.
+                tcs.TrySetException(new Exception("SignalR connection was closed before it was established"));
+                if (!IsCurrent()) return;
                 if (_disconnectedEmitted) return;     // safety-net path already fired from OnError
                 _disconnectedEmitted = true;
                 // 0.26.3+: BestHTTP fires OnClosed for both user-initiated DisconnectAsync
@@ -225,20 +240,22 @@ namespace SharedMeta.Transport.BestHttp
                 OnDisconnected?.Invoke(reason);
             };
 
-            _hub.OnReconnecting += (hub, error) =>
+            hub.OnReconnecting += (_, error) =>
             {
+                if (!IsCurrent()) return;
                 MetaLog.Info($"[BestHttpSignalR] Reconnecting... ({error})");
                 OnReconnecting?.Invoke();
             };
 
-            _hub.OnReconnected += hub =>
+            hub.OnReconnected += _ =>
             {
+                if (!IsCurrent()) return;
                 _connectionId = hub.NegotiationResult?.ConnectionId ?? _connectionId;
                 MetaLog.Info($"[BestHttpSignalR] Reconnected with ID: {_connectionId}");
                 OnReconnected?.Invoke();
             };
 
-            _hub.StartConnect();
+            hub.StartConnect();
             return tcs.Task;
         }
 
@@ -360,6 +377,7 @@ namespace SharedMeta.Transport.BestHttp
                 AppliedCallCounter = response.AppliedCallCounter,
                 LastDispatchedRequestId = response.LastDispatchedRequestId,
                 OfflineTimeWindowTicks = response.OfflineTimeWindowTicks,
+                LastClientTimeTicks = response.LastClientTimeTicks,
                 IsPermanentFailure = response.IsPermanentFailure,
             };
         }

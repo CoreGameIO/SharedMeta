@@ -95,6 +95,34 @@ public class PlayerIdentityValidationTests
     }
 
     [Fact(Timeout = 30_000)]
+    public async Task RefusedClientBuild_AndServerError_AreToldApart()
+    {
+        var player = "refusal-" + Guid.NewGuid().ToString("N")[..8];
+        var newer = ConnectRequest(player);
+        newer.ClientVersion = "2.0.0";
+        Assert.True((await CreateHandler(new MetaTransportOptions(), null).SessionConnectAsync(newer)).Success);
+
+        var downgrade = await CreateHandler(new MetaTransportOptions(), null).SessionConnectAsync(ConnectRequest(player));
+        Assert.False(downgrade.Success);
+        Assert.Equal(SessionConnectFailureReason.ClientRejected, downgrade.FailureReason);
+
+        var unsigned = await CreateHandler(new MetaTransportOptions { RequireClientSignature = true }, null)
+            .SessionConnectAsync(newer);
+        Assert.False(unsigned.Success);
+        Assert.Equal(SessionConnectFailureReason.ClientRejected, unsigned.FailureReason);
+
+        var error = await CreateHandler(new MetaTransportOptions { RequireAuthentication = true }, new ThrowingValidator())
+            .SessionConnectAsync(newer);
+        Assert.False(error.Success);
+        Assert.Equal(SessionConnectFailureReason.None, error.FailureReason);
+    }
+
+    private sealed class ThrowingValidator : IPlayerIdentityValidator
+    {
+        public Task<bool> ExistsAsync(string playerId) => throw new TimeoutException("auth store timeout");
+    }
+
+    [Fact(Timeout = 30_000)]
     public async Task KnownIdentity_Connects()
     {
         var player = "known-" + Guid.NewGuid().ToString("N")[..8];

@@ -78,6 +78,14 @@ namespace SharedMeta.Client
         public WalVersionMismatchPolicy VersionMismatchPolicy { get; set; } = WalVersionMismatchPolicy.DrainWithOldSignature;
 
         /// <summary>
+        /// How many times one <see cref="MetaClient.ConnectAsync()"/> tries to send the previous
+        /// build's WAL when the server answers with a temporary error. A lost connection is not
+        /// retried here. When every attempt fails, <c>ConnectAsync</c> throws
+        /// <see cref="OfflineWalDrainException"/> and the WAL stays on disk. Default: 3.
+        /// </summary>
+        public int DrainAttempts { get; set; } = 3;
+
+        /// <summary>
         /// Optional maximum age of persisted WAL entries loaded at startup. Entries older than
         /// this are dropped via <see cref="IOfflineSyncListener.OnWalExpired"/>. Default:
         /// <c>null</c> (no client-side expiry — safe for <c>EntityScope.Private</c> entities whose
@@ -148,6 +156,33 @@ namespace SharedMeta.Client
         {
             QueuedCount = queuedCount;
             MaxQueuedCalls = maxQueuedCalls;
+        }
+    }
+
+    /// <summary>
+    /// Thrown by <see cref="MetaClient.ConnectAsync()"/> when the offline progress saved on the
+    /// device could not be sent. The progress is kept: call <c>ConnectAsync</c> again to retry, or
+    /// <see cref="MetaClient.DiscardOfflineProgressAsync"/> first to continue without it.
+    /// </summary>
+    public sealed class OfflineWalDrainException : System.IO.IOException
+    {
+        /// <summary>
+        /// True when the server answered and failed: retrying helps only once the server recovers.
+        /// False when the connection was lost, which says nothing about the saved progress.
+        /// </summary>
+        public bool ServerResponded { get; }
+
+        /// <summary>
+        /// Saved calls the server has not confirmed. Can include calls it already applied when the
+        /// failure came before the server reported them.
+        /// </summary>
+        public int UnconfirmedCalls { get; }
+
+        public OfflineWalDrainException(string reason, int unconfirmedCalls, bool serverResponded, Exception? inner = null)
+            : base($"Offline progress was not sent ({unconfirmedCalls} call(s) kept on the device): {reason}", inner)
+        {
+            UnconfirmedCalls = unconfirmedCalls;
+            ServerResponded = serverResponded;
         }
     }
 }

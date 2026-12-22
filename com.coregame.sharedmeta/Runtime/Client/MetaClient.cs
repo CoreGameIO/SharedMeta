@@ -391,7 +391,7 @@ namespace SharedMeta.Client
             _resolver = new MetaServiceResolver(
                 async (entityId, stateTypeName) =>
                 {
-                    var (connectResponse, isOfflineCheckpoint, offlineAppliedCounter, coldWalCalls) =
+                    var (connectResponse, isOfflineCheckpoint, offlineAppliedCounter, callsToReplay) =
                         await _dispatcher.SubscribeWithOfflineInfoAsync(entityId, stateTypeName);
                     var network = new DispatcherNetworkAdapter(_dispatcher, Serializer, entityId, () => _dispatcher.ServerTimeTicks, stateTypeName)
                     {
@@ -412,7 +412,7 @@ namespace SharedMeta.Client
                         ConfigVersions = connectResponse.ConfigVersions,
                         IsOfflineCheckpoint = isOfflineCheckpoint,
                         OfflineCheckpointAppliedCallCounter = offlineAppliedCounter,
-                        ColdOfflineWalCalls = coldWalCalls,
+                        CallsToReplay = callsToReplay,
                     };
                 },
                 Serializer,
@@ -444,7 +444,16 @@ namespace SharedMeta.Client
         /// set, a transient server failure while re-subscribing entities that have a persisted offline WAL
         /// leaves the client in <see cref="ConnectionStatus.WaitingForNetwork"/> with
         /// <see cref="IsSessionConnected"/> = <c>false</c>; the WAL stays on disk and is sent on the next reconnect.
-        /// Check <see cref="IsSessionConnected"/> after the call.
+        /// The same holds for a call made in <see cref="ConnectionStatus.WaitingForNetwork"/> whose attempt
+        /// ends waiting again. Check <see cref="IsSessionConnected"/> after the call.
+        /// <para>
+        /// Throws <see cref="MetaSessionConnectException"/> with the reason when the server refuses the session.
+        /// </para>
+        /// <para>
+        /// Throws <see cref="OfflineWalDrainException"/> when progress saved by a previous app build
+        /// could not be sent after <see cref="OfflineQueueOptions.DrainAttempts"/> attempts. It is kept;
+        /// <see cref="DiscardOfflineProgressAsync"/> lets the player continue without it.
+        /// </para>
         /// </remarks>
         public Task ConnectAsync() => ConnectAsync(CancellationToken.None);
 
@@ -458,6 +467,7 @@ namespace SharedMeta.Client
         /// </remarks>
         public async Task ConnectAsync(CancellationToken cancellationToken)
         {
+            await WaitForAbandonedConnectAsync(cancellationToken);
             try
             {
                 await ConnectCoreAsync(cancellationToken);
@@ -488,6 +498,111 @@ namespace SharedMeta.Client
 
         private async Task ConnectCoreAsync(CancellationToken cancellationToken = default)
         {
+            if (!_dispatcher.IsWaitingForNetwork && !_dispatcher.IsFinishingRecovery)
+            {
+                await ConnectNewSessionAsync(cancellationToken);
+                return;
+            }
+
+            // The background probe may be connecting or sending the queue right now; a second new
+            // session would replace the first one.
+            if (!await _dispatcher.TryBlockRecoveryAsync(TimeSpan.FromSeconds(30), cancellationToken))
+                throw new TimeoutException("A reconnect attempt is still running.");
+            try
+            {
+                if (_dispatcher.IsSessionConnected && Connection.IsConnected) return;
+                if (!Connection.IsConnected)
+                    await Connection.ConnectAsync();
+                cancellationToken.ThrowIfCancellationRequested();
+                if (!await _dispatcher.TryResumeLostSessionAsync())
+                    await ConnectNewSessionAsync(cancellationToken);
+            }
+            finally
+            {
+                _dispatcher.UnblockRecovery();
+            }
+        }
+
+        /// <summary>
+        /// Queues the calls saved in the offline storage for the session about to start. Calls saved
+        /// by another app build are sent here, under that build's signature.
+        /// </summary>
+        private async Task LoadSavedCallsAsync(CancellationToken cancellationToken)
+        {
+            var offline = _dispatcher.OfflineOptions;
+            if (offline?.Storage is not { IsAvailable: true } storage) return;
+
+            var header = storage.LoadHeader(PlayerId);
+            var walEntries = storage.LoadWalEntries(PlayerId);
+            if (walEntries.Count == 0) return;
+
+            var effectiveSig = GetEffectiveClientSignature();
+            var curSigHash = effectiveSig?.SignatureHash ?? 0UL;
+            var checkpoints = storage.LoadAllCheckpoints(PlayerId);
+            header ??= TryRecoverMissingWalHeader(storage, walEntries, checkpoints, effectiveSig, curSigHash);
+            var versionMatch = header != null
+                && header.ClientSignatureHash == curSigHash
+                && string.Equals(header.ClientAppVersion ?? "", ClientAppVersion ?? "", StringComparison.Ordinal);
+
+            cancellationToken.ThrowIfCancellationRequested();
+            if (versionMatch)
+            {
+                _dispatcher.InitializeFromOfflineStorage(
+                    header, walEntries, checkpoints, ClientAppVersion, enterWaitingForNetwork: false);
+                return;
+            }
+
+            DropExpiredCalls(offline, storage, walEntries);
+            for (int attempt = 1; ; attempt++)
+            {
+                OfflineWalDrainException? failure;
+                var unsent = walEntries.Count;
+                try
+                {
+                    failure = await OfflineWalDrainer.DrainAsync(
+                        Connection,
+                        Serializer,
+                        storage,
+                        PlayerId,
+                        header ?? new OfflineWalHeader { PlayerId = PlayerId },
+                        walEntries,
+                        offline.VersionMismatchPolicy,
+                        offline.SyncListener,
+                        _dispatcher.IsTransientError);
+                }
+                finally
+                {
+                    // Calls this attempt settled must not be reported as dropped again by the next connect.
+                    if (walEntries.Count > 0 && walEntries.Count < unsent)
+                        storage.RewriteWalEntries(PlayerId, walEntries);
+                }
+                if (failure == null) return;
+                if (!failure.ServerResponded || attempt >= offline.DrainAttempts) throw failure;
+
+                await Task.Delay(TimeSpan.FromSeconds(attempt), cancellationToken);
+                if (!Connection.IsConnected)
+                    await Connection.ConnectAsync();
+            }
+        }
+
+        // Past MaxWalAge the server may have forgotten that it applied a call and would run it again.
+        private void DropExpiredCalls(OfflineQueueOptions offline, IOfflineStorage storage, List<OfflineWalEntry> walEntries)
+        {
+            if (offline.MaxWalAge is not { } maxAge || maxAge <= TimeSpan.Zero) return;
+            var cutoffTicks = DateTime.UtcNow.Ticks - maxAge.Ticks;
+            var expired = walEntries.RemoveAll(e => e.CreatedAtUtcTicks > 0 && e.CreatedAtUtcTicks < cutoffTicks);
+            if (expired == 0) return;
+
+            // With no entry left the drainer clears the files.
+            if (walEntries.Count > 0)
+                storage.RewriteWalEntries(PlayerId, walEntries);
+            try { offline.SyncListener?.OnWalExpired(expired); }
+            catch (Exception ex) { SharedMeta.Core.Logging.MetaLog.Error($"[MetaClient] OfflineSyncListener.OnWalExpired threw: {ex.Message}", ex); }
+        }
+
+        private async Task ConnectNewSessionAsync(CancellationToken cancellationToken)
+        {
+            bool wasWaitingForNetwork = _dispatcher.IsWaitingForNetwork;
 #if SHAREDMETA_CLIENT_TELEMETRY
             SharedMeta.Client.Telemetry.SharedMetaClientMeters.ConnectionStateTransition.Add(1,
                 new KeyValuePair<string, object?>("from", "disconnected"),
@@ -509,49 +624,8 @@ namespace SharedMeta.Client
 
                 _dispatcher.PlayerId = PlayerId;
 
-                List<(string EntityId, string StateTypeName)>? walEntitiesToDrain = null;
-                var offline = _dispatcher.OfflineOptions;
-                if (offline?.Storage is { IsAvailable: true } storage)
-                {
-                    var header = storage.LoadHeader(PlayerId);
-                    var walEntries = storage.LoadWalEntries(PlayerId);
-                    if (walEntries.Count > 0)
-                    {
-                        var effectiveSig = GetEffectiveClientSignature();
-                        var curSigHash = effectiveSig?.SignatureHash ?? 0UL;
-                        var checkpoints = storage.LoadAllCheckpoints(PlayerId);
-                        header ??= TryRecoverMissingWalHeader(storage, walEntries, checkpoints, effectiveSig, curSigHash);
-                        var versionMatch = header != null
-                            && header.ClientSignatureHash == curSigHash
-                            && string.Equals(header.ClientAppVersion ?? "", ClientAppVersion ?? "", StringComparison.Ordinal);
-
-                        if (!versionMatch)
-                        {
-                            cancellationToken.ThrowIfCancellationRequested();
-                            var drained = await OfflineWalDrainer.DrainAsync(
-                                Connection,
-                                Serializer,
-                                storage,
-                                PlayerId,
-                                header ?? new OfflineWalHeader { PlayerId = PlayerId },
-                                walEntries,
-                                offline.VersionMismatchPolicy,
-                                offline.SyncListener);
-                            if (!drained)
-                                throw new System.IO.IOException("Failed to drain previous-version offline WAL due to a transient transport error.");
-                        }
-                        else
-                        {
-                            cancellationToken.ThrowIfCancellationRequested();
-                            walEntitiesToDrain = _dispatcher.InitializeFromOfflineStorage(
-                                header,
-                                walEntries,
-                                checkpoints,
-                                ClientAppVersion,
-                                enterWaitingForNetwork: false);
-                        }
-                    }
-                }
+                await LoadSavedCallsAsync(cancellationToken);
+                var pendingRecovery = _dispatcher.GetPendingRecovery();
 
                 cancellationToken.ThrowIfCancellationRequested();
 
@@ -571,8 +645,10 @@ namespace SharedMeta.Client
                 if (!sessionResult.Success)
                     throw new MetaSessionConnectException(sessionResult.FailureReason, sessionResult.Error);
 
-                if (walEntitiesToDrain is { Count: > 0 })
-                    await _dispatcher.CompleteOnlineBootWalDrainAsync(walEntitiesToDrain);
+                if (pendingRecovery != null)
+                    await _dispatcher.CompleteOnlineBootWalDrainAsync(pendingRecovery);
+                if (wasWaitingForNetwork && _dispatcher.IsSessionConnected)
+                    _dispatcher.NotifyConnected("Connected");
 #if SHAREDMETA_CLIENT_TELEMETRY
                 SharedMeta.Client.Telemetry.SharedMetaClientMeters.ConnectionStateTransition.Add(1,
                     new KeyValuePair<string, object?>("from", "connecting"),
@@ -757,9 +833,41 @@ namespace SharedMeta.Client
 
             // Kick off an immediate non-blocking background reconnect probe so connectivity
             // is picked up as soon as the network is available without blocking cold boot.
-            _ = _dispatcher.TryReconnectNowAsync();
+            _ = ReconnectAfterAbandonedConnectAsync();
 
             return Task.FromResult(OfflineConnectResult.Offline);
+        }
+
+        // Ends when no connect attempt given up by ConnectOrStartOfflineAsync uses the connection. The
+        // end of such an attempt closes the connection, also one dialled meanwhile.
+        private Task _abandonedConnect = Task.CompletedTask;
+
+        private async Task WaitForAbandonedConnectAsync(CancellationToken cancellationToken)
+        {
+            var abandoned = _abandonedConnect;
+            if (abandoned.IsCompleted) return;
+            // Bounded: a transport that never finishes must not make the client unusable.
+            await Task.WhenAny(abandoned, Task.Delay(TimeSpan.FromSeconds(30), cancellationToken));
+            cancellationToken.ThrowIfCancellationRequested();
+        }
+
+        private async Task ReconnectAfterAbandonedConnectAsync()
+        {
+            if (!_abandonedConnect.IsCompleted)
+            {
+                // The periodic probe and the game's TryReconnectNowAsync must not dial either. Not
+                // blocked here when the abandoned attempt itself holds the block.
+                var blocked = await _dispatcher.TryBlockRecoveryAsync(TimeSpan.Zero);
+                try { await WaitForAbandonedConnectAsync(CancellationToken.None); }
+                finally { if (blocked) _dispatcher.UnblockRecovery(); }
+            }
+            await _dispatcher.TryReconnectNowAsync();
+        }
+
+        private async Task AbandonConnectAsync(Task connectTask)
+        {
+            try { await Connection.DisconnectAsync(); } catch { /* best effort */ }
+            try { await connectTask; } catch { /* cancelled */ }
         }
 
         /// <summary>
@@ -782,11 +890,10 @@ namespace SharedMeta.Client
                     if (completed != connectTask)
                     {
                         timeoutCts.Cancel();
-                        try { await Connection.DisconnectAsync(); } catch { /* best effort */ }
-                        // Wait briefly for the cancelled connect task to wind down cleanly so it
-                        // cannot race with StartOfflineFirstAsync over dispatcher / WAL state.
-                        try { await Task.WhenAny(connectTask, Task.Delay(500)); } catch { /* ignore */ }
-                        _ = connectTask.ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+                        // Usually done at once, but over a dead network a polling transport waits for
+                        // its request timeout, and the player has already waited for connectTimeout.
+                        _abandonedConnect = Task.WhenAll(_abandonedConnect, AbandonConnectAsync(connectTask));
+                        await Task.WhenAny(_abandonedConnect, Task.Delay(500));
                         return await StartOfflineFirstAsync();
                     }
                     timeoutCts.Cancel(); // stop the delay timer
@@ -853,6 +960,61 @@ namespace SharedMeta.Client
         }
 
         /// <summary>
+        /// Gives up the offline progress that has not reached the server: deletes the saved calls and
+        /// checkpoints from <see cref="OfflineQueueOptions.Storage"/>, whichever app build wrote them,
+        /// and fails every queued call. Cannot be undone. Calls the server applied before stay applied.
+        /// <para>
+        /// Ends the current session and drops every entity connection, as
+        /// <see cref="RestartSessionAsync"/> does. Call <see cref="ConnectAsync()"/> afterwards and get
+        /// the services again; their state comes from the server.
+        /// </para>
+        /// <para>
+        /// <see cref="IOfflineSyncListener.OnWalEntryDropped"/> is called for each saved call. Throws
+        /// <see cref="System.IO.IOException"/> when the storage could not delete them: they would be
+        /// sent by the next connect, so call this again first. Does nothing without
+        /// <see cref="MetaClientOptions.Offline"/>.
+        /// </para>
+        /// </summary>
+        /// <returns>The number of saved calls dropped; calls that were only in memory are not counted.</returns>
+        public async Task<int> DiscardOfflineProgressAsync()
+        {
+            if (_dispatcher.OfflineOptions == null) return 0;
+
+            // The connection goes down first, so that a recovery in progress ends instead of
+            // sending the calls being dropped, and none can start until they are gone.
+            await DisconnectBestEffortAsync();
+            var recoveryBlocked = await _dispatcher.TryBlockRecoveryAsync(TimeSpan.FromSeconds(5));
+            try
+            {
+                if (Connection.IsConnected)
+                    await DisconnectBestEffortAsync();
+                try
+                {
+                    return _dispatcher.DropOfflineProgress(PlayerId, "Discarded by DiscardOfflineProgressAsync");
+                }
+                finally
+                {
+                    _resolver.ClearAllConnections();
+                }
+            }
+            finally
+            {
+                if (recoveryBlocked) _dispatcher.UnblockRecovery();
+            }
+        }
+
+        // Over a dead network a polling transport waits for its request timeout here.
+        private async Task DisconnectBestEffortAsync()
+        {
+            async Task DisconnectCoreAsync()
+            {
+                try { if (Connection.IsConnected) await Connection.GracefulDisconnectAsync(); } catch { /* best effort */ }
+                try { await Connection.DisconnectAsync(); } catch { /* best effort */ }
+            }
+            await Task.WhenAny(DisconnectCoreAsync(), Task.Delay(TimeSpan.FromSeconds(3)));
+        }
+
+        /// <summary>
         /// Attempt to resume the current session after a connection issue.
         /// Reconnects the transport if needed, then re-establishes the session
         /// with the same sessionId — server returns missed packets and re-subscribes entities.
@@ -872,6 +1034,12 @@ namespace SharedMeta.Client
         /// <summary>
         /// Restart session after supersede. Clears all state, reconnects session.
         /// After this, re-subscribe to entities as if connecting from scratch.
+        /// <para>
+        /// Calls saved in <see cref="OfflineQueueOptions.Storage"/> and not yet confirmed are sent
+        /// first, as on <see cref="ConnectAsync()"/> and with the same outcomes: the client can end in
+        /// <see cref="ConnectionStatus.WaitingForNetwork"/>. The tasks of queued calls fail either way.
+        /// To drop the saved calls instead, use <see cref="DiscardOfflineProgressAsync"/>.
+        /// </para>
         /// </summary>
         public async Task RestartSessionAsync()
         {
@@ -884,6 +1052,8 @@ namespace SharedMeta.Client
             }
 
             _dispatcher.PlayerId = PlayerId;
+            await LoadSavedCallsAsync(CancellationToken.None);
+            var pendingRecovery = _dispatcher.GetPendingRecovery();
             // Empty id + explicit StartNew. Passing a fresh Guid instead made the dispatcher's
             // mode default pick Resume (any non-empty id resumes), and the server answers
             // SessionUnknown for an id it has never issued — so this method could not succeed
@@ -895,6 +1065,8 @@ namespace SharedMeta.Client
             {
                 throw new InvalidOperationException($"Failed to restart session: {sessionResult.Error}");
             }
+            if (pendingRecovery != null)
+                await _dispatcher.CompleteOnlineBootWalDrainAsync(pendingRecovery);
         }
 
         /// <summary>

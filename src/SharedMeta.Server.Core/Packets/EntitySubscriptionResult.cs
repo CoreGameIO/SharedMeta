@@ -48,5 +48,8 @@ namespace SharedMeta.Server.Core.Session
 
         /// <summary>See <see cref="SubscribeResponse.IsPermanentFailure"/>.</summary>
         [Id(14)] public bool IsPermanentFailure { get; set; }
+
+        /// <summary>See <see cref="SubscriptionResult.LastClientTimeTicks"/>.</summary>
+        [Id(15)] public long LastClientTimeTicks { get; set; }
     }
 }

@@ -467,6 +467,7 @@ namespace SharedMeta.Server.Core.Grains
                 AugmentedCapabilities = augmentedCaps,
                 AppliedCallCounter = AppliedCallCounterFor(playerId, clientInstanceId),
                 OfflineTimeWindowTicks = EffectiveOfflineWindowTicks,
+                LastClientTimeTicks = EffectiveOfflineWindowTicks > 0 ? LastClientTimeFor(playerId) : 0,
             };
             }
             catch
@@ -513,6 +514,11 @@ namespace SharedMeta.Server.Core.Grains
             if (_appliedCallMarks == null && _persistentState.State.AppliedCallMarksBytes == null) return 0;
             return AppliedMarks.AppliedCounter(playerId, clientInstanceId, DateTime.UtcNow.Ticks, EffectiveIdempotencyRetention);
         }
+
+        private long LastClientTimeFor(string playerId)
+            => _appliedCallMarks != null || _persistentState.State.AppliedCallMarksBytes != null
+                ? AppliedMarks.LastClientTimeTicks(playerId)
+                : 0;
 
         private bool IsIdempotentCall(RpcCall call)
             => call.CallCounter > 0
@@ -759,6 +765,7 @@ namespace SharedMeta.Server.Core.Grains
                     AugmentedCapabilities = snapshot.AugmentedCapabilities,
                     AppliedCallCounter = snapshot.AppliedCallCounter,
                     OfflineTimeWindowTicks = snapshot.OfflineTimeWindowTicks,
+                    LastClientTimeTicks = snapshot.LastClientTimeTicks,
                 };
             }
             catch (EntityAccessDeniedException ex)
@@ -1008,9 +1015,7 @@ namespace SharedMeta.Server.Core.Grains
             // clock re-sync drift; genuine rewinds clamp minimally to lastClientTime (not now).
             if (effectiveOfflineWindowTicks > 0 && call.CallerId != null && call.ServerTimeTicks > 0)
             {
-                var lastClientTime = (_appliedCallMarks != null || state.AppliedCallMarksBytes != null)
-                    ? AppliedMarks.LastClientTimeTicks(call.CallerId)
-                    : 0;
+                var lastClientTime = LastClientTimeFor(call.CallerId);
                 if (lastClientTime > 0 && call.ServerTimeTicks < lastClientTime - OfflineTimeJitterToleranceTicks)
                 {
                     _logger.ClientOfflineTimeRewound(

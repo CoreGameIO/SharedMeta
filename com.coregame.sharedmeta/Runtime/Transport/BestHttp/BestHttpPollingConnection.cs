@@ -236,6 +236,7 @@ namespace SharedMeta.Transport.BestHttp
                 AppliedCallCounter = response.AppliedCallCounter,
                 LastDispatchedRequestId = response.LastDispatchedRequestId,
                 OfflineTimeWindowTicks = response.OfflineTimeWindowTicks,
+                LastClientTimeTicks = response.LastClientTimeTicks,
                 IsPermanentFailure = response.IsPermanentFailure,
             };
         }
@@ -426,6 +427,8 @@ namespace SharedMeta.Transport.BestHttp
             bool allowUnauthorized = false)
         {
             var url = _options.ServerUrl.TrimEnd('/') + path;
+            // A reconnect may replace the id while the token is being resolved.
+            var connectionId = _connectionId;
 
             // Resolve the token before building the request (BestHTTP's PrepareRequest is synchronous).
             var token = _options.AccessTokenProvider != null
@@ -438,7 +441,7 @@ namespace SharedMeta.Transport.BestHttp
             {
                 if (resp == null)
                 {
-                    tcs.TrySetException(new Exception($"HTTP request failed: no response (request state: {req.State})"));
+                    tcs.TrySetException(new System.IO.IOException($"HTTP request failed: no response (request state: {req.State})"));
                     return;
                 }
 
@@ -460,7 +463,7 @@ namespace SharedMeta.Transport.BestHttp
 
                 if (!resp.IsSuccess)
                 {
-                    tcs.TrySetException(new Exception($"HTTP {resp.StatusCode}: {resp.Message}"));
+                    tcs.TrySetException(new System.IO.IOException($"HTTP {resp.StatusCode}: {resp.Message}"));
                     return;
                 }
 
@@ -477,7 +480,7 @@ namespace SharedMeta.Transport.BestHttp
                 request.SetHeader("Content-Type", "application/json");
             }
 
-            request.SetHeader(ConnectionIdHeader, _connectionId);
+            request.SetHeader(ConnectionIdHeader, connectionId);
             if (!string.IsNullOrEmpty(token))
                 request.SetHeader("Authorization", "Bearer " + token);
 
@@ -509,7 +512,7 @@ namespace SharedMeta.Transport.BestHttp
     /// <summary>
     /// Thrown when server returns HTTP 410 Gone (connection expired).
     /// </summary>
-    internal class HttpGoneException : Exception
+    internal class HttpGoneException : System.IO.IOException
     {
         public HttpGoneException() : base("Server returned 410 Gone") { }
     }

@@ -59,9 +59,10 @@ public class EntityGrainOptions
 
     /// <summary>
     /// How long an <see cref="Core.EntityScope.Private"/> entity remembers its owner's last applied
-    /// idempotent call. Default <c>null</c> means no time-based expiry: a Private entity holds at
-    /// most one owner slot (~56 bytes), so keeping it indefinitely prevents duplicate execution
-    /// when a client replays a multi-day disk WAL after an applied-but-reply-lost crash.
+    /// idempotent call. Default <c>null</c> means no time-based expiry: a Private entity holds
+    /// one owner slot with at most <see cref="AppliedCallMarks.MaxInstancesPerPlayer"/> client
+    /// instances (~32 bytes each), so keeping it indefinitely prevents duplicate execution when a
+    /// client replays a multi-day disk WAL after an applied-but-reply-lost crash.
     /// </summary>
     public TimeSpan? PrivateIdempotencyMarkRetention { get; set; }
 

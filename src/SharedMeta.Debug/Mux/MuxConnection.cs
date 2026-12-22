@@ -136,6 +136,7 @@ namespace SharedMeta.Debug.Mux
                 AppliedCallCounter = resp.AppliedCallCounter,
                 LastDispatchedRequestId = resp.LastDispatchedRequestId,
                 OfflineTimeWindowTicks = resp.OfflineTimeWindowTicks,
+                LastClientTimeTicks = resp.LastClientTimeTicks,
                 IsPermanentFailure = resp.IsPermanentFailure,
             };
         }

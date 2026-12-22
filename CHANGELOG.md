@@ -8,21 +8,32 @@ Opt-in offline play: Optimistic calls keep working without a network, unsent cal
 
 - `MetaClientOptions.Offline` (`OfflineQueueOptions`): connection health counts only blocking (non-Optimistic) calls; no auto-retry into a dead transport; `MaxQueuedCalls` with `IOfflineSyncListener.OnQueueLimitReached` (`RejectWhenQueueFull` applies to non-Optimistic calls only).
 - Unsent calls, Server-mode ones included, survive session loss and run in the new session in their original order; a Server call queued behind a lost, already-sent non-idempotent call on the same entity fails with `SessionLostException`. Enabling the option defaults `PendingOnSessionLost` to `ResendIdempotent`.
-- `ConnectionStatus.WaitingForNetwork`: after reconnect attempts run out, the client probes every `NetworkWaitProbeIntervalMs`; `MetaClient.TryReconnectNowAsync()` reconnects on demand (refreshes the JWT via `AuthRecoveryHandler`). A server refusal ends the wait with `Failed`.
+- `ConnectionStatus.WaitingForNetwork`: after reconnect attempts run out, the client probes every `NetworkWaitProbeIntervalMs`; `MetaClient.TryReconnectNowAsync()` reconnects on demand (refreshes the JWT via `AuthRecoveryHandler`). A server refusal ends the wait with `Failed`; an internal server error keeps the queue and the probing.
 - Cancelling unsent non-Optimistic calls: `IClientDispatcher.SendAsync(..., CancellationToken)`, `INetwork.Call*Async(..., CancellationToken)`, `MetaClient.WithCallCancellation(ct)`. Optimistic calls ignore the token.
-- `[OfflineReplay(MaxWindowSeconds = 86_400)]` on a Private state: idempotent Optimistic calls keep their client time within the window (future still bounded by `MaxClientTimeSkew`); a per-player watermark in `AppliedCallMarks` stops time running backwards (2 s jitter allowed). `SHMETA_OFFLINE_REPLAY_SCOPE` error on Shared/Global states.
+- `[OfflineReplay(MaxWindowSeconds = 86_400)]` on a Private state: idempotent Optimistic calls keep their client time within the window (older ones run at the window start, future still bounded by `MaxClientTimeSkew`); a per-player watermark in `AppliedCallMarks` stops time running backwards (2 s jitter allowed). The snapshot carries the watermark (`LastClientTimeTicks`), so the client re-predicts queued calls at the time the server will use. `SHMETA_OFFLINE_REPLAY_SCOPE` error on Shared/Global states.
 - `EntityGrainOptions.MaxOfflineReplayWindowCap` caps the window cluster-wide; `TimeSpan.Zero` turns it off without a rebuild. Idempotency mark retention on such entities is raised to at least window + 1 h.
 - Persistent offline WAL and cold offline start (`OfflineQueueOptions.Storage`, `IOfflineStorage`, `FileOfflineStorage`, `OfflineStoragePath`): append-only CRC32-framed WAL for idempotent `Optimistic` calls, atomic per-entity checkpoints (`SaveOfflineCheckpointsAsync`, `FlushOfflineStorageAsync`), exclusive `storage.lock` fallback, and instant cold boot via `MetaClient.StartOfflineFirstAsync()` or `ConnectOrStartOfflineAsync()`.
 - App-upgrade WAL draining (`OfflineWalDrainer`, `WalVersionMismatchPolicy.DrainWithOldSignature` / `Discard`) plus `IOfflineSyncListener.OnWalDiscardedVersionMismatch`, `OnWalEntryDropped`, and `OnWalExpired`.
+- Upgrade drain retries a server error within one `ConnectAsync()` (`OfflineQueueOptions.DrainAttempts`, default 3), then throws `OfflineWalDrainException` and keeps the progress. `MetaClient.DiscardOfflineProgressAsync()` drops unsent progress so the player can continue without it; nothing drops it automatically.
+- `MetaClient.RestartSessionAsync()` sends the calls saved in `Storage`; `ConnectAsync()` in `WaitingForNetwork` resumes the session with its queue, returns without an exception when the client is left waiting, and throws `MetaSessionConnectException` with the reason on a refusal.
+- `SessionConnectFailureReason.ClientRejected`: the server refuses this client build (version range, downgrade, missing signature). The client discards a previous build's WAL only on it.
+- `AppliedCallMarks` keeps the marks of a player's 8 most recent client instances, so a WAL resent after playing on another device is not applied twice.
 - `EntityGrainOptions.PrivateIdempotencyMarkRetention` (default `null` — non-expiring owner marks on `EntityScope.Private` entities for multi-day disk WAL deduplication), `SubscribeResponse.IsPermanentFailure`, and `SessionConnectResponse.SupportsPersistentOfflineWal`.
 
 ### Fixed
 
 - `EntityAccessDeniedException` gets an Orleans codec: on a multi-silo cluster a denied subscribe arrived as a generic codec error, so it was not reported as access denied.
+- Pending calls are resent after a reconnect at most 64 past the oldest unanswered one: more than 256 of them could overflow the server's stash and end the session.
+- A connection that drops and returns while a session recovery is running is recovered afterwards; the request was ignored.
+- An access token that expired before a lost session is replaced by a new one is renewed through `AuthRecoveryHandler`; it ended in `Failed`.
+- SignalR transports (.NET, Unity, BestHTTP): `ConnectAsync` closes the hub it replaces and ignores its messages; a hub still retrying could later report its own reconnect or close for the new connection.
+- A late answer to a call of a lost session is ignored; a late "session superseded" ended the new session.
+- A reconnect no longer waits for calls sent into a connection that dropped (up to the HTTP request timeout).
+- Unity and BestHTTP polling connections throw `IOException` for failed requests, was a plain `Exception`.
 
 ### Compatibility
 
-- `AppliedCallMarks` is written in format v2 only once a slot carries offline time (`[OfflineReplay]` entities); rolling back to 0.55.x drops those entities' marks, i.e. their duplicate-resend protection.
+- `AppliedCallMarks` is written in format v2 once a slot carries offline time (`[OfflineReplay]` entities) and in v3 once a player has calls from several client instances (an app restart is enough). Rolling back to 0.55.x drops the marks of such entities, i.e. their duplicate-resend protection.
 - `OfflineQueueOptions.Storage` needs a 0.56+ server: a 0.55 server expires Private-entity marks after 2 h, so a call whose reply was lost can be applied twice after a longer offline period. The client logs a warning when the server does not report `SupportsPersistentOfflineWal`; set `MaxWalAge` below 2 h until the server is upgraded.
 
 ## [0.55.2] - 2026-12-11

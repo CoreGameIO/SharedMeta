@@ -55,6 +55,8 @@ namespace SharedMeta.Client
         // its entity's resubscribe. Until sent, its time may be restamped and its key compared with
         // the snapshot's applied mark.
         public bool AwaitingResubscribe { get; set; }
+        // Waits for its turn in the ordered, windowed send that follows a reconnect.
+        public bool QueuedForSend { get; set; }
         // Set to true immediately before invoking _connection.RpcCallAsync. False means bytes
         // never started going to the wire (so the call can safely survive session loss or be
         // cancelled without leaving a server-side duplicate).
@@ -156,6 +158,17 @@ namespace SharedMeta.Client
         // Subscriptions captured on session loss so a transport drop mid-StartNew can retry
         // RecoverViaReconnectAsync when connectivity returns instead of losing the held queue.
         private List<(string EntityId, string StateTypeName)>? _pendingRecoverySubscriptions;
+
+        // Subscribed only to send the calls kept for them; the game has not opened these. A Resume
+        // claims them too: the server refuses calls to an entity the session is not subscribed to.
+        private readonly HashSet<(string EntityId, string StateTypeName)> _drainOnlySubscriptions = new();
+        // The game and the end of a drain can open and close the same subscription at once, and the
+        // server keeps the result of the request that arrives last. Subscribes the game has in flight,
+        // and unsubscribes of the drain a subscribe has to wait for.
+        private readonly Dictionary<(string EntityId, string StateTypeName), int> _openingSubscriptions = new();
+        private readonly Dictionary<(string EntityId, string StateTypeName), Task> _drainUnsubscribes = new();
+        // Why the last reconnect attempt ended for good; null while none did.
+        private Exception? _reconnectFailure;
         // Ambient per-flow cancellation token for Server-barrier calls issued via generated API clients.
         private readonly AsyncLocal<CancellationToken> _callCancellation = new();
 
@@ -445,7 +458,7 @@ namespace SharedMeta.Client
             ConnectResponse Response,
             bool IsOfflineCheckpoint,
             long OfflineCheckpointAppliedCallCounter,
-            IReadOnlyList<(ushort MethodId, ReadOnlyMemory<byte> Payload, long ServerTimeTicks)>? ColdOfflineWalCalls)>
+            IReadOnlyList<(ushort MethodId, ReadOnlyMemory<byte> Payload, long ServerTimeTicks)>? CallsToReplay)>
             SubscribeWithOfflineInfoAsync(string entityId, string? stateTypeName = null)
         {
             if (string.IsNullOrEmpty(entityId))
@@ -525,6 +538,57 @@ namespace SharedMeta.Client
                 }
             }
 
+            var openingKey = (entityId, normalizedStateType);
+            await BeginOpeningSubscriptionAsync(openingKey);
+            try
+            {
+                return await SubscribeOverNetworkAsync(entityId, normalizedStateType);
+            }
+            finally
+            {
+                lock (_lock)
+                {
+                    if (--_openingSubscriptions[openingKey] == 0) _openingSubscriptions.Remove(openingKey);
+                }
+            }
+        }
+
+        private async Task BeginOpeningSubscriptionAsync((string EntityId, string StateTypeName) key)
+        {
+            while (true)
+            {
+                Task? unsubscribe;
+                lock (_lock)
+                {
+                    if (!_drainUnsubscribes.TryGetValue(key, out unsubscribe))
+                    {
+                        _openingSubscriptions.TryGetValue(key, out var count);
+                        _openingSubscriptions[key] = count + 1;
+                        return;
+                    }
+                }
+                await unsubscribe;
+            }
+        }
+
+        private async Task<(
+            ConnectResponse Response,
+            bool IsOfflineCheckpoint,
+            long OfflineCheckpointAppliedCallCounter,
+            IReadOnlyList<(ushort MethodId, ReadOnlyMemory<byte> Payload, long ServerTimeTicks)>? CallsToReplay)>
+            SubscribeOverNetworkAsync(string entityId, string normalizedStateType)
+        {
+            // Calls saved for an entity the game opens only now. The recovery may send them while the
+            // subscribe is in flight, and an answered call is no longer pending when it returns.
+            bool replayQueued = OfflineOptions != null;
+            var queuedCalls = new List<PendingRequest>();
+            if (replayQueued)
+            {
+                lock (_lock)
+                    queuedCalls.AddRange(_pendingRequests.Values
+                        .Where(p => p.EntityId == entityId && p.StateTypeName == normalizedStateType));
+            }
+
             var result = await _connection.SubscribeAsync(entityId, ClientStateTypeId(normalizedStateType));
 
             if (!result.Success)
@@ -540,18 +604,30 @@ namespace SharedMeta.Client
                 throw new InvalidOperationException($"Failed to subscribe to entity '{entityId}': {result.Error}");
             }
 
+            IReadOnlyList<(ushort MethodId, ReadOnlyMemory<byte> Payload, long ServerTimeTicks)>? callsToReplay = null;
             lock (_lock)
             {
                 var key = (entityId, normalizedStateType);
                 _subscribedEntities.Add(key);
+                if (!HasPendingCallsLocked(key)) _drainOnlySubscriptions.Remove(key);
                 _offlineTimeWindowTicks[key] = result.OfflineTimeWindowTicks;
                 _highestLocalAppliedWalCounter[key] = result.AppliedCallCounter;
+                RaiseCallCounterLocked(result.AppliedCallCounter);
                 // Seed the sequence from the snapshot so the next Resume claim is accurate even if
                 // no broadcast arrives before it.
                 if (result.EntitySequenceNumber > 0)
                 {
                     _lastKnownEntitySeq[key] = result.EntitySequenceNumber;
                     _snapshotSeq[key] = result.EntitySequenceNumber;
+                }
+                if (replayQueued && SupportsIdempotentCalls)
+                {
+                    var missing = PrepareRepredictionLocked(
+                        key,
+                        queuedCalls.Where(p => !WasRefused(p.Tcs.Task)).Union(_pendingRequests.Values),
+                        result.LastDispatchedRequestId, result.AppliedCallCounter, result.LastClientTimeTicks);
+                    if (missing.Count > 0)
+                        callsToReplay = missing.Select(p => (p.MethodId, p.Payload, p.ServerTimeTicks)).ToList();
                 }
             }
 
@@ -578,8 +654,19 @@ namespace SharedMeta.Client
                 ConfigVersions = result.ConfigVersions,
                 AugmentedCapabilities = result.AugmentedCapabilities,
             };
-            return (response, false, result.AppliedCallCounter, null);
+            return (response, false, result.AppliedCallCounter, callsToReplay);
         }
+
+        private bool HasPendingCallsLocked((string EntityId, string StateTypeName) key)
+        {
+            foreach (var p in _pendingRequests.Values)
+                if (p.EntityId == key.EntityId && p.StateTypeName == key.StateTypeName) return true;
+            return false;
+        }
+
+        // A method that failed on the server is answered normally, with the error in the result.
+        private static bool WasRefused(Task<SessionOp> call)
+            => call.IsCompleted && (call.Status != TaskStatus.RanToCompletion || call.Result.HasError);
 
         public async Task UnsubscribeAsync(string entityId, string stateTypeName)
         {
@@ -590,10 +677,15 @@ namespace SharedMeta.Client
             // this client is concerned, and a Resume racing it must not claim it back.
             lock (_lock)
             {
-                _subscribedEntities.Remove((entityId, stateTypeName ?? ""));
-                _lastKnownEntitySeq.Remove((entityId, stateTypeName ?? ""));
-                _snapshotSeq.Remove((entityId, stateTypeName ?? ""));
-                _offlineTimeWindowTicks.Remove((entityId, stateTypeName ?? ""));
+                var key = (entityId, stateTypeName ?? "");
+                _subscribedEntities.Remove(key);
+                _lastKnownEntitySeq.Remove(key);
+                _snapshotSeq.Remove(key);
+                _offlineTimeWindowTicks.Remove(key);
+                // Its saved calls are still being sent, and the server refuses calls to an entity
+                // without a subscription: the drain ends this one after them.
+                if (_drainOnlySubscriptions.Contains(key) && HasPendingCallsLocked(key)) return;
+                _drainOnlySubscriptions.Remove(key);
             }
             // Broadcast handlers are not touched: each adapter owns and disposes its own, and a
             // sibling state type on the same entityId keeps receiving.
@@ -643,6 +735,7 @@ namespace SharedMeta.Client
 
             PendingRequest pending;
             bool deferSend;
+            bool waitTurn = false;
             bool limitHit = false;
             int queuedSnapshot = 0;
             int maxQueued = 0;
@@ -711,6 +804,7 @@ namespace SharedMeta.Client
                         {
                             pending.PreserveOfflineTime = true;
                         }
+                        waitTurn = !deferSend && JoinSendQueueLocked(pending);
 
                         if (pending.CallCounter > 0)
                         {
@@ -827,6 +921,7 @@ namespace SharedMeta.Client
                     {
                         pending.PreserveOfflineTime = true;
                     }
+                    waitTurn = !deferSend && JoinSendQueueLocked(pending);
 
                     if (pending.IsOptimistic && pending.CallCounter > 0)
                     {
@@ -874,7 +969,7 @@ namespace SharedMeta.Client
                     pending.CancellationRegistration.Dispose();
             }
 
-            if (!deferSend)
+            if (!deferSend && !waitTurn)
             {
                 // Start RPC call without blocking - completion handled separately.
                 _ = SendAndCompleteAsync(pending);
@@ -882,7 +977,7 @@ namespace SharedMeta.Client
             }
             else
             {
-                LogDiag($"QUEUED_OFFLINE reqId={pending.RequestId} methodId={pending.MethodId} entity={pending.EntityId}");
+                LogDiag($"{(waitTurn ? "QUEUED_BEHIND" : "QUEUED_OFFLINE")} reqId={pending.RequestId} methodId={pending.MethodId} entity={pending.EntityId}");
             }
 
             return pending.Tcs.Task;
@@ -944,9 +1039,10 @@ namespace SharedMeta.Client
         {
             try
             {
-                var request = TryBuildRequestForSend(pending);
+                var request = TryBuildRequestForSend(pending, out var sentInSession);
                 if (request == null) return;
                 var response = await _connection.RpcCallAsync(request);
+                if (IsAnswerFromEndedSession(sentInSession, request.RequestId)) return;
 
                 LogDiag($"RECV reqId={pending.RequestId} seq={response.SequenceNumber} ops={response.Operations?.Count ?? 0} err={response.HasError}");
 
@@ -1194,10 +1290,10 @@ namespace SharedMeta.Client
             {
                 lock (_lock)
                 {
-                    if (_subscribedEntities.Count > 0)
+                    if (_subscribedEntities.Count + _drainOnlySubscriptions.Count > 0)
                     {
-                        claims = new List<SubscriptionClaim>(_subscribedEntities.Count);
-                        foreach (var (entityId, stateTypeName) in _subscribedEntities)
+                        claims = new List<SubscriptionClaim>(_subscribedEntities.Count + _drainOnlySubscriptions.Count);
+                        foreach (var (entityId, stateTypeName) in _subscribedEntities.Union(_drainOnlySubscriptions))
                         {
                             _lastKnownEntitySeq.TryGetValue((entityId, stateTypeName), out var lastSeq);
                             claims.Add(new SubscriptionClaim
@@ -1244,7 +1340,7 @@ namespace SharedMeta.Client
                 {
                     Success = false,
                     Error = result.Error,
-                    FailureReason = result.FailureReason,
+                    FailureReason = SessionConnectFailure.ReasonOf(result),
                 };
             }
 
@@ -1416,6 +1512,7 @@ namespace SharedMeta.Client
                             {
                                 p.RequestId = ++_nextRequestId;
                                 p.AwaitingResubscribe = true;
+                                p.QueuedForSend = false;
                                 _pendingRequests[p.RequestId] = p;
                             }
                         }
@@ -1424,6 +1521,8 @@ namespace SharedMeta.Client
                             (orphaned ??= new List<PendingRequest>()).AddRange(held);
                         }
                     }
+                    _pendingRecoverySubscriptions = null;
+                    _drainOnlySubscriptions.Clear();
                     // Old retries would resend old ids into the new session.
                     _scheduledRetries.Clear();
                     _lifetime.Cancel();
@@ -1485,6 +1584,7 @@ namespace SharedMeta.Client
                             _lastKnownEntitySeq[key] = v.EntitySequenceNumber;
                             _snapshotSeq[key] = v.EntitySequenceNumber;
                             _highestLocalAppliedWalCounter[key] = v.AppliedCallCounter;
+                            RaiseCallCounterLocked(v.AppliedCallCounter);
                         }
                         else
                         {
@@ -1528,7 +1628,7 @@ namespace SharedMeta.Client
                 foreach (var v in result.Subscriptions)
                 {
                     if (v.Status != SubscriptionStatus.Refreshed || v.StateTypeName.Length == 0) continue;
-                    RepredictPending(v.EntityId, v.StateTypeName, result.LastDispatchedRequestId, v.AppliedCallCounter);
+                    RepredictPending(v.EntityId, v.StateTypeName, result.LastDispatchedRequestId, v.AppliedCallCounter, v.LastClientTimeTicks);
                 }
             }
 
@@ -1556,42 +1656,129 @@ namespace SharedMeta.Client
             };
         }
 
+        // The server runs the calls of a session in RequestId order and stashes the ones that arrive
+        // early; a full stash (256 by default) ends the session. Ids sent past the oldest unanswered
+        // one stay well below that, so a queue of any length gets through.
+        private const int SendWindow = 64;
+
+        // How long a finished recovery waits for the last answers of entities subscribed only to send
+        // their saved calls.
+        private static readonly TimeSpan DrainAnswerTimeout = TimeSpan.FromSeconds(10);
+
         /// <summary>
-        /// Re-send all pending requests after reconnect.
+        /// Re-send all pending requests after reconnect. Completes when each was sent and answered
+        /// or failed, so "Reconnected" is not reported while the server still works through the
+        /// queue: calls made then would run on a stale optimistic state.
         /// </summary>
         private async Task ResendPendingRequestsAsync()
         {
-            List<PendingRequest> pendingList;
+            int count = 0;
             lock (_lock)
             {
-                // Dictionary enumeration order is not insertion order once entries were removed;
-                // sending in RequestId order spares the server's ordering buffer a reorder.
-                pendingList = _pendingRequests.Values.Where(p => !p.AwaitingResubscribe).OrderBy(p => p.RequestId).ToList();
+                foreach (var p in _pendingRequests.Values)
+                {
+                    if (p.AwaitingResubscribe) continue;
+                    p.QueuedForSend = true;
+                    count++;
+                }
             }
+            if (count == 0) return;
 
-            if (pendingList.Count == 0)
-                return;
+            MetaLog.Info($"[ClientDispatcher] Re-sending {count} pending requests after reconnect");
+            LogDiag($"RESEND_ALL count={count}");
+            await PumpSendQueueAsync();
+        }
 
-            MetaLog.Info($"[ClientDispatcher] Re-sending {pendingList.Count} pending requests after reconnect");
-            LogDiag($"RESEND_ALL count={pendingList.Count} ids=[{string.Join(",", pendingList.Select(p => p.RequestId))}]");
-
-            // Await all re-sends so the caller (ReconnectAsync → OnConnectionStatusChanged)
-            // doesn't signal "Reconnected" until every pending RPC has either received its
-            // server response or failed. Before this was fire-and-forget and the connection
-            // status callback fired while server was still draining the re-sent queue —
-            // game code (or the user) could start NEW actions on stale optimistic state
-            // before re-sends settled, producing false-positive desyncs and state drift.
-            var resends = new Task[pendingList.Count];
-            for (int i = 0; i < pendingList.Count; i++)
-                resends[i] = ResendRequestAsync(pendingList[i]);
-            try { await Task.WhenAll(resends); }
-            catch
+        // While older calls wait for their turn, a new one waits behind them: sent ahead, it would
+        // only take a place in the server's stash.
+        private bool JoinSendQueueLocked(PendingRequest pending)
+        {
+            foreach (var p in _pendingRequests.Values)
             {
-                // ResendRequestAsync swallows its own per-pending errors into the PendingRequest's
-                // TCS; an exception escaping here would be unexpected. Don't let one bad re-send
-                // tank the whole reconnect — log via the diag channel and continue.
-                LogDiag("RESEND_ALL one or more re-sends threw; per-RPC errors are surfaced via TCS");
+                if (ReferenceEquals(p, pending)) continue;
+                if (p.AwaitingResubscribe)
+                {
+                    pending.AwaitingResubscribe = true;
+                    pending.QueuedForSend = false;
+                    return true;
+                }
+                if (p.QueuedForSend) pending.QueuedForSend = true;
             }
+            return pending.QueuedForSend;
+        }
+
+        /// <summary>
+        /// Sends the queued requests in RequestId order, at most <see cref="SendWindow"/> past the
+        /// oldest unanswered one. Stops when the session drops: what is left stays queued and goes
+        /// out with the next Resume or session.
+        /// </summary>
+        private async Task PumpSendQueueAsync()
+        {
+            var sends = new List<Task>();
+            while (true)
+            {
+                List<PendingRequest> window;
+                List<PendingRequest> batch;
+                lock (_lock)
+                {
+                    if (!HasQueuedForSendLocked()) break;
+                    var end = _pendingRequests.Keys.Min() + SendWindow;
+                    window = _pendingRequests.Values.Where(p => p.RequestId < end).OrderBy(p => p.RequestId).ToList();
+                    batch = window.Where(p => p.QueuedForSend).ToList();
+                    foreach (var p in batch) p.QueuedForSend = false;
+                }
+                foreach (var p in batch) sends.Add(ResendRequestAsync(p));
+
+                bool more;
+                lock (_lock) more = HasQueuedForSendLocked();
+                if (!more) break;
+                if (!await WaitAnsweredAsync(window, DateTime.MaxValue)) break;
+            }
+            // A request sent into a dead connection can take its whole timeout to fail.
+            await WaitWhileSessionLivesAsync(Task.WhenAll(sends), DateTime.MaxValue);
+        }
+
+        private bool HasQueuedForSendLocked()
+        {
+            foreach (var p in _pendingRequests.Values)
+                if (p.QueuedForSend) return true;
+            return false;
+        }
+
+        /// <summary>False when the session dropped or the deadline passed first.</summary>
+        private Task<bool> WaitAnsweredAsync(List<PendingRequest> calls, DateTime deadlineUtc)
+        {
+            var answered = Task.WhenAll(calls.Select(c => c.Tcs.Task));
+            _ = answered.ContinueWith(t => _ = t.Exception, CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            return WaitWhileSessionLivesAsync(answered, deadlineUtc);
+        }
+
+        private async Task<bool> WaitWhileSessionLivesAsync(Task task, DateTime deadlineUtc)
+        {
+            while (!task.IsCompleted)
+            {
+                // A lost session answers nothing, and the recovery that would resend these calls
+                // cannot start before the one waiting here ends.
+                if (!IsSessionConnected || !_connection.IsConnected || DateTime.UtcNow >= deadlineUtc) return false;
+                await Task.WhenAny(task, Task.Delay(50));
+            }
+            return true;
+        }
+
+        private async Task RetryUnansweredAsync()
+        {
+            List<PendingRequest> unanswered;
+            lock (_lock)
+            {
+                if (_pendingRequests.Count == 0) return;
+                var end = _pendingRequests.Keys.Min() + SendWindow;
+                unanswered = _pendingRequests.Values
+                    .Where(p => !p.AwaitingResubscribe && !p.QueuedForSend && p.RequestId < end)
+                    .OrderBy(p => p.RequestId)
+                    .ToList();
+            }
+            await Task.WhenAll(unanswered.Select(ResendRequestAsync));
         }
 
         private readonly HashSet<long> _scheduledRetries = new();
@@ -1642,12 +1829,14 @@ namespace SharedMeta.Client
 
         private async Task ResendRequestAsync(PendingRequest pending)
         {
+            var sentInSession = Guid.Empty;
             try
             {
-                var request = TryBuildRequestForSend(pending);
+                var request = TryBuildRequestForSend(pending, out sentInSession);
                 if (request == null) return;
                 LogDiag($"RESEND_START reqId={pending.RequestId} methodId={pending.MethodId}");
                 var response = await _connection.RpcCallAsync(request);
+                if (IsAnswerFromEndedSession(sentInSession, request.RequestId)) return;
 
                 // Top-level transport error
                 if (response.HasError)
@@ -1695,9 +1884,19 @@ namespace SharedMeta.Client
                 // event, so it is rescheduled here.
                 LogDiag($"RESEND_ERROR reqId={pending.RequestId} {ex.GetType().Name}: {ex.Message} (kept pending)");
                 MetaLog.Warning($"[ClientDispatcher] Re-send transport error (keeping pending): {ex.Message}");
-                if (_connection.IsConnected && IsSessionConnected)
+                if (_connection.IsConnected && IsSessionConnected && !IsAnswerFromEndedSession(sentInSession, pending.RequestId))
                     ScheduleRetry(pending);
             }
+        }
+
+        // Sequence numbers and request ids restart with each session, and the calls of the ended one
+        // were kept or failed when it ended: its late answers would be read as answers to other calls,
+        // and its "superseded" as the end of the current session.
+        private bool IsAnswerFromEndedSession(Guid sentInSession, long requestId)
+        {
+            lock (_lock) if (_sessionId == sentInSession) return false;
+            LogDiag($"LATE_ANSWER reqId={requestId} (its session has ended, ignored)");
+            return true;
         }
 
         public async Task AcknowledgeSequenceAsync(long sequenceNumber)
@@ -1761,7 +1960,6 @@ namespace SharedMeta.Client
             long oldestOptimisticMs = 0;
             int optimisticCount = 0;
             bool isWaitingForNetwork;
-            bool wasReconnecting;
             bool sessionConnected;
             var now = DateTime.UtcNow;
 
@@ -1799,7 +1997,6 @@ namespace SharedMeta.Client
                     }
                 }
                 isWaitingForNetwork = _isWaitingForNetwork;
-                wasReconnecting = _wasReconnecting;
                 sessionConnected = IsSessionConnected;
             }
 
@@ -1833,9 +2030,11 @@ namespace SharedMeta.Client
             // Auto-retry: periodically resend pending requests that exceeded soft timeout.
             // When offline queue mode is enabled, pause auto-retry while transport/session is
             // disconnected or reconnecting so we don't spam a dead transport; on a live socket
-            // (e.g. HTTP polling losing a single packet) auto-retry runs as usual.
+            // (e.g. HTTP polling losing a single packet) auto-retry runs as usual. _wasReconnecting is
+            // not a reason to pause: a polling transport can still report a failed poll after a manual
+            // reconnect has established the session.
             bool canAutoRetry = offline == null
-                || (sessionConnected && _connection.IsConnected && !isWaitingForNetwork && !wasReconnecting);
+                || (sessionConnected && _connection.IsConnected && !isWaitingForNetwork);
             var retryMs = ConnectionHealthOptions.RetryIntervalMs;
             if (canAutoRetry && retryMs > 0 && totalCount > 0 && oldestTotalMs >= ConnectionHealthOptions.SoftTimeoutMs)
             {
@@ -1847,7 +2046,7 @@ namespace SharedMeta.Client
                     if (ids.Count > 0)
                     {
                         LogDiag($"AUTO_RETRY {totalCount} pending, oldest={oldestTotalMs}ms, ids=[{string.Join(",", ids)}]");
-                        _ = ResendPendingRequestsAsync();
+                        _ = RetryUnansweredAsync();
                     }
                 }
             }
@@ -2359,7 +2558,7 @@ namespace SharedMeta.Client
                 if (IsSessionConnected && _connection.IsConnected) return true;
             }
 
-            if (Interlocked.Exchange(ref _recoverInFlight, 1) == 1)
+            if (!TryBeginRecovery())
                 return IsSessionConnected;
 
             try
@@ -2374,7 +2573,7 @@ namespace SharedMeta.Client
                     {
                         bool retry = false;
                         try { retry = await AuthRecoveryHandler(ex); }
-                        catch (Exception hookEx)
+                        catch (Exception hookEx) when (!ShouldWaitOutCredentialError(hookEx))
                         {
                             MetaLog.Warning($"[ClientDispatcher] Auth recovery handler threw during TryReconnectNowAsync: {hookEx.Message}");
                         }
@@ -2408,7 +2607,7 @@ namespace SharedMeta.Client
             }
             finally
             {
-                Interlocked.Exchange(ref _recoverInFlight, 0);
+                EndRecovery();
             }
         }
 
@@ -2416,10 +2615,15 @@ namespace SharedMeta.Client
         // WaitingForNetwork) from deterministic server/protocol/version/auth rejections (which
         // must stop probing and surface terminal ConnectionStatus.Failed immediately).
         private bool IsTransientNetworkError(Exception ex)
+            => ClassifyNetworkError(ex) ?? !_connection.IsConnected;
+
+        // null: the type says nothing about the cause.
+        private static bool? ClassifyNetworkError(Exception ex)
         {
             for (Exception? cur = ex; cur != null; cur = cur.InnerException)
             {
                 if (cur is MetaSessionConnectException
+                    or SessionLostException
                     or IncompatibleFeatureException
                     or NotSupportedException
                     or ArgumentException
@@ -2436,7 +2640,7 @@ namespace SharedMeta.Client
                     or System.Net.Http.HttpRequestException)
                     return true;
             }
-            return !_connection.IsConnected;
+            return null;
         }
 
         private void HandleReconnecting()
@@ -2464,6 +2668,34 @@ namespace SharedMeta.Client
         // idempotent (the server will happily re-bind the session on each call) but
         // multiple concurrent runs would step on each other's pending-request drain.
         private int _recoverInFlight;
+        private volatile bool _recoverRequested;
+
+        /// <summary>A recovery has its session and is still sending the calls kept for it.</summary>
+        internal bool IsFinishingRecovery => Volatile.Read(ref _recoverInFlight) == 1 && IsSessionConnected;
+
+        private bool TryBeginRecovery()
+        {
+            if (Interlocked.Exchange(ref _recoverInFlight, 1) == 1) return false;
+            _recoverRequested = false;
+            return true;
+        }
+
+        // A connection that dropped and came back during a recovery asked for one while it could not
+        // start; nothing else would ask again.
+        private void EndRecovery()
+        {
+            Interlocked.Exchange(ref _recoverInFlight, 0);
+            if (!_recoverRequested) return;
+            _recoverRequested = false;
+            bool needed;
+            lock (_lock)
+            {
+                needed = !IsSessionConnected && !_terminated && !_disposed && !_isWaitingForNetwork
+                    && _connection.IsConnected
+                    && (_sessionId != Guid.Empty || _pendingRecoverySubscriptions != null);
+            }
+            if (needed) TriggerRecovery("requested during the previous recovery");
+        }
 
         /// <summary>
         /// 0.24.0+ Single entry point for recovery — both transport-reconnect and the
@@ -2474,9 +2706,10 @@ namespace SharedMeta.Client
         /// </summary>
         private void TriggerRecovery(string reason)
         {
-            if (System.Threading.Interlocked.Exchange(ref _recoverInFlight, 1) == 1)
+            if (!TryBeginRecovery())
             {
-                MetaLog.Info($"[ClientDispatcher] Recovery already in flight ({reason}) — ignoring");
+                _recoverRequested = true;
+                MetaLog.Info($"[ClientDispatcher] Recovery already in flight ({reason})");
                 return;
             }
             _ = RecoverAndClearFlagAsync();
@@ -2484,7 +2717,7 @@ namespace SharedMeta.Client
             async Task RecoverAndClearFlagAsync()
             {
                 try { await ReconnectAsync(); }
-                finally { System.Threading.Interlocked.Exchange(ref _recoverInFlight, 0); }
+                finally { EndRecovery(); }
             }
         }
 
@@ -2570,33 +2803,8 @@ namespace SharedMeta.Client
                 // Carry the ClientAppVersion captured on first connect — auto-reconnect must identify
                 // the same client version, otherwise per-call config resolution would drift between
                 // before / after the transport blip. Mode defaults to Resume when _sessionId is set.
-                SessionConnectResult result;
-                try
-                {
-                    result = await ConnectSessionAsync(_sessionId, _lastAcknowledgedSequence, _clientAppVersion);
-                }
-                catch (Exception ex) when (SharedMeta.Core.Auth.AuthFailureHeuristic.LooksLikeAuthFailure(ex))
-                {
-                    // Pre-0.37.2 servers throw the auth rejection instead of answering with a reason,
-                    // and some transports raise a 401 client-side before any response exists. Normalize
-                    // into the structured shape so there is one recovery path below, not two.
-                    result = new SessionConnectResult
-                    {
-                        Success = false,
-                        Error = ex.Message,
-                        FailureReason = SessionConnectFailureReason.AuthenticationRequired,
-                    };
-                }
-
-                if (!result.Success
-                    && result.FailureReason == SessionConnectFailureReason.AuthenticationRequired)
-                {
-                    // The common cause is an app resumed from background whose access token expired
-                    // while the process was frozen. Re-acquiring keeps the same PlayerId (refresh),
-                    // so the session — and every subscription keyed to it — survives.
-                    if (await TryReacquireCredentialsAsync(result.Error))
-                        result = await ConnectSessionAsync(_sessionId, _lastAcknowledgedSequence, _clientAppVersion);
-                }
+                var result = await ConnectWithAuthRecoveryAsync(
+                    () => ConnectSessionAsync(_sessionId, _lastAcknowledgedSequence, _clientAppVersion));
 
                 if (!result.Success)
                 {
@@ -2608,7 +2816,7 @@ namespace SharedMeta.Client
                     {
                         MetaLog.Error($"[ClientDispatcher] Session reconnect rejected — player unknown to the server: {result.Error}");
                         lock (_lock) ExitWaitingForNetworkLocked();
-                        OnConnectionStatusChanged?.Invoke(ConnectionStatus.Failed, result.Error);
+                        ReportReconnectFailure(result.Error, new MetaSessionConnectException(result.FailureReason, result.Error));
                         return;
                     }
 
@@ -2627,14 +2835,23 @@ namespace SharedMeta.Client
                         return;
                     }
                     MetaLog.Error($"[ClientDispatcher] Session reconnect failed: {result.Error}");
+                    if (ShouldWaitOutFailedConnect(result))
+                    {
+                        EnterWaitingForNetwork(result.Error);
+                        return;
+                    }
                     lock (_lock) ExitWaitingForNetworkLocked();
-                    OnConnectionStatusChanged?.Invoke(ConnectionStatus.Failed, result.Error);
+                    ReportReconnectFailure(result.Error, new MetaSessionConnectException(result.FailureReason, result.Error));
                     return;
                 }
 
                 // 0.24.0+ Subscription verdicts already applied inside ConnectSessionAsync
                 // (BEFORE ResendPendingRequestsAsync), so the state container is current by the
-                // time pending RPCs come back. Nothing to do here — just confirm reconnect.
+                // time pending RPCs come back.
+                await FinishDrainAsync();
+
+                // Dropped again meanwhile; the drop reported its own status.
+                if (!IsSessionConnected) return;
 
                 MetaLog.Info("[ClientDispatcher] Reconnection complete");
                 OnConnectionStatusChanged?.Invoke(ConnectionStatus.Connected, "Reconnected");
@@ -2649,10 +2866,61 @@ namespace SharedMeta.Client
                 else
                 {
                     lock (_lock) ExitWaitingForNetworkLocked();
-                    OnConnectionStatusChanged?.Invoke(ConnectionStatus.Failed, ex.Message);
+                    ReportReconnectFailure(ex.Message, ex);
                 }
             }
         }
+
+        private void ReportReconnectFailure(string? detail, Exception failure)
+        {
+            lock (_lock) _reconnectFailure = failure;
+            OnConnectionStatusChanged?.Invoke(ConnectionStatus.Failed, detail);
+        }
+
+        /// <summary>
+        /// Runs a session connect and, when the server rejects the credentials, gets new ones and
+        /// runs it once more. The common cause is an access token that expired while the app was in
+        /// the background or offline. Re-acquiring keeps the same PlayerId (refresh), so the session
+        /// and the calls kept for it stay valid.
+        /// </summary>
+        private async Task<SessionConnectResult> ConnectWithAuthRecoveryAsync(Func<Task<SessionConnectResult>> connect)
+        {
+            SessionConnectResult result;
+            try
+            {
+                result = await connect();
+            }
+            catch (Exception ex) when (SharedMeta.Core.Auth.AuthFailureHeuristic.LooksLikeAuthFailure(ex))
+            {
+                // Pre-0.37.2 servers throw the auth rejection instead of answering with a reason,
+                // and some transports raise a 401 client-side before any response exists. Normalize
+                // into the structured shape so there is one recovery path below, not two.
+                result = new SessionConnectResult
+                {
+                    Success = false,
+                    Error = ex.Message,
+                    FailureReason = SessionConnectFailureReason.AuthenticationRequired,
+                };
+            }
+
+            if (!result.Success
+                && result.FailureReason == SessionConnectFailureReason.AuthenticationRequired
+                && await TryReacquireCredentialsAsync(result.Error))
+                result = await connect();
+            return result;
+        }
+
+        // The network went away while the credentials were being renewed: they were not refused, so
+        // the caller waits for the network instead of giving up the queue. The transport is usually
+        // down here, so its state does not tell a refused refresh from a lost network.
+        private bool ShouldWaitOutCredentialError(Exception ex)
+            => OfflineOptions is { WaitForNetworkOnExhaustedReconnect: true } && ClassifyNetworkError(ex) == true;
+
+        // A failure without a reason is an internal server error, not a refusal: the next probe can
+        // succeed, so the queue is kept for it.
+        private bool ShouldWaitOutFailedConnect(SessionConnectResult result)
+            => result.FailureReason == SessionConnectFailureReason.None
+               && OfflineOptions is { WaitForNetworkOnExhaustedReconnect: true };
 
         /// <summary>
         /// Ask the host for fresh credentials after an authentication rejection, then re-dial the
@@ -2681,7 +2949,7 @@ namespace SharedMeta.Client
                         detail ?? "Authentication rejected by server")))
                     return false;
             }
-            catch (Exception ex)
+            catch (Exception ex) when (!ShouldWaitOutCredentialError(ex))
             {
                 MetaLog.Warning($"[ClientDispatcher] Auth recovery handler threw: {ex.Message}");
                 return false;
@@ -2693,7 +2961,7 @@ namespace SharedMeta.Client
                 await _connection.ConnectAsync();
                 return true;
             }
-            catch (Exception ex)
+            catch (Exception ex) when (!(OfflineOptions is { WaitForNetworkOnExhaustedReconnect: true } && IsTransientNetworkError(ex)))
             {
                 MetaLog.Error($"[ClientDispatcher] Transport re-dial after re-auth failed: {ex.Message}");
                 return false;
@@ -2804,7 +3072,7 @@ namespace SharedMeta.Client
                     break;
                 case SessionRecoveryAction.Disconnect:
                     lock (_lock) ExitWaitingForNetworkLocked();
-                    OnConnectionStatusChanged?.Invoke(ConnectionStatus.Failed, "Session lost — recovery disabled");
+                    ReportReconnectFailure("Session lost — recovery disabled", new SessionLostException("Session lost — recovery disabled"));
                     try { await _connection.DisconnectAsync(); } catch { /* best effort */ }
                     break;
             }
@@ -2866,18 +3134,23 @@ namespace SharedMeta.Client
                     if (!fresh.Success)
                         throw new InvalidOperationException($"Failed to restart session: {fresh.Error}");
                 }
+                if (IsWaitingForNetwork) return;
                 MetaLog.Info("[ClientDispatcher] Session recovery via Restart complete");
                 OnConnectionStatusChanged?.Invoke(ConnectionStatus.Connected, "Session restarted");
             }
             catch (Exception ex)
             {
                 MetaLog.Error($"[ClientDispatcher] Restart recovery failed: {ex.Message}");
-                OnConnectionStatusChanged?.Invoke(ConnectionStatus.Failed, ex.Message);
+                ReportReconnectFailure(ex.Message, ex);
             }
         }
 
         private async Task RecoverViaReconnectAsync(List<(string EntityId, string StateTypeName)> knownSubscriptions)
         {
+            // A new session ends it. When that session is given up, the game must again be able to
+            // open entities from their checkpoints.
+            bool wasColdOffline;
+            lock (_lock) wasColdOffline = _isColdOfflineMode;
             try
             {
                 // Ensure _heldAcrossSession is non-null whenever offline holding / ResendIdempotent
@@ -2891,83 +3164,41 @@ namespace SharedMeta.Client
                 }
 
                 // Explicit StartNew: server allocates a fresh SessionId and binds.
-                var fresh = await ConnectSessionAsync(Guid.Empty, 0, _clientAppVersion, SessionConnectMode.StartNew);
+                var fresh = await ConnectWithAuthRecoveryAsync(
+                    () => ConnectSessionAsync(Guid.Empty, 0, _clientAppVersion, SessionConnectMode.StartNew));
                 if (!fresh.Success)
                 {
                     MetaLog.Error($"[ClientDispatcher] StartNew after session-loss failed: {fresh.Error}");
+                    if (ShouldWaitOutFailedConnect(fresh))
+                    {
+                        lock (_lock) _pendingRecoverySubscriptions = knownSubscriptions;
+                        EnterWaitingForNetwork(fresh.Error);
+                        return;
+                    }
                     lock (_lock)
                     {
                         _pendingRecoverySubscriptions = null;
                         ExitWaitingForNetworkLocked();
                     }
                     FailHeldAcrossSession($"Session lost; new session failed: {fresh.Error}");
-                    OnConnectionStatusChanged?.Invoke(ConnectionStatus.Failed, fresh.Error);
+                    ReportReconnectFailure(fresh.Error, new MetaSessionConnectException(fresh.FailureReason, fresh.Error));
                     return;
                 }
 
-                lock (_lock) { _pendingRecoverySubscriptions = null; }
+                // Install each snapshot as a Refreshed verdict.
+                var toResubscribe = CollectResubscribeTargets(knownSubscriptions);
+                var (allReached, unavailable) = await ResubscribeAsRefreshedAsync(toResubscribe);
 
-                // Re-subscribe to entities the player had open, plus any WAL-only entities that
-                // carry persisted offline calls even though game code has not opened them in this
-                // process yet. Install each snapshot as a Refreshed verdict.
-                var toResubscribe = new List<(string EntityId, string StateTypeName)>();
-                var walOnlyEntities = new List<(string EntityId, string StateTypeName)>();
-                lock (_lock)
-                {
-                    var seen = new HashSet<(string, string)>();
-                    foreach (var subscription in knownSubscriptions)
-                    {
-                        if (_subscribedEntities.Contains(subscription) && seen.Add(subscription))
-                            toResubscribe.Add(subscription);
-                    }
-                    foreach (var subscription in _subscribedEntities)
-                    {
-                        if (seen.Add(subscription))
-                            toResubscribe.Add(subscription);
-                    }
-                    foreach (var p in _pendingRequests.Values)
-                    {
-                        if (!p.AwaitingResubscribe) continue;
-                        var key = (p.EntityId, p.StateTypeName);
-                        if (seen.Add(key))
-                        {
-                            toResubscribe.Add(key);
-                            if (!_subscribedEntities.Contains(key))
-                                walOnlyEntities.Add(key);
-                        }
-                    }
-                }
-                var (allReached, hadTransientSubscribeFailure) = await ResubscribeAsRefreshedAsync(toResubscribe);
-                if (hadTransientSubscribeFailure)
+                // One entity the server cannot load right now costs the session only when offline
+                // mode holds calls for it: sent without a subscription they would be refused and
+                // lost. Otherwise the other entities keep playing and this one is dropped.
+                if (OfflineOptions != null && (!allReached || HasHeldCallsFor(unavailable)))
                 {
                     // Transient server/silo subscribe error (timeout, silo restart, re-handshake):
                     // preserve all unsent AwaitingResubscribe calls and WAL entries intact, close
                     // the half-initialized session cleanly so the next StartNew won't trigger a
                     // self-supersede notification on this live connection, and retry via WaitingForNetwork.
-                    lock (_lock)
-                    {
-                        var awaiting = _pendingRequests.Values
-                            .Where(p => p.AwaitingResubscribe)
-                            .OrderBy(p => p.EnqueueSeq)
-                            .ToList();
-                        foreach (var p in awaiting)
-                        {
-                            _pendingRequests.Remove(p.RequestId);
-                            p.RequestId = 0;
-                        }
-                        _heldAcrossSession ??= new List<PendingRequest>(awaiting.Count);
-                        if (awaiting.Count > 0)
-                            _heldAcrossSession.AddRange(awaiting);
-                        _pendingRecoverySubscriptions = toResubscribe;
-                        _sessionId = Guid.Empty;
-                        IsSessionConnected = false;
-                    }
-
-                    if (_connection.IsConnected)
-                    {
-                        try { await _connection.GracefulDisconnectAsync(); }
-                        catch { /* best effort */ }
-                    }
+                    await AbandonUnsentSessionAsync(toResubscribe, wasColdOffline);
 
                     if (OfflineOptions is { WaitForNetworkOnExhaustedReconnect: true })
                     {
@@ -2976,6 +3207,7 @@ namespace SharedMeta.Client
                     }
                     throw new System.IO.IOException("Transient subscribe failure while recovering session.");
                 }
+                DropSubscriptions(unavailable);
 
                 // A resubscribe lost to the transport: the kept calls wait, and the Resume that
                 // follows the reconnect sends them. Sent now they would only be refused as not
@@ -2983,24 +3215,15 @@ namespace SharedMeta.Client
                 if (allReached || _connection.IsConnected)
                     await SendHeldAcrossSessionAsync();
 
-                // Clean up temporary subscriptions opened solely to drain WAL entries for entities
-                // the game never subscribed to during this session.
-                if (walOnlyEntities.Count > 0 && _connection.IsConnected)
-                {
-                    foreach (var key in walOnlyEntities)
-                    {
-                        bool nowSubscribed;
-                        lock (_lock) nowSubscribed = _subscribedEntities.Contains(key);
-                        if (nowSubscribed) continue;
-                        try { await _connection.UnsubscribeAsync(key.EntityId, ClientStateTypeId(key.StateTypeName)); }
-                        catch { /* best effort */ }
-                    }
-                }
+                await FinishDrainAsync();
 
-                bool walDrained;
-                lock (_lock) walDrained = _activeWalEntries.Count == 0 && _walHeaderWritten;
-                if (walDrained)
-                    FlushOfflineStorage(flushToDisk: true, allowDeleteHeaderWhenEmpty: true);
+                if (!IsSessionConnected)
+                {
+                    // Dropped while the kept calls were being sent. The drop reported its own status,
+                    // and the recovery that follows it sends the rest.
+                    lock (_lock) _isColdOfflineMode |= wasColdOffline && !IsSessionConnected;
+                    return;
+                }
 
                 MetaLog.Info("[ClientDispatcher] Session recovery via Reconnect complete");
                 OnConnectionStatusChanged?.Invoke(ConnectionStatus.Connected, "Reconnected (new session)");
@@ -3008,12 +3231,16 @@ namespace SharedMeta.Client
             catch (Exception ex)
             {
                 MetaLog.Error($"[ClientDispatcher] Reconnect recovery failed: {ex.Message}");
+                // IsConnected alone does not tell: a polling transport reports connected without having
+                // reached the server.
                 if (OfflineOptions is { WaitForNetworkOnExhaustedReconnect: true }
-                    && !_connection.IsConnected
+                    && !(IsSessionConnected && _connection.IsConnected)
                     && IsTransientNetworkError(ex))
                 {
-                    // Transport dropped mid-StartNew: preserve _heldAcrossSession and
-                    // _pendingRecoverySubscriptions so the next reconnect probe finishes recovery.
+                    // Preserve _heldAcrossSession and _pendingRecoverySubscriptions so the next
+                    // reconnect probe finishes recovery.
+                    await DropUnansweredConnectionAsync();
+                    lock (_lock) _isColdOfflineMode |= wasColdOffline && !IsSessionConnected;
                     EnterWaitingForNetwork(ex.Message);
                     return;
                 }
@@ -3030,8 +3257,139 @@ namespace SharedMeta.Client
                     try { await SendHeldAcrossSessionAsync(); }
                     catch (Exception sendEx) { MetaLog.Warning($"[ClientDispatcher] Sending kept calls failed: {sendEx.Message}"); }
                 }
-                OnConnectionStatusChanged?.Invoke(ConnectionStatus.Failed, ex.Message);
+                ReportReconnectFailure(ex.Message, ex);
             }
+        }
+
+        /// <summary>
+        /// The entities a new session needs: the ones the player has open, plus the ones subscribed
+        /// only to send calls kept for them.
+        /// </summary>
+        private List<(string EntityId, string StateTypeName)> CollectResubscribeTargets(
+            IReadOnlyList<(string EntityId, string StateTypeName)> knownSubscriptions)
+        {
+            var all = new List<(string EntityId, string StateTypeName)>();
+            lock (_lock)
+            {
+                _drainOnlySubscriptions.Clear();
+                var seen = new HashSet<(string, string)>();
+                foreach (var subscription in knownSubscriptions)
+                {
+                    if (_subscribedEntities.Contains(subscription) && seen.Add(subscription))
+                        all.Add(subscription);
+                }
+                foreach (var subscription in _subscribedEntities)
+                {
+                    if (seen.Add(subscription))
+                        all.Add(subscription);
+                }
+                foreach (var p in _pendingRequests.Values)
+                {
+                    if (!p.AwaitingResubscribe) continue;
+                    var key = (p.EntityId, p.StateTypeName);
+                    if (!seen.Add(key)) continue;
+                    all.Add(key);
+                    _drainOnlySubscriptions.Add(key);
+                }
+            }
+            return all;
+        }
+
+        /// <summary>
+        /// Gives up a new session whose kept calls were not sent yet and keeps them for the next one.
+        /// The session is closed on the server too: replaced later, it would send a supersede
+        /// notification to this live connection.
+        /// </summary>
+        private async Task AbandonUnsentSessionAsync(List<(string EntityId, string StateTypeName)> resubscribeNext, bool coldOfflineMode)
+        {
+            lock (_lock)
+            {
+                // A call without a key made meanwhile may outlive the session only when unsent calls
+                // are held; otherwise it stays pending and fails with the session.
+                var holdUnkeyed = OfflineOptions is { HoldUnsentCallsAcrossSessionLoss: true };
+                var awaiting = _pendingRequests.Values
+                    .Where(p => p.AwaitingResubscribe && (p.CallCounter > 0 || holdUnkeyed))
+                    .OrderBy(p => p.EnqueueSeq)
+                    .ToList();
+                foreach (var p in awaiting)
+                {
+                    _pendingRequests.Remove(p.RequestId);
+                    p.RequestId = 0;
+                }
+                _heldAcrossSession ??= new List<PendingRequest>(awaiting.Count);
+                _heldAcrossSession.AddRange(awaiting);
+                _pendingRecoverySubscriptions = resubscribeNext;
+                _sessionId = Guid.Empty;
+                IsSessionConnected = false;
+                _isColdOfflineMode = coldOfflineMode;
+            }
+
+            if (_connection.IsConnected)
+            {
+                try { await _connection.GracefulDisconnectAsync(); }
+                catch { /* best effort */ }
+            }
+        }
+
+        /// <summary>
+        /// Ends the subscriptions opened only to send kept calls and removes a fully sent WAL.
+        /// </summary>
+        private async Task FinishDrainAsync()
+        {
+            List<(string EntityId, string StateTypeName)> drainOnly;
+            lock (_lock) drainOnly = _drainOnlySubscriptions.ToList();
+            var deadline = DateTime.UtcNow + DrainAnswerTimeout;
+            foreach (var key in drainOnly)
+            {
+                // A call answered "retry later" is sent again and needs the subscription; without it
+                // the server would refuse the call for good.
+                List<PendingRequest> unanswered;
+                lock (_lock)
+                {
+                    unanswered = _pendingRequests.Values
+                        .Where(p => p.EntityId == key.EntityId && p.StateTypeName == key.StateTypeName)
+                        .ToList();
+                }
+                if (unanswered.Count > 0 && !await WaitAnsweredAsync(unanswered, deadline)) continue;
+
+                if (!IsSessionConnected || !_connection.IsConnected) return;
+
+                var unsubscribed = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                lock (_lock)
+                {
+                    // The game is opening it: the server may have run that subscribe already, and an
+                    // unsubscribe now would end it. If it fails, the next recovery closes this one.
+                    if (_openingSubscriptions.ContainsKey(key)) continue;
+                    // Not in the set any more: the game opened and closed it, and unsubscribed itself.
+                    if (!_drainOnlySubscriptions.Remove(key) || _subscribedEntities.Contains(key)) continue;
+                    _drainUnsubscribes[key] = unsubscribed.Task;
+                }
+                try { await _connection.UnsubscribeAsync(key.EntityId, ClientStateTypeId(key.StateTypeName)); }
+                catch { /* best effort */ }
+                finally
+                {
+                    lock (_lock) _drainUnsubscribes.Remove(key);
+                    unsubscribed.TrySetResult(true);
+                }
+            }
+
+            bool walDrained;
+            lock (_lock) walDrained = _activeWalEntries.Count == 0 && _walHeaderWritten;
+            if (walDrained)
+                FlushOfflineStorage(flushToDisk: true, allowDeleteHeaderWhenEmpty: true);
+        }
+
+        // The server may have created the session and only its answer got lost. The next StartNew then
+        // replaces that session, and its supersede notification, delivered to this same connection,
+        // would read as another device taking over. A new connection does not receive it.
+        private async Task DropUnansweredConnectionAsync()
+        {
+            if (!_connection.IsConnected) return;
+            async Task DisconnectAsync()
+            {
+                try { await _connection.DisconnectAsync(); } catch { /* best effort */ }
+            }
+            await Task.WhenAny(DisconnectAsync(), Task.Delay(TimeSpan.FromSeconds(3)));
         }
 
         /// <summary>
@@ -3043,17 +3401,20 @@ namespace SharedMeta.Client
         /// </summary>
         private async Task SendHeldAcrossSessionAsync()
         {
-            List<PendingRequest> held;
+            int held = 0;
             lock (_lock)
             {
-                held = _pendingRequests.Values.Where(p => p.AwaitingResubscribe).OrderBy(p => p.RequestId).ToList();
-                foreach (var p in held) p.AwaitingResubscribe = false;
+                foreach (var p in _pendingRequests.Values)
+                {
+                    if (!p.AwaitingResubscribe) continue;
+                    p.AwaitingResubscribe = false;
+                    p.QueuedForSend = true;
+                    held++;
+                }
             }
-            if (held.Count == 0) return;
-            MetaLog.Info($"[ClientDispatcher] Resending {held.Count} call(s) kept from the lost session");
-            var sends = new Task[held.Count];
-            for (int i = 0; i < held.Count; i++) sends[i] = ResendRequestAsync(held[i]);
-            await Task.WhenAll(sends);
+            if (held == 0) return;
+            MetaLog.Info($"[ClientDispatcher] Resending {held} call(s) kept from the lost session");
+            await PumpSendQueueAsync();
         }
 
         /// <summary>
@@ -3079,13 +3440,10 @@ namespace SharedMeta.Client
 
         /// <summary>
         /// Re-runs, on a snapshot just installed for the entity, the pending Optimistic calls it does
-        /// not contain, in the order the server applies them. A call above
-        /// <paramref name="lastDispatchedRequestId"/> never reached the entity; a call kept across a
-        /// lost session is in the snapshot when its key is at or below
-        /// <paramref name="appliedCallCounter"/>. Caller does not hold _lock: the bodies raise state
-        /// events into game code.
+        /// not contain, in the order the server applies them. Caller does not hold _lock: the bodies
+        /// raise state events into game code.
         /// </summary>
-        private void RepredictPending(string entityId, string stateTypeName, long lastDispatchedRequestId, long appliedCallCounter)
+        private void RepredictPending(string entityId, string stateTypeName, long lastDispatchedRequestId, long appliedCallCounter, long lastClientTimeTicks)
         {
             List<PendingRequest> toRun;
             bool isLocallySubscribed;
@@ -3093,53 +3451,7 @@ namespace SharedMeta.Client
             {
                 var key = (entityId, stateTypeName);
                 isLocallySubscribed = _subscribedEntities.Contains(key);
-                toRun = _pendingRequests.Values
-                    .Where(p => p.IsOptimistic && p.EntityId == entityId && p.StateTypeName == stateTypeName
-                        && p.RequestId > lastDispatchedRequestId
-                        && !(p.AwaitingResubscribe && p.CallCounter > 0 && p.CallCounter <= appliedCallCounter))
-                    .OrderBy(p => p.RequestId)
-                    .ToList();
-                var now = ServerTimeTicks;
-                _offlineTimeWindowTicks.TryGetValue(key, out var offlineWindowTicks);
-                long minAllowedTicks = 0;
-                foreach (var p in toRun)
-                {
-                    p.WasRepredicted = true;
-                    p.Debug = null;
-                    // Never sent in this session: no copy with the old time is waiting on the server.
-                    if (p.AwaitingResubscribe)
-                    {
-                        var clampedTicks = Math.Max(Math.Min(p.ServerTimeTicks, now), minAllowedTicks);
-                        if (offlineWindowTicks > 0 && p.CallCounter > 0 && p.ServerTimeTicks > 0
-                            && now - clampedTicks <= offlineWindowTicks)
-                        {
-                            // Entity supports [OfflineReplay] and timestamp is within the window:
-                            // preserve historical ServerTimeTicks (clamped to <= now so fast device
-                            // clocks never desync against server MaxClientTimeSkew, and >= minAllowedTicks).
-                            p.ServerTimeTicks = clampedTicks;
-                            p.PreserveOfflineTime = true;
-                        }
-                        else
-                        {
-                            p.ServerTimeTicks = Math.Max(now, minAllowedTicks);
-                            p.PreserveOfflineTime = false;
-                        }
-                        if (p.CallCounter > 0 && _activeWalEntries.TryGetValue(p.CallCounter, out var walEntry)
-                            && (walEntry.ServerTimeTicks != p.ServerTimeTicks || walEntry.PreserveOfflineTime != p.PreserveOfflineTime))
-                        {
-                            walEntry.ServerTimeTicks = p.ServerTimeTicks;
-                            walEntry.PreserveOfflineTime = p.PreserveOfflineTime;
-                            _walDirty = true;
-                        }
-                        if (p.ServerTimeTicks > minAllowedTicks)
-                            minAllowedTicks = p.ServerTimeTicks;
-                    }
-                    if (p.CallCounter > 0
-                        && (!_highestLocalAppliedWalCounter.TryGetValue(key, out var prevHigh) || p.CallCounter > prevHigh))
-                    {
-                        _highestLocalAppliedWalCounter[key] = p.CallCounter;
-                    }
-                }
+                toRun = PrepareRepredictionLocked(key, _pendingRequests.Values, lastDispatchedRequestId, appliedCallCounter, lastClientTimeTicks);
             }
             if (toRun.Count == 0 || !isLocallySubscribed) return;
 
@@ -3160,15 +3472,84 @@ namespace SharedMeta.Client
         }
 
         /// <summary>
+        /// Picks the Optimistic <paramref name="calls"/> of the entity that its new snapshot does not
+        /// contain, in the order the server applies them: a call above
+        /// <paramref name="lastDispatchedRequestId"/> never reached the entity, and one with a key at or
+        /// below <paramref name="appliedCallCounter"/> is in the snapshot already.
+        /// </summary>
+        /// <remarks>
+        /// Calls not sent in this session yet get the time the server will run them at. On an
+        /// <c>[OfflineReplay]</c> entity it keeps their own time, except that it accepts none older
+        /// than the window and none earlier than the player's previous call there
+        /// (<paramref name="lastClientTimeTicks"/>, from any device). A Server call always runs at the
+        /// current time, so the Optimistic calls queued behind it do too.
+        /// </remarks>
+        private List<PendingRequest> PrepareRepredictionLocked(
+            (string EntityId, string StateTypeName) key,
+            IEnumerable<PendingRequest> calls,
+            long lastDispatchedRequestId,
+            long appliedCallCounter,
+            long lastClientTimeTicks)
+        {
+            var notInSnapshot = calls
+                .Where(p => p.EntityId == key.EntityId && p.StateTypeName == key.StateTypeName
+                    && p.RequestId > lastDispatchedRequestId
+                    && !(p.CallCounter > 0 && p.CallCounter <= appliedCallCounter))
+                .OrderBy(p => p.RequestId)
+                .ToList();
+            var toRun = new List<PendingRequest>(notInSnapshot.Count);
+            var now = ServerTimeTicks;
+            _offlineTimeWindowTicks.TryGetValue(key, out var offlineWindowTicks);
+            long minAllowedTicks = lastClientTimeTicks;
+            foreach (var p in notInSnapshot)
+            {
+                // Never sent in this session: no copy with the old time is waiting on the server.
+                if ((p.AwaitingResubscribe || !p.WasTransmitted) && (p.IsOptimistic || offlineWindowTicks > 0))
+                {
+                    var keepsTime = p.IsOptimistic && offlineWindowTicks > 0 && p.CallCounter > 0 && p.ServerTimeTicks > 0;
+                    // Not above now: a fast device clock would go past the server's MaxClientTimeSkew.
+                    var ticks = keepsTime
+                        ? Math.Max(Math.Min(p.ServerTimeTicks, now), now - offlineWindowTicks)
+                        : now;
+                    p.ServerTimeTicks = Math.Max(ticks, minAllowedTicks);
+                    p.PreserveOfflineTime = keepsTime;
+                    if (p.CallCounter > 0 && _activeWalEntries.TryGetValue(p.CallCounter, out var walEntry)
+                        && (walEntry.ServerTimeTicks != p.ServerTimeTicks || walEntry.PreserveOfflineTime != p.PreserveOfflineTime))
+                    {
+                        walEntry.ServerTimeTicks = p.ServerTimeTicks;
+                        walEntry.PreserveOfflineTime = p.PreserveOfflineTime;
+                        _walDirty = true;
+                    }
+                }
+                minAllowedTicks = Math.Max(minAllowedTicks, Math.Min(p.ServerTimeTicks, now));
+                if (!p.IsOptimistic) continue;
+
+                p.WasRepredicted = true;
+                p.Debug = null;
+                if (p.CallCounter > 0
+                    && (!_highestLocalAppliedWalCounter.TryGetValue(key, out var prevHigh) || p.CallCounter > prevHigh))
+                {
+                    _highestLocalAppliedWalCounter[key] = p.CallCounter;
+                }
+                toRun.Add(p);
+            }
+            return toRun;
+        }
+
+        /// <summary>
         /// Subscribes again to each (entityId, stateTypeName) and installs every returned snapshot
         /// through <see cref="OnSubscriptionsReclaimed"/> as a Refreshed verdict — the same path a
         /// Resume's verdicts take — replacing the local view of those entities.
         /// </summary>
-        /// <returns>False when a subscribe failed in the transport (no answer), true when every entity answered.</returns>
-        private async Task<(bool AllReached, bool HadTransientFailure)> ResubscribeAsRefreshedAsync(IReadOnlyList<(string EntityId, string StateTypeName)> subscriptions)
+        /// <returns>
+        /// AllReached: false when a subscribe failed in the transport (no answer). Unavailable: the
+        /// entities the server answered it cannot serve now, without refusing them for good. They are
+        /// still tracked as subscribed; the caller decides whether to retry or to drop them.
+        /// </returns>
+        private async Task<(bool AllReached, List<(string EntityId, string StateTypeName)> Unavailable)> ResubscribeAsRefreshedAsync(IReadOnlyList<(string EntityId, string StateTypeName)> subscriptions)
         {
             var allReached = true;
-            var hadTransientFailure = false;
+            var unavailable = new List<(string EntityId, string StateTypeName)>();
             var refreshed = new List<SubscriptionResult>(subscriptions.Count);
             var lastDispatched = new Dictionary<(string, string), long>();
             foreach (var (entityId, stateTypeName) in subscriptions)
@@ -3197,11 +3578,10 @@ namespace SharedMeta.Client
                             continue;
                         }
 
-                        // Transient server error (silo restart, Orleans timeout, re-handshake,
-                        // storage error): keep subscription and WAL entries intact for retry!
-                        allReached = false;
-                        hadTransientFailure = true;
-                        MetaLog.Warning($"[ClientDispatcher] Transient failure re-subscribing to {entityId} (keeping WAL for retry): {sub.Error}");
+                        // Silo restart, Orleans timeout, storage error — or any refusal by a server
+                        // that does not report IsPermanentFailure.
+                        unavailable.Add((entityId, stateTypeName));
+                        MetaLog.Error($"[ClientDispatcher] Failed to re-subscribe to {entityId}: {sub.Error}");
                         continue;
                     }
                     refreshed.Add(new SubscriptionResult
@@ -3218,6 +3598,7 @@ namespace SharedMeta.Client
                         AugmentedCapabilities = sub.AugmentedCapabilities,
                         AppliedCallCounter = sub.AppliedCallCounter,
                         OfflineTimeWindowTicks = sub.OfflineTimeWindowTicks,
+                        LastClientTimeTicks = sub.LastClientTimeTicks,
                     });
                     lastDispatched[(entityId, stateTypeName)] = sub.LastDispatchedRequestId;
                     MetaLog.Info($"[ClientDispatcher] Re-subscribed to {entityId}");
@@ -3225,12 +3606,11 @@ namespace SharedMeta.Client
                 catch (Exception ex)
                 {
                     allReached = false;
-                    hadTransientFailure = true;
                     MetaLog.Error($"[ClientDispatcher] Failed to re-subscribe to {entityId}: {ex.Message}");
                 }
             }
 
-            if (refreshed.Count == 0) return (allReached, hadTransientFailure);
+            if (refreshed.Count == 0) return (allReached, unavailable);
             lock (_lock)
             {
                 // The snapshot is now the local view; the next Resume claims its sequence.
@@ -3241,6 +3621,7 @@ namespace SharedMeta.Client
                     _snapshotSeq[key] = v.EntitySequenceNumber;
                     _offlineTimeWindowTicks[key] = v.OfflineTimeWindowTicks;
                     _highestLocalAppliedWalCounter[key] = v.AppliedCallCounter;
+                    RaiseCallCounterLocked(v.AppliedCallCounter);
                 }
             }
             foreach (var v in refreshed)
@@ -3261,13 +3642,51 @@ namespace SharedMeta.Client
             await ApplyVerdictsAsync(refreshed);
 
             // The snapshots replaced local state the pending calls were predicted on.
-            if (!SupportsIdempotentCalls) return (allReached, hadTransientFailure);
+            if (!SupportsIdempotentCalls) return (allReached, unavailable);
             foreach (var v in refreshed)
             {
                 lastDispatched.TryGetValue((v.EntityId, v.StateTypeName), out var dispatched);
-                RepredictPending(v.EntityId, v.StateTypeName, dispatched, v.AppliedCallCounter);
+                RepredictPending(v.EntityId, v.StateTypeName, dispatched, v.AppliedCallCounter, v.LastClientTimeTicks);
             }
-            return (allReached, hadTransientFailure);
+            return (allReached, unavailable);
+        }
+
+        private bool HasHeldCallsFor(List<(string EntityId, string StateTypeName)> entities)
+        {
+            if (entities.Count == 0) return false;
+            lock (_lock)
+            {
+                foreach (var p in _pendingRequests.Values)
+                    if (p.AwaitingResubscribe && entities.Contains((p.EntityId, p.StateTypeName)))
+                        return true;
+            }
+            return false;
+        }
+
+        // The server holds no subscription for these. Claimed on the next Resume they would fail the
+        // whole reclaim and send the session into recovery again.
+        private void DropSubscriptions(List<(string EntityId, string StateTypeName)> entities)
+        {
+            if (entities.Count == 0) return;
+            lock (_lock)
+            {
+                foreach (var key in entities)
+                {
+                    _subscribedEntities.Remove(key);
+                    _lastKnownEntitySeq.Remove(key);
+                    _snapshotSeq.Remove(key);
+                    _offlineTimeWindowTicks.Remove(key);
+                }
+            }
+        }
+
+        // An entity never reports a counter this client instance did not use. Counters of calls that
+        // are not journaled are lost with the process while the instance id is restored with the WAL;
+        // reused, they would make the server answer AlreadyApplied to a call it never ran.
+        private void RaiseCallCounterLocked(long appliedCallCounter)
+        {
+            if (appliedCallCounter > _nextCallCounter)
+                _nextCallCounter = appliedCallCounter;
         }
 
         private async Task ReloadLostSubscriptionAsync(SubscriptionLostNotice lost)
@@ -3281,7 +3700,8 @@ namespace SharedMeta.Client
             MetaLog.Warning($"[ClientDispatcher] Server lost the subscription to {lost.EntityId} ({stateTypeName}) — reloading its state");
             try
             {
-                await ResubscribeAsRefreshedAsync(new[] { (lost.EntityId, stateTypeName) });
+                var (_, unavailable) = await ResubscribeAsRefreshedAsync(new[] { (lost.EntityId, stateTypeName) });
+                DropSubscriptions(unavailable);
             }
             catch (Exception ex)
             {
@@ -3325,6 +3745,7 @@ namespace SharedMeta.Client
                 IsSessionConnected = false;
                 ExitWaitingForNetworkLocked();
                 _pendingRecoverySubscriptions = null;
+                _drainOnlySubscriptions.Clear();
 
                 pendingToFail = _pendingRequests.Values.ToList();
                 _pendingRequests.Clear();
@@ -3404,11 +3825,12 @@ namespace SharedMeta.Client
             }
         }
 
-        private RpcCallRequest? TryBuildRequestForSend(PendingRequest pending)
+        private RpcCallRequest? TryBuildRequestForSend(PendingRequest pending, out Guid sessionId)
         {
             long ack;
             lock (_lock)
             {
+                sessionId = _sessionId;
                 if (!_pendingRequests.TryGetValue(pending.RequestId, out var current) || !ReferenceEquals(current, pending))
                     return null;
                 pending.WasTransmitted = true;
@@ -3515,9 +3937,16 @@ namespace SharedMeta.Client
 
         /// <summary>
         /// Reset dispatcher state for session restart (after supersede).
-        /// Clears all subscriptions, handlers, buffer, and pending requests.
+        /// Clears all subscriptions, handlers, buffer, and pending requests. Unsent calls saved in the
+        /// offline storage stay there; load them again before connecting.
         /// </summary>
         public void ResetForRestart()
+        {
+            FlushOfflineStorage(flushToDisk: true, allowDeleteHeaderWhenEmpty: true);
+            ResetForRestart("Session restart");
+        }
+
+        private void ResetForRestart(string reason)
         {
             List<PendingRequest> pendingToFail;
             lock (_lock)
@@ -3527,7 +3956,13 @@ namespace SharedMeta.Client
                 _snapshotSeq.Clear();
                 _offlineTimeWindowTicks.Clear();
                 _highestLocalAppliedWalCounter.Clear();
+                // The entries stay on disk. Without these resets the next flush would take the empty
+                // map for a fully sent WAL and delete them.
                 _activeWalEntries.Clear();
+                _walDirty = false;
+                _hasSettledEntriesInWal = false;
+                _walHeaderWritten = false;
+                _walBytesAfterCompaction = 0;
                 _isColdOfflineMode = false;
                 Volatile.Write(ref _minOfflineServerTimeTicks, 0);
                 _broadcastHandlers.Clear();
@@ -3538,6 +3973,7 @@ namespace SharedMeta.Client
                 if (_heldAcrossSession != null) { pendingToFail.AddRange(_heldAcrossSession); _heldAcrossSession = null; }
                 _poisonedEntitiesDuringRecovery = null;
                 _pendingRecoverySubscriptions = null;
+                _drainOnlySubscriptions.Clear();
                 ExitWaitingForNetworkLocked();
                 _scheduledRetries.Clear();
                 _lifetime.Cancel();
@@ -3567,8 +4003,91 @@ namespace SharedMeta.Client
             foreach (var pending in pendingToFail)
             {
                 pending.CancellationRegistration.Dispose();
-                pending.Tcs.TrySetException(new InvalidOperationException("Session restart"));
+                pending.Tcs.TrySetException(new InvalidOperationException(reason));
             }
+        }
+
+        /// <summary>
+        /// Waits for a running recovery to end and keeps new ones from starting. False when it is
+        /// still running after <paramref name="timeout"/>.
+        /// </summary>
+        internal async Task<bool> TryBlockRecoveryAsync(TimeSpan timeout, CancellationToken cancellationToken = default)
+        {
+            var deadline = DateTime.UtcNow + timeout;
+            while (!TryBeginRecovery())
+            {
+                if (DateTime.UtcNow >= deadline)
+                {
+                    MetaLog.Warning("[ClientDispatcher] A session recovery is still running.");
+                    return false;
+                }
+                await Task.Delay(20, cancellationToken);
+            }
+            return true;
+        }
+
+        internal void UnblockRecovery() => EndRecovery();
+
+        /// <summary>
+        /// Drops every queued call in memory and the saved ones on disk with their checkpoints. The
+        /// transport must be disconnected. Returns the number of saved calls dropped.
+        /// </summary>
+        internal int DropOfflineProgress(string playerId, string reason)
+        {
+            var storage = OfflineOptions?.Storage is { IsAvailable: true } s && !string.IsNullOrEmpty(playerId) ? s : null;
+            List<OfflineWalEntry> dropped;
+            bool onlySettledOnDisk;
+            bool wasWaiting;
+            OfflineSyncState lastSyncState;
+            lock (_lock)
+            {
+                dropped = _activeWalEntries.Values.ToList();
+                onlySettledOnDisk = dropped.Count == 0 && _hasSettledEntriesInWal;
+                wasWaiting = _isWaitingForNetwork;
+                lastSyncState = _lastOfflineSyncState;
+                // The session was ended with its transport, so no self-supersede notification will
+                // come; the guard armed for one would swallow a genuine supersede later.
+                _sessionId = Guid.Empty;
+            }
+            // Not loaded into memory: written by another build, or kept after a terminated session.
+            if (dropped.Count == 0 && !onlySettledOnDisk && storage != null)
+                dropped = storage.LoadWalEntries(playerId);
+
+            // Outside _walSync: failing the calls runs game continuations.
+            ResetForRestart(reason);
+
+            lock (_walSync)
+            {
+                lock (_lock)
+                {
+                    _activeWalEntries.Clear();
+                    _walDirty = false;
+                    _hasSettledEntriesInWal = false;
+                    _walHeaderWritten = false;
+                    // The listener has yet to hear that the queue is empty.
+                    _lastOfflineSyncState = lastSyncState;
+                }
+                if (storage != null)
+                {
+                    storage.ClearWalAndHeader(playerId);
+                    storage.DeleteAllCheckpoints(playerId);
+                    // Storages delete best-effort; saved calls left behind would be sent after all.
+                    if (storage.LoadWalEntries(playerId).Count > 0)
+                        throw new System.IO.IOException("The offline storage could not delete the saved calls.");
+                }
+            }
+
+            if (dropped.Count > 0)
+                MetaLog.Warning($"[ClientDispatcher] Dropped {dropped.Count} saved offline call(s): {reason}");
+            var listener = OfflineOptions?.SyncListener;
+            foreach (var entry in dropped.OrderBy(e => e.CallCounter))
+            {
+                try { listener?.OnWalEntryDropped(entry.EntityId, entry.MethodId, reason); }
+                catch (Exception ex) { MetaLog.Error($"[ClientDispatcher] OfflineSyncListener.OnWalEntryDropped threw: {ex.Message}", ex); }
+            }
+            if (wasWaiting)
+                OnConnectionStatusChanged?.Invoke(ConnectionStatus.Disconnected, reason);
+            return dropped.Count;
         }
 
         public void Dispose()
@@ -3632,9 +4151,9 @@ namespace SharedMeta.Client
         /// Hydrates dispatcher state from persisted offline WAL + checkpoints.
         /// Used both for cold offline boot (<paramref name="enterWaitingForNetwork"/> = true) and
         /// for online boot when an unsettled matching-version WAL exists on disk (false).
-        /// Returns the distinct entities referenced by loaded WAL entries.
+        /// Entries whose calls are already queued in memory are not queued again.
         /// </summary>
-        internal List<(string EntityId, string StateTypeName)> InitializeFromOfflineStorage(
+        internal void InitializeFromOfflineStorage(
             OfflineWalHeader? header,
             List<OfflineWalEntry> walEntries,
             List<OfflineEntityCheckpoint> checkpoints,
@@ -3645,23 +4164,19 @@ namespace SharedMeta.Client
             var storage = offline?.Storage is { IsAvailable: true } s ? s : null;
             var nowUtcTicks = DateTime.UtcNow.Ticks;
 
+            var queuedCounters = new HashSet<long>();
+            lock (_lock) CollectQueuedCountersLocked(queuedCounters);
+
             // Filter out WAL entries older than MaxWalAge, if configured.
             var validEntries = new List<OfflineWalEntry>(walEntries.Count);
             int expiredCount = 0;
-            if (offline?.MaxWalAge is { } maxAge && maxAge > TimeSpan.Zero)
+            var cutoffTicks = offline?.MaxWalAge is { } maxAge && maxAge > TimeSpan.Zero ? nowUtcTicks - maxAge.Ticks : 0;
+            foreach (var entry in walEntries)
             {
-                var cutoffTicks = nowUtcTicks - maxAge.Ticks;
-                foreach (var entry in walEntries)
-                {
-                    if (entry.CreatedAtUtcTicks > 0 && entry.CreatedAtUtcTicks < cutoffTicks)
-                        expiredCount++;
-                    else
-                        validEntries.Add(entry);
-                }
-            }
-            else
-            {
-                validEntries.AddRange(walEntries);
+                if (entry.CreatedAtUtcTicks > 0 && entry.CreatedAtUtcTicks < cutoffTicks && !queuedCounters.Contains(entry.CallCounter))
+                    expiredCount++;
+                else
+                    validEntries.Add(entry);
             }
 
             validEntries.Sort((a, b) => a.CallCounter.CompareTo(b.CallCounter));
@@ -3696,42 +4211,56 @@ namespace SharedMeta.Client
             long clockOffset = (savedServerTime > 0 && savedUtc > 0) ? (savedServerTime - savedUtc) : 0;
             long estimatedServerTime = Math.Max(nowUtcTicks + clockOffset, maxWalServerTimeTicks);
 
-            var walEntities = new List<(string EntityId, string StateTypeName)>();
-            var walEntitySet = new HashSet<(string, string)>();
-
             lock (_lock)
             {
-                Guid recoveredInstanceId = Guid.Empty;
-                if (validEntries.Count > 0)
+                queuedCounters.Clear();
+                CollectQueuedCountersLocked(queuedCounters);
+
+                // This dispatcher already works with the files: its instance id and clock are
+                // current, and an entry it does not track as active was confirmed or dropped.
+                bool journalInUse = _walHeaderWritten;
+                if (journalInUse)
+                    validEntries.RemoveAll(e => !_activeWalEntries.ContainsKey(e.CallCounter));
+
+                if (!journalInUse && queuedCounters.Count == 0)
                 {
-                    if (header != null && header.ClientInstanceId != Guid.Empty)
+                    Guid recoveredInstanceId = Guid.Empty;
+                    if (validEntries.Count > 0)
                     {
-                        recoveredInstanceId = header.ClientInstanceId;
-                    }
-                    else
-                    {
-                        // Fallback if header.bin was lost on sudden power failure before fsync:
-                        // recover ClientInstanceId from the latest WAL entry that carried one.
-                        for (int i = validEntries.Count - 1; i >= 0; i--)
+                        if (header != null && header.ClientInstanceId != Guid.Empty)
                         {
-                            if (validEntries[i].ClientInstanceId != Guid.Empty)
+                            recoveredInstanceId = header.ClientInstanceId;
+                        }
+                        else
+                        {
+                            // Fallback if header.bin was lost on sudden power failure before fsync:
+                            // recover ClientInstanceId from the latest WAL entry that carried one.
+                            for (int i = validEntries.Count - 1; i >= 0; i--)
                             {
-                                recoveredInstanceId = validEntries[i].ClientInstanceId;
-                                break;
+                                if (validEntries[i].ClientInstanceId != Guid.Empty)
+                                {
+                                    recoveredInstanceId = validEntries[i].ClientInstanceId;
+                                    break;
+                                }
                             }
                         }
                     }
-                }
 
-                if (recoveredInstanceId != Guid.Empty)
-                {
-                    _clientInstanceId = recoveredInstanceId;
-                    _walHeaderWritten = header != null;
-                }
-                else
-                {
-                    _clientInstanceId = Guid.NewGuid();
-                    _walHeaderWritten = false;
+                    if (recoveredInstanceId != Guid.Empty)
+                    {
+                        _clientInstanceId = recoveredInstanceId;
+                        _walHeaderWritten = header != null;
+                    }
+                    else
+                    {
+                        _clientInstanceId = Guid.NewGuid();
+                        _walHeaderWritten = false;
+                    }
+
+                    _lastServerTimeTicks = estimatedServerTime;
+                    _localTimeAtLastSync = nowUtcTicks;
+                    Volatile.Write(ref _minOfflineServerTimeTicks, maxWalServerTimeTicks);
+                    _activeWalEntries.Clear();
                 }
 
                 var recoveredCounter = Math.Max(header?.LastCallCounter ?? 0, Math.Max(maxWalCounter, maxCheckpointCounter));
@@ -3740,22 +4269,19 @@ namespace SharedMeta.Client
 
                 _clientAppVersion = clientAppVersion;
                 SupportsIdempotentCalls = true;
-                _lastServerTimeTicks = estimatedServerTime;
-                _localTimeAtLastSync = nowUtcTicks;
-                Volatile.Write(ref _minOfflineServerTimeTicks, maxWalServerTimeTicks);
 
-                _activeWalEntries.Clear();
-                if (validEntries.Count > 0)
+                var toQueue = validEntries.Where(e => !queuedCounters.Contains(e.CallCounter)).ToList();
+                if (toQueue.Count > 0)
                 {
-                    if (_pendingRequests.Count == 0)
-                        _nextEnqueueSeq = 0;
-                    _heldAcrossSession = new List<PendingRequest>(validEntries.Count);
-                    foreach (var entry in validEntries)
+                    // Anything queued in memory was issued after the calls that are only on disk.
+                    var enqueueSeq = FirstQueuedSeqLocked() - toQueue.Count;
+                    _heldAcrossSession ??= new List<PendingRequest>(toQueue.Count);
+                    foreach (var entry in toQueue)
                     {
-                        var req = new PendingRequest
+                        _heldAcrossSession.Add(new PendingRequest
                         {
                             RequestId = 0,
-                            EnqueueSeq = ++_nextEnqueueSeq,
+                            EnqueueSeq = enqueueSeq++,
                             EntityId = entry.EntityId,
                             StateTypeName = entry.StateTypeName,
                             StateTypeId = entry.StateTypeId,
@@ -3768,22 +4294,28 @@ namespace SharedMeta.Client
                             CallCounter = entry.CallCounter,
                             WasTransmitted = false,
                             PreserveOfflineTime = entry.PreserveOfflineTime,
-                        };
-                        _heldAcrossSession.Add(req);
+                        });
                         _activeWalEntries[entry.CallCounter] = entry;
-                        var key = (entry.EntityId, entry.StateTypeName);
-                        if (walEntitySet.Add(key))
-                            walEntities.Add(key);
                     }
                 }
 
                 if (enterWaitingForNetwork)
-                {
                     _isColdOfflineMode = true;
-                    // Always arm _heldAcrossSession in cold offline mode (even when wal.bin was
-                    // empty at startup) so new calls queued while offline survive the first StartNew.
+
+                // Any connect that follows, a manual reconnect after a failed one included, has to
+                // subscribe these entities before the held calls can go out.
+                if (enterWaitingForNetwork || validEntries.Count > 0)
+                {
+                    // Without the list the new session would fail the calls queued so far, also the
+                    // ones made offline when wal.bin was empty at startup.
                     _heldAcrossSession ??= new List<PendingRequest>();
-                    _pendingRecoverySubscriptions = new List<(string EntityId, string StateTypeName)>(walEntities);
+                    _pendingRecoverySubscriptions ??= new List<(string EntityId, string StateTypeName)>();
+                    foreach (var entry in validEntries)
+                    {
+                        var key = (entry.EntityId, entry.StateTypeName);
+                        if (!_pendingRecoverySubscriptions.Contains(key))
+                            _pendingRecoverySubscriptions.Add(key);
+                    }
                 }
             }
 
@@ -3811,78 +4343,99 @@ namespace SharedMeta.Client
             {
                 EnterWaitingForNetwork("Cold offline start");
             }
+        }
 
-            return walEntities;
+        private void CollectQueuedCountersLocked(HashSet<long> counters)
+        {
+            foreach (var p in _pendingRequests.Values)
+                if (p.CallCounter > 0) counters.Add(p.CallCounter);
+            if (_heldAcrossSession == null) return;
+            foreach (var p in _heldAcrossSession)
+                if (p.CallCounter > 0) counters.Add(p.CallCounter);
+        }
+
+        private long FirstQueuedSeqLocked()
+        {
+            var first = _nextEnqueueSeq + 1;
+            foreach (var p in _pendingRequests.Values)
+                if (p.EnqueueSeq < first) first = p.EnqueueSeq;
+            if (_heldAcrossSession != null)
+                foreach (var p in _heldAcrossSession)
+                    if (p.EnqueueSeq < first) first = p.EnqueueSeq;
+            return first;
         }
 
         /// <summary>
-        /// Completes draining WAL entries loaded on an online <see cref="MetaClient.ConnectAsync"/>
-        /// boot right after <see cref="ConnectSessionAsync"/> establishes the new session.
+        /// The entities to subscribe once a new session is up, or null when no offline start, saved
+        /// call or interrupted recovery waits for one.
         /// </summary>
-        internal async Task CompleteOnlineBootWalDrainAsync(IReadOnlyList<(string EntityId, string StateTypeName)> walEntities)
+        internal IReadOnlyList<(string EntityId, string StateTypeName)>? GetPendingRecovery()
         {
-            if (walEntities.Count == 0) return;
+            lock (_lock)
+                return _pendingRecoverySubscriptions?.ToList();
+        }
 
-            var (allReached, hadTransientFailure) = await ResubscribeAsRefreshedAsync(walEntities);
-            if (hadTransientFailure)
+        /// <summary>
+        /// Resumes the session lost with the network, queue included. The caller blocks other
+        /// recoveries and has connected the transport. False when there is no session to resume.
+        /// True also when the attempt left the client waiting for the network; throws the server's
+        /// refusal when it ended for good.
+        /// </summary>
+        internal async Task<bool> TryResumeLostSessionAsync()
+        {
+            lock (_lock)
             {
-                // Transient subscribe failure during online boot WAL drain: move unsent calls
-                // back to _heldAcrossSession, close the half-initialized session cleanly (no
-                // self-supersede on retry), and enter WaitingForNetwork if enabled.
-                lock (_lock)
-                {
-                    var awaiting = _pendingRequests.Values
-                        .Where(p => p.AwaitingResubscribe)
-                        .OrderBy(p => p.EnqueueSeq)
-                        .ToList();
-                    foreach (var p in awaiting)
-                    {
-                        _pendingRequests.Remove(p.RequestId);
-                        p.RequestId = 0;
-                    }
-                    _heldAcrossSession ??= new List<PendingRequest>(awaiting.Count);
-                    if (awaiting.Count > 0)
-                        _heldAcrossSession.AddRange(awaiting);
-                    _pendingRecoverySubscriptions = new List<(string EntityId, string StateTypeName)>(walEntities);
-                    _sessionId = Guid.Empty;
-                    IsSessionConnected = false;
-                }
+                if (_sessionId == Guid.Empty) return false;
+                _reconnectFailure = null;
+            }
+            await ReconnectAsync();
+            Exception? failure;
+            lock (_lock)
+            {
+                if (IsSessionConnected || _isWaitingForNetwork) return true;
+                failure = _reconnectFailure;
+            }
+            if (failure != null)
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failure).Throw();
+            throw new System.IO.IOException("The session could not be re-established.");
+        }
 
-                if (_connection.IsConnected)
-                {
-                    try { await _connection.GracefulDisconnectAsync(); }
-                    catch { /* best effort */ }
-                }
+        internal void NotifyConnected(string detail)
+            => OnConnectionStatusChanged?.Invoke(ConnectionStatus.Connected, detail);
 
-                if (OfflineOptions is { WaitForNetworkOnExhaustedReconnect: true })
+        /// <summary>
+        /// Subscribes the entities a <see cref="MetaClient.ConnectAsync()"/> found waiting (see
+        /// <see cref="GetPendingRecovery"/>) and sends the calls kept for them, right after
+        /// <see cref="ConnectSessionAsync"/> established the new session.
+        /// </summary>
+        internal async Task CompleteOnlineBootWalDrainAsync(IReadOnlyList<(string EntityId, string StateTypeName)> knownSubscriptions)
+        {
+            var toResubscribe = CollectResubscribeTargets(knownSubscriptions);
+            var (allReached, unavailable) = await ResubscribeAsRefreshedAsync(toResubscribe);
+            if (!allReached || HasHeldCallsFor(unavailable))
+            {
+                int unconfirmed;
+                lock (_lock) unconfirmed = _activeWalEntries.Count;
+                bool waitForNetwork = OfflineOptions is { WaitForNetworkOnExhaustedReconnect: true };
+                await AbandonUnsentSessionAsync(toResubscribe, coldOfflineMode: waitForNetwork);
+
+                if (waitForNetwork)
                 {
-                    lock (_lock) { _isColdOfflineMode = true; }
                     EnterWaitingForNetwork("Transient subscribe failure during online boot WAL drain");
                     return;
                 }
 
-                throw new System.IO.IOException("Transient subscribe failure while draining offline WAL; WAL preserved on disk for retry.");
+                throw new OfflineWalDrainException(
+                    unavailable.Count > 0
+                        ? $"the server could not load {string.Join(", ", unavailable.Select(u => u.EntityId))}"
+                        : "connection lost while re-subscribing",
+                    unconfirmed,
+                    serverResponded: unavailable.Count > 0);
             }
+            DropSubscriptions(unavailable);
 
-            if (allReached || _connection.IsConnected)
-                await SendHeldAcrossSessionAsync();
-
-            if (_connection.IsConnected)
-            {
-                foreach (var key in walEntities)
-                {
-                    bool subscribedByGame;
-                    lock (_lock) subscribedByGame = _subscribedEntities.Contains(key);
-                    if (subscribedByGame) continue;
-                    try { await _connection.UnsubscribeAsync(key.EntityId, ClientStateTypeId(key.StateTypeName)); }
-                    catch { /* best effort */ }
-                }
-            }
-
-            bool walDrained;
-            lock (_lock) walDrained = _activeWalEntries.Count == 0 && _walHeaderWritten;
-            if (walDrained)
-                FlushOfflineStorage(flushToDisk: true, allowDeleteHeaderWhenEmpty: true);
+            await SendHeldAcrossSessionAsync();
+            await FinishDrainAsync();
         }
 
         /// <summary>
@@ -4025,6 +4578,7 @@ namespace SharedMeta.Client
                             if (_walHeaderWritten || _walDirty || _hasSettledEntriesInWal)
                             {
                                 clearAll = true;
+                                _walBytesAfterCompaction = 0;
                                 _walHeaderWritten = false;
                                 _walDirty = false;
                                 _hasSettledEntriesInWal = false;
@@ -4033,6 +4587,9 @@ namespace SharedMeta.Client
                         else if (maxBytes > 0 && storage.GetWalByteLength(playerId!) > maxBytes)
                         {
                             truncateWalOnly = true;
+                            _walBytesAfterCompaction = 0;
+                            updatedHeader = BuildWalHeaderLocked(_nextCallCounter);
+                            _walHeaderWritten = true;
                             _walDirty = false;
                             _hasSettledEntriesInWal = false;
                         }
@@ -4047,11 +4604,12 @@ namespace SharedMeta.Client
                             updatedHeader = BuildWalHeaderLocked(_nextCallCounter);
                         _walHeaderWritten = true;
                         _walDirty = false;
-                        if ((allowDeleteHeaderWhenEmpty && _hasSettledEntriesInWal)
-                            || (maxBytes > 0 && storage.GetWalByteLength(playerId!) > maxBytes))
+                        if (_hasSettledEntriesInWal
+                            && (allowDeleteHeaderWhenEmpty || IsWalDueForCompaction(storage, playerId!, maxBytes)))
                         {
                             compactEntries = _activeWalEntries.Values.OrderBy(e => e.CallCounter).ToList();
                             _hasSettledEntriesInWal = false;
+                            updatedHeader ??= BuildWalHeaderLocked(_nextCallCounter);
                         }
                         shouldFsyncAfter = flushToDisk;
                     }
@@ -4064,15 +4622,20 @@ namespace SharedMeta.Client
                         storage.ClearWalAndHeader(playerId!);
                         return;
                     }
+                    // Entries dropped below may carry the highest used call counter, and then only the
+                    // header remembers it. Header first: a kill in between must not lose it.
+                    if (updatedHeader != null)
+                        storage.SaveHeader(playerId!, updatedHeader);
                     if (truncateWalOnly)
                     {
                         storage.RewriteWalEntries(playerId!, Array.Empty<OfflineWalEntry>());
                         return;
                     }
                     if (compactEntries != null)
+                    {
                         storage.RewriteWalEntries(playerId!, compactEntries);
-                    if (updatedHeader != null)
-                        storage.SaveHeader(playerId!, updatedHeader);
+                        Volatile.Write(ref _walBytesAfterCompaction, storage.GetWalByteLength(playerId!));
+                    }
                 }
                 catch (Exception ex)
                 {
@@ -4087,6 +4650,15 @@ namespace SharedMeta.Client
                 catch (Exception ex) { MetaLog.Warning($"[ClientDispatcher] FlushOfflineStorage fsync failed: {ex.Message}"); }
             }
         }
+
+        private long _walBytesAfterCompaction;
+
+        // Unsent calls alone can exceed the limit, and rewriting the file then frees almost nothing.
+        // Waiting until it doubles keeps the cost of a long drain linear instead of a full rewrite and
+        // fsync for every confirmed call.
+        private bool IsWalDueForCompaction(IOfflineStorage storage, string playerId, long maxBytes)
+            => maxBytes > 0
+               && storage.GetWalByteLength(playerId) > Math.Max(maxBytes, 2 * Volatile.Read(ref _walBytesAfterCompaction));
 
         private bool IsCheckpointEnabledForStateType(string stateTypeName)
         {
@@ -4210,7 +4782,7 @@ namespace SharedMeta.Client
                     _walDirty = true;
                     _hasSettledEntriesInWal = true;
                     var maxBytes = offline?.MaxWalFileBytes ?? 0;
-                    if (storage != null && maxBytes > 0 && storage.GetWalByteLength(PlayerId!) > maxBytes)
+                    if (storage != null && IsWalDueForCompaction(storage, PlayerId!, maxBytes))
                         maybeOversized = true;
                 }
             }
@@ -4273,6 +4845,7 @@ namespace SharedMeta.Client
                     if (p.CallCounter > 0 && _activeWalEntries.Remove(p.CallCounter))
                     {
                         _walDirty = true;
+                        _hasSettledEntriesInWal = true;
                         settledCounters.Add((p.CallCounter, p.MethodId));
                     }
                 }
@@ -4291,6 +4864,7 @@ namespace SharedMeta.Client
                 {
                     foreach (var c in extraWal) _activeWalEntries.Remove(c);
                     _walDirty = true;
+                    _hasSettledEntriesInWal = true;
                 }
 
                 // If no request in the new session has been transmitted yet, remove these calls
