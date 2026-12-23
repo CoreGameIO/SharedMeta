@@ -37,8 +37,8 @@ namespace SharedMeta.Client
     public sealed class FileOfflineStorage : IOfflineStorage
     {
         private const byte HeaderFormatVersion = 1;
-        private const byte WalEntryFormatVersion = 2;
-        private const byte CheckpointFormatVersion = 1;
+        private const byte WalEntryFormatVersion = 3;
+        private const byte CheckpointFormatVersion = 2;
 
         private readonly object _ioLock = new();
         // Coordinates fast concurrent readers (AppendWalEntry + unlocked Flush(true) fsync)
@@ -233,7 +233,7 @@ namespace SharedMeta.Client
                     if (!File.Exists(path))
                     {
                         AddUnwrittenEntriesLocked(playerId, result);
-                        return result;
+                        return WithoutReplaced(result);
                     }
 
                     long validOffset = 0;
@@ -289,7 +289,25 @@ namespace SharedMeta.Client
             {
                 _walLifecycleLock.ExitWriteLock();
             }
-            return result;
+            return WithoutReplaced(result);
+        }
+
+        // An entry saved again is appended, the old one stays in the file until it is rewritten.
+        private static List<OfflineWalEntry> WithoutReplaced(List<OfflineWalEntry> entries)
+        {
+            var indexOf = new Dictionary<long, int>(entries.Count);
+            var latest = new List<OfflineWalEntry>(entries.Count);
+            foreach (var entry in entries)
+            {
+                if (indexOf.TryGetValue(entry.CallCounter, out var index))
+                {
+                    latest[index] = entry;
+                    continue;
+                }
+                indexOf[entry.CallCounter] = latest.Count;
+                latest.Add(entry);
+            }
+            return latest;
         }
 
         public void AppendWalEntry(string playerId, OfflineWalEntry entry)
@@ -517,6 +535,7 @@ namespace SharedMeta.Client
                         writer.Write(checkpoint.CapturedAtUtcTicks);
                         writer.Write(checkpoint.LastServerTimeTicks);
                         writer.Write(checkpoint.SavedUtcTicks);
+                        WriteAppliedCrossCalls(writer, checkpoint.AppliedCrossCalls);
                     }
                     WriteAtomicChecksummed(CheckpointPath(playerId, checkpoint.EntityId, checkpoint.StateTypeName), ms.ToArray(), flushToDisk: true);
                     RecordLastPlayerLocked(playerId);
@@ -575,7 +594,8 @@ namespace SharedMeta.Client
             {
                 _walLifecycleLock.ExitWriteLock();
             }
-            _walLifecycleLock.Dispose();
+            // The lock itself is not disposed: that throws while another thread waits for it, and one
+            // that comes later has to find _disposed.
         }
 
         // ── Internals ────────────────────────────────────────────────────
@@ -594,7 +614,7 @@ namespace SharedMeta.Client
                 }
                 using var reader = new BinaryReader(new MemoryStream(payload), Encoding.UTF8);
                 var ver = reader.ReadByte();
-                if (ver != CheckpointFormatVersion) return null;
+                if (ver != 1 && ver != CheckpointFormatVersion) return null;
                 var entityId = reader.ReadString();
                 var stateTypeName = reader.ReadString();
                 var seq = reader.ReadInt64();
@@ -635,6 +655,7 @@ namespace SharedMeta.Client
                     CapturedAtUtcTicks = reader.ReadInt64(),
                     LastServerTimeTicks = reader.ReadInt64(),
                     SavedUtcTicks = reader.ReadInt64(),
+                    AppliedCrossCalls = ver >= 2 ? ReadAppliedCrossCalls(reader) : null,
                 };
             }
             catch (Exception ex)
@@ -807,6 +828,20 @@ namespace SharedMeta.Client
                 WriteNullableString(writer, entry.TraceParent);
                 writer.Write(entry.CreatedAtUtcTicks);
                 writer.Write(entry.ClientInstanceId.ToByteArray());
+                writer.Write(entry.IsCrossOptimistic);
+                writer.Write(entry.CrossCalls?.Count ?? -1);
+                if (entry.CrossCalls != null)
+                {
+                    foreach (var call in entry.CrossCalls)
+                    {
+                        writer.Write(call.Path);
+                        writer.Write(call.EntityId);
+                        writer.Write(call.StateTypeName);
+                        writer.Write(call.MethodId);
+                        WriteNullableBytes(writer, call.ArgsBytes);
+                        WriteNullableBytes(writer, call.ResultBytes);
+                    }
+                }
             }
             return ms.ToArray();
         }
@@ -817,7 +852,7 @@ namespace SharedMeta.Client
             {
                 using var reader = new BinaryReader(new MemoryStream(buffer, offset, count), Encoding.UTF8);
                 var ver = reader.ReadByte();
-                if (ver != 1 && ver != WalEntryFormatVersion) return null;
+                if (ver < 1 || ver > WalEntryFormatVersion) return null;
                 var entry = new OfflineWalEntry
                 {
                     CallCounter = reader.ReadInt64(),
@@ -837,12 +872,62 @@ namespace SharedMeta.Client
                     if (guidBytes.Length != 16) return null;
                     entry.ClientInstanceId = new Guid(guidBytes);
                 }
+                if (ver >= 3)
+                {
+                    entry.IsCrossOptimistic = reader.ReadBoolean();
+                    var calls = reader.ReadInt32();
+                    if (calls >= 0) entry.CrossCalls = new List<OfflineWalCrossCall>();
+                    for (int i = 0; i < calls; i++)
+                    {
+                        entry.CrossCalls!.Add(new OfflineWalCrossCall
+                        {
+                            Path = reader.ReadString(),
+                            EntityId = reader.ReadString(),
+                            StateTypeName = reader.ReadString(),
+                            MethodId = reader.ReadUInt16(),
+                            ArgsBytes = ReadNullableBytes(reader) ?? Array.Empty<byte>(),
+                            ResultBytes = ReadNullableBytes(reader) ?? Array.Empty<byte>(),
+                        });
+                    }
+                }
                 return entry;
             }
             catch
             {
                 return null;
             }
+        }
+
+        private static void WriteAppliedCrossCalls(BinaryWriter writer, AppliedCrossCalls? applied)
+        {
+            writer.Write(applied != null);
+            if (applied == null) return;
+            writer.Write(applied.CallCounter);
+            writer.Write(applied.Calls.Count);
+            foreach (var call in applied.Calls)
+            {
+                writer.Write(call.Path);
+                writer.Write(call.MethodId);
+                writer.Write(call.ArgsCrc);
+                WriteNullableBytes(writer, call.ResultBytes);
+            }
+        }
+
+        private static AppliedCrossCalls? ReadAppliedCrossCalls(BinaryReader reader)
+        {
+            if (!reader.ReadBoolean()) return null;
+            var applied = new AppliedCrossCalls { CallCounter = reader.ReadInt64() };
+            for (int left = reader.ReadInt32(); left > 0; left--)
+            {
+                applied.Calls.Add(new AppliedCrossCall
+                {
+                    Path = reader.ReadString(),
+                    MethodId = reader.ReadUInt16(),
+                    ArgsCrc = reader.ReadUInt32(),
+                    ResultBytes = ReadNullableBytes(reader) ?? Array.Empty<byte>(),
+                });
+            }
+            return applied;
         }
 
         private static byte[] BuildFrame(byte[] payload)

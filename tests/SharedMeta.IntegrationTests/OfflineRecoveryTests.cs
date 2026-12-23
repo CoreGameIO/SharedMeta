@@ -41,6 +41,7 @@ public class OfflineRecoveryTests : IDisposable
             ClientSignature = GameServiceDiscoveryBase.ClientSignature,
             ImmediateMode = true,
             ConnectionHealthOptions = health,
+            SessionRecoveryHandler = new FixedRecovery(SessionRecoveryAction.Reconnect),
             Offline = new OfflineQueueOptions
             {
                 HoldUnsentCallsAcrossSessionLoss = true,
@@ -79,7 +80,7 @@ public class OfflineRecoveryTests : IDisposable
         var server = new InProcessServer(_fixture.CreateHandlerFactory());
         using (var s = new FileOfflineStorage(dir))
         {
-            await using var c = Client(new Conn(server.CreateConnection()), player, s);
+            await using var c = Client(new Conn(server), player, s);
             await c.ConnectAsync();
             var api = await c.GetServiceAsync<OfflineBaseServiceApiClient>(entity);
             await api.RecordProgressAsync(1);
@@ -105,7 +106,7 @@ public class OfflineRecoveryTests : IDisposable
         var player = $"rec-{Guid.NewGuid():N}";
         var entity = $"base-{Guid.NewGuid():N}";
         var server = new InProcessServer(_fixture.CreateHandlerFactory());
-        var conn = new Conn(server.CreateConnection());
+        var conn = new Conn(server);
         await using var client = Client(conn, player, null);
         await client.ConnectAsync();
         var api = await client.GetServiceAsync<OfflineBaseServiceApiClient>(entity);
@@ -139,7 +140,7 @@ public class OfflineRecoveryTests : IDisposable
         var server = new InProcessServer(_fixture.CreateHandlerFactory());
         using (var s = new FileOfflineStorage(dir))
         {
-            var conn = new Conn(server.CreateConnection());
+            var conn = new Conn(server);
             await using var c = Client(conn, player, s);
             await c.ConnectAsync();
             var api = await c.GetServiceAsync<OfflineBaseServiceApiClient>(entity);
@@ -147,7 +148,7 @@ public class OfflineRecoveryTests : IDisposable
             for (int i = 1; i <= 5; i++) await api.RecordProgressAsync(i);
         }
         using var s2 = new FileOfflineStorage(dir);
-        var conn2 = new Conn(server.CreateConnection()) { Online = false };
+        var conn2 = new Conn(server) { Online = false };
         await using var c2 = Client(conn2, player, s2);
         Assert.Equal(OfflineConnectResult.Offline, await c2.StartOfflineFirstAsync());
         var api2 = await c2.GetServiceAsync<OfflineBaseServiceApiClient>(entity);
@@ -167,13 +168,14 @@ public class OfflineRecoveryTests : IDisposable
         var server = new InProcessServer(_fixture.CreateHandlerFactory());
         var listener = new Listener();
         using var s = new FileOfflineStorage(dir);
-        var conn = new Conn(server.CreateConnection());
+        var conn = new Conn(server);
         await using var c = Client(conn, player, s, listener);
         await c.ConnectAsync();
         var api = await c.GetServiceAsync<OfflineBaseServiceApiClient>(entity);
         conn.Drop();
         await api.RecordProgressAsync(12);
         await api.RecordProgressAsync(18);
+        await conn.GracefulDisconnectAsync(); // the server has ended the session
         conn.Terminate("Session terminated due to RPC ordering stall");
         conn.Online = true;
         await c.RestartSessionAsync();
@@ -195,7 +197,7 @@ public class OfflineRecoveryTests : IDisposable
         var server = new InProcessServer(_fixture.CreateHandlerFactory());
         using (var s = new FileOfflineStorage(dir))
         {
-            var conn = new Conn(server.CreateConnection());
+            var conn = new Conn(server);
             await using var c = Client(conn, player, s);
             await c.ConnectAsync();
             var api = await c.GetServiceAsync<OfflineBaseServiceApiClient>(entity);
@@ -204,7 +206,7 @@ public class OfflineRecoveryTests : IDisposable
         }
         var listener = new Listener();
         using var s2 = new FileOfflineStorage(dir);
-        var conn2 = new Conn(server.CreateConnection()) { RetryableOnceForRequestId = 2 };
+        var conn2 = new Conn(server) { RetryableOnceForRequestId = 2 };
         await using var c2 = Client(conn2, player, s2, listener);
         await c2.ConnectAsync();
         await Until(() => Pending(c2) == 0, 12000);
@@ -220,7 +222,7 @@ public class OfflineRecoveryTests : IDisposable
         var server = new InProcessServer(_fixture.CreateHandlerFactory());
         using (var s = new FileOfflineStorage(dir))
         {
-            var conn = new Conn(server.CreateConnection());
+            var conn = new Conn(server);
             await using var c = Client(conn, player, s);
             await c.ConnectAsync();
             var api = await c.GetServiceAsync<OfflineBaseServiceApiClient>(entity);
@@ -228,7 +230,7 @@ public class OfflineRecoveryTests : IDisposable
             for (int i = 1; i <= 3; i++) await api.RecordProgressAsync(i);
         }
         using var s2 = new FileOfflineStorage(dir);
-        var conn2 = new Conn(server.CreateConnection()) { FailSessionConnectOnce = true };
+        var conn2 = new Conn(server) { FailSessionConnectOnce = true };
         await using var c2 = Client(conn2, player, s2);
         await Assert.ThrowsAnyAsync<Exception>(() => c2.ConnectAsync());
         Assert.True(await c2.TryReconnectNowAsync());
@@ -249,13 +251,13 @@ public class OfflineRecoveryTests : IDisposable
         var server = new InProcessServer(_fixture.CreateHandlerFactory());
         using (var s = new FileOfflineStorage(dir))
         {
-            await using var c = Client(new Conn(server.CreateConnection()), player, s);
+            await using var c = Client(new Conn(server), player, s);
             await c.ConnectAsync();
             await c.GetServiceAsync<OfflineBaseServiceApiClient>(entity);
             await c.SaveOfflineCheckpointsAsync();
         }
         using var s2 = new FileOfflineStorage(dir);
-        var conn = new Conn(server.CreateConnection()) { Online = false };
+        var conn = new Conn(server) { Online = false };
         await using var client = Client(conn, player, s2);
         Assert.Equal(OfflineConnectResult.Offline, await client.StartOfflineFirstAsync());
         var api = await client.GetServiceAsync<OfflineBaseServiceApiClient>(entity);
@@ -280,7 +282,7 @@ public class OfflineRecoveryTests : IDisposable
         await SaveCallsAsync(server, dir, player, entity, 3);
 
         using var s2 = new FileOfflineStorage(dir);
-        var conn = new Conn(server.CreateConnection()) { FailSessionConnectOnce = true };
+        var conn = new Conn(server) { FailSessionConnectOnce = true };
         await using var client = Client(conn, player, s2);
         await Assert.ThrowsAnyAsync<Exception>(() => client.ConnectAsync());
         conn.Online = false;
@@ -310,7 +312,7 @@ public class OfflineRecoveryTests : IDisposable
 
         var listener = new Listener();
         using var s2 = new FileOfflineStorage(dir);
-        var conn = new Conn(server.CreateConnection()) { DropAtRequestId = 70 };
+        var conn = new Conn(server) { DropAtRequestId = 70 };
         await using var client = Client(conn, player, s2, listener);
         await client.ConnectAsync();
         Assert.False(client.IsSessionConnected);
@@ -332,7 +334,7 @@ public class OfflineRecoveryTests : IDisposable
         var player = $"rec-{Guid.NewGuid():N}";
         var entity = $"base-{Guid.NewGuid():N}";
         var server = new InProcessServer(_fixture.CreateHandlerFactory());
-        var conn = new Conn(server.CreateConnection());
+        var conn = new Conn(server);
         await using var client = Client(conn, player, null);
         await client.ConnectAsync();
         var api = await client.GetServiceAsync<OfflineBaseServiceApiClient>(entity);
@@ -363,7 +365,7 @@ public class OfflineRecoveryTests : IDisposable
         var entity = $"base-{Guid.NewGuid():N}";
         var server = new InProcessServer(_fixture.CreateHandlerFactory());
         using var s = withStorage ? new FileOfflineStorage(Dir()) : null;
-        var conn = new Conn(server.CreateConnection());
+        var conn = new Conn(server);
         await using var client = Client(conn, player, s);
         await client.ConnectAsync();
         var api = await client.GetServiceAsync<OfflineBaseServiceApiClient>(entity);
@@ -391,7 +393,7 @@ public class OfflineRecoveryTests : IDisposable
         var entity = $"base-{Guid.NewGuid():N}";
         var server = new InProcessServer(_fixture.CreateHandlerFactory());
         using var s = new FileOfflineStorage(Dir());
-        var conn = new Conn(server.CreateConnection());
+        var conn = new Conn(server);
         await using var client = Client(conn, player, s, waitForNetwork: false);
         await client.ConnectAsync();
         var api = await client.GetServiceAsync<OfflineBaseServiceApiClient>(entity);
@@ -466,7 +468,7 @@ public class OfflineRecoveryTests : IDisposable
         var player = $"rec-{Guid.NewGuid():N}";
         var entity = $"base-{Guid.NewGuid():N}";
         var server = new InProcessServer(_fixture.CreateHandlerFactory());
-        var conn = new Conn(server.CreateConnection());
+        var conn = new Conn(server);
         await using var client = Client(conn, player, null,
             health: new ConnectionHealthOptions { SoftTimeoutMs = 50, HardTimeoutMs = 5000, RetryIntervalMs = 50 });
         await client.ConnectAsync();
@@ -492,7 +494,7 @@ public class OfflineRecoveryTests : IDisposable
         var server = new InProcessServer(_fixture.CreateHandlerFactory());
         using (var s = new FileOfflineStorage(dir))
         {
-            await using var c = Client(new Conn(server.CreateConnection()), player, s);
+            await using var c = Client(new Conn(server), player, s);
             await c.ConnectAsync();
             await c.GetServiceAsync<OfflineBaseServiceApiClient>(queued);
             await (await c.GetServiceAsync<OfflineBaseServiceApiClient>(other)).RecordProgressAsync(2);
@@ -501,7 +503,7 @@ public class OfflineRecoveryTests : IDisposable
         }
 
         using var s2 = new FileOfflineStorage(dir);
-        var conn = new Conn(server.CreateConnection()) { Online = false };
+        var conn = new Conn(server) { Online = false };
         await using var client = Client(conn, player, s2);
         Assert.Equal(OfflineConnectResult.Offline, await client.StartOfflineFirstAsync());
         await (await client.GetServiceAsync<OfflineBaseServiceApiClient>(queued)).RecordProgressAsync(4);
@@ -558,14 +560,14 @@ public class OfflineRecoveryTests : IDisposable
         var server = new InProcessServer(_fixture.CreateHandlerFactory());
         using (var s = new FileOfflineStorage(dir))
         {
-            await using var c = Client(new Conn(server.CreateConnection()), player, s);
+            await using var c = Client(new Conn(server), player, s);
             await c.ConnectAsync();
             await c.GetServiceAsync<OfflineBaseServiceApiClient>(entity);
             await c.SaveOfflineCheckpointsAsync();
         }
 
         using var s2 = new FileOfflineStorage(dir);
-        var conn = new Conn(server.CreateConnection()) { ConnectDelayOnceMs = 1500 };
+        var conn = new Conn(server) { ConnectDelayOnceMs = 1500 };
         await using var client = Client(conn, player, s2);
         Assert.Equal(OfflineConnectResult.Offline, await client.ConnectOrStartOfflineAsync(TimeSpan.FromMilliseconds(80)));
         var api = await client.GetServiceAsync<OfflineBaseServiceApiClient>(entity);
@@ -588,7 +590,7 @@ public class OfflineRecoveryTests : IDisposable
         var entity = $"base-{Guid.NewGuid():N}";
         var server = new InProcessServer(_fixture.CreateHandlerFactory());
         using var s = new FileOfflineStorage(Dir());
-        var conn = new Conn(server.CreateConnection()) { ConnectDelayOnceMs = 2000 };
+        var conn = new Conn(server) { ConnectDelayOnceMs = 2000 };
         await using var client = Client(conn, $"rec-{Guid.NewGuid():N}", s);
         for (int i = 0; i < timeouts; i++)
             Assert.Equal(OfflineConnectResult.NoOfflineCache, await client.ConnectOrStartOfflineAsync(TimeSpan.FromMilliseconds(80)));
@@ -619,7 +621,7 @@ public class OfflineRecoveryTests : IDisposable
 
         using var s2 = new FileOfflineStorage(dir);
         var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var conn = new Conn(server.CreateConnection()) { RpcGate = gate.Task };
+        var conn = new Conn(server) { RpcGate = gate.Task };
         await using var client = Client(conn, player, s2);
         var connect = client.ConnectAsync();
         Assert.True(await Until(() => client.IsSessionConnected && conn.WaitingRpcs > 0));
@@ -646,7 +648,7 @@ public class OfflineRecoveryTests : IDisposable
 
         using var s = new FileOfflineStorage(dir);
         var rpcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var conn = new Conn(server.CreateConnection()) { RpcGate = rpcs.Task };
+        var conn = new Conn(server) { RpcGate = rpcs.Task };
         await using var client = Client(conn, player, s);
         var connect = client.ConnectAsync();
         Assert.True(await Until(() => conn.WaitingRpcs > 0));
@@ -678,7 +680,7 @@ public class OfflineRecoveryTests : IDisposable
         var listener = new Listener();
         using var s = new FileOfflineStorage(dir);
         var rpcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var conn = new Conn(server.CreateConnection()) { RpcGate = rpcs.Task };
+        var conn = new Conn(server) { RpcGate = rpcs.Task };
         await using var client = Client(conn, player, s, listener);
         var connect = client.ConnectAsync();
         Assert.True(await Until(() => conn.WaitingRpcs > 0));
@@ -704,7 +706,7 @@ public class OfflineRecoveryTests : IDisposable
 
         using var s = new FileOfflineStorage(dir);
         var rpcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var conn = new Conn(server.CreateConnection()) { RpcGate = rpcs.Task };
+        var conn = new Conn(server) { RpcGate = rpcs.Task };
         await using var client = Client(conn, player, s);
         var connect = client.ConnectAsync();
         Assert.True(await Until(() => conn.WaitingRpcs > 0));
@@ -738,7 +740,7 @@ public class OfflineRecoveryTests : IDisposable
 
         using var s = new FileOfflineStorage(dir);
         var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var conn = new Conn(server.CreateConnection()) { UnsubscribeGate = gate.Task };
+        var conn = new Conn(server) { UnsubscribeGate = gate.Task };
         await using var client = Client(conn, player, s);
         var connect = client.ConnectAsync();
         Assert.True(await Until(() => conn.WaitingUnsubscribes > 0));
@@ -764,7 +766,7 @@ public class OfflineRecoveryTests : IDisposable
         var dir = Dir();
         using (var s = new FileOfflineStorage(dir))
         {
-            var c = new Conn(server.CreateConnection());
+            var c = new Conn(server);
             await using var saving = Client(c, player, s);
             await saving.ConnectAsync();
             var offlineApi = await saving.GetServiceAsync<OfflineBaseServiceApiClient>(entity);
@@ -775,7 +777,7 @@ public class OfflineRecoveryTests : IDisposable
 
         using var s2 = new FileOfflineStorage(dir);
         var rpcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var conn = new Conn(server.CreateConnection()) { RpcGate = rpcs.Task };
+        var conn = new Conn(server) { RpcGate = rpcs.Task };
         await using var client = Client(conn, player, s2);
         var connect = client.ConnectAsync();
         Assert.True(await Until(() => conn.WaitingRpcs > 0));
@@ -928,7 +930,7 @@ public class OfflineRecoveryTests : IDisposable
         var player = $"rec-{Guid.NewGuid():N}";
         var entity = $"base-{Guid.NewGuid():N}";
         var server = new InProcessServer(_fixture.CreateHandlerFactory());
-        var conn = new Conn(server.CreateConnection());
+        var conn = new Conn(server);
         var client = Client(conn, player, null);
         await client.ConnectAsync();
         var api = await client.GetServiceAsync<OfflineBaseServiceApiClient>(entity);
@@ -943,7 +945,7 @@ public class OfflineRecoveryTests : IDisposable
     private async Task SaveCallsAsync(InProcessServer server, string dir, string player, string entity, int count)
     {
         using var s = new FileOfflineStorage(dir);
-        var conn = new Conn(server.CreateConnection());
+        var conn = new Conn(server);
         await using var c = Client(conn, player, s);
         await c.ConnectAsync();
         var api = await c.GetServiceAsync<OfflineBaseServiceApiClient>(entity);
@@ -960,13 +962,25 @@ public class OfflineRecoveryTests : IDisposable
 
     private sealed class Conn : IConnection
     {
-        private readonly IConnection _i;
+        private readonly InProcessServer _server;
+        private volatile IConnection _i;
         private volatile bool _up;
-        public Conn(IConnection inner)
+        public Conn(InProcessServer server)
         {
-            _i = inner;
-            _i.OnBatch += r => { if (_up) OnBatch?.Invoke(r); };
-            _i.OnNotice += n => { if (_up) OnNotice?.Invoke(n); };
+            _server = server;
+            _i = CreateInner();
+        }
+
+        // The server sees every return of the network as another connection, and what it still sends to
+        // the one before reaches nobody.
+        private IConnection CreateInner()
+        {
+            var inner = _server.CreateConnection();
+            bool IsCurrent() => _up && ReferenceEquals(inner, _i);
+            inner.OnBatch += r => { if (IsCurrent()) OnBatch?.Invoke(r); };
+            inner.OnNotice += n => { if (IsCurrent()) OnNotice?.Invoke(n); };
+            inner.OnSessionTerminated += r => { if (IsCurrent()) OnSessionTerminated?.Invoke(r); };
+            return inner;
         }
         public volatile bool Online = true;
         public string? FailSubscribe;
@@ -993,7 +1007,7 @@ public class OfflineRecoveryTests : IDisposable
         private int _connecting;
 
         public void Drop() { Online = false; _up = false; OnReconnecting?.Invoke(); OnDisconnected?.Invoke(TransportDisconnectReason.NetworkError); }
-        public void Terminate(string reason) { _up = false; _terminated?.Invoke(reason); }
+        public void Terminate(string reason) { _up = false; OnSessionTerminated?.Invoke(reason); }
 
         public string ConnectionId => _i.ConnectionId;
         public bool IsConnected => _up && _i.IsConnected;
@@ -1005,7 +1019,9 @@ public class OfflineRecoveryTests : IDisposable
             {
                 var delay = Interlocked.Exchange(ref ConnectDelayOnceMs, 0);
                 if (delay > 0) await Task.Delay(delay);
-                if (!_i.IsConnected) await _i.ConnectAsync();
+                if (_up) return;
+                if (_i.IsConnected) _i = CreateInner();
+                await _i.ConnectAsync();
                 _up = true;
             }
             finally { Interlocked.Decrement(ref _connecting); }
@@ -1048,6 +1064,7 @@ public class OfflineRecoveryTests : IDisposable
         public Task<ConnectionSessionConnectResult> SessionConnectAsync(string p, Guid? s, long l, string? v, ulong h,
             SessionConnectMode m, long c, List<SubscriptionClaim>? cl, Guid instance)
         {
+            if (!_up) throw new IOException("Transport offline");
             LastConnectMode = m;
             LastClaims = cl?.Count ?? 0;
             if (ReportReconnectingDuringSessionConnect) { ReportReconnectingDuringSessionConnect = false; OnReconnecting?.Invoke(); }
@@ -1094,15 +1111,12 @@ public class OfflineRecoveryTests : IDisposable
 
         public event Action<SessionResponse>? OnBatch;
         public event Action<SessionNotice>? OnNotice;
-        private event Action<string>? _terminated;
-        public event Action<string>? OnSessionTerminated
-        {
-            add { _i.OnSessionTerminated += value; _terminated += value; }
-            remove { _i.OnSessionTerminated -= value; _terminated -= value; }
-        }
-        public event Action<string>? OnRequireSessionReconnect { add => _i.OnRequireSessionReconnect += value; remove => _i.OnRequireSessionReconnect -= value; }
+        public event Action<string>? OnSessionTerminated;
+#pragma warning disable CS0067 // the in-process server reports the end of a session above
+        public event Action<string>? OnRequireSessionReconnect;
+        public event Action? OnReconnected;
+#pragma warning restore CS0067
         public event Action<TransportDisconnectReason>? OnDisconnected;
         public event Action? OnReconnecting;
-        public event Action? OnReconnected { add => _i.OnReconnected += value; remove => _i.OnReconnected -= value; }
     }
 }

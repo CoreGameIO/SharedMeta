@@ -33,9 +33,8 @@ namespace SharedMeta.Debug.Mux
         public event Action<SessionResponse>? OnBatch;
         public event Action<SessionNotice>? OnNotice;
         public event Action<string>? OnSessionTerminated;
-        // Server-push reconnect is a SignalR-only capability today: only the hub transports
-        // wire RequireSessionReconnect. This transport never raises it, so a server restart
-        // is not recovered here — the event exists purely to satisfy IConnection.
+        // The server has no separate message for this on this transport: it arrives as
+        // OnSessionTerminated, which the client answers the same way.
 #pragma warning disable CS0067 // never raised, by the above
         public event Action<string>? OnRequireSessionReconnect;
 #pragma warning restore CS0067
@@ -137,6 +136,7 @@ namespace SharedMeta.Debug.Mux
                 LastDispatchedRequestId = resp.LastDispatchedRequestId,
                 OfflineTimeWindowTicks = resp.OfflineTimeWindowTicks,
                 LastClientTimeTicks = resp.LastClientTimeTicks,
+                AppliedCrossCalls = resp.AppliedCrossCalls,
                 IsPermanentFailure = resp.IsPermanentFailure,
             };
         }

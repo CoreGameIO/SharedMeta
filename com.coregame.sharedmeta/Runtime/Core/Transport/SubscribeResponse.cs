@@ -86,5 +86,8 @@ namespace SharedMeta.Core.Transport
 
         /// <summary>See <see cref="SubscriptionResult.LastClientTimeTicks"/>.</summary>
         [Id(17), Key(17)] public long LastClientTimeTicks { get; set; }
+
+        /// <summary>See <see cref="SubscriptionResult.AppliedCrossCalls"/>.</summary>
+        [Id(18), Key(18)] public AppliedCrossCalls? AppliedCrossCalls { get; set; }
     }
 }

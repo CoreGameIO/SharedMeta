@@ -1,3 +1,4 @@
+using SharedMeta.Core.Packets;
 using SharedMeta.Server.Core.Grains;
 using Xunit;
 
@@ -88,6 +89,120 @@ public class AppliedCallMarksTests
             Assert.Equal(0, AppliedCallMarks.Unpack(bytes.Take(length).ToArray()).Count);
     }
 
+    private static AppliedCallMarks.CrossCallRecord Answer(string path, byte result, ushort methodId = 7, uint args = 11)
+        => new(path, methodId, args, 5, new[] { result });
+
+    [Fact]
+    public void CrossCalls_AnswersOfTheLatestOuterCallAreKept()
+    {
+        var marks = new AppliedCallMarks();
+        var instance = Guid.NewGuid();
+        var now = DateTime.UtcNow.Ticks;
+        AppliedCallMarks.CrossCallMatch Find(long outer, string path, uint args, out AppliedCallMarks.CrossCallRecord record)
+            => marks.FindCrossCall("p1", instance, outer, path, 7, args, now, Retention, out record);
+
+        marks.RecordCrossCall("p1", instance, 4, Answer("0", 1), now, Retention, 256);
+        marks.RecordCrossCall("p1", instance, 4, Answer("1.0", 2), now, Retention, 256);
+
+        Assert.Equal(AppliedCallMarks.CrossCallMatch.Repeat, Find(4, "1.0", 11, out var found));
+        Assert.Equal(new byte[] { 2 }, found.ResultBytes.ToArray());
+        Assert.Equal(5, found.EntitySequence);
+        Assert.Equal(AppliedCallMarks.CrossCallMatch.None, Find(4, "1", 11, out _));
+        Assert.Equal(AppliedCallMarks.CrossCallMatch.Diverged, Find(4, "0", 12, out _));
+        Assert.Equal(AppliedCallMarks.CrossCallMatch.None,
+            marks.FindCrossCall("p2", instance, 4, "0", 7, 11, now, Retention, out _));
+        // Being reached by a call says nothing about the player's direct calls here.
+        Assert.Equal(0, marks.AppliedCounter("p1", instance, now, Retention));
+
+        marks.RecordCrossCall("p1", instance, 6, Answer("0", 3), now, Retention, 256);
+        Assert.Equal(AppliedCallMarks.CrossCallMatch.None, Find(4, "0", 11, out _));
+        // A one-way call that arrived late does not push out the latest answers.
+        marks.RecordCrossCall("p1", instance, 5, Answer("0", 4), now, Retention, 256);
+        Assert.Equal(AppliedCallMarks.CrossCallMatch.Repeat, Find(6, "0", 11, out _));
+
+        marks.Record("p1", instance, 9, now, Retention, 256);
+        Assert.Equal(9, marks.AppliedCounter("p1", instance, now, Retention));
+        Assert.Equal(AppliedCallMarks.CrossCallMatch.Repeat, Find(6, "0", 11, out _));
+        now += Retention.Ticks + 1;
+        Assert.Equal(AppliedCallMarks.CrossCallMatch.None, Find(6, "0", 11, out _));
+    }
+
+    [Fact]
+    public void LatestCrossCalls_AreThoseOfTheInstancesLatestOuterCall()
+    {
+        var marks = new AppliedCallMarks();
+        var instance = Guid.NewGuid();
+        var other = Guid.NewGuid();
+        var now = DateTime.UtcNow.Ticks;
+        Assert.Null(marks.LatestCrossCalls("p1", instance, now, Retention));
+
+        marks.Record("p1", instance, 3, now, Retention, 256);
+        Assert.Null(marks.LatestCrossCalls("p1", instance, now, Retention));
+
+        marks.RecordCrossCall("p1", instance, 4, Answer("0", 1), now, Retention, 256);
+        marks.RecordCrossCall("p1", instance, 5, Answer("0", 2, methodId: 8, args: 12), now, Retention, 256);
+        marks.RecordCrossCall("p1", instance, 5, Answer("1.0", 3), now, Retention, 256);
+        marks.RecordCrossCall("p1", other, 9, Answer("0", 4), now, Retention, 256);
+
+        var latest = marks.LatestCrossCalls("p1", instance, now, Retention)!;
+        Assert.Equal(5, latest.CallCounter);
+        Assert.Equal(new[] { ("0", (ushort)8, 12u, (byte)2), ("1.0", (ushort)7, 11u, (byte)3) },
+            latest.Calls.Select(c => (c.Path, c.MethodId, c.ArgsCrc, Assert.Single(c.ResultBytes))));
+        Assert.Equal(9, marks.LatestCrossCalls("p1", other, now, Retention)!.CallCounter);
+        Assert.Null(marks.LatestCrossCalls("p1", Guid.NewGuid(), now, Retention));
+        Assert.Null(marks.LatestCrossCalls("p2", instance, now, Retention));
+
+        now += Retention.Ticks + 1;
+        Assert.Null(marks.LatestCrossCalls("p1", instance, now, Retention));
+        Assert.NotNull(marks.LatestCrossCalls("p1", instance, now, retention: null));
+    }
+
+    [Fact]
+    public void FormatV4_WrittenOnlyWithCrossCalls_RoundTrips_AndDamageNeverThrows()
+    {
+        var marks = new AppliedCallMarks();
+        var now = DateTime.UtcNow.Ticks;
+        var first = Guid.NewGuid();
+        var second = Guid.NewGuid();
+        marks.Record("p1", first, 10, now, null, 256, clientTimeTicks: now - 5);
+        marks.Record("p1", second, 4, now, null, 256);
+        Assert.Equal((byte)3, marks.Pack()![0]);
+
+        var nested = new List<CrossEntityOperationInfo>
+        {
+            new() { EntityId = "ledger", StateTypeId = 3, MethodId = 9, EntitySequenceNumber = 12, ResultBytes = new byte[] { 7, 8 } },
+            new() { EntityId = "read", StateTypeId = 4, MethodId = 10 },
+        };
+        marks.RecordCrossCall("p1", second, 5, Answer("0", 1) with { Nested = nested, MissingTargetSequences = MissingSequences.AnswerLost }, now, null, 256);
+        marks.RecordCrossCall("p1", second, 5, new AppliedCallMarks.CrossCallRecord("1", 8, 0, 0, default), now, null, 256);
+        var bytes = marks.Pack()!;
+        Assert.Equal((byte)4, bytes[0]);
+
+        var restored = AppliedCallMarks.Unpack(bytes);
+        Assert.Equal(10, restored.AppliedCounter("p1", first, now, null));
+        Assert.Equal(4, restored.AppliedCounter("p1", second, now, null));
+        Assert.Equal(now - 5, restored.LastClientTimeTicks("p1"));
+        Assert.Equal(AppliedCallMarks.CrossCallMatch.Repeat, restored.FindCrossCall("p1", second, 5, "0", 7, 11, now, null, out var found));
+        Assert.Equal(new byte[] { 1 }, found.ResultBytes.ToArray());
+        Assert.Equal(new[] { ("ledger", (ushort)3, (ushort)9, 12L), ("read", (ushort)4, (ushort)10, 0L) },
+            found.Nested!.Select(n => (n.EntityId, n.StateTypeId, n.MethodId, n.EntitySequenceNumber)));
+        Assert.Equal(new byte[] { 7, 8 }, found.Nested![0].ResultBytes.ToArray());
+        Assert.Equal(MissingSequences.AnswerLost, found.MissingTargetSequences);
+        Assert.Equal(AppliedCallMarks.CrossCallMatch.Repeat, restored.FindCrossCall("p1", second, 5, "1", 8, 0, now, null, out found));
+        Assert.Null(found.Nested);
+        Assert.Equal(MissingSequences.None, found.MissingTargetSequences);
+        Assert.Equal(bytes, restored.Pack());
+
+        for (int length = 0; length < bytes.Length; length++)
+            Assert.Equal(0, AppliedCallMarks.Unpack(bytes.Take(length).ToArray()).Count);
+        for (int i = 1; i < bytes.Length; i++)
+        {
+            var damaged = bytes.ToArray();
+            damaged[i] ^= 0xFF;
+            AppliedCallMarks.Unpack(damaged);
+        }
+    }
+
     [Fact]
     public void ExpiredMark_IsNotReported()
     {
@@ -98,6 +213,54 @@ public class AppliedCallMarksTests
         marks.Record("p1", instance, 5, then, Retention, 256);
 
         Assert.Equal(0, marks.AppliedCounter("p1", instance, then + Retention.Ticks + 1, Retention));
+    }
+
+    /// <summary>
+    /// The client was told there is no mark and counts from there. The next call it makes must not
+    /// bring the old number back, or the calls after it would pass for applied ones.
+    /// </summary>
+    /// <summary>
+    /// Each client start has its own instance id, and its answers to cross-entity calls can be large.
+    /// </summary>
+    [Fact]
+    public void ExpiredInstances_AreDroppedByTheNextCallOfAnotherOne()
+    {
+        var marks = new AppliedCallMarks();
+        var now = DateTime.UtcNow.Ticks;
+        var current = Guid.NewGuid();
+        marks.RecordCrossCall("p1", Guid.NewGuid(), 1, Answer("0", 1), now, Retention, 256);
+        marks.RecordCrossCall("p1", current, 1, Answer("0", 1), now + 1, Retention, 256);
+        var both = marks.Pack()!.Length;
+
+        now += Retention.Ticks + 1;
+        marks.Record("p1", current, 2, now, Retention, 256);
+
+        Assert.True(marks.Pack()!.Length < both);
+        Assert.Equal(2, marks.AppliedCounter("p1", current, now, Retention));
+        Assert.Equal(AppliedCallMarks.CrossCallMatch.Repeat, marks.FindCrossCall("p1", current, 1, "0", 7, 11, now, Retention, out _));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ExpiredMark_StaysForgottenAfterANewCall(bool newCallIsACrossCall)
+    {
+        var marks = new AppliedCallMarks();
+        var instance = Guid.NewGuid();
+        var then = DateTime.UtcNow.Ticks;
+        marks.Record("p1", instance, 40, then, Retention, 256);
+        marks.RecordCrossCall("p1", instance, 41, Answer("0", 1), then, Retention, 256);
+
+        var now = then + Retention.Ticks + 1;
+        if (newCallIsACrossCall) marks.RecordCrossCall("p1", instance, 3, Answer("0", 2), now, Retention, 256);
+        else marks.Record("p1", instance, 3, now, Retention, 256);
+
+        Assert.Equal(newCallIsACrossCall ? 0 : 3, marks.AppliedCounter("p1", instance, now, Retention));
+        Assert.Equal(AppliedCallMarks.CrossCallMatch.None, marks.FindCrossCall("p1", instance, 41, "0", 7, 11, now, Retention, out _));
+        // Nothing left that needs the newer format.
+        Assert.Equal((byte)(newCallIsACrossCall ? 4 : 1), marks.Pack()![0]);
+        if (newCallIsACrossCall)
+            Assert.Equal(AppliedCallMarks.CrossCallMatch.Repeat, marks.FindCrossCall("p1", instance, 3, "0", 7, 11, now, Retention, out _));
     }
 
     [Fact]

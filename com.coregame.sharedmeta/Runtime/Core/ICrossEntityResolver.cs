@@ -21,27 +21,44 @@ namespace SharedMeta.Core
         /// so a null result of a non-void method still has bytes to compare.
         /// </summary>
         public System.Type? ResultType { get; set; }
+        /// <summary>The returned object itself; the target may have changed it since.</summary>
         public object? Result { get; set; }
+        /// <summary>
+        /// The result as it was when the call returned, packed by <see cref="ResultType"/>; empty for
+        /// a void method. Read again by the outer call when it is re-predicted without this call.
+        /// </summary>
+        public byte[] ResultBytes { get; set; } = System.Array.Empty<byte>();
+        /// <summary>
+        /// Position in the outer call's tree of cross-entity calls: <c>1</c> is its second call,
+        /// <c>1.0</c> the first call made by that one. The server numbers them the same way.
+        /// </summary>
+        public string Path { get; set; } = "";
+        /// <summary>Arguments in wire form, to run this call alone on another copy of the target.</summary>
+        public byte[] ArgsBytes { get; set; } = System.Array.Empty<byte>();
 
         /// <summary>
-        /// Appends a locally run cross-entity call to the outer call's list
-        /// (<see cref="MetaContext.CrossEntityResults"/>). Called by the generated LocalEntityCaller
-        /// once the target method returned; no-op outside a CrossOptimistic call.
+        /// The record of a cross-entity call that just returned; <paramref name="target"/> is the
+        /// context it ran in. Created before the method's triggers run, which may change the returned
+        /// object, and added to <see cref="MetaContext.CrossEntityResults"/> after them, as the server
+        /// lists the calls they make first.
         /// </summary>
-        public static void Record(MetaContext? outer, string entityId, string stateTypeName, ushort methodId,
-            string serviceName, string methodName, System.Type? resultType, object? result)
+        public static CrossEntityLocalResult Create(MetaContext target, string stateTypeName, ushort methodId,
+            byte[] argsBytes, string serviceName, string methodName, System.Type? resultType, object? result) => new()
         {
-            outer?.CrossEntityResults?.Add(new CrossEntityLocalResult
-            {
-                EntityId = entityId,
-                StateTypeName = stateTypeName,
-                MethodId = methodId,
-                ServiceName = serviceName,
-                MethodName = methodName,
-                ResultType = resultType,
-                Result = result,
-            });
-        }
+            Path = target.CrossCallPath ?? "",
+            EntityId = target.EntityId ?? "",
+            StateTypeName = stateTypeName,
+            MethodId = methodId,
+            ArgsBytes = argsBytes,
+            ServiceName = serviceName,
+            MethodName = methodName,
+            ResultType = resultType,
+            Result = result,
+            // Both serializers pack a null as the type's nil marker, as the server does.
+            ResultBytes = resultType == null
+                ? System.Array.Empty<byte>()
+                : target.MetaSerializer.Pack(resultType, result!).ToArray(),
+        };
     }
 
     /// <summary>

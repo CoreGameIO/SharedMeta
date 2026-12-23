@@ -901,13 +901,12 @@ Each failure sends the whole state to every subscriber. Never let client input m
 
 ## Calls That Must Survive a Server Crash (0.51.0+)
 
-If the meta server is killed without a graceful shutdown, it forgets the client's session. By default
-calls the client queued while the server was down then fail with `SessionLostException`: the server
-cannot tell which of them were already applied. To keep them, mark them idempotent and opt in on the
-client:
+When a silo goes down, the client's session is lost. Calls that wait for an answer then fail with
+`SessionLostException`: the server cannot tell which of them were already applied. To keep them, mark
+them idempotent and opt in on the client:
 
 ```csharp
-[MetaService(StateType = typeof(RoomState), Idempotent = true)]   // every Optimistic method
+[MetaService(StateType = typeof(RoomState), Idempotent = true)]   // every Optimistic and CrossOptimistic method
 public interface IRoomService : IMetaService
 {
     [MetaMethod(Mode = ExecutionMode.Optimistic)] void ApplyPlayerActions(PlayerActions actions);
@@ -922,9 +921,27 @@ var client = new MetaClient(connection, serializer, new MetaClientOptions
 
 - The entity remembers which of your calls it already applied, in the same save as their effect, so a
   resend is never applied twice.
-- After the client reconnects, the kept calls are replayed locally on the fresh server state and sent
-  again, in the order you made them. Calls not marked idempotent still fail.
-- Only Optimistic methods can be idempotent (the generator reports `SHMETA_IDEMPOTENT_MODE` otherwise).
+- The kept calls are sent again in the new session, in the order you made them. Calls not marked
+  idempotent still fail.
+- Only Optimistic and CrossOptimistic (0.56.0+) methods can be idempotent (the generator reports
+  `SHMETA_IDEMPOTENT_MODE` otherwise).
+
+By default the game starts over after a lost session (0.56.0+): all API clients are dropped, and
+`OnConnectionStatusChanged(Connected, "Session restarted")` tells you to open your entities again. The
+event can come from a transport thread, so set a flag and call the same method as after the first connect
+from your game loop:
+
+```csharp
+client.OnConnectionStatusChanged += (status, detail) =>
+{
+    if (status == ConnectionStatus.Connected && detail == "Session restarted")
+        _openGame = true;   // Update() then calls OpenGameAsync()
+};
+```
+
+A dropped connection alone is not a lost session: the client resumes it and keeps your API clients. The
+server can replace a state then, and no tracked-field events fire for that: redraw everything on the API
+client's `OnStateRefreshed`.
 
 ---
 

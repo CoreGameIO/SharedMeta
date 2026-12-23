@@ -38,6 +38,8 @@ public class ConfigBoundaryEndToEndTests
         await oldApi.BumpAsync();
         Assert.Equal(20, oldResolver.GetState<BoundaryState>(entityId).Value);
 
+        // An Optimistic call answers from the local state, which has the other client's call only now.
+        await WaitUntilAsync(() => currentResolver.GetState<BoundaryState>(entityId).Value == 20);
         await currentApi.BumpAsync();
         Assert.Equal(40, currentResolver.GetState<BoundaryState>(entityId).Value);
         await WaitUntilAsync(() => oldResolver.GetState<BoundaryState>(entityId).Value == 40);

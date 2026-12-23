@@ -51,5 +51,11 @@ namespace SharedMeta.Server.Core.Session
 
         /// <summary>See <see cref="SubscriptionResult.LastClientTimeTicks"/>.</summary>
         [Id(15)] public long LastClientTimeTicks { get; set; }
+
+        /// <summary>See <see cref="SubscriptionResult.AppliedCrossCalls"/>.</summary>
+        [Id(16)] public AppliedCrossCalls? AppliedCrossCalls { get; set; }
+
+        /// <summary>The session has to be connected again, see <see cref="SessionErrorKind.SessionNotConnected"/>.</summary>
+        [Id(17)] public bool SessionNotConnected { get; set; }
     }
 }

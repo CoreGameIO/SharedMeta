@@ -255,18 +255,25 @@ public class ClientRuntimeGapTests
     }
 
     [Fact]
-    public void CrossEntityResults_AreRecordedIntoTheOuterCallOnly()
+    public void CrossEntityRecord_KeepsTheResultAsItWasReturned()
     {
-        var outer = new ClientMetaContext<CounterState>(new CounterState(), Serializer) { CrossEntityResults = new List<CrossEntityLocalResult>() };
-        var other = new ClientMetaContext<CounterState>(new CounterState(), Serializer) { CrossEntityResults = new List<CrossEntityLocalResult>() };
-        var nested = new CrossOptimisticMetaContext<CounterState>(new CounterState(), Serializer) { CrossEntityResults = outer.CrossEntityResults };
+        var target = new CrossOptimisticMetaContext<CounterState>(new CounterState(), Serializer) { EntityId = "b", CrossCallPath = "1.0" };
+        var returned = new List<int> { 1, 2 };
 
-        CrossEntityLocalResult.Record(nested, "c", "S", 2, "I", "M", null, null);
-        CrossEntityLocalResult.Record(outer, "b", "S", 1, "I", "M", typeof(int), 5);
-        CrossEntityLocalResult.Record(null, "x", "S", 3, "I", "M", null, null);
+        var record = CrossEntityLocalResult.Create(target, "S", 7, new byte[] { 9 }, "I", "M", typeof(List<int>), returned);
+        returned.Add(3);
 
-        Assert.Equal(new[] { "c", "b" }, outer.CrossEntityResults!.Select(r => r.EntityId));
-        Assert.Empty(other.CrossEntityResults!);
+        Assert.Equal(("b", "S", (ushort)7, "1.0"), (record.EntityId, record.StateTypeName, record.MethodId, record.Path));
+        Assert.Equal(new byte[] { 9 }, record.ArgsBytes);
+        Assert.Equal(new[] { 1, 2 }, Serializer.Unpack<List<int>>(record.ResultBytes));
+    }
+
+    [Fact]
+    public void CrossEntityRecord_OfAVoidCall_HasNoResultBytes()
+    {
+        var target = new CrossOptimisticMetaContext<CounterState>(new CounterState(), Serializer) { EntityId = "b" };
+
+        Assert.Empty(CrossEntityLocalResult.Create(target, "S", 7, new byte[0], "I", "M", null, null).ResultBytes);
     }
 
     // ── Desync report with a patch on one side only ──
@@ -495,13 +502,6 @@ public class ClientRuntimeGapTests
             if (DateTime.UtcNow > deadline) throw new TimeoutException("Condition not reached.");
             await Task.Delay(10);
         }
-    }
-
-    private sealed class FixedRecovery : IMetaSessionRecoveryHandler
-    {
-        private readonly SessionRecoveryAction _action;
-        public FixedRecovery(SessionRecoveryAction action) => _action = action;
-        public Task<SessionRecoveryAction> OnSessionLostAsync(SessionLostInfo info) => Task.FromResult(_action);
     }
 
     private sealed class CountingSerializer : IMetaSerializer

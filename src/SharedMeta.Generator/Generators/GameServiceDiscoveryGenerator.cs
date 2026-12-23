@@ -91,7 +91,7 @@ namespace SharedMeta.Generator.Generators
         /// </summary>
         public int Metrics { get; set; }
 
-        /// <summary>Resolved <c>Idempotent</c> (method, else service; Optimistic only). Not hashed.</summary>
+        /// <summary>Resolved <c>Idempotent</c> (method, else service; Optimistic and CrossOptimistic only). Not hashed.</summary>
         public bool Idempotent { get; set; }
     }
 

@@ -88,14 +88,11 @@ namespace SharedMeta.Client
         public bool DisableClientSignatureNegotiation { get; set; }
 
         /// <summary>
-        /// 0.24.0+ Optional game-level callback invoked when the server reports the session
-        /// is lost (typical cause: server restart cleared session state while the transport
-        /// remained connected, then a Resume attempt returned
-        /// <see cref="SharedMeta.Core.Transport.SessionConnectFailureReason.SessionUnknown"/>).
-        /// Default <c>null</c> → dispatcher uses <see cref="DefaultSessionRecoveryHandler"/>
-        /// which returns <see cref="SessionRecoveryAction.Reconnect"/> (re-subscribe to known
-        /// entities on a fresh session). Override to plug in custom UX (e.g. "you've been
-        /// disconnected, tap to reconnect").
+        /// Decides how the game goes on when the server cannot continue the session, for example
+        /// after the server that held it went down. Default <c>null</c> uses
+        /// <see cref="DefaultSessionRecoveryHandler"/>: a lost session starts over
+        /// (<see cref="SessionRecoveryAction.Restart"/>). Override to plug in custom UX (e.g.
+        /// "you've been disconnected, tap to reconnect").
         /// </summary>
         public IMetaSessionRecoveryHandler? SessionRecoveryHandler { get; set; }
 
@@ -264,7 +261,8 @@ namespace SharedMeta.Client
         /// don't reach into <see cref="Dispatcher"/>. The framework keeps subscriptions alive across a
         /// normal transport reconnect (the resolver's API clients survive and their state is refreshed
         /// in place), so you usually don't need to re-acquire anything; subscribe here to re-acquire
-        /// services after a hard reset (supersede → <see cref="RestartSessionAsync"/>) or to drive UI.
+        /// services after a hard reset (supersede → <see cref="RestartSessionAsync"/>, or a lost
+        /// session → <c>Connected</c> with the detail "Session restarted") or to drive UI.
         /// </summary>
         public event Action<SharedMeta.Core.Transport.ConnectionStatus, string?>? OnConnectionStatusChanged;
 
@@ -348,16 +346,16 @@ namespace SharedMeta.Client
                 _dispatcher.OnConnectionStatusChanged += (status, _) => Metrics.OnConnectionStatus(status);
                 _dispatcher.BroadcastQueueDelayObserver = Metrics.OnBroadcastQueueDelay;
             }
-            _dispatcher.SubscriptionsReclaimedHandler = verdicts => _resolver!.ApplySubscriptionVerdictsAsync(verdicts);
+            _dispatcher.SnapshotPreparer = verdicts => _resolver!.PrepareSubscriptionVerdictsAsync(verdicts);
             _dispatcher.ExecutedConfigsPrefetch = (op, stateTypeName) => _resolver?.PrefetchExecutedConfigs(op, stateTypeName);
-            _dispatcher.RestartHandler = RestartSessionAsync;
+            _dispatcher.DropConnectionsHandler = () => _resolver?.ClearAllConnections();
             _dispatcher.ImmediateMode = options.ImmediateMode;
             _dispatcher.OfflineOptions = options.Offline;
             _dispatcher.Serializer = Serializer;
             if (options.PendingOnSessionLostExplicitlySet)
                 _dispatcher.PendingOnSessionLost = options.PendingOnSessionLost;
-            _dispatcher.RepredictHandler = (entityId, stateTypeName, methodId, payload, serverTimeTicks)
-                => _resolver?.Repredict(entityId, stateTypeName, methodId, payload, serverTimeTicks) ?? false;
+            _dispatcher.RepredictHandler = (entityId, stateTypeName, methodId, payload, serverTimeTicks, crossCalls)
+                => _resolver?.Repredict(entityId, stateTypeName, methodId, payload, serverTimeTicks, crossCalls) ?? false;
             _dispatcher.StateScopeLookup = stateTypeName => _resolver?.GetStateScope(stateTypeName);
 
             // 0.26.7+ Default connection-status logger — routes Reconnecting/Disconnected/Failed
@@ -391,18 +389,29 @@ namespace SharedMeta.Client
             _resolver = new MetaServiceResolver(
                 async (entityId, stateTypeName) =>
                 {
-                    var (connectResponse, isOfflineCheckpoint, offlineAppliedCounter, callsToReplay) =
-                        await _dispatcher.SubscribeWithOfflineInfoAsync(entityId, stateTypeName);
+                    // Before the subscribe: a broadcast can overtake the answer with the snapshot.
                     var network = new DispatcherNetworkAdapter(_dispatcher, Serializer, entityId, () => _dispatcher.ServerTimeTicks, stateTypeName)
                     {
                         PlayerId = PlayerId,
                         Telemetry = adapterTelemetry,
                         Metrics = Metrics,
-                        // 0.22.0 Per-entity capability overlay from SubscribeResponse →
-                        // ConnectResponse.AugmentedCapabilities. CapabilitiesGate consults this
-                        // alongside session-level Capabilities at the generated *ApiClient gate.
-                        EntityCapabilities = connectResponse.AugmentedCapabilities,
                     };
+                    network.KeepBroadcasts();
+                    ConnectResponse connectResponse;
+                    PredictionRebuild? rebuild;
+                    try
+                    {
+                        (connectResponse, rebuild) = await _dispatcher.SubscribeWithRebuildAsync(entityId, stateTypeName);
+                    }
+                    catch
+                    {
+                        network.Dispose();
+                        throw;
+                    }
+                    // 0.22.0 Per-entity capability overlay from SubscribeResponse →
+                    // ConnectResponse.AugmentedCapabilities. CapabilitiesGate consults this
+                    // alongside session-level Capabilities at the generated *ApiClient gate.
+                    network.EntityCapabilities = connectResponse.AugmentedCapabilities;
                     return new NetworkSubscribeResult
                     {
                         Network = network,
@@ -410,9 +419,8 @@ namespace SharedMeta.Client
                         OptimisticRandomBytes = connectResponse.OptimisticRandomBytes,
                         NamedRandomsBytes = connectResponse.NamedRandomsBytes,
                         ConfigVersions = connectResponse.ConfigVersions,
-                        IsOfflineCheckpoint = isOfflineCheckpoint,
-                        OfflineCheckpointAppliedCallCounter = offlineAppliedCounter,
-                        CallsToReplay = callsToReplay,
+                        Rebuild = rebuild,
+                        StartDelivery = network.StartDelivery,
                     };
                 },
                 Serializer,
@@ -420,8 +428,6 @@ namespace SharedMeta.Client
                 diagnostics,
                 (entityId, stateTypeName) => _dispatcher.UnsubscribeAsync(entityId, stateTypeName)
             );
-            _resolver.ColdOfflineWalProvider = (entityId, stateTypeName, afterCallCounter)
-                => _dispatcher.GetPendingWalForColdReplay(entityId, stateTypeName, afterCallCounter);
         }
 
         /// <summary>
@@ -498,16 +504,15 @@ namespace SharedMeta.Client
 
         private async Task ConnectCoreAsync(CancellationToken cancellationToken = default)
         {
-            if (!_dispatcher.IsWaitingForNetwork && !_dispatcher.IsFinishingRecovery)
+            if (!_dispatcher.IsWaitingForNetwork && !_dispatcher.IsRecovering)
             {
                 await ConnectNewSessionAsync(cancellationToken);
                 return;
             }
 
-            // The background probe may be connecting or sending the queue right now; a second new
+            // The client may be connecting by itself or sending the queue right now; a second new
             // session would replace the first one.
-            if (!await _dispatcher.TryBlockRecoveryAsync(TimeSpan.FromSeconds(30), cancellationToken))
-                throw new TimeoutException("A reconnect attempt is still running.");
+            await BlockRecoveryAsync(cancellationToken);
             try
             {
                 if (_dispatcher.IsSessionConnected && Connection.IsConnected) return;
@@ -521,6 +526,12 @@ namespace SharedMeta.Client
             {
                 _dispatcher.UnblockRecovery();
             }
+        }
+
+        private async Task BlockRecoveryAsync(CancellationToken cancellationToken = default)
+        {
+            if (!await _dispatcher.TryBlockRecoveryAsync(TimeSpan.FromSeconds(30), cancellationToken))
+                throw new TimeoutException("A reconnect attempt is still running.");
         }
 
         /// <summary>
@@ -648,7 +659,7 @@ namespace SharedMeta.Client
                 if (pendingRecovery != null)
                     await _dispatcher.CompleteOnlineBootWalDrainAsync(pendingRecovery);
                 if (wasWaitingForNetwork && _dispatcher.IsSessionConnected)
-                    _dispatcher.NotifyConnected("Connected");
+                    _dispatcher.ReportRecovered("Connected");
 #if SHAREDMETA_CLIENT_TELEMETRY
                 SharedMeta.Client.Telemetry.SharedMetaClientMeters.ConnectionStateTransition.Add(1,
                     new KeyValuePair<string, object?>("from", "connecting"),
@@ -918,8 +929,9 @@ namespace SharedMeta.Client
         /// <summary>
         /// Captures local state checkpoints for all currently subscribed eligible entities (online
         /// and offline) and fsyncs the offline WAL to disk. Call from <c>OnApplicationPause(true)</c>
-        /// and <c>OnApplicationQuit()</c>. Entities carrying pending unjournaled mutations
-        /// (non-idempotent Optimistic or CrossOptimistic calls) are skipped with a warning.
+        /// and <c>OnApplicationQuit()</c>. Entities changed by pending calls that are not journaled
+        /// (methods without <c>Idempotent = true</c>, or calls that change a Shared/Global entity without
+        /// a short enough <see cref="OfflineQueueOptions.MaxWalAge"/>) are skipped with a warning.
         /// <para>
         /// Runs synchronously (including <c>fsync</c>) on the calling thread and returns a completed
         /// <see cref="Task"/> so mobile OS pause/quit hooks finish persisting before suspension.
@@ -1023,12 +1035,22 @@ namespace SharedMeta.Client
         /// </summary>
         public async Task ResumeSessionAsync()
         {
-            if (!Connection.IsConnected)
+            var recovering = _dispatcher.IsRecovering;
+            await BlockRecoveryAsync();
+            try
             {
-                await Connection.ConnectAsync();
-            }
+                if (recovering && _dispatcher.IsSessionConnected && Connection.IsConnected) return;
+                if (!Connection.IsConnected)
+                {
+                    await Connection.ConnectAsync();
+                }
 
-            await _dispatcher.ResumeSessionAsync();
+                await _dispatcher.ResumeSessionAsync();
+            }
+            finally
+            {
+                _dispatcher.UnblockRecovery();
+            }
         }
 
         /// <summary>
@@ -1042,6 +1064,21 @@ namespace SharedMeta.Client
         /// </para>
         /// </summary>
         public async Task RestartSessionAsync()
+        {
+            // The client may be opening a session by itself. Without its connection that ends soon.
+            if (_dispatcher.IsRecovering) await DisconnectBestEffortAsync();
+            await BlockRecoveryAsync();
+            try
+            {
+                await RestartSessionCoreAsync();
+            }
+            finally
+            {
+                _dispatcher.UnblockRecovery();
+            }
+        }
+
+        private async Task RestartSessionCoreAsync()
         {
             _resolver.ClearAllConnections();
             _dispatcher.ResetForRestart();

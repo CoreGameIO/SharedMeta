@@ -170,27 +170,79 @@ public class ClientDeliveryTests
     }
 
     [Fact(Timeout = 10_000)]
-    public async Task SessionLoss_Restart_RedialsAndRunsTheFullRestart()
+    public async Task SessionLoss_StartsOver_WithTheTransportDownWhileConnectionsAreDropped()
     {
-        var (dispatcher, conn, _) = await ConnectedAsync(immediate: true);
-        dispatcher.SessionRecoveryHandler = new FixedRecovery(SessionRecoveryAction.Restart);
-        var restarted = false;
-        dispatcher.RestartHandler = () => { restarted = true; return Task.CompletedTask; };
-        var statuses = new List<ConnectionStatus>();
-        dispatcher.OnConnectionStatusChanged += (status, _) => statuses.Add(status);
+        var (dispatcher, conn, stateType) = await ConnectedAsync(immediate: true);
+        var call = dispatcher.SendAsync(EntityId, new RpcCall { MethodId = 0 }, stateType);
+        var disconnectsAtDrop = 0;
+        dispatcher.DropConnectionsHandler = () => disconnectsAtDrop = conn.Disconnects;
+        var statuses = new List<(ConnectionStatus, string?)>();
+        dispatcher.OnConnectionStatusChanged += (status, detail) => statuses.Add((status, detail));
 
-        conn.NextConnect = new ConnectionSessionConnectResult
+        conn.ConnectQueue.Enqueue(new ConnectionSessionConnectResult
         {
             Success = false,
             FailureReason = SessionConnectFailureReason.SessionUnknown,
             Error = "unknown session",
-        };
+        });
+        conn.ConnectQueue.Enqueue(new ConnectionSessionConnectResult
+        {
+            Success = true, SessionId = Guid.NewGuid(), IsNewSession = true, Annotated = conn.Annotated,
+        });
         await dispatcher.ResumeSessionAsync();
 
-        Assert.True(restarted);
-        Assert.Equal(1, conn.Disconnects);
-        Assert.Equal(ConnectionStatus.Connected, statuses[^1]);
+        await Assert.ThrowsAsync<SessionLostException>(() => call);
+        Assert.Equal(1, disconnectsAtDrop);
+        Assert.False(dispatcher.IsSubscribed(EntityId));
+        Assert.Equal((ConnectionStatus.Connected, "Session restarted"), statuses[^1]);
     }
+
+    [Fact(Timeout = 10_000)]
+    public async Task LostSubscriptionNotice_AfterAnUnsubscribe_DoesNotSubscribeAgain()
+    {
+        var (dispatcher, conn, stateType) = await ConnectedAsync(immediate: true);
+        var subscribes = 0;
+        conn.AnswerSubscribe = _ => { subscribes++; return Task.FromResult(conn.NextSubscribe!); };
+
+        conn.Notify(LostNotice);
+        Assert.Equal(1, subscribes);
+
+        await dispatcher.UnsubscribeAsync(EntityId, stateType);
+        conn.Notify(LostNotice);
+        Assert.Equal(1, subscribes);
+    }
+
+    /// <summary>
+    /// Several calls failing in a row report the same entity several times. Each notice needs a
+    /// snapshot taken after it, but two reloads at once could install theirs in the wrong order.
+    /// </summary>
+    [Fact(Timeout = 10_000)]
+    public async Task LostSubscriptionNotices_DuringAReload_CauseOneMore()
+    {
+        var (dispatcher, conn, _) = await ConnectedAsync(immediate: true);
+        var installed = new List<long>();
+        dispatcher.OnSubscriptionsReclaimed += verdicts => installed.AddRange(verdicts.Select(v => v.EntitySequenceNumber));
+        var answers = new List<TaskCompletionSource<ConnectionSubscribeResult>>();
+        conn.AnswerSubscribe = _ =>
+        {
+            answers.Add(new TaskCompletionSource<ConnectionSubscribeResult>());
+            return answers[^1].Task;
+        };
+        static ConnectionSubscribeResult Snapshot(long seq) => new() { Success = true, StateBytes = new byte[] { 1 }, EntitySequenceNumber = seq };
+
+        for (int i = 0; i < 3; i++) conn.Notify(LostNotice);
+        Assert.Single(answers);
+        answers[0].SetResult(Snapshot(10));
+        Assert.Equal(2, answers.Count);
+        answers[1].SetResult(Snapshot(12));
+        Assert.Equal(2, answers.Count);
+        Assert.Equal(new long[] { 10, 12 }, installed);
+
+        conn.Notify(LostNotice);
+        Assert.Equal(3, answers.Count);
+    }
+
+    private static readonly SessionNotice LostNotice = new() { SubscriptionLost = new SubscriptionLostNotice { EntityId = EntityId, StateTypeId = 0 } };
 
     [Fact]
     public void Dispose_DetachesEveryConnectionEvent()
@@ -244,12 +296,5 @@ public class ClientDeliveryTests
         SequenceNumber = seq,
         Operations = new List<SessionOp> { new() { EntityId = EntityId, RequestId = requestId, EntitySequenceNumber = entitySeq, StateTypeId = 0 } },
     };
-
-    private sealed class FixedRecovery : IMetaSessionRecoveryHandler
-    {
-        private readonly SessionRecoveryAction _action;
-        public FixedRecovery(SessionRecoveryAction action) => _action = action;
-        public Task<SessionRecoveryAction> OnSessionLostAsync(SessionLostInfo info) => Task.FromResult(_action);
-    }
 
 }

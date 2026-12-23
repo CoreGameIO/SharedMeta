@@ -39,6 +39,9 @@ public class OrleansWireTypeTests
             CallerClientVersion = "1.2.3",
             CallerPermissions = new[] { "admin" },
             TraceParent = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01",
+            ClientInstanceId = Guid.NewGuid(),
+            CallCounter = 17,
+            CrossCallPath = "1.0",
         };
 
         var serializer = CreateSerializer();
@@ -55,5 +58,8 @@ public class OrleansWireTypeTests
         Assert.Equal(call.CallerClientVersion, copy.CallerClientVersion);
         Assert.Equal(call.CallerPermissions, copy.CallerPermissions);
         Assert.Equal(call.TraceParent, copy.TraceParent);
+        Assert.Equal(call.ClientInstanceId, copy.ClientInstanceId);
+        Assert.Equal(call.CallCounter, copy.CallCounter);
+        Assert.Equal(call.CrossCallPath, copy.CrossCallPath);
     }
 }

@@ -136,6 +136,7 @@ public class IdempotentCallTests
         var gate = new GateConnection(server.CreateConnection());
         await using var alice = new TestClientSetup(gate, $"alice-{Guid.NewGuid():N}");
         await alice.ConnectAsync();
+        Dispatcher(alice).SessionRecoveryHandler = new FixedRecovery(SessionRecoveryAction.Reconnect);
         Dispatcher(alice).PendingOnSessionLost = PendingOnSessionLost.ResendIdempotent;
         Assert.True(Dispatcher(alice).SupportsIdempotentCalls);
 
@@ -181,6 +182,7 @@ public class IdempotentCallTests
         var gate = new GateConnection(server.CreateConnection());
         await using var alice = new TestClientSetup(gate, $"alice-{Guid.NewGuid():N}");
         await alice.ConnectAsync();
+        Dispatcher(alice).SessionRecoveryHandler = new FixedRecovery(SessionRecoveryAction.Reconnect);
         Dispatcher(alice).PendingOnSessionLost = PendingOnSessionLost.ResendIdempotent;
 
         var api = await alice.CreateResolver().GetServiceAsync<IdempotentServiceApiClient>(entityId);
@@ -217,6 +219,7 @@ public class IdempotentCallTests
         var gate = new GateConnection(server.CreateConnection());
         await using var alice = new TestClientSetup(gate, $"alice-{Guid.NewGuid():N}");
         await alice.ConnectAsync();
+        Dispatcher(alice).SessionRecoveryHandler = new FixedRecovery(SessionRecoveryAction.Reconnect);
 
         var api = await alice.CreateResolver().GetServiceAsync<IdempotentServiceApiClient>(entityId);
         await api.AddOnServerAsync(100);

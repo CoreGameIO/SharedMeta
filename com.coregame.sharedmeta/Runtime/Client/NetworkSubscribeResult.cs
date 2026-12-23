@@ -21,21 +21,15 @@ namespace SharedMeta.Client
         public List<ConfigVersionEntry>? ConfigVersions { get; init; }
 
         /// <summary>
-        /// True when the snapshot came from local <see cref="IOfflineStorage"/> during cold offline start.
+        /// Pending calls to run before the game sees the entity: made while it was closed, before the
+        /// process restarted, or answered while the snapshot was on its way.
         /// </summary>
-        internal bool IsOfflineCheckpoint { get; init; }
+        internal PredictionRebuild? Rebuild { get; init; }
 
         /// <summary>
-        /// Highest <c>CallCounter</c> already reflected in <see cref="StateBytes"/> when
-        /// <see cref="IsOfflineCheckpoint"/> is true; WAL entries above this counter must be re-predicted.
+        /// Called once the state is in place and <see cref="Network"/> has its handlers: delivers what
+        /// the server sent since it took the snapshot.
         /// </summary>
-        internal long OfflineCheckpointAppliedCallCounter { get; init; }
-
-        /// <summary>
-        /// Queued Optimistic calls that <see cref="StateBytes"/> does not contain, to run on it before
-        /// the game sees the entity. Captured under the dispatcher's lock, so a concurrent background
-        /// reconnect cannot settle/remove them before the replay runs.
-        /// </summary>
-        internal IReadOnlyList<(ushort MethodId, System.ReadOnlyMemory<byte> Payload, long ServerTimeTicks)>? CallsToReplay { get; init; }
+        internal System.Action? StartDelivery { get; init; }
     }
 }

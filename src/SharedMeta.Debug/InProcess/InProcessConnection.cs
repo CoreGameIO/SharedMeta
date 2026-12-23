@@ -26,9 +26,8 @@ namespace SharedMeta.Debug.InProcess
         public event Action<SessionResponse>? OnBatch;
         public event Action<SessionNotice>? OnNotice;
         public event Action<string>? OnSessionTerminated;
-        // Server-push reconnect is a SignalR-only capability today: only the hub transports
-        // wire RequireSessionReconnect. This transport never raises it, so a server restart
-        // is not recovered here — the event exists purely to satisfy IConnection.
+        // The server has no separate message for this on this transport: it arrives as
+        // OnSessionTerminated, which the client answers the same way.
 #pragma warning disable CS0067 // never raised, by the above
         public event Action<string>? OnRequireSessionReconnect;
 #pragma warning restore CS0067
@@ -154,6 +153,7 @@ namespace SharedMeta.Debug.InProcess
                 LastDispatchedRequestId = response.LastDispatchedRequestId,
                 OfflineTimeWindowTicks = response.OfflineTimeWindowTicks,
                 LastClientTimeTicks = response.LastClientTimeTicks,
+                AppliedCrossCalls = response.AppliedCrossCalls,
                 IsPermanentFailure = response.IsPermanentFailure,
             };
         }
@@ -230,12 +230,16 @@ namespace SharedMeta.Debug.InProcess
             return response.DownloadUrl;
         }
 
+        // The server may still be answering the connection this object was before it reconnected, and
+        // what it sends there is not for the session opened since.
+        private bool Receives(InProcessBroadcastSender sender) => _isConnected && ReferenceEquals(sender, _broadcastSender);
+
         /// <summary>
         /// Internal: Called by InProcessBroadcastSender to deliver broadcasts.
         /// </summary>
-        internal void DeliverBroadcast(SessionResponse message)
+        internal void DeliverBroadcast(InProcessBroadcastSender sender, SessionResponse message)
         {
-            if (!_isConnected) return;
+            if (!Receives(sender)) return;
 
             if (message.Operations != null && message.Operations.Count > 0)
             {
@@ -247,9 +251,9 @@ namespace SharedMeta.Debug.InProcess
         /// <summary>
         /// Internal: Called by InProcessBroadcastSender to deliver session notices.
         /// </summary>
-        internal void DeliverNotice(SessionNotice notice)
+        internal void DeliverNotice(InProcessBroadcastSender sender, SessionNotice notice)
         {
-            if (!_isConnected) return;
+            if (!Receives(sender)) return;
             OnNotice?.Invoke(notice);
         }
 
@@ -273,9 +277,9 @@ namespace SharedMeta.Debug.InProcess
         /// <summary>
         /// Internal: Called by InProcessBroadcastSender when session is terminated.
         /// </summary>
-        internal void DeliverSessionTerminated(string reason)
+        internal void DeliverSessionTerminated(InProcessBroadcastSender sender, string reason)
         {
-            if (!_isConnected) return;
+            if (!Receives(sender)) return;
             OnSessionTerminated?.Invoke(reason);
         }
 

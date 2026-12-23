@@ -35,6 +35,13 @@ namespace SharedMeta.Core.Network
         /// with arguments read from the call's wire payload. Returns false when the method is not one
         /// of this client's Optimistic methods. Raises no replay events: it is the client's own call.
         /// </summary>
-        bool Repredict(ushort methodId, ReadOnlyMemory<byte> argsBytes, long serverTimeTicks);
+        /// <param name="methodId">Client method id.</param>
+        /// <param name="argsBytes">Arguments in wire form.</param>
+        /// <param name="serverTimeTicks">Time the call was made at.</param>
+        /// <param name="crossCalls">
+        /// Set for a CrossOptimistic call and for a cross-entity call made inside one. In the second
+        /// case the method may be one the client cannot call directly.
+        /// </param>
+        bool Repredict(ushort methodId, ReadOnlyMemory<byte> argsBytes, long serverTimeTicks, ICrossCallReplay? crossCalls = null);
     }
 }

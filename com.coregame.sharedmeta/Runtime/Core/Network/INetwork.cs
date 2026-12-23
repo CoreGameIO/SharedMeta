@@ -122,6 +122,18 @@ namespace SharedMeta.Core.Network
             => CallBytesAsync(methodId, args, isCrossOptimistic, serverTimeTicks, debug, flags);
 
         /// <summary>
+        /// Sends a call that already ran locally on several entities. <paramref name="crossCalls"/>:
+        /// the cross-entity calls it made, kept with the pending call to predict it again when one of
+        /// those entities gets a new copy.
+        /// </summary>
+        Task<VoidCallResponse> CallCrossOptimisticVoidAsync(ushort methodId, ReadOnlyMemory<byte> args, IReadOnlyList<CrossEntityLocalResult> crossCalls, long serverTimeTicks, RpcCallFlags flags)
+            => CallVoidAsync(methodId, args, isCrossOptimistic: true, serverTimeTicks, flags: flags);
+
+        /// <inheritdoc cref="CallCrossOptimisticVoidAsync"/>
+        Task<ByteCallResponse> CallCrossOptimisticBytesAsync(ushort methodId, ReadOnlyMemory<byte> args, IReadOnlyList<CrossEntityLocalResult> crossCalls, long serverTimeTicks, RpcCallFlags flags)
+            => CallBytesAsync(methodId, args, isCrossOptimistic: true, serverTimeTicks, flags: flags);
+
+        /// <summary>
         /// Send a desync follow-up report (deep desync detection).
         /// Returns null if the underlying transport does not support reporting.
         /// </summary>

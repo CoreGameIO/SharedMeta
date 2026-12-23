@@ -97,6 +97,29 @@ namespace SharedMeta.Client
         /// un-fsynced <c>header.bin</c>, the next boot still recovers the exact <c>ClientInstanceId</c>.
         /// </summary>
         public Guid ClientInstanceId { get; set; }
+
+        /// <summary>The call ran on other entities too (<see cref="ExecutionMode.CrossOptimistic"/>).</summary>
+        public bool IsCrossOptimistic { get; set; }
+
+        /// <summary>
+        /// The cross-entity calls it made when it ran locally. Each entity is rebuilt from its own
+        /// checkpoint, and the others may be older, newer or missing: this is what tells it its part
+        /// of the call. Null for a call to one entity.
+        /// </summary>
+        public List<OfflineWalCrossCall>? CrossCalls { get; set; }
+    }
+
+    /// <summary>One cross-entity call made by a saved CrossOptimistic call, with the answer it got.</summary>
+    public sealed class OfflineWalCrossCall
+    {
+        /// <summary>See <see cref="CrossEntityLocalResult.Path"/>.</summary>
+        public string Path { get; set; } = "";
+        public string EntityId { get; set; } = "";
+        public string StateTypeName { get; set; } = "";
+        public ushort MethodId { get; set; }
+        public byte[] ArgsBytes { get; set; } = Array.Empty<byte>();
+        /// <summary>Empty for a void method.</summary>
+        public byte[] ResultBytes { get; set; } = Array.Empty<byte>();
     }
 
     /// <summary>
@@ -114,10 +137,16 @@ namespace SharedMeta.Client
         public List<ConfigVersionEntry>? ConfigVersions { get; set; }
         public long OfflineTimeWindowTicks { get; set; }
         /// <summary>
-        /// Highest <c>CallCounter</c> already reflected inside <see cref="StateBytes"/>.
+        /// Highest <c>CallCounter</c> already reflected inside <see cref="StateBytes"/>, with every
+        /// call below it, made to the entity or from another one.
         /// Cold offline start replays only WAL entries with <c>CallCounter &gt; AppliedCallCounter</c>.
         /// </summary>
         public long AppliedCallCounter { get; set; }
+        /// <summary>
+        /// Of a server snapshot: see <see cref="SubscriptionResult.AppliedCrossCalls"/>. Null in a
+        /// checkpoint of the local copy, which never contains a part of a call.
+        /// </summary>
+        public AppliedCrossCalls? AppliedCrossCalls { get; set; }
         public ulong ClientSignatureHash { get; set; }
         public string? ClientAppVersion { get; set; }
         public long CapturedAtUtcTicks { get; set; }
@@ -148,7 +177,9 @@ namespace SharedMeta.Client
         void SaveHeader(string playerId, OfflineWalHeader header);
         void DeleteHeader(string playerId);
 
+        /// <summary>The saved entries, one per <see cref="OfflineWalEntry.CallCounter"/>.</summary>
         List<OfflineWalEntry> LoadWalEntries(string playerId);
+        /// <summary>Saves an entry. One with the same <see cref="OfflineWalEntry.CallCounter"/> is replaced.</summary>
         void AppendWalEntry(string playerId, OfflineWalEntry entry);
         void RewriteWalEntries(string playerId, IReadOnlyList<OfflineWalEntry> remainingEntries);
         void ClearWalAndHeader(string playerId);

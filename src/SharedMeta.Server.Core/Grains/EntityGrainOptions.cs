@@ -74,6 +74,18 @@ public class EntityGrainOptions
     public int IdempotencyMaxCallers { get; set; } = 256;
 
     /// <summary>
+    /// Inside a client's <c>Idempotent</c> call: how long this entity asks another one again when it
+    /// gives no answer (lost silo, failed state write). The entity handles nothing else meanwhile.
+    /// After this the call fails, and the entities it already changed stay changed.
+    /// Long enough for Orleans to notice a lost silo and place its grains elsewhere; keep it well below
+    /// the Orleans response timeout (30 s), after which nobody waits for this entity's answer. The other
+    /// entity is asked at least twice, even when the first answer takes longer than this to fail;
+    /// <see cref="TimeSpan.Zero"/> turns the repeats off.
+    /// Default: 12 seconds.
+    /// </summary>
+    public TimeSpan UnansweredCrossCallTimeout { get; set; } = TimeSpan.FromSeconds(12);
+
+    /// <summary>
     /// Optional cluster-wide upper bound on <c>[OfflineReplay(MaxWindowSeconds = ...)]</c>.
     /// Default <c>null</c> honors the attribute's declared window. Set to <see cref="TimeSpan.Zero"/>
     /// as an emergency kill switch to disable historical offline timestamps without rebuilding.

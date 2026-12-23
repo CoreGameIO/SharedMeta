@@ -145,6 +145,13 @@ namespace SharedMeta.Core.Transport
             => SendAsync(entityId, call, stateTypeName, flags);
 
         /// <summary>
+        /// Send a call that already ran locally on several entities. <paramref name="crossCalls"/>:
+        /// the cross-entity calls it made, see <see cref="SharedMeta.Core.Network.INetwork.CallCrossOptimisticVoidAsync"/>.
+        /// </summary>
+        Task<SessionOp> SendAsync(string entityId, RpcCall call, string? stateTypeName, SharedMeta.Core.Network.RpcCallFlags flags, IReadOnlyList<CrossEntityLocalResult> crossCalls)
+            => SendAsync(entityId, call, stateTypeName, flags);
+
+        /// <summary>
         /// The connected server reads <c>TraceParent</c> on call requests (announced at
         /// SessionConnect); the client then sends the current call id with every call.
         /// </summary>

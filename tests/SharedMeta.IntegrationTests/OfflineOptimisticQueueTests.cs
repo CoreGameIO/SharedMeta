@@ -64,6 +64,37 @@ public class OfflineQueueWireCompatTests
         Assert.Equal(12345, roundTripVerdict.OfflineTimeWindowTicks);
         Assert.Equal(678, roundTripVerdict.LastClientTimeTicks);
     }
+
+    [Fact]
+    public void AppliedCrossCalls_AreOptionalOnMessagePackAndJson()
+    {
+        var applied = new AppliedCrossCalls
+        {
+            CallCounter = 7,
+            Calls = { new AppliedCrossCall { Path = "1.0", MethodId = 9, ArgsCrc = 0xDEADBEEF, ResultBytes = new byte[] { 1, 2 } } },
+        };
+        static void AssertSame(AppliedCrossCalls? got)
+        {
+            Assert.Equal(7, got!.CallCounter);
+            var call = Assert.Single(got.Calls);
+            Assert.Equal(("1.0", (ushort)9, 0xDEADBEEF), (call.Path, call.MethodId, call.ArgsCrc));
+            Assert.Equal(new byte[] { 1, 2 }, call.ResultBytes);
+        }
+
+        AssertSame(System.Text.Json.JsonSerializer.Deserialize<SubscribeResponse>(
+            System.Text.Json.JsonSerializer.Serialize(new SubscribeResponse { AppliedCrossCalls = applied }, Json), Json)!.AppliedCrossCalls);
+        AssertSame(MessagePack.MessagePackSerializer.Deserialize<SubscribeResponse>(
+            MessagePack.MessagePackSerializer.Serialize(new SubscribeResponse { AppliedCrossCalls = applied }, Msgpack), Msgpack).AppliedCrossCalls);
+        AssertSame(System.Text.Json.JsonSerializer.Deserialize<SubscriptionResult>(
+            System.Text.Json.JsonSerializer.Serialize(new SubscriptionResult { AppliedCrossCalls = applied }, Json), Json)!.AppliedCrossCalls);
+        AssertSame(MessagePack.MessagePackSerializer.Deserialize<SubscriptionResult>(
+            MessagePack.MessagePackSerializer.Serialize(new SubscriptionResult { AppliedCrossCalls = applied }, Msgpack), Msgpack).AppliedCrossCalls);
+
+        Assert.Null(System.Text.Json.JsonSerializer.Deserialize<SubscribeResponse>("""{"success":true}""", Json)!.AppliedCrossCalls);
+        // An older server sends an array that ends before the new field.
+        var older = MessagePack.MessagePackSerializer.Serialize(new object?[] { "e1" }, MessagePack.Resolvers.ContractlessStandardResolver.Options);
+        Assert.Null(MessagePack.MessagePackSerializer.Deserialize<SubscriptionResult>(older, Msgpack).AppliedCrossCalls);
+    }
 }
 
 /// <summary>
@@ -94,7 +125,7 @@ public class OfflineOptimisticQueueTests
     {
         var entityId = $"off_m0_{Guid.NewGuid():N}";
         var server = new InProcessServer(_fixture.CreateHandlerFactory());
-        var conn = new ControllableConnection(server.CreateConnection());
+        var conn = new ControllableConnection(server);
         var health = new RecordingHealthListener();
         var sync = new RecordingSyncListener();
 
@@ -177,7 +208,7 @@ public class OfflineOptimisticQueueTests
     {
         var entityId = $"off_m1_{Guid.NewGuid():N}";
         var server = new InProcessServer(_fixture.CreateHandlerFactory());
-        var conn = new ControllableConnection(server.CreateConnection());
+        var conn = new ControllableConnection(server);
         var statuses = new ConcurrentQueue<ConnectionStatus>();
 
         await using var client = CreateOfflineClient(conn, $"alice-{Guid.NewGuid():N}",
@@ -238,7 +269,7 @@ public class OfflineOptimisticQueueTests
     {
         var entityId = $"off_poison_{Guid.NewGuid():N}";
         var server = new InProcessServer(_fixture.CreateHandlerFactory());
-        var conn = new ControllableConnection(server.CreateConnection());
+        var conn = new ControllableConnection(server);
 
         await using var client = CreateOfflineClient(conn, $"alice-{Guid.NewGuid():N}",
             new OfflineQueueOptions
@@ -280,7 +311,7 @@ public class OfflineOptimisticQueueTests
     {
         var entityId = $"off_probe_{Guid.NewGuid():N}";
         var server = new InProcessServer(_fixture.CreateHandlerFactory());
-        var conn = new ControllableConnection(server.CreateConnection());
+        var conn = new ControllableConnection(server);
 
         await using var client = CreateOfflineClient(conn, $"alice-{Guid.NewGuid():N}",
             new OfflineQueueOptions
@@ -315,7 +346,7 @@ public class OfflineOptimisticQueueTests
     {
         var entityId = $"off_cancel_{Guid.NewGuid():N}";
         var server = new InProcessServer(_fixture.CreateHandlerFactory());
-        var conn = new ControllableConnection(server.CreateConnection());
+        var conn = new ControllableConnection(server);
 
         await using var client = CreateOfflineClient(conn, $"alice-{Guid.NewGuid():N}",
             new OfflineQueueOptions
@@ -363,7 +394,7 @@ public class OfflineOptimisticQueueTests
     {
         var entityId = $"off_cap_{Guid.NewGuid():N}";
         var server = new InProcessServer(_fixture.CreateHandlerFactory());
-        var conn = new ControllableConnection(server.CreateConnection());
+        var conn = new ControllableConnection(server);
         var sync = new RecordingSyncListener();
 
         await using var client = CreateOfflineClient(conn, $"alice-{Guid.NewGuid():N}",
@@ -395,7 +426,7 @@ public class OfflineOptimisticQueueTests
     {
         var entityId = $"off_opt_safe_{Guid.NewGuid():N}";
         var server = new InProcessServer(_fixture.CreateHandlerFactory());
-        var conn = new ControllableConnection(server.CreateConnection());
+        var conn = new ControllableConnection(server);
         var sync = new RecordingSyncListener();
 
         await using var client = CreateOfflineClient(conn, $"alice-{Guid.NewGuid():N}",
@@ -454,7 +485,7 @@ public class OfflineOptimisticQueueTests
     {
         var entityId = $"off_reject_{Guid.NewGuid():N}";
         var server = new InProcessServer(_fixture.CreateHandlerFactory());
-        var conn = new ControllableConnection(server.CreateConnection());
+        var conn = new ControllableConnection(server);
         var statuses = new ConcurrentQueue<ConnectionStatus>();
 
         await using var client = CreateOfflineClient(conn, $"alice-{Guid.NewGuid():N}",
@@ -500,7 +531,7 @@ public class OfflineOptimisticQueueTests
     {
         var entityId = $"off_auth_{Guid.NewGuid():N}";
         var server = new InProcessServer(_fixture.CreateHandlerFactory());
-        var conn = new ControllableConnection(server.CreateConnection());
+        var conn = new ControllableConnection(server);
         int refreshCount = 0;
 
         await using var client = new MetaClient(
@@ -547,7 +578,7 @@ public class OfflineOptimisticQueueTests
         var entityId = $"off_m2_chain_{Guid.NewGuid():N}";
         var server = new InProcessServer(_fixture.CreateHandlerFactory(
             new MetaTransportOptions { MaxClientTimeSkew = TimeSpan.FromSeconds(30) }));
-        var conn = new ControllableConnection(server.CreateConnection());
+        var conn = new ControllableConnection(server);
         var issues = new List<string>();
 
         await using var client = CreateOfflineClient(conn, $"alice-{Guid.NewGuid():N}",
@@ -636,7 +667,7 @@ public class OfflineOptimisticQueueTests
         var entityId = $"off_m2_zero_{Guid.NewGuid():N}";
         var server = new InProcessServer(_fixture.CreateHandlerFactory(
             new MetaTransportOptions { MaxClientTimeSkew = TimeSpan.FromSeconds(30) }));
-        var conn = new ControllableConnection(server.CreateConnection());
+        var conn = new ControllableConnection(server);
         await using var client = CreateOfflineClient(conn, $"alice-{Guid.NewGuid():N}", ManualProbe());
         await client.ConnectAsync();
         await client.GetServiceAsync<OfflineBaseServiceApiClient>(entityId);
@@ -929,7 +960,7 @@ public class OfflineOptimisticQueueTests
         var entityId = $"off_m2_fastclk_{Guid.NewGuid():N}";
         var server = new InProcessServer(_fixture.CreateHandlerFactory(
             new MetaTransportOptions { MaxClientTimeSkew = TimeSpan.FromSeconds(30) }));
-        var conn = new ControllableConnection(server.CreateConnection());
+        var conn = new ControllableConnection(server);
         var issues = new List<string>();
 
         await using var client = CreateOfflineClient(conn, $"alice-{Guid.NewGuid():N}",
@@ -984,7 +1015,7 @@ public class OfflineOptimisticQueueTests
         var entityId = $"base-{Guid.NewGuid():N}";
         var playerId = $"devices-{Guid.NewGuid():N}";
         var server = new InProcessServer(_fixture.CreateHandlerFactory());
-        var conn = new ControllableConnection(server.CreateConnection());
+        var conn = new ControllableConnection(server);
         var issues = new List<string>();
         await using var client = CreateOfflineClient(conn, playerId, ManualProbe(), diagnostics: new RecordingDesyncDiagnostics(issues));
         await client.ConnectAsync();
@@ -994,7 +1025,7 @@ public class OfflineOptimisticQueueTests
         var c1 = QueueProgress(client, entityId, 1, TimeSpan.FromMinutes(10));
         var c2 = QueueProgress(client, entityId, 2, TimeSpan.FromMinutes(5));
 
-        await using (var other = CreateOfflineClient(new ControllableConnection(server.CreateConnection()), playerId, null))
+        await using (var other = CreateOfflineClient(new ControllableConnection(server), playerId, null))
         {
             await other.ConnectAsync();
             await (await other.GetServiceAsync<OfflineBaseServiceApiClient>(entityId)).RecordProgressAsync(10);
@@ -1021,7 +1052,7 @@ public class OfflineOptimisticQueueTests
     {
         var entityId = $"base-{Guid.NewGuid():N}";
         var server = new InProcessServer(_fixture.CreateHandlerFactory());
-        var conn = new ControllableConnection(server.CreateConnection());
+        var conn = new ControllableConnection(server);
         var issues = new List<string>();
         await using var client = CreateOfflineClient(conn, $"window-{Guid.NewGuid():N}", ManualProbe(), diagnostics: new RecordingDesyncDiagnostics(issues));
         await client.ConnectAsync();
@@ -1048,7 +1079,7 @@ public class OfflineOptimisticQueueTests
     {
         var entityId = $"base-{Guid.NewGuid():N}";
         var server = new InProcessServer(_fixture.CreateHandlerFactory());
-        var conn = new ControllableConnection(server.CreateConnection());
+        var conn = new ControllableConnection(server);
         var issues = new List<string>();
         await using var client = CreateOfflineClient(conn, $"barrier-{Guid.NewGuid():N}", ManualProbe(), diagnostics: new RecordingDesyncDiagnostics(issues));
         await client.ConnectAsync();
@@ -1105,7 +1136,7 @@ public class OfflineOptimisticQueueTests
     {
         var entityId = $"base-{Guid.NewGuid():N}";
         var server = new InProcessServer(_fixture.CreateHandlerFactory());
-        var conn = new ControllableConnection(server.CreateConnection());
+        var conn = new ControllableConnection(server);
         await using var client = CreateOfflineClient(conn, $"err-{Guid.NewGuid():N}", new OfflineQueueOptions
         {
             HoldUnsentCallsAcrossSessionLoss = true,
@@ -1150,7 +1181,7 @@ public class OfflineOptimisticQueueTests
         var healthyId = $"base-{Guid.NewGuid():N}";
         var brokenId = $"base-{Guid.NewGuid():N}";
         var server = new InProcessServer(_fixture.CreateHandlerFactory());
-        var conn = new ControllableConnection(server.CreateConnection());
+        var conn = new ControllableConnection(server);
         await using var client = CreateOfflineClient(conn, playerId, offlineEnabled
             ? new OfflineQueueOptions
             {
@@ -1210,6 +1241,7 @@ public class OfflineOptimisticQueueTests
                 ConnectionHealth = health,
                 ConnectionHealthOptions = healthOptions,
                 Diagnostics = diagnostics,
+                SessionRecoveryHandler = new FixedRecovery(SessionRecoveryAction.Reconnect),
             });
         client.Resolver.RegisterAllServices();
         return client;
@@ -1237,24 +1269,6 @@ public class OfflineOptimisticQueueTests
         return w.Complete();
     }
 
-    private sealed class RecordingDesyncDiagnostics : IDesyncDiagnostics
-    {
-        private readonly List<string> _issues;
-        public RecordingDesyncDiagnostics(List<string> issues) => _issues = issues;
-        public void OnResultMismatch<T>(string serviceName, string methodName, T serverResult, T localResult)
-            => _issues.Add($"ResultMismatch:{serviceName}.{methodName}");
-        public void OnCrossEntityResult(string entityId, ushort methodId, byte[]? resultBytes) { }
-        public void OnCrossEntityResultMismatch(string serviceName, string methodName, string targetEntityId,
-            ushort serverMethodId, byte[] serverResultBytes, byte[] localResultBytes)
-            => _issues.Add($"CrossMismatch:{targetEntityId}.{serviceName}.{methodName}");
-        public void OnRandomDesync(string serviceName, string methodName, long serverDelta, long localDelta)
-            => _issues.Add($"RandomDesync:{serviceName}.{methodName}");
-        public void OnPatchDesync(string serviceName, string methodName, uint serverCrc, uint localCrc)
-            => _issues.Add($"PatchDesync:{serviceName}.{methodName}");
-        public Task<StateComparisonResult> CompareFullStateAsync(string entityId)
-            => Task.FromResult(new StateComparisonResult { IsMatch = true });
-    }
-
     private sealed class RecordingHealthListener : IConnectionHealthListener
     {
         public List<ConnectionHealthStatus> Transitions { get; } = new();
@@ -1268,113 +1282,5 @@ public class OfflineOptimisticQueueTests
         public List<(int Queued, int Max)> LimitEvents { get; } = new();
         public void OnOfflineSyncStateChanged(OfflineSyncState state) => States.Add(state);
         public void OnQueueLimitReached(int queuedCount, int maxQueuedCalls) => LimitEvents.Add((queuedCount, maxQueuedCalls));
-    }
-
-    /// <summary>
-    /// Controllable wrapper over an <see cref="IConnection"/> that can simulate:
-    /// transport reconnect exhaustion, offline network outages, per-RPC drops, and 401 auth errors.
-    /// </summary>
-    private sealed class ControllableConnection : IConnection
-    {
-        private readonly IConnection _inner;
-        private int _rpcSendCount;
-        private volatile bool _connected;
-
-        public ControllableConnection(IConnection inner)
-        {
-            _inner = inner;
-            _inner.OnBatch += r => { if (_connected) OnBatch?.Invoke(r); };
-            _inner.OnNotice += n => { if (_connected) OnNotice?.Invoke(n); };
-        }
-
-        public bool NetworkAvailable = true;
-        public bool DropRpcCalls;
-        public string? UnavailableEntityId;
-        public bool RejectConnectWith401;
-        public ConnectionSessionConnectResult? ForcedSessionConnectResult;
-        public bool StartNewFailsOnly;
-        private int _sessionConnectCount;
-        public int RpcSendCount => Volatile.Read(ref _rpcSendCount);
-        public int SessionConnectCount => Volatile.Read(ref _sessionConnectCount);
-
-        public void SimulateReconnectExhausted()
-        {
-            NetworkAvailable = false;
-            _connected = false;
-            OnReconnecting?.Invoke();
-            OnDisconnected?.Invoke(TransportDisconnectReason.NetworkError);
-        }
-
-        public string ConnectionId => _inner.ConnectionId;
-        public bool IsConnected => _connected && _inner.IsConnected;
-
-        public async Task ConnectAsync()
-        {
-            if (!NetworkAvailable) throw new IOException("Network unreachable");
-            if (RejectConnectWith401) throw new HttpRequestException("401 Unauthorized");
-            if (!_inner.IsConnected)
-                await _inner.ConnectAsync();
-            _connected = true;
-        }
-
-        public async Task DisconnectAsync()
-        {
-            _connected = false;
-            await _inner.DisconnectAsync();
-        }
-
-        public Task GracefulDisconnectAsync() => _inner.GracefulDisconnectAsync();
-
-        public async Task<SessionResponse> RpcCallAsync(RpcCallRequest request)
-        {
-            Interlocked.Increment(ref _rpcSendCount);
-            if (!NetworkAvailable || DropRpcCalls || !_connected)
-                throw new IOException("Transport offline");
-            return await _inner.RpcCallAsync(request).ConfigureAwait(false);
-        }
-
-        public Task<ConnectionSessionConnectResult> SessionConnectAsync(
-            string playerId, Guid? sessionId = null, long lastAcknowledgedSequence = 0,
-            string? clientAppVersion = null, ulong clientSignatureHash = 0,
-            SessionConnectMode mode = SessionConnectMode.StartNew, long lastCompletedRequestId = 0,
-            List<SubscriptionClaim>? claimedSubscriptions = null)
-            => SessionConnectAsync(playerId, sessionId, lastAcknowledgedSequence, clientAppVersion,
-                clientSignatureHash, mode, lastCompletedRequestId, claimedSubscriptions, Guid.Empty);
-
-        public Task<ConnectionSessionConnectResult> SessionConnectAsync(
-            string playerId, Guid? sessionId, long lastAcknowledgedSequence, string? clientAppVersion,
-            ulong clientSignatureHash, SessionConnectMode mode, long lastCompletedRequestId,
-            List<SubscriptionClaim>? claimedSubscriptions, Guid clientInstanceId)
-        {
-            Interlocked.Increment(ref _sessionConnectCount);
-            if (ForcedSessionConnectResult != null && (!StartNewFailsOnly || mode == SessionConnectMode.StartNew))
-                return Task.FromResult(ForcedSessionConnectResult);
-            return _inner.SessionConnectAsync(playerId, sessionId, lastAcknowledgedSequence, clientAppVersion,
-                clientSignatureHash, mode, lastCompletedRequestId, claimedSubscriptions, clientInstanceId);
-        }
-
-        public Task<RegisterClientSignatureResponse> RegisterClientSignatureAsync(Guid sessionId, MetaClientSignature signature)
-            => _inner.RegisterClientSignatureAsync(sessionId, signature);
-        public Task<ConnectionSubscribeResult> SubscribeAsync(string entityId, ushort stateTypeId)
-            => entityId == UnavailableEntityId
-                ? Task.FromResult(new ConnectionSubscribeResult { Success = false, Error = "State failed to load" })
-                : _inner.SubscribeAsync(entityId, stateTypeId);
-        public Task<bool> UnsubscribeAsync(string entityId, ushort stateTypeId) => _inner.UnsubscribeAsync(entityId, stateTypeId);
-        public Task<QueryCallResponse> QueryCallAsync(QueryCallRequest request) => _inner.QueryCallAsync(request);
-        public Task SignalCallAsync(SignalCallRequest request) => _inner.SignalCallAsync(request);
-        public Task<bool> SetDebugOptionsAsync(DebugOptionsRequest request) => _inner.SetDebugOptionsAsync(request);
-        public Task<DesyncReportResponse> SendDesyncReportAsync(DesyncReportRequest request) => _inner.SendDesyncReportAsync(request);
-        public Task AcknowledgeSequenceAsync(long sequenceNumber) => _inner.AcknowledgeSequenceAsync(sequenceNumber);
-        public Task<string?> GetConfigDownloadUrlAsync(string configTypeName, MetaConfigVersion version)
-            => _inner.GetConfigDownloadUrlAsync(configTypeName, version);
-        public void Dispose() => _inner.Dispose();
-
-        public event Action<SessionResponse>? OnBatch;
-        public event Action<SessionNotice>? OnNotice;
-        public event Action<string>? OnSessionTerminated { add => _inner.OnSessionTerminated += value; remove => _inner.OnSessionTerminated -= value; }
-        public event Action<string>? OnRequireSessionReconnect { add => _inner.OnRequireSessionReconnect += value; remove => _inner.OnRequireSessionReconnect -= value; }
-        public event Action<TransportDisconnectReason>? OnDisconnected;
-        public event Action? OnReconnecting;
-        public event Action? OnReconnected { add => _inner.OnReconnected += value; remove => _inner.OnReconnected -= value; }
     }
 }

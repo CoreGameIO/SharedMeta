@@ -163,18 +163,19 @@ namespace SharedMeta.Core.Transport
         event Action<SessionNotice>? OnNotice;
 
         /// <summary>
-        /// Fired when the session is terminated by the server.
+        /// Fired when the session is terminated by the server. The dispatcher tells a session taken
+        /// over by another device by the word "superseded" in the reason; any other reason is
+        /// answered as <see cref="OnRequireSessionReconnect"/>.
         /// </summary>
         event Action<string>? OnSessionTerminated;
 
         /// <summary>
-        /// 0.24.0+ Fired when the server reports its handler is unbound for this connection
-        /// (typically: SignalR auto-reconnected with a new ConnectionId after a server restart
-        /// that wiped session state). The dispatcher responds by running <c>SessionConnect</c>
-        /// with the cached <c>SessionId</c> + <c>LastAcknowledgedSequence</c>, which both
-        /// re-binds the handler AND re-fetches the signature annotation if the server hash
-        /// changed. Required on every transport — implementers without server-side support
-        /// declare the event but never raise it.
+        /// Fired when no session is bound to this connection on the server any more: the server
+        /// ended or lost it, or the transport reconnected to a server that never had it. The
+        /// dispatcher responds by running <c>SessionConnect</c> with the cached <c>SessionId</c> +
+        /// <c>LastAcknowledgedSequence</c>; the answer tells whether the session goes on.
+        /// Required on every transport — one without a message for it declares the event, never
+        /// raises it, and gets <see cref="OnSessionTerminated"/> instead.
         /// </summary>
         event Action<string>? OnRequireSessionReconnect;
 
@@ -340,6 +341,9 @@ namespace SharedMeta.Core.Transport
 
         /// <summary>Mirror of <c>SubscribeResponse.LastClientTimeTicks</c>; 0 when not mapped.</summary>
         public long LastClientTimeTicks { get; set; }
+
+        /// <summary>Mirror of <c>SubscribeResponse.AppliedCrossCalls</c>; null when not mapped.</summary>
+        public AppliedCrossCalls? AppliedCrossCalls { get; set; }
 
         /// <summary>Mirror of <c>SubscribeResponse.IsPermanentFailure</c>; false (transient) when not mapped.</summary>
         public bool IsPermanentFailure { get; set; }

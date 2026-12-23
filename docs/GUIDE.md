@@ -1093,6 +1093,12 @@ Client                                    Server
 
 **Do not** use `CrossOptimistic` against entities that are concurrently mutated by other clients (clan-level state, lobby, market, two-player trade). Those need `Server` mode so the caller's client learns the target's state change through the normal broadcast path.
 
+**Offline play and lost sessions (0.56.0+).** Mark the method `Idempotent = true` (or the whole service) and the call survives a lost session and, with offline storage, a restart of the app. The server changes every entity of the call exactly once, and the client predicts all of them again together when one is replaced. Without the mark, a call that was already sent is dropped when the session is lost. See [Idempotent Calls](#idempotent-calls-and-pending-calls-across-a-lost-session).
+
+- Open the entities that a call changes before the network can go away. One that is not open is not predicted.
+- A `Notification` sent from such a call is not predicted. The caller gets its broadcast like any other subscriber.
+- Triggers of a called entity run on the client together with the call.
+
 ### Runtime Execution Mode Override
 
 The execution mode defined in `[MetaMethod(Mode = ...)]` is the default. You can override it at runtime using `IExecutionModeProvider` — without recompilation or redeployment.
@@ -2889,6 +2895,10 @@ Two explicit connect modes from 0.24.0 — `SessionConnectMode.Resume` (rehydrat
    Server → Notifies old observer: "Session superseded"
           → Unsubscribes old session from all entities
    Old Client → OnSessionSuperseded fires
+
+4. The server lost a part of a live session (a silo went down, …)
+   Server → Ends the session and asks the client to connect again
+   Client → Resume → SessionUnknown → IMetaSessionRecoveryHandler (default: start over)
 ```
 
 ### Client-Owned Subscriptions and Reclaim Verdicts (0.24.0+)
@@ -2907,48 +2917,80 @@ The client tracks its own subscription set (entity id + state type + last known 
 
 **Client-side cross-entity tracking.** `_lastKnownEntitySeq` advances on every `CrossEntityOperations[i].TargetEntityId` in the response, not just the outer entity. Without this, a cross-entity call from entity A into entity B leaves B's client-side seq stale; the next Reclaim of B would report a gap and the server would force-push a Refreshed snapshot.
 
-### `IMetaSessionRecoveryHandler` — Game-Level Recovery Callback (0.24.0+)
+### `IMetaSessionRecoveryHandler` — When a Session Is Lost
 
-When the server reports `SessionUnknown` (Resume against a session the grain no longer remembers) or `SubscriptionReclaimFailed` (any subscription verdict was `Failed`), the client invokes a game-level callback so the game decides what to do:
+A dropped connection is not a lost session: the client resumes it, and nothing is missed. The session is lost when the server refuses the `Resume`. The game decides what happens then:
 
 ```csharp
 public interface IMetaSessionRecoveryHandler
 {
-    Task<SessionRecoveryAction> OnSessionLostAsync(SessionLostInfo info); // OldSessionId, KnownEntityIds, Reason
+    // SessionLostInfo: FailureReason, KnownEntityIds, OldSessionId, Reason (text for logs)
+    Task<SessionRecoveryAction> OnSessionLostAsync(SessionLostInfo info);
 }
 
 public enum SessionRecoveryAction { Reconnect, Restart, Disconnect }
-```
 
-Before the handler runs, every pending RPC of the lost session fails with `SessionLostException` (an `InvalidOperationException`). A call the game issues while the handler runs belongs to the lost session too: it fails with `SessionLostException` when the new session opens, and is never sent to it — the new session has no subscriptions yet, and the `Refreshed` snapshot would overwrite the call's optimistic effect. Issue new calls after `OnConnectionStatusChanged(Connected, …)`.
-
-A new session (`StartNew`, any recovery action) numbers RPCs from 1 again, as the server's ordering buffer expects; a `Resume` continues the old numbering.
-
-| Action | Behavior |
-|---|---|
-| `Reconnect` (default) | Dispatcher runs a fresh `StartNew` and re-subscribes to known entities, installing each snapshot. |
-| `Restart` | Full restart, as `MetaClient.RestartSessionAsync()` after a transport re-dial: all subscriptions and API clients are dropped, a new session starts, nothing is re-subscribed. The game re-acquires its services (a `MetaRef<T>` re-resolves on next use) on `OnConnectionStatusChanged(Connected, "Session restarted")`. |
-| `Disconnect` | No automatic recovery — the transport is closed and the game decides (e.g. show a logout prompt). |
-
-Wire it through `MetaClientOptions`:
-
-```csharp
 var client = new MetaClient(connection, serializer, new MetaClientOptions
 {
-    SessionRecoveryHandler = new MyRecoveryUi(),  // or omit for default Reconnect
+    SessionRecoveryHandler = new MyRecoveryUi(),  // omit it for the default action below
 });
 ```
+
+| `info.FailureReason` | What happened | Default action |
+|---|---|---|
+| `SessionUnknown` | The session is gone. Its silo went down, or it moved to another silo; an entity's answer was lost with its silo; an entity forgot the player, who missed changes; calls stopped arriving in order (`MaxStallDuration`, `StashCapacity`). | `Restart` |
+| `SubscriptionReclaimFailed` | The session is there, but an entity could not take the player back (a `Failed` verdict above). | `Reconnect` |
+
+| Action | What the client does |
+|---|---|
+| `Restart` | Starts over. The transport is disconnected and connected again, every subscription and API client is dropped (`ConnectionInvalidated` for each entity), a new session starts and first sends the kept calls. Then `OnConnectionStatusChanged(Connected, "Session restarted")` tells the game to open its entities again. |
+| `Reconnect` | Opens a new session, subscribes the open entities again and replaces their states. API clients stay. The kept calls are predicted on the new states and sent. |
+| `Disconnect` | Closes the transport and fails the waiting calls; the ones saved in `Offline.Storage` stay there. The game decides what is next, e.g. shows a logout prompt. |
+
+**Why `Restart`** (the default was `Reconnect` before 0.56.0). A new state does not say what was missed on the way to it. `Tracked{State}.OnChanged` and `On{Method}_Replayed` do not fire for a replaced state, and code that awaits a lost answer never gets it. Return `Reconnect` from your handler only if the UI is drawn from the state alone and redrawn in full on `OnStateRefreshed`.
+
+**What the game does on `Restart`.** Open the game in one method and call it after the first connect and after every restart:
+
+```csharp
+client.ConnectionInvalidated += (entityId, stateType) => ForgetApiClients(entityId);
+client.OnConnectionStatusChanged += (status, detail) =>
+{
+    if (status == ConnectionStatus.Connected && detail == "Session restarted")
+        _openGame = true;
+};
+
+void Update()
+{
+    client.Dispatcher.ProcessPendingBroadcasts();
+    if (!_openGame) return;
+    _openGame = false;
+    _ = OpenGameAsync();   // the same code as after the first ConnectAsync
+}
+```
+
+- Both events can come from a transport thread, so only set a flag in them. `ExpeditionGameManager` of the Unity example shows the whole pattern.
+- Code that polls states between the two events must use `TryGetState`: `GetState` throws for an entity that is not open. A `MetaRef<T>` opens its entity again on the next use.
+- A call that is not kept fails with `SessionLostException` (an `InvalidOperationException`), also one made while the handler runs. Which calls are kept is described in the next section.
+- Opening an entity at the moment the session is lost throws, with `OperationCanceledException` if a restart dropped it. Open it again after `Connected`.
+- With `MetaClientOptions.Offline` a kept call waits for an entity that cannot be loaded yet. With `ResendIdempotent` alone it fails, and its caller is told.
+- Do not help a running recovery: `ConnectAsync` and `ResumeSessionAsync` wait for it and keep the session it opened, `RestartSessionAsync` ends it first. All three throw `TimeoutException` if it is still running after 30 s.
+- `ConnectAsync` throws an `IOException` when the server ends the first session while it is being opened. Connect again.
+- Without a network the client waits in `WaitingForNetwork` (with `MetaClientOptions.Offline`) and reports `"Session restarted"` once it is back. Until then entities open from their checkpoints, if `Offline.Storage` is set.
+
+**A state can also be replaced without a restart**: by a `Refreshed` verdict on `Resume`, by a call that failed on the server, by a reload after a lost subscription and by `Reconnect`. Neither tracked fields nor method callbacks fire for it. Handle `OnStateRefreshed` of the API client and redraw everything that shows this entity. When several entities are replaced together, the events come after all of them are in place, so a handler may read the others.
+
+A new session numbers RPCs from 1 again, as the server's ordering buffer expects; a `Resume` continues the old numbering.
 
 A single `TriggerRecovery` entry point handles both transport-reconnect (SignalR `Reconnected`) and server-pushed `RequireSessionReconnect` notifications. `Interlocked` debounce prevents concurrent `ConnectSessionAsync` calls racing inside SignalR's connection lock.
 
 ### Idempotent Calls and Pending Calls Across a Lost Session
 
-A session is lost when the server forgets it — typically a meta process killed without a graceful shutdown (the session record is written only on deactivation). Calls queued while the server was unreachable then fail with `SessionLostException`, because the server cannot tell which of them an entity already applied.
+Calls that are waiting for an answer when the session is lost fail with `SessionLostException`: the server cannot tell which of them an entity already applied.
 
 Mark calls that must survive this as idempotent:
 
 ```csharp
-[MetaService(StateType = typeof(RoomState), Idempotent = true)]   // every Optimistic method
+[MetaService(StateType = typeof(RoomState), Idempotent = true)]   // every Optimistic and CrossOptimistic method
 public interface IRoomService : IMetaService
 {
     [MetaMethod(Mode = ExecutionMode.Optimistic)] void ApplyPlayerActions(PlayerActions actions);
@@ -2962,14 +3004,22 @@ var client = new MetaClient(connection, serializer, new MetaClientOptions
 ```
 
 - Each idempotent call carries a key (client process id + counter) that survives resends and sessions. The entity keeps, per player, the highest key it applied — **in the same storage write as the call's effect** — and answers a repeat as already applied without running it. Under `PersistencePolicy.EveryCall` this is exactly-once; under lazier policies the mark and the effect are lost together, so a resend re-applies correctly.
-- With `ResendIdempotent`, on a `Reconnect` recovery the kept calls are re-predicted on the resubscribe snapshot (except those the snapshot already contains) and sent in the new session ahead of any new call. Non-idempotent calls fail as before; on `Restart` / `Disconnect`, or against a server without support, everything fails.
-- Optimistic only (`SHMETA_IDEMPOTENT_MODE` for other modes): a repeat returns no result, which only an Optimistic caller — already holding its local one — does not need. The mark covers this entity, not entities a CrossOptimistic call writes.
+- With `ResendIdempotent` the kept calls go out in the new session before any new call, after `Reconnect` and after `Restart`. On `Reconnect` they are also predicted again on the new states, except those the states already contain. Other calls fail, unless they were never sent and `Offline.HoldUnsentCallsAcrossSessionLoss` is on. On `Disconnect`, or against a server without support, everything fails.
+- Allowed on `Optimistic` and, since 0.56.0, on `CrossOptimistic` methods (`SHMETA_IDEMPOTENT_MODE` for other modes): a repeat returns no result, which only a caller that already holds its local one does not need.
+- **`CrossOptimistic`: exactly once on every entity.** Each called entity keeps its answers to the player's latest such call together with its state, so a repeat continues where the first run stopped. These calls are always written, whatever the persistence policy. Only a `Notification` sent from such a call can arrive twice after a crash.
+- **The server repeats an idempotent call that got no answer** (lost silo, failed write) instead of failing it. The player's later calls wait behind it, and the client sees the usual stall notices:
+
+| Option | Default | What it limits |
+|---|---|---|
+| `SessionManagerOptions.UnansweredCallTimeout` | 1 min | The session calls the entity again. Afterwards the call fails. Keep it below `MaxStallDuration`. |
+| `EntityGrainOptions.UnansweredCrossCallTimeout` | 12 s | An entity calls another one again inside a call. It handles nothing else meanwhile. Afterwards the call fails, and the entities it already changed stay changed. Keep it well below the Orleans response timeout (30 s); `TimeSpan.Zero` turns the repeats off. |
+
 - Marks are kept `EntityGrainOptions.IdempotencyMarkRetention` (2 h), for at most `IdempotencyMaxCallers` (256) players per entity and the 8 most recent client instances (app launches, devices) of each; a client that held its queue longer can see a call applied twice.
 - A `Refreshed` snapshot on a live session (Resume after a sequence gap, or a reload after a lost subscription) also erases local predictions: calls the session had not dispatched are re-predicted on it, idempotent or not. Re-predicted calls skip their desync checks.
 
 ### Offline Optimistic Queue & Historical Replay (`MetaClientOptions.Offline`, `[OfflineReplay]`)
 
-Games that want players to keep making `Optimistic` moves while offline and naturally stop on `Server` barriers (e.g. end-of-level reward claim) can opt into `MetaClientOptions.Offline`:
+Games that want players to keep making `Optimistic` and `CrossOptimistic` moves while offline and naturally stop on `Server` barriers (e.g. end-of-level reward claim) can opt into `MetaClientOptions.Offline`:
 
 ```csharp
 var client = new MetaClient(connection, serializer, new MetaClientOptions
@@ -2986,11 +3036,12 @@ var client = new MetaClient(connection, serializer, new MetaClientOptions
 });
 ```
 
+- **Create `MetaClient` on the main thread.** Replaced states are installed, and their events raised, in the `SynchronizationContext` it was created in. Without one (a console program, `ImmediateMode`) a state can be replaced from the transport's thread while a call runs, and the call's prediction is lost until the next snapshot.
 - While disconnected, auto-retries pause on the dead transport and unsent calls are queued locally without throwing into a closed socket. Calling `client.TryReconnectNowAsync()` (e.g. on app focus or reachability change) triggers an immediate reconnect probe.
-- Unsent **non-Optimistic** (`Server`) barriers can be cancelled via `IClientDispatcher.SendAsync(..., ct)` or `using (client.WithCallCancellation(ct))` provided neither that call nor any later call in the session's `RequestId` stream has started transmission. Cancellation and `RejectWhenQueueFull` are intentionally ignored for `Optimistic` calls (whose bodies already executed locally) so local state never silently diverges from the server; `MaxQueuedCalls` still notifies `OnQueueLimitReached`.
+- Unsent `Server` barriers can be cancelled via `IClientDispatcher.SendAsync(..., ct)` or `using (client.WithCallCancellation(ct))` provided neither that call nor any later call in the session's `RequestId` stream has started transmission. Cancellation and `RejectWhenQueueFull` are intentionally ignored for `Optimistic` and `CrossOptimistic` calls (whose bodies already executed locally) so local state never silently diverges from the server; `MaxQueuedCalls` still notifies `OnQueueLimitReached`.
 - **Live-session `Resume` without `[OfflineReplay]`:** if an outage lasts longer than `MaxClientTimeSkew` (default 30 s) while the server session stays alive (`Resume` succeeds with `Continued`), queued calls on states without `[OfflineReplay]` keep their original timestamps and are clamped to server `now` by `MetaConnectionHandler`, which will flag a desync on time-dependent methods. For time-dependent offline gameplay, either annotate the `Private` state with `[OfflineReplay]` or avoid reading `Context.ServerTimeTicks` in offline-queued `Optimistic` methods.
 - For timer-based mechanics on single-owner `EntityScope.Private` states (e.g. start building at `10:05`, collect at `10:20`, reconnect at `10:30`), decorate the state class with `[OfflineReplay(MaxWindowSeconds = 86_400)]` (`SHMETA_OFFLINE_REPLAY_SCOPE` error on `Shared` / `Global` states).
-  - Historical timestamps are honored **only** for `Optimistic` methods with `Idempotent = true`; `Server` barriers and non-idempotent methods always remain strictly bounded by `MaxClientTimeSkew`.
+  - Historical timestamps are honored **only** for `Optimistic` and `CrossOptimistic` methods with `Idempotent = true`; `Server` barriers and non-idempotent methods always remain strictly bounded by `MaxClientTimeSkew`.
   - The server validates historical timestamps in two tiers: stateless window check in `MetaConnectionHandler` (`t <= now + MaxClientTimeSkew`; a call older than the window runs at the window start, so the calls after it keep their own time), plus a per-player monotonic watermark (`t >= LastClientTimeTicks`, with a 2 s clock-sync jitter tolerance) inside `EntityGrain`. Genuine rewinds clamp minimally to `LastClientTimeTicks` with a warning.
   - `EntityGrainOptions.MaxOfflineReplayWindowCap` can cap or disable (`TimeSpan.Zero`) the window cluster-wide without rebuilding.
   - **Two devices:** if Device B plays online at `10:25` while Device A is offline, Device B advances the player's `LastClientTimeTicks` watermark to `10:25`. When Device A reconnects and replays calls stamped `10:05–10:20`, the server clamps them forward to `10:25` (the minimal shift). Device A gets the watermark with the snapshot and re-predicts the calls at the same time, so its view matches; a timer it showed as finished offline can be running again.
@@ -3033,8 +3084,9 @@ if (boot == OfflineConnectResult.NoOfflineCache || boot == OfflineConnectResult.
 
 - **Server 0.56+ required for multi-day WAL:** persistent WAL deduplication on `EntityScope.Private` entities relies on server 0.56+ (`EntityGrainOptions.PrivateIdempotencyMarkRetention = null` and structured `SubscribeResponse.IsPermanentFailure`). Connecting a client with `Offline.Storage` enabled to a pre-0.56 server logs a warning because Private marks still expire after 2 hours on older servers.
 - **`EntityScope.Private` by default:** when `CheckpointStateTypes` is `null` (default), **only `EntityScope.Private`** entities are written to WAL and saved as checkpoints; `Shared` and `Global` entities stay in-memory only. Opting a `Shared` or `Global` state type into `CheckpointStateTypes` additionally requires setting `OfflineQueueOptions.MaxWalAge` strictly below the server's `IdempotencyMarkRetention` (default 2 h) to prevent duplicate execution.
+- **`CrossOptimistic` calls** are saved with the changes they made to other entities. After a restart each entity is rebuilt from its own checkpoint and these records, whichever is opened first. The call is saved only if every entity it changes may be: one `Shared` / `Global` target without the settings above keeps the whole call in memory only, and the checkpoints of its entities wait until it is answered.
 - **Pause / quit hook:** call `await client.SaveOfflineCheckpointsAsync()` in `OnApplicationPause(true)` and `OnApplicationQuit()` — **both online and offline** — so local checkpoints stay fresh (not only from rare subscribe snapshots) and buffered WAL frames are `fsync`ed (runs synchronously on the calling thread so OS suspension waits for persistence). Checkpointing skips any entity that has pending unjournaled mutations (non-idempotent `Optimistic` or `CrossOptimistic` calls) and logs a warning.
-- **Write performance & ephemeral `ClientInstanceId`:** idempotent `Optimistic` calls append CRC32-framed entries to an open `wal.bin` via plain `write()` (survives OS/OOM kills without blocking the game loop on `fsync`). Entries that could not be written (disk full) stay in memory and are written before the next one. The ephemeral `header.bin` carrying `ClientInstanceId` is written buffered once per process and deleted on explicit pause / flush / dispose once all WAL entries settle (never churned on the 30 s background timer). `OfflineStoragePath.GetDefaultDirectory()` (in Unity: asmdef `SharedMeta.Client.Config`) stores files outside cloud backups (`iOS` `SetNoBackupFlag`, `Android` `Context.getNoBackupFilesDir()` via `AndroidJavaObject`, desktop `LocalApplicationData`).
+- **Write performance & ephemeral `ClientInstanceId`:** idempotent `Optimistic` and `CrossOptimistic` calls append CRC32-framed entries to an open `wal.bin` via plain `write()` (survives OS/OOM kills without blocking the game loop on `fsync`). Entries that could not be written (disk full) stay in memory and are written before the next one. The ephemeral `header.bin` carrying `ClientInstanceId` is written buffered once per process and deleted on explicit pause / flush / dispose once all WAL entries settle (never churned on the 30 s background timer). `OfflineStoragePath.GetDefaultDirectory()` (in Unity: asmdef `SharedMeta.Client.Config`) stores files outside cloud backups (`iOS` `SetNoBackupFlag`, `Android` `Context.getNoBackupFilesDir()` via `AndroidJavaObject`, desktop `LocalApplicationData`).
 - **Process lock:** `FileOfflineStorage` takes an exclusive lock on `storage.lock` (`FileShare.None`). If another process holds the directory (e.g. Unity Editor + standalone build), `IsAvailable` degrades safely to `false` (in-memory-only mode) with a warning instead of sharing one `ClientInstanceId` (note: advisory file locking on some Unix/macOS Unity Mono builds may not block sibling processes).
 - **Reconnecting by hand:** `ConnectAsync()` and `TryReconnectNowAsync()` are both safe in `WaitingForNetwork` (a "retry" button): the queue is kept and sent in order, also after an attempt that failed because of the network or a server error. `ConnectAsync()` then either returns with `IsWaitingForNetwork == true`, or throws the network error if the transport could not connect. When the server refuses the session, it throws `MetaSessionConnectException` with the `FailureReason`, and the wait is over. `RestartSessionAsync()` drops all connections but still sends the calls saved in `Storage`, while the tasks of the queued calls fail.
 - **WebGL:** `FileOfflineStorage` is not supported on WebGL (synchronous file writes do not persist across page reloads without `FS.syncfs`); `OfflineStoragePath.GetDefaultDirectory()` throws `PlatformNotSupportedException` on WebGL.
@@ -3124,7 +3176,7 @@ When an ordering gap stays open beyond `SoftStallNotifyTimeout`, the server push
 | `StallStage.TimeoutPending` | gap open ≥ `HardStallNotifyTimeout` (default 10 s) | "Connection issue. Wait or reconnect?" prompt |
 | `StallStage.Recovered` | gap closed | hide stall UI |
 
-A timer (`StallTickInterval`) drives the stages, so a client that stopped sending is still told. Each stage is sent once per gap; a drain that closes one gap while a later id is still missing starts a new one. A gap open for `MaxStallDuration` (default 5 min) ends the session (`MetaSessionEndReason.Stall`) — the client reconnects with a fresh session.
+A timer (`StallTickInterval`) drives the stages, so a client that stopped sending is still told. Each stage is sent once per gap; a drain that closes one gap while a later id is still missing starts a new one. A gap open for `MaxStallDuration` (default 5 min) ends the session (`MetaSessionEndReason.Stall`), and the client starts over (see [When a Session Is Lost](#imetasessionrecoveryhandler--when-a-session-is-lost)).
 
 Client wires it through `MetaClientOptions.SessionHealth`:
 
@@ -3143,7 +3195,7 @@ new MetaClient(connection, serializer, new MetaClientOptions
 
 Stall notifications arrive as a `SessionNotice` (`IConnection.OnNotice`), outside the ordered response stream — they never touch the broadcast buffer or pending requests.
 
-After `MaxStallDuration` (default 5 minutes) the server **terminates the session** via `ISessionObserver.OnSessionTerminated` with a `"RPC ordering stall exceeded …"` reason. Stash overflow (more than `StashCapacity` simultaneously parked requests) terminates immediately. In both cases the client must reconnect — the assumption is that the missing predecessor was lost permanently and continuing risks state desync. Client-side auto-retry (below) is the primary recovery mechanism; the notices only drive UI.
+After `MaxStallDuration` (default 5 minutes) the server **terminates the session** via `ISessionObserver.OnSessionTerminated` with a `"RPC ordering stall exceeded …"` reason. Stash overflow (more than `StashCapacity` simultaneously parked requests) terminates immediately. In both cases the client starts over by itself, as after any lost session: the missing predecessor was lost for good, and going on without it risks a desync. Client-side auto-retry (below) is the primary recovery mechanism; the notices only drive UI.
 
 ### Client-Side Connection Health Monitoring (0.10.0+)
 
@@ -3772,9 +3824,8 @@ The subscriber record is recoverable data. If the store loses it (a flushed Redi
 affected player is detected with one dictionary lookup and repaired:
 
 - the player missed nothing meanwhile — re-registered silently, the call succeeds;
-- operations happened that the player never received — the call fails with an error saying the
-  subscription was lost (the server **did** apply it), and the client reloads the entity's state,
-  which already contains that call. The server announces it with `SessionNotice.SubscriptionLost`.
+- operations happened that the player never received — the session ends and the client starts over (§12). The
+  server **did** apply the call; an idempotent one is confirmed in the new session, another one fails.
 
 A player who only watches the entity and never calls it is not detected: after such a loss they
 stop receiving broadcasts until their next call or reconnect.
@@ -4079,6 +4130,8 @@ client.OnSessionSuperseded += reason =>
     // Option: await client.RestartSessionAsync();
 };
 ```
+
+A client that was taken over stays disconnected, also when its network drops and returns, until the game calls `RestartSessionAsync`. That takes the player back from the other device, so ask the player first.
 
 ### Using Services
 
@@ -5057,7 +5110,7 @@ The runtime ignores the attribute. It is purely a marker for downstream tooling.
 | `DeepStateCheck` | SnapshotTiming | None | Compare client/server state snapshots `Before` / `After` / `Both` the call. Optimistic only (`SHMETA_DSC_MODE`) |
 | `ReplayEvents` | ReplayEvents | None | Client UI events around an incoming broadcast (§17) |
 | `Metrics` | MetaMetrics | Default | Own metric series (`On`) or folded into `_other` (`Off`) |
-| `Idempotent` | bool | service's | Entity applies each call at most once, even when resent after a lost session (§12). Optimistic only (`SHMETA_IDEMPOTENT_MODE`) |
+| `Idempotent` | bool | service's | Entity applies each call at most once, even when resent after a lost session (§12). `Optimistic` and `CrossOptimistic` only (`SHMETA_IDEMPOTENT_MODE`) |
 | `OpenAccess` | bool | false | Bypass EntityAccessPolicy for query methods |
 | `Query` / `Signal` | bool | false | Obsolete — use `Mode = ExecutionMode.Query` / `Signal` |
 
@@ -5069,7 +5122,7 @@ The runtime ignores the attribute. It is purely a marker for downstream tooling.
 | `AccessPolicy` | EntityAccessPolicy | Open | Subscribe access control |
 | `PatchTracking` | bool | true | Generate the patch-tracked copy when the service can be force-patched; `false` rejects force-patched clients instead |
 | `Metrics` | MetaMetrics | Default | Service-wide default for `[MetaMethod(Metrics)]` |
-| `Idempotent` | bool | false | Service-wide default for `[MetaMethod(Idempotent)]`; applies to Optimistic methods only |
+| `Idempotent` | bool | false | Service-wide default for `[MetaMethod(Idempotent)]`; applies to `Optimistic` and `CrossOptimistic` methods |
 
 ---
 
@@ -5692,12 +5745,13 @@ public interface IExpeditionService : IMetaService
     [MetaMethod(Alias = "Init", Mode = ExecutionMode.Server, GenerateClientApi = false)]
     void Init(string ownerPlayerId);
 
-    // Move player — reveals fog, collects treasures, spends energy via cross-entity call
-    [MetaMethod(Alias = "Move", Mode = ExecutionMode.CrossOptimistic)]
+    // Move player — reveals fog, collects treasures, spends energy via cross-entity call.
+    // Idempotent: a move made offline is sent again after a lost session and applied once
+    [MetaMethod(Alias = "Move", Mode = ExecutionMode.CrossOptimistic, Idempotent = true)]
     Task<MoveResult> Move(int dx, int dy);
 
     // Remove obstacle at adjacent cell — costs more energy
-    [MetaMethod(Alias = "RemoveObstacle", Mode = ExecutionMode.CrossOptimistic)]
+    [MetaMethod(Alias = "RemoveObstacle", Mode = ExecutionMode.CrossOptimistic, Idempotent = true)]
     Task<bool> RemoveObstacle(int dx, int dy);
 
     // Check if expedition is still active (cross-entity query)

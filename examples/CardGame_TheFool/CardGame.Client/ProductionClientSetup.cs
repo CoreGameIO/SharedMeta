@@ -42,6 +42,7 @@ namespace CardGame.Client
                     PlayerId = playerId,
                     Diagnostics = new ConsoleDesyncDiagnostics(),
                     ClientSignature = CardGame.Shared.GameServiceDiscoveryBase.ClientSignature,
+                    SessionRecoveryHandler = new KeepPlaying(),
                 }
             );
 
@@ -62,6 +63,16 @@ namespace CardGame.Client
         public MetaServiceResolver CreateResolver(IExecutionModeProvider? modeProvider = null)
         {
             return (MetaServiceResolver)_client.Resolver;
+        }
+
+        /// <summary>
+        /// Keeps the table open when the server loses the session. Fits a game that draws every
+        /// frame from the states; others start over, which is the default.
+        /// </summary>
+        private class KeepPlaying : IMetaSessionRecoveryHandler
+        {
+            public Task<SessionRecoveryAction> OnSessionLostAsync(SessionLostInfo info)
+                => Task.FromResult(SessionRecoveryAction.Reconnect);
         }
 
         private class ConsoleDesyncDiagnostics : IDesyncDiagnostics

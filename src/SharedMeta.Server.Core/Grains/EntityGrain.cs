@@ -468,6 +468,7 @@ namespace SharedMeta.Server.Core.Grains
                 AppliedCallCounter = AppliedCallCounterFor(playerId, clientInstanceId),
                 OfflineTimeWindowTicks = EffectiveOfflineWindowTicks,
                 LastClientTimeTicks = EffectiveOfflineWindowTicks > 0 ? LastClientTimeFor(playerId) : 0,
+                AppliedCrossCalls = AppliedCrossCallsFor(playerId, clientInstanceId),
             };
             }
             catch
@@ -515,6 +516,13 @@ namespace SharedMeta.Server.Core.Grains
             return AppliedMarks.AppliedCounter(playerId, clientInstanceId, DateTime.UtcNow.Ticks, EffectiveIdempotencyRetention);
         }
 
+        private AppliedCrossCalls? AppliedCrossCallsFor(string playerId, Guid clientInstanceId)
+        {
+            if (clientInstanceId == Guid.Empty) return null;
+            if (_appliedCallMarks == null && _persistentState.State.AppliedCallMarksBytes == null) return null;
+            return AppliedMarks.LatestCrossCalls(playerId, clientInstanceId, DateTime.UtcNow.Ticks, EffectiveIdempotencyRetention);
+        }
+
         private long LastClientTimeFor(string playerId)
             => _appliedCallMarks != null || _persistentState.State.AppliedCallMarksBytes != null
                 ? AppliedMarks.LastClientTimeTicks(playerId)
@@ -537,6 +545,83 @@ namespace SharedMeta.Server.Core.Grains
             => AppliedMarks.Record(call.CallerId!, call.ClientInstanceId, call.CallCounter,
                 DateTime.UtcNow.Ticks, EffectiveIdempotencyRetention, _options.IdempotencyMaxCallers,
                 effectiveClientTimeTicks);
+
+        // ── Idempotent calls that reach other entities ───────────────────
+        // The client call this grain is working for and this grain's place in its tree of calls. Set
+        // at each entry; one call at a time, so a field suffices. CallCounter 0 = not idempotent.
+        private struct IdempotentOrigin
+        {
+            public Guid ClientInstanceId;
+            public long CallCounter;
+            public string? Path;
+            public int NextOrdinal;
+            public bool ChangedOthers;
+        }
+
+        private IdempotentOrigin _origin;
+
+        // Numbers the hops of the current call took and could not tell. Set for any call, reset at each entry.
+        private MissingSequences _missingTargetSequences;
+
+        private void AddMissingTargetSequences(MissingSequences missing)
+        {
+            if (missing > _missingTargetSequences) _missingTargetSequences = missing;
+        }
+
+        /// <summary>
+        /// Place of the next outgoing hop in the client call's tree, or null outside an idempotent
+        /// call. Numbered by the caller, not by arrival at the target: a repeat that skips a branch
+        /// already applied would shift the arrival order below it.
+        /// </summary>
+        private string? NextCrossCallPath(bool changesTarget)
+        {
+            if (_origin.CallCounter == 0) return null;
+            _origin.ChangedOthers |= changesTarget;
+            var ordinal = (_origin.NextOrdinal++).ToString(System.Globalization.CultureInfo.InvariantCulture);
+            return _origin.Path == null ? ordinal : _origin.Path + "." + ordinal;
+        }
+
+        private static bool IsInsideIdempotentCall(RpcCall call)
+            => call.CrossCallPath != null
+               && call.CallCounter > 0
+               && call.ClientInstanceId != Guid.Empty
+               && call.CallerId != null;
+
+        private bool TryGetRecordedCrossCall(RpcCall call, uint argsCrc, out AppliedCallMarks.CrossCallRecord record)
+        {
+            var match = AppliedMarks.FindCrossCall(call.CallerId!, call.ClientInstanceId, call.CallCounter,
+                call.CrossCallPath!, call.MethodId, argsCrc, DateTime.UtcNow.Ticks, EffectiveIdempotencyRetention, out record);
+            if (match == AppliedCallMarks.CrossCallMatch.Repeat)
+            {
+                _logger.LogInformation(
+                    "[EntityGrain] Cross-entity call already applied: entity={EntityId} player={PlayerId} counter={Counter} path={Path}",
+                    _entityId, call.CallerId, call.CallCounter, call.CrossCallPath);
+                return true;
+            }
+            // The calling entity changed between a crash and the resend and decided differently.
+            // What this entity already applied cannot be taken back.
+            if (match == AppliedCallMarks.CrossCallMatch.Diverged)
+                _logger.LogError(
+                    "[EntityGrain] Repeated call took another path: entity={EntityId} player={PlayerId} counter={Counter} path={Path} " +
+                    "first ran methodId={FirstMethodId}, now asks methodId={MethodId}. Both are applied.",
+                    _entityId, call.CallerId, call.CallCounter, call.CrossCallPath, record.MethodId, call.MethodId);
+            return false;
+        }
+
+        // A write that was due and has not succeeded yet. The effect and the call's mark are in memory
+        // then, so a repeat is answered without running — and must finish the write first.
+        private bool _writeOwed;
+
+        private async ValueTask FinishOwedWriteAsync()
+        {
+            if (_writeOwed) await PersistIfNeededImpl(forcePersist: true);
+        }
+
+        private void RecordCrossCall(RpcCall call, uint argsCrc, long entitySequence, ReadOnlyMemory<byte> resultBytes,
+            List<CrossEntityOperationInfo>? nested = null)
+            => AppliedMarks.RecordCrossCall(call.CallerId!, call.ClientInstanceId, call.CallCounter,
+                new AppliedCallMarks.CrossCallRecord(call.CrossCallPath!, call.MethodId, argsCrc, entitySequence, resultBytes, nested, _missingTargetSequences),
+                DateTime.UtcNow.Ticks, EffectiveIdempotencyRetention, _options.IdempotencyMaxCallers);
 
         // Called before every state write: whichever write persists a call's effect persists its
         // mark with it. Packed only when a mark changed — a deferred policy skips the work.
@@ -766,6 +851,7 @@ namespace SharedMeta.Server.Core.Grains
                     AppliedCallCounter = snapshot.AppliedCallCounter,
                     OfflineTimeWindowTicks = snapshot.OfflineTimeWindowTicks,
                     LastClientTimeTicks = snapshot.LastClientTimeTicks,
+                    AppliedCrossCalls = snapshot.AppliedCrossCalls,
                 };
             }
             catch (EntityAccessDeniedException ex)
@@ -1005,6 +1091,7 @@ namespace SharedMeta.Server.Core.Grains
                 _logger.LogInformation(
                     "[EntityGrain] Idempotent call already applied: entity={EntityId} player={PlayerId} counter={Counter}",
                     _entityId, call.CallerId, call.CallCounter);
+                await FinishOwedWriteAsync();
                 return new EntityCallResult { AlreadyApplied = true };
             }
 
@@ -1038,6 +1125,12 @@ namespace SharedMeta.Server.Core.Grains
             // lookup; the session repairs it. (Server-side callers never read the flag.)
             var callerNotSubscribed = call.CallerId != null && !_subscriberRefs.ContainsKey(call.CallerId);
 
+            _origin = idempotent
+                ? new IdempotentOrigin { ClientInstanceId = call.ClientInstanceId, CallCounter = call.CallCounter }
+                : default;
+            _missingTargetSequences = MissingSequences.None;
+            List<CrossEntityOperationInfo>? crossEntityCalls = null;
+
             try
             {
                 bool requirePatchForFanOut = ShouldForcePatchForFanOut(call.MethodId, callServiceName, callMethodName);
@@ -1046,6 +1139,7 @@ namespace SharedMeta.Server.Core.Grains
                 // methods. Cross-entity peers land at HandleCallFromEntityAsync below with false.
                 var providerResult = await _provider.HandleCallAsync(call, isClientOriginated: true, requirePatchForFanOut: requirePatchForFanOut, entitySequenceNumber: operationSequence);
                 forcePersist = providerResult.ForcePersist;
+                crossEntityCalls = providerResult.CrossEntityCalls;
 
                 // Take outgoing bytes from the provider. ROM-backed by GC byte[]; the receiving
                 // grain (SessionManager / sibling EntityGrain) holds the reference until GC
@@ -1079,15 +1173,21 @@ namespace SharedMeta.Server.Core.Grains
                         OpBytes = opBytes,
                         // Entities this call reached before failing have moved on; the session
                         // needs their sequence numbers either way.
-                        CrossEntityCalls = providerResult.CrossEntityCalls,
+                        CrossEntityCalls = crossEntityCalls,
                         Error = providerResult.Error,
                         CallerNotSubscribed = callerNotSubscribed,
+                        MissingTargetSequences = _missingTargetSequences,
                     };
                 }
 
                 PersistRandomBytes();
                 if (idempotent)
+                {
                     RecordAppliedCall(call, effectiveOfflineWindowTicks > 0 ? call.ServerTimeTicks : 0);
+                    // The targets are written already. Left to a lazy policy, this entity could lose
+                    // its half of the call in a crash after the client was told it is done.
+                    if (_origin.ChangedOthers) forcePersist = _writeOwed = true;
+                }
                 else if (effectiveOfflineWindowTicks > 0 && call.CallerId != null && call.ServerTimeTicks > 0)
                     AppliedMarks.RecordClientTime(call.CallerId, call.ServerTimeTicks, DateTime.UtcNow.Ticks, EffectiveIdempotencyRetention, _options.IdempotencyMaxCallers);
 
@@ -1102,9 +1202,10 @@ namespace SharedMeta.Server.Core.Grains
                 {
                     EntitySequenceNumber = operationSequence,
                     OpBytes = responsePayload,
-                    CrossEntityCalls = providerResult.CrossEntityCalls,
+                    CrossEntityCalls = crossEntityCalls,
                     Error = providerResult.Error,
                     CallerNotSubscribed = callerNotSubscribed,
+                    MissingTargetSequences = _missingTargetSequences,
                 };
             }
             catch (Exception ex)
@@ -1125,8 +1226,10 @@ namespace SharedMeta.Server.Core.Grains
                 {
                     EntitySequenceNumber = sequence,
                     OpBytes = opBytes,
+                    CrossEntityCalls = crossEntityCalls,
                     Error = ex.Message,
                     CallerNotSubscribed = callerNotSubscribed,
+                    MissingTargetSequences = _missingTargetSequences,
                 };
             }
             finally
@@ -1136,6 +1239,7 @@ namespace SharedMeta.Server.Core.Grains
                 // released as a safety net by MetaProviderBase.FlushPendingOutgoing at the
                 // next provider entry.
                 // Lifecycle work only — telemetry flushes via RpcMeasurement.Dispose.
+                _origin = default;
                 _activeProviderBase?.EndFailureScope();
                 if (!failed) await PersistIfNeeded(forcePersist);
             }
@@ -1216,11 +1320,31 @@ namespace SharedMeta.Server.Core.Grains
                 SharedMeta.Core.Diagnostics.MetaCallOps.CrossEntity, tags, call.CallerId, call.TraceParent);
             using var __m = SharedMeta.Server.Core.Telemetry.CrossEntityCallMeasurement.Start(tags, "normal", __t.Activity);
 
+            // Before the sequence number, as for a client's repeat.
+            var insideIdempotent = IsInsideIdempotentCall(call);
+            var argsCrc = insideIdempotent ? SharedMeta.Core.Patch.PatchCrc.Compute(call.Payload) : 0u;
+            if (insideIdempotent && TryGetRecordedCrossCall(call, argsCrc, out var recorded))
+            {
+                await FinishOwedWriteAsync();
+                return new CrossEntityCallReturn
+                {
+                    // The original number: the caller's session skips it when it has it already, and
+                    // fills its gap when it does not.
+                    EntitySequenceNumber = recorded.EntitySequence,
+                    ResultBytes = recorded.ResultBytes,
+                    NestedCrossEntityCalls = recorded.Nested,
+                    MissingTargetSequences = recorded.MissingTargetSequences,
+                };
+            }
+
             var state = _persistentState.State;
             var operationSequence = ++state.EntitySequenceNumber;
             var forcePersist = false;
             var failed = false;
             _incomingCallChain = call.CallChain;
+            _origin = OriginOf(call, insideIdempotent);
+            _missingTargetSequences = MissingSequences.None;
+            List<CrossEntityOperationInfo>? nestedCalls = null;
 
             try
             {
@@ -1242,6 +1366,7 @@ namespace SharedMeta.Server.Core.Grains
                     requirePatchForFanOut: requirePatchForFanOut,
                     entitySequenceNumber: operationSequence);
                 forcePersist = providerResult.ForcePersist;
+                nestedCalls = providerResult.CrossEntityCalls;
                 forcePersist |= AdoptLazyMigration();
 
                 ReadOnlyMemory<byte> resultPayload = default;
@@ -1267,10 +1392,20 @@ namespace SharedMeta.Server.Core.Grains
                     {
                         EntitySequenceNumber = sequence,
                         Error = providerResult.Error,
+                        NestedCrossEntityCalls = nestedCalls,
+                        MissingTargetSequences = _missingTargetSequences,
                     };
                 }
 
                 PersistRandomBytes();
+                if (insideIdempotent)
+                {
+                    RecordCrossCall(call, argsCrc, operationSequence, resultPayload, nestedCalls);
+                    // Whatever the policy: the calling entity must not keep its half without this one,
+                    // and only the latest call's answers are kept, which holds if it is on disk before
+                    // the next call starts.
+                    forcePersist = _writeOwed = true;
+                }
 
                 // Conditional caller exclusion:
                 //   * CrossOptimistic outer call — exclude the originating client. The cross-call's
@@ -1294,7 +1429,8 @@ namespace SharedMeta.Server.Core.Grains
                     EntitySequenceNumber = operationSequence,
                     ResultBytes = resultPayload,
                     Error = providerResult.Error,
-                    NestedCrossEntityCalls = providerResult.CrossEntityCalls,
+                    NestedCrossEntityCalls = nestedCalls,
+                    MissingTargetSequences = _missingTargetSequences,
                 };
             }
             catch (Exception ex)
@@ -1311,11 +1447,14 @@ namespace SharedMeta.Server.Core.Grains
                 {
                     EntitySequenceNumber = sequence,
                     Error = ex.Message,
+                    NestedCrossEntityCalls = nestedCalls,
+                    MissingTargetSequences = _missingTargetSequences,
                 };
             }
             finally
             {
                 _incomingCallChain = null;
+                _origin = default;
                 _activeProviderBase?.EndFailureScope();
                 // Outgoing pool tokens are NOT released here — receivers own them.
                 // Lifecycle work only — telemetry flushes via CrossEntityCallMeasurement.Dispose.
@@ -1400,8 +1539,17 @@ namespace SharedMeta.Server.Core.Grains
             using var __t = StartHop(SharedMeta.Server.Core.Telemetry.SharedMetaActivities.SpanEntityQuery,
                 SharedMeta.Core.Diagnostics.MetaCallOps.CrossEntity, tags, call.CallerId, call.TraceParent);
             using var __m = SharedMeta.Server.Core.Telemetry.CrossEntityCallMeasurement.Start(tags, "query", __t.Activity);
+            // The calling method may read this entity first and change it next. After a crash in
+            // between, its repeat must read what it read then, not its own change — or it would
+            // decide differently and leave half of the call applied.
+            var insideIdempotent = IsInsideIdempotentCall(call);
+            var argsCrc = insideIdempotent ? SharedMeta.Core.Patch.PatchCrc.Compute(call.Payload) : 0u;
+            if (insideIdempotent && TryGetRecordedCrossCall(call, argsCrc, out var recorded))
+                return new QueryCallResponse { Success = true, ResultBytes = recorded.ResultBytes };
+
             // A query may still reach other entities (sibling hops): the chain must carry on.
             _incomingCallChain = call.CallChain;
+            _origin = OriginOf(call, insideIdempotent);
             try
             {
                 var response = await _provider.HandleQueryFromEntityAsync(call);
@@ -1410,6 +1558,10 @@ namespace SharedMeta.Server.Core.Grains
                     __m.MarkError();
                     ReportRefusedQuery(call, response.Error);
                 }
+                // In memory only: the answer matters once this entity is changed by the same call,
+                // and that change writes it.
+                else if (insideIdempotent)
+                    RecordCrossCall(call, argsCrc, 0, response.ResultBytes.ToArray());
                 return response;
             }
             catch (Exception ex)
@@ -1423,9 +1575,15 @@ namespace SharedMeta.Server.Core.Grains
             finally
             {
                 _incomingCallChain = null;
+                _origin = default;
                 _activeProviderBase?.EndFailureScope();
             }
         }
+
+        private static IdempotentOrigin OriginOf(RpcCall call, bool insideIdempotent)
+            => insideIdempotent
+                ? new IdempotentOrigin { ClientInstanceId = call.ClientInstanceId, CallCounter = call.CallCounter, Path = call.CrossCallPath }
+                : default;
 
         public async Task HandleSignalAsync(RpcCall call)
         {
@@ -1561,7 +1719,7 @@ namespace SharedMeta.Server.Core.Grains
         /// </summary>
         private ValueTask PersistIfNeeded(bool forcePersist)
         {
-            forcePersist |= _migrationNotPersisted;
+            forcePersist |= _migrationNotPersisted | _writeOwed;
             _requestsSinceLastSave++;
             _isDirty = true;
 
@@ -1580,6 +1738,7 @@ namespace SharedMeta.Server.Core.Grains
 
         private async Task PersistIfNeededImpl(bool forcePersist)
         {
+            _writeOwed = true;
             using (SharedMeta.Server.Core.Telemetry.PersistenceWriteMeasurement.Start(typeof(TState).Name))
             {
                 SyncAppliedMarks();
@@ -1594,6 +1753,7 @@ namespace SharedMeta.Server.Core.Grains
         private void ResetPersistenceTracking()
         {
             _migrationNotPersisted = false;
+            _writeOwed = false;
             _requestsSinceLastSave = 0;
             _lastSaveTime = DateTime.UtcNow;
             _isDirty = false;
@@ -1761,9 +1921,13 @@ namespace SharedMeta.Server.Core.Grains
             var callerId = callerCtx?.CallerId;
             var isCrossOptimistic = callerCtx?.IsCrossOptimistic ?? false;
             var callChain = OutgoingCallChain(targetEntityId, methodId);
+            var crossCallPath = NextCrossCallPath(changesTarget: true);
 
-            var result = await targetGrain.HandleCallFromEntityAsync(new RpcCall
+            var hop = new RpcCall
             {
+                ClientInstanceId = _origin.ClientInstanceId,
+                CallCounter = _origin.CallCounter,
+                CrossCallPath = crossCallPath,
                 MethodId = methodId,
                 Payload = argsBytes,
                 ServerTimeTicks = serverTimeTicks,
@@ -1772,15 +1936,30 @@ namespace SharedMeta.Server.Core.Grains
                 IsCrossOptimistic = isCrossOptimistic,
                 TraceParent = SharedMeta.Core.Diagnostics.MetaCallContext.Current?.Trace.ToTraceParent(),
                 CallChain = callChain,
-            });
+            };
+            CrossEntityCallReturn result;
+            try
+            {
+                result = crossCallPath == null
+                    ? await targetGrain.HandleCallFromEntityAsync(hop)
+                    : await IdempotentGrainCall.RunAsync(() => targetGrain.HandleCallFromEntityAsync(hop), _options.UnansweredCrossCallTimeout,
+                        ex => LogHopRetry(ex, targetEntityId, methodId));
+            }
+            catch (Exception ex)
+            {
+                AddMissingTargetSequences(IdempotentGrainCall.MissingAfter(ex));
+                throw;
+            }
+
+            // Entities the target reached in turn join this call's list, ahead of the target's own
+            // entry (which the caller's recorder adds on return). A target that failed afterwards
+            // leaves them changed all the same.
+            AddMissingTargetSequences(result.MissingTargetSequences);
+            if (result.NestedCrossEntityCalls is { Count: > 0 } nested)
+                _activeProviderBase?.AppendCrossEntityCalls(nested);
 
             if (result.HasError)
                 throw new InvalidOperationException($"Cross-entity call failed: {result.Error}");
-
-            // Entities the target reached in turn join this call's list, ahead of the target's own
-            // entry (which the caller's recorder adds on return).
-            if (result.NestedCrossEntityCalls is { Count: > 0 } nested)
-                _activeProviderBase?.AppendCrossEntityCalls(nested);
 
             // Cross-entity result: target grain produced ResultBytes as GC byte[]
             // (PackForExternalUsage on the wire-exit boundary). The Orleans [Immutable] marker on
@@ -1795,6 +1974,10 @@ namespace SharedMeta.Server.Core.Grains
                 StateTypeId = _serverSignature.StateTypeIdOfMethod(methodId),
             };
         }
+
+        private void LogHopRetry(Exception ex, string targetEntityId, ushort methodId)
+            => _logger.LogWarning(ex, "[EntityGrain] Hop {EntityId} → {TargetEntityId} (methodId={MethodId}) failed inside an idempotent call; sending it again",
+                _entityId, targetEntityId, methodId);
 
         // Read-only counterpart of HandleCrossEntityCallAsync for Query methods: the target runs
         // the method through HandleQueryFromEntityAsync, so its sequence stays put and its
@@ -1826,8 +2009,12 @@ namespace SharedMeta.Server.Core.Grains
 
             var callerCtx = MetaContextAccessor.Current;
             var callChain = OutgoingCallChain(targetEntityId, methodId);
-            var result = await targetGrain.HandleQueryFromEntityAsync(new RpcCall
+            var crossCallPath = NextCrossCallPath(changesTarget: false);
+            var hop = new RpcCall
             {
+                ClientInstanceId = _origin.ClientInstanceId,
+                CallCounter = _origin.CallCounter,
+                CrossCallPath = crossCallPath,
                 MethodId = methodId,
                 Payload = argsBytes,
                 ServerTimeTicks = serverTimeTicks,
@@ -1835,7 +2022,11 @@ namespace SharedMeta.Server.Core.Grains
                 CallerId = callerCtx?.CallerId,
                 TraceParent = SharedMeta.Core.Diagnostics.MetaCallContext.Current?.Trace.ToTraceParent(),
                 CallChain = callChain,
-            });
+            };
+            var result = crossCallPath == null
+                ? await targetGrain.HandleQueryFromEntityAsync(hop)
+                : await IdempotentGrainCall.RunAsync(() => targetGrain.HandleQueryFromEntityAsync(hop), _options.UnansweredCrossCallTimeout,
+                    ex => LogHopRetry(ex, targetEntityId, methodId));
 
             if (!result.Success)
                 throw new InvalidOperationException($"Cross-entity query failed: {result.Error}");
@@ -1874,23 +2065,25 @@ namespace SharedMeta.Server.Core.Grains
 
             var callerCtx = MetaContextAccessor.Current;
             var callerClientVersion = callerCtx?.CallerClientVersion ?? _configVersionResolver?.CurrentClientVersion;
-            // Propagate the outer's CrossOptimistic flag so the target excludes the originating
-            // caller from its broadcast (effect is already inlined in the outer call's replay
-            // payload, would double-apply on duplicate).
             var callerId = callerCtx?.CallerId;
-            var isCrossOptimistic = callerCtx?.IsCrossOptimistic ?? false;
 
             // Return the [OneWay] grain-call Task — Orleans completes it on dispatch (not on
             // receiver completion), giving callers await-the-send semantics without waiting for
             // the reply envelope (which [OneWay] suppresses anyway).
+            var crossCallPath = NextCrossCallPath(changesTarget: true);
             var dispatch = targetGrain.HandleCallFromEntityOneWayAsync(new RpcCall
             {
+                ClientInstanceId = _origin.ClientInstanceId,
+                CallCounter = _origin.CallCounter,
+                CrossCallPath = crossCallPath,
                 MethodId = methodId,
                 Payload = argsBytes,
                 ServerTimeTicks = serverTimeTicks,
                 CallerClientVersion = callerClientVersion,
                 CallerId = callerId,
-                IsCrossOptimistic = isCrossOptimistic,
+                // Also inside a CrossOptimistic call: the client does not predict this one and nothing
+                // in the answer tells about it, so it needs the target's broadcast.
+                IsCrossOptimistic = false,
                 TraceParent = SharedMeta.Core.Diagnostics.MetaCallContext.Current?.Trace.ToTraceParent(),
             });
             // The synchronous Notification caller drops this Task, so a failed send is logged here

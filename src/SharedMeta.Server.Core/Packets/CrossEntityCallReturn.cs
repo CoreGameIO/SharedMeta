@@ -28,8 +28,12 @@ namespace SharedMeta.Server.Core.Grains
 
         /// <summary>Cross-entity calls the target made in turn (A → B → C: C's entry, seen by B).
         /// The source adds them to its own list so the originating session learns every entity
-        /// the call moved on, not only the first hop.</summary>
+        /// the call moved on, not only the first hop. Set with <see cref="Error"/> too.</summary>
         [Id(3)] public System.Collections.Generic.List<SharedMeta.Core.Packets.CrossEntityOperationInfo>? NestedCrossEntityCalls { get; set; }
+
+        /// <summary>The same for the calls the target made in turn, see
+        /// <see cref="EntityCallResult.MissingTargetSequences"/>.</summary>
+        [Id(4)] public MissingSequences MissingTargetSequences { get; set; }
 
         /// <summary>True when a top-level error was reported.</summary>
         public bool HasError => Error != null;

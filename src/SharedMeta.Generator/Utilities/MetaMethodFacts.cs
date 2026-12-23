@@ -210,7 +210,7 @@ namespace SharedMeta.Generator.Utilities
             => DeclaredModeName(metaMethodAttribute) ?? "Optimistic";
 
         /// <summary>
-        /// Whether a method is idempotent: Optimistic, and either its own explicit
+        /// Whether a method is idempotent: Optimistic or CrossOptimistic, and either its own explicit
         /// <c>Idempotent</c> or, when it sets none, its service's. Server dispatch and the API client
         /// both read this, so a call keyed by the client is the call the entity checks.
         /// </summary>
@@ -218,13 +218,16 @@ namespace SharedMeta.Generator.Utilities
         {
             var metaMethod = method.GetAttributes()
                 .FirstOrDefault(a => a.AttributeClass?.ToDisplayString() == MetaMethodAttributeFullName);
-            if (EffectiveModeName(metaMethod) != "Optimistic") return false;
+            if (!CanBeIdempotent(EffectiveModeName(metaMethod))) return false;
             if (metaMethod != null && NamedValue(metaMethod, "Idempotent") is bool own) return own;
 
             var metaService = service?.GetAttributes()
                 .FirstOrDefault(a => a.AttributeClass?.ToDisplayString() == "SharedMeta.Core.MetaServiceAttribute");
             return metaService != null && NamedValue(metaService, "Idempotent") is true;
         }
+
+        /// <summary>Modes whose caller already holds its local result, so a repeat needs no answer.</summary>
+        public static bool CanBeIdempotent(string mode) => mode is "Optimistic" or "CrossOptimistic";
 
         /// <summary><see cref="IsIdempotent(IMethodSymbol, INamedTypeSymbol?)"/> for a syntax-declared method.</summary>
         public static bool IsIdempotent(MethodDeclarationSyntax method, INamedTypeSymbol? service, Compilation? compilation)

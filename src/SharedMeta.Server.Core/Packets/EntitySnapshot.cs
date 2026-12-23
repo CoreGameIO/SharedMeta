@@ -47,5 +47,8 @@ namespace SharedMeta.Server.Core.Grains
 
         /// <summary>See <see cref="SubscriptionResult.LastClientTimeTicks"/>.</summary>
         [Id(10)] public long LastClientTimeTicks { get; set; }
+
+        /// <summary>See <see cref="SubscriptionResult.AppliedCrossCalls"/>.</summary>
+        [Id(11)] public AppliedCrossCalls? AppliedCrossCalls { get; set; }
     }
 }

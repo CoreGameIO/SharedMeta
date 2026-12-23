@@ -114,5 +114,13 @@ namespace SharedMeta.Core
         /// entity's <c>[OfflineReplay]</c> window.
         /// </summary>
         [Id(14), Key(14)] public bool PreserveOfflineTime { get; set; }
+
+        /// <summary>
+        /// Set on a cross-entity hop made inside a client's idempotent call: the hop's place in that
+        /// call's tree of calls (<c>1</c>, <c>1.0</c>). <see cref="ClientInstanceId"/> and
+        /// <see cref="CallCounter"/> then name the client's call, and the three together let the
+        /// target answer a repeat without running it. Server-set; null everywhere else.
+        /// </summary>
+        [Id(15), Key(15)] public string? CrossCallPath { get; set; }
     }
 }

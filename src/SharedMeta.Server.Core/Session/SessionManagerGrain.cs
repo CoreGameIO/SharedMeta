@@ -31,6 +31,9 @@ namespace SharedMeta.Server.Core.Session
         // Session state
         private readonly string _playerId;
         private Guid _currentSessionId;
+        // False in a new activation, also one that read the session's record: the subscriptions and the
+        // observer were only in memory, and the client brings them back with a Resume.
+        private bool _clientConnected;
         // The client process behind the current session (idempotent calls); Empty when it sends none.
         private Guid _clientInstanceId;
         private readonly List<Guid> _previousSessionIds = [];
@@ -66,6 +69,8 @@ namespace SharedMeta.Server.Core.Session
 
         // Observer (Hub connection) - managed with expiration-based cleanup (Orleans built-in)
         private readonly ObserverManager<ISessionObserver> _observerManager;
+        // Of the connection that opened or resumed the session last.
+        private ISessionObserver? _connectedObserver;
         private IDisposable? _observerCleanupTimer;
         private static readonly TimeSpan ObserverCleanupInterval = TimeSpan.FromSeconds(30);
 
@@ -82,7 +87,9 @@ namespace SharedMeta.Server.Core.Session
         // emitting anything to the client. Reference-equality-checked.
         private static readonly EntityBroadcast CrossCallSlotMarker = new();
 
-        // Active RPC state: when true, broadcasts are queued instead of sent
+        // Set from the start of a turn that runs calls until its ops are complete: broadcasts are queued
+        // instead of sent. Any await in between lets one in, and sent at once it would overtake the
+        // earlier ops of its entity that the turn still holds.
         private bool _inActiveRpc;
         private readonly List<QueuedBroadcast> _rpcBroadcastQueue = [];
 
@@ -108,17 +115,33 @@ namespace SharedMeta.Server.Core.Session
         // Start of the current ordering gap (0 = none); see the stall section.
         private long _stallStartTicks;
 
+        // The call at the head of the buffer when it ran and got no answer. That run may have changed
+        // entities under sequence numbers this session never saw.
+        private UnansweredCall _unanswered;
+
+        private struct UnansweredCall
+        {
+            /// <summary>0 = there is none.</summary>
+            public long RequestId;
+            public long SinceTicks;
+            public int Runs;
+            /// <summary>Stall ticks to let pass before the next run.</summary>
+            public int TicksToSkip;
+            public MissingSequences Missing;
+        }
+
         private struct StashedRpcCall
         {
             public long RequestId;
             public string EntityId;
             public string StateTypeName;
+            // Keeps its own TraceParent: a stashed call runs later inside another request's turn and
+            // must log under its own call id, not the predecessor's.
             public RpcCall? Call;
             /// <summary>Refused before reaching the session (handler gate): answered with this error in its turn.</summary>
             public string? Rejection;
             public long LastAcknowledgedSequence;
-            // The call keeps its own TraceParent: a stashed call runs later inside another
-            // request's turn and must log under its own call id, not the predecessor's.
+            /// <summary>When it arrived ahead of its turn; 0 = it did not, and is parked for another run.</summary>
             public long StashedTimestamp;
         }
 
@@ -457,7 +480,10 @@ namespace SharedMeta.Server.Core.Session
             // landing on a fresh session.
             if (mode == SessionConnectMode.Resume)
             {
-                if (_currentSessionId != Guid.Empty && sessionId == _currentSessionId)
+                // A client that has seen more packets than the session sent was connected to a later
+                // activation, which was lost with its silo: new packets would repeat the old numbers,
+                // and the client would skip them.
+                if (IsCurrentSession(sessionId) && lastAcknowledgedSequence <= _sequenceNumber)
                 {
                     // ── Happy resume ─────────────────────────────────────────────
                     // Gap-fix: advance the RPC ordering baseline past anything the client has
@@ -490,17 +516,10 @@ namespace SharedMeta.Server.Core.Session
                         var failed = subscriptionResults.Where(r => r.Status == SubscriptionStatus.Failed).ToList();
                         if (failed.Count > 0)
                         {
-                            // The client falls back to a fresh session; the claims that did
-                            // reclaim must not stay registered and receive broadcasts for it.
-                            foreach (var r in subscriptionResults)
-                            {
-                                if (r.Status == SubscriptionStatus.Failed) continue;
-                                if (RemoveSubscription(r.EntityId, r.StateTypeName, out var reclaimed) && reclaimed.GrainRef != null)
-                                {
-                                    try { await reclaimed.GrainRef.UnsubscribeAsync(_playerId); }
-                                    catch { /* best effort */ }
-                                }
-                            }
+                            // The client falls back to a fresh session, often on this same connection.
+                            // Superseding the old one then would tell it that another device took over,
+                            // and it would drop the calls it kept.
+                            await CloseSessionAsync();
 
                             _logger.LogWarning(
                                 "[SessionManager:{Player}] Resume aborted — {FailedCount} of {Total} subscriptions failed reclaim",
@@ -509,7 +528,7 @@ namespace SharedMeta.Server.Core.Session
                             {
                                 Success = false,
                                 Error = $"Subscription reclaim failed for {failed.Count} entity(ies)",
-                                SessionId = _currentSessionId,
+                                SessionId = sessionId,
                                 ServerTimeTicks = now,
                                 Subscriptions = subscriptionResults,
                                 FailureReason = SessionConnectFailureReason.SubscriptionReclaimFailed,
@@ -523,6 +542,8 @@ namespace SharedMeta.Server.Core.Session
                     var missedPackets = _pendingPackets
                         .Where(p => p.SequenceNumber > lastAcknowledgedSequence)
                         .ToList();
+                    _connectedObserver = observer;
+                    _clientConnected = true;
                     if (observer != null) AttachObserver(observer);
 
                     _logger.SessionResumed(_playerId, missedPackets.Count);
@@ -565,12 +586,7 @@ namespace SharedMeta.Server.Core.Session
                     SharedMeta.Core.Diagnostics.MetaSessionEndReason.Superseded, "Session superseded by new connection"));
                 _observerManager.Clear();
 
-                foreach (var sub in AllSubscriptions())
-                {
-                    try { await sub.GrainRef.UnsubscribeAsync(_playerId); }
-                    catch { /* best effort */ }
-                }
-                _subscribedEntities.Clear();
+                await UnsubscribeFromAllAsync();
 
                 _previousSessionIds.Add(_currentSessionId);
                 ReleaseAndClearPendingPackets();
@@ -589,6 +605,8 @@ namespace SharedMeta.Server.Core.Session
             _currentSessionId = sessionId;
             _clientInstanceId = clientInstanceId;
             _sequenceNumber = 0;
+            _connectedObserver = observer;
+            _clientConnected = true;
             if (observer != null) AttachObserver(observer);
 
             return new SessionConnectionResult
@@ -609,6 +627,8 @@ namespace SharedMeta.Server.Core.Session
         /// </summary>
         private bool IsCurrentSession(Guid sessionId) => sessionId != Guid.Empty && sessionId == _currentSessionId;
 
+        private const string NotConnectedError = "The server does not have this session; connect it again.";
+
         private bool RejectStale(Guid sessionId, string operation)
         {
             if (IsCurrentSession(sessionId)) return false;
@@ -620,6 +640,9 @@ namespace SharedMeta.Server.Core.Session
 
         public Task SetObserverAsync(Guid sessionId, ISessionObserver observer)
         {
+            // A player who only watches learns it here: they make no call that could tell.
+            if (!_clientConnected)
+                return observer.OnSessionTerminated(SharedMeta.Core.Diagnostics.MetaSessionEndReason.Lost, NotConnectedError);
             if (RejectStale(sessionId, nameof(SetObserverAsync))) return Task.CompletedTask;
             AttachObserver(observer);
             return Task.CompletedTask;
@@ -646,34 +669,28 @@ namespace SharedMeta.Server.Core.Session
             if (RejectStale(sessionId, nameof(GracefulDisconnectAsync)))
                 return;
 
+            await CloseSessionAsync();
+            _logger.GracefulDisconnect(_playerId);
+        }
+
+        /// <summary>Ends the session without telling its client, who knows.</summary>
+        private async Task CloseSessionAsync()
+        {
             _observerManager.Clear();
+            await UnsubscribeFromAllAsync();
 
-            // Unsubscribe from all entities
-            foreach (var sub in AllSubscriptions())
-            {
-                try
-                {
-                    await sub.GrainRef.UnsubscribeAsync(_playerId);
-                }
-                catch (Exception ex)
-                {
-                    _logger.ErrorUnsubscribingOnDeactivate(ex, sub.EntityId);
-                }
-            }
-
-            // Full cleanup — client explicitly left, cannot resume
-            _subscribedEntities.Clear();
+            // Full cleanup — nobody can resume it
             ReleaseAndClearEntityStates();
             ReleaseAndClearDeferredResponses();
             ReleaseAndClearRpcBroadcastQueue();
             ReleaseAndClearPendingPackets();
             _currentSessionId = Guid.Empty;
+            _clientConnected = false;
             _sequenceNumber = 0;
             ResetRpcOrderingState();
 
-            // 0.24.0+ Clear persistent state too — graceful disconnect explicitly closes
-            // the session; client cannot resume it, so leaving CurrentSessionId on disk
-            // would create misleading "we know this session" responses on reactivation.
+            // Leaving CurrentSessionId on disk would create misleading "we know this session"
+            // responses on reactivation.
             if (_persistentState.State.Populated)
             {
                 _persistentState.State.Populated = false;
@@ -685,17 +702,45 @@ namespace SharedMeta.Server.Core.Session
                 try { await _persistentState.WriteStateAsync(); }
                 catch (Exception ex)
                 {
-                    _logger.LogWarning(ex, "[SessionManager:{Player}] Failed to clear persistent state on graceful disconnect", _playerId);
+                    _logger.LogWarning(ex, "[SessionManager:{Player}] Failed to clear persistent state of a closed session", _playerId);
                 }
             }
-
-            _logger.GracefulDisconnect(_playerId);
         }
 
-        public async Task OnTransportDisconnectedAsync(Guid sessionId)
+        private static readonly TimeSpan UnsubscribeLimit = TimeSpan.FromSeconds(3);
+
+        // Together and not for long: an entity on a lost silo answers only by a timeout, and the client
+        // is already connecting again.
+        private async Task UnsubscribeFromAllAsync()
+        {
+            async Task UnsubscribeAsync(EntitySubscriptionInfo sub)
+            {
+                try { await sub.GrainRef.UnsubscribeAsync(_playerId); }
+                catch (Exception ex) { _logger.ErrorUnsubscribingOnDeactivate(ex, sub.EntityId); }
+            }
+            var unsubscribes = AllSubscriptions().Select(UnsubscribeAsync).ToList();
+            if (unsubscribes.Count > 0)
+                await Task.WhenAny(Task.WhenAll(unsubscribes), Task.Delay(UnsubscribeLimit));
+            _subscribedEntities.Clear();
+        }
+
+        public async Task OnTransportDisconnectedAsync(Guid sessionId, ISessionObserver? observer = null)
         {
             if (RejectStale(sessionId, nameof(OnTransportDisconnectedAsync))) return;
+            // A dead connection is often noticed only by its timeout, after the client has resumed the
+            // same session on another one.
+            if (observer != null && _connectedObserver != null && !observer.Equals(_connectedObserver))
+            {
+                _observerManager.Unsubscribe(observer);
+                return;
+            }
             _observerManager.Clear();
+            // The client sends every unanswered call again after a resume, whose snapshots carry the
+            // missing sequence numbers. Until then nothing here can run: the entities are unsubscribed,
+            // and waiting would only end the session by the stall limit.
+            _unanswered = default;
+            _orderingBuffer.DropParked();
+            StopStallClock();
 
             // Subscriptions live on the client — no server-side stash. Unsubscribing stops
             // broadcasts flowing into a dead session. On Resume the client re-claims each
@@ -729,6 +774,8 @@ namespace SharedMeta.Server.Core.Session
 
         public async Task<EntitySubscriptionResult> SubscribeToEntityAsync(Guid sessionId, string entityId, string stateTypeName, string? clientVersion = null, ulong clientSignatureHash = 0, Guid clientInstanceId = default)
         {
+            if (!_clientConnected)
+                return new EntitySubscriptionResult { Success = false, Error = NotConnectedError, SessionNotConnected = true };
             if (clientInstanceId == Guid.Empty) clientInstanceId = _clientInstanceId;
             if (RejectStale(sessionId, nameof(SubscribeToEntityAsync)))
                 return new EntitySubscriptionResult { Success = false, Error = "Session superseded" };
@@ -783,6 +830,7 @@ namespace SharedMeta.Server.Core.Session
                     LastDispatchedRequestId = _orderingBuffer.LastDispatchedRequestId,
                     OfflineTimeWindowTicks = snapshot.OfflineTimeWindowTicks,
                     LastClientTimeTicks = snapshot.LastClientTimeTicks,
+                    AppliedCrossCalls = snapshot.AppliedCrossCalls,
                 };
             }
 
@@ -841,6 +889,7 @@ namespace SharedMeta.Server.Core.Session
                     LastDispatchedRequestId = _orderingBuffer.LastDispatchedRequestId,
                     OfflineTimeWindowTicks = snapshot.OfflineTimeWindowTicks,
                     LastClientTimeTicks = snapshot.LastClientTimeTicks,
+                    AppliedCrossCalls = snapshot.AppliedCrossCalls,
                 };
             }
             catch (SharedMeta.Core.IncompatibleFeatureException incompat)
@@ -931,6 +980,10 @@ namespace SharedMeta.Server.Core.Session
             string entityId, string stateTypeName, long requestId, RpcCall? call, string? rejection,
             long lastAcknowledgedSequence, Guid sessionId)
         {
+            // Not "superseded": no other device has the session, and the client keeps its calls.
+            if (!_clientConnected)
+                return SessionResponse.ForError(NotConnectedError, SessionErrorKind.SessionNotConnected);
+
             // Reject calls from superseded sessions
             if (!IsCurrentSession(sessionId))
             {
@@ -1059,23 +1112,31 @@ namespace SharedMeta.Server.Core.Session
             var allOps = new List<SessionOp>();
             var dispatchedBefore = _orderingBuffer.LastDispatchedRequestId;
 
+            _inActiveRpc = true;
             try
             {
-                // Dispatched whatever its outcome: the client takes an error op as final and
-                // never resends, so an id left undispatched would hold every later call forever.
-                await RunOneRequestAsync(entityId, stateTypeName, requestId, call, rejection, sessionId, allOps);
-                _orderingBuffer.MarkDispatchedInOrder(requestId);
-
-                // Drain consecutive stash entries inline. Each successful dequeue advances
-                // the buffer's LastDispatchedRequestId, so the loop walks forward until
-                // either the stash is empty or the next slot is empty (gap remains).
-                while (_orderingBuffer.TryDequeueNext(out _, out var stashed))
+                // Already parked: a resend of a call that got no answer yet. It runs from there.
+                var answered = true;
+                if (!_orderingBuffer.TryPeekNext(out _))
                 {
-                    SharedMeta.Server.Core.Telemetry.MetricEvents.RpcOrder.Drained(
-                        System.Diagnostics.Stopwatch.GetElapsedTime(stashed.StashedTimestamp).TotalMilliseconds);
-                    await RunOneRequestAsync(stashed.EntityId, stashed.StateTypeName, stashed.RequestId,
-                        stashed.Call, stashed.Rejection, sessionId, allOps);
+                    // Dispatched whatever its outcome: the client takes an error op as final and
+                    // never resends, so an id left undispatched would hold every later call forever.
+                    answered = await RunOneRequestAsync(entityId, stateTypeName, requestId, call, rejection, sessionId, allOps);
+                    if (answered)
+                        _orderingBuffer.MarkDispatchedInOrder(requestId);
+                    else
+                        _orderingBuffer.TryStash(requestId, new StashedRpcCall
+                        {
+                            RequestId = requestId,
+                            EntityId = entityId,
+                            StateTypeName = stateTypeName,
+                            Call = call,
+                            LastAcknowledgedSequence = lastAcknowledgedSequence,
+                        });
                 }
+                if (answered && _lostReason == null) await RunParkedRequestsAsync(sessionId, allOps);
+                if (_lostReason == null) await OnOrderingProgressAsync(dispatchedBefore);
+                AppendQueuedBroadcasts(allOps);
             }
             finally
             {
@@ -1083,28 +1144,114 @@ namespace SharedMeta.Server.Core.Session
                 _rpcBroadcastQueue.Clear();
             }
 
-            await OnOrderingProgressAsync(dispatchedBefore);
+            if (_lostReason is { } lost)
+            {
+                await EndLostSessionAsync(allOps);
+                return SessionResponse.ForError(lost, SessionErrorKind.SessionNotConnected);
+            }
 
             // Build a single SessionResponse from all accumulated ops.
             return FinalizeAccumulatedResponse(allOps);
         }
 
         /// <summary>
+        /// Runs the parked calls that are next in order, until an id is missing or a call gets no
+        /// answer. The latter stays at the head: the client was told to wait for it, so the stall
+        /// timer runs it again.
+        /// </summary>
+        private async Task RunParkedRequestsAsync(Guid sessionId, List<SessionOp> allOps)
+        {
+            while (_orderingBuffer.TryPeekNext(out var parked))
+            {
+                var turn = System.Diagnostics.Stopwatch.GetTimestamp();
+                if (!await RunOneRequestAsync(parked.EntityId, parked.StateTypeName, parked.RequestId,
+                        parked.Call, parked.Rejection, sessionId, allOps))
+                    return;
+                _orderingBuffer.TryDequeueNext(out _, out _);
+                if (parked.StashedTimestamp != 0)
+                    SharedMeta.Server.Core.Telemetry.MetricEvents.RpcOrder.Drained(
+                        System.Diagnostics.Stopwatch.GetElapsedTime(parked.StashedTimestamp, turn).TotalMilliseconds);
+                if (_lostReason != null) return;
+            }
+        }
+
+        // From the stall timer: no request is waiting for these ops, so they go out as a batch.
+        private async Task RunUnansweredRequestAsync()
+        {
+            var allOps = new List<SessionOp>();
+            var dispatchedBefore = _orderingBuffer.LastDispatchedRequestId;
+            _inActiveRpc = true;
+            try
+            {
+                await RunParkedRequestsAsync(_currentSessionId, allOps);
+                if (_lostReason == null) await OnOrderingProgressAsync(dispatchedBefore);
+                AppendQueuedBroadcasts(allOps);
+            }
+            finally
+            {
+                _inActiveRpc = false;
+                _rpcBroadcastQueue.Clear();
+            }
+            if (_lostReason != null)
+            {
+                await EndLostSessionAsync(allOps);
+                return;
+            }
+            _outgoingBatch.AddRange(allOps);
+            await FlushOutgoingBatch();
+        }
+
+        // Set while a request runs, acted on when it ends.
+        private string? _lostReason;
+
+        /// <summary>
+        /// An entity changed and this session cannot tell the client what happened there: the answer of
+        /// a call was lost, on the called entity or on one it reached, or the entity had forgotten the
+        /// player. Copies replaced one by one would hide the change from game code that waits for a field
+        /// or a method, so the session ends and the game starts over.
+        /// </summary>
+        private void LoseSession(string reason) => _lostReason ??= reason;
+
+        /// <param name="allOps">
+        /// What ran before the loss. It goes out first: these answers are in order, and a call that was
+        /// given up must not be sent again in the next session, which would end the same way.
+        /// </param>
+        private async Task EndLostSessionAsync(List<SessionOp> allOps)
+        {
+            var reason = _lostReason!;
+            _lostReason = null;
+            _outgoingBatch.AddRange(allOps);
+            await FlushOutgoingBatch();
+            await TerminateSessionWithReason(SharedMeta.Core.Diagnostics.MetaSessionEndReason.Lost, reason);
+        }
+
+        /// <summary>
         /// Runs one request in its ordering turn and appends its ops. A refusal, a missing
         /// subscription or a failed entity call become an error op for that request — the others
-        /// batched with it still run.
+        /// batched with it still run. Returns false, with no op for the request, when an idempotent
+        /// call got no answer and has to run again.
         /// </summary>
-        private async Task RunOneRequestAsync(
+        private async Task<bool> RunOneRequestAsync(
             string entityId, string stateTypeName, long requestId, RpcCall? call, string? rejection,
             Guid sessionId, List<SessionOp> allOps)
         {
+            // A resume can move the order past the call that was waiting.
+            if (_unanswered.RequestId != requestId) _unanswered = default;
+            var ranBefore = _unanswered.RequestId != 0;
+
             string? error = rejection;
             IEntityGrainBase? grainRef = null;
             if (error == null && call == null) error = "Request carries no call.";
             if (error == null)
             {
                 if (TryGetSubscription(entityId, stateTypeName, out var sub) && sub.GrainRef != null) grainRef = sub.GrainRef;
-                else error = $"Not subscribed to entity {entityId}";
+                // The entity revoked it between two runs of this call; the client subscribes again.
+                else if (ranBefore && !UnansweredTimeoutPassed) return false;
+                else
+                {
+                    error = $"Not subscribed to entity {entityId}";
+                    await OnSequencesMissingAsync(_unanswered.Missing, entityId, stateTypeName, call!, $"No answer from {entityId}");
+                }
             }
 
             if (error == null)
@@ -1117,14 +1264,30 @@ namespace SharedMeta.Server.Core.Session
                         _logger.SendToEntity(_playerId, entityId, requestId, entry?.ServiceName ?? "?", entry?.Alias ?? "?");
                         await ExecuteOneCallAsync(entityId, stateTypeName, requestId, call!, grainRef!, allOps);
                     }
-                    return;
+                    _unanswered = default;
+                    return true;
                 }
                 catch (Exception ex)
                 {
+                    // Broadcasts that came in meanwhile are not part of the failure, and nobody
+                    // sends them again.
+                    AppendPrecedingOps(entityId, stateTypeName, crossEntityCalls: null, allOps);
+
+                    var missing = IdempotentGrainCall.MissingAfter(ex);
+                    if (missing < _unanswered.Missing) missing = _unanswered.Missing;
+                    if (KeepsRunningUnanswered(call!, requestId, entityId, ex))
+                    {
+                        _unanswered.Missing = missing;
+                        return false;
+                    }
+
                     _logger.ErrorCallingEntity(ex, entityId);
                     error = ex.Message;
+                    // The call may have run all the same.
+                    await OnSequencesMissingAsync(missing, entityId, stateTypeName, call!, $"No answer from {entityId}");
                 }
             }
+            _unanswered = default;
 
             // Error-only SessionOp: OpBytes empty, Error set. The client resolves the request as
             // failed and does not try to deserialize OpBytes.
@@ -1136,7 +1299,34 @@ namespace SharedMeta.Server.Core.Session
                 OpBytes = ReadOnlyMemory<byte>.Empty,
                 StateTypeId = StateTypeIdOf(stateTypeName),
             });
+            return true;
         }
+
+        /// <summary>
+        /// Whether to run the call again instead of failing it. The client takes an error as final and
+        /// drops the call, while the entity, or some of those it reaches, may have applied it. An
+        /// idempotent call can be asked about until it is answered; one that never is must not hold
+        /// the player's other calls for good.
+        /// </summary>
+        private bool KeepsRunningUnanswered(RpcCall call, long requestId, string entityId, Exception ex)
+        {
+            if (!IsIdempotentCall(call) || !IdempotentGrainCall.IsUnanswered(ex)) return false;
+            if (_unanswered.RequestId == 0)
+            {
+                _unanswered = new UnansweredCall { RequestId = requestId, SinceTicks = Environment.TickCount64 };
+                _logger.LogWarning(ex, "[Session:{Player}] Idempotent call requestId={ReqId} got no answer from {EntityId}; running it again for up to {Timeout}",
+                    _playerId, requestId, entityId, _options.UnansweredCallTimeout);
+            }
+            if (UnansweredTimeoutPassed) return false;
+            _unanswered.TicksToSkip = Math.Min(_unanswered.Runs++, MaxTicksToSkip);
+            if (_stallStartTicks == 0) StartStallClock();
+            return true;
+        }
+
+        private const int MaxTicksToSkip = 4;
+
+        private bool UnansweredTimeoutPassed
+            => Environment.TickCount64 - _unanswered.SinceTicks >= _options.UnansweredCallTimeout.TotalMilliseconds;
 
         /// <summary>
         /// Execute one RPC call against an entity and append its result + preceding broadcasts
@@ -1146,25 +1336,16 @@ namespace SharedMeta.Server.Core.Session
         private async Task<bool> ExecuteOneCallAsync(
             string entityId, string stateTypeName, long requestId, RpcCall call, IEntityGrainBase grainRef, List<SessionOp> allOps)
         {
-            _inActiveRpc = true;
-            _rpcBroadcastQueue.Clear();
-            EntityCallResult result;
-            try
-            {
-                result = await grainRef.HandleCallAsync(call);
-            }
-            finally
-            {
-                _inActiveRpc = false;
-            }
+            var result = await grainRef.HandleCallAsync(call);
 
             // Nothing ran and no entity sequence was consumed: the answer goes out at once, with
             // no sequence comparison that could defer it or mistake it for a lost subscription.
             if (result.AlreadyApplied)
             {
-                AppendPrecedingOps(GetOrCreateEntityState(entityId, stateTypeName), entityId, stateTypeName, allOps);
+                AppendPrecedingOps(entityId, stateTypeName, crossEntityCalls: null, allOps);
                 allOps.Add(AlreadyAppliedOp(entityId, stateTypeName, requestId));
-                MergeOutgoingBatch(allOps);
+                // Applied by a run that could not tell its number.
+                await OnSequencesMissingAsync(_unanswered.Missing, entityId, stateTypeName, call, $"An answer from {entityId} was lost");
                 return false;
             }
 
@@ -1222,30 +1403,30 @@ namespace SharedMeta.Server.Core.Session
 
             // Collect preceding broadcasts queued during RPC + drain held.
             // Append directly to allOps to avoid an intermediate List<SessionOp> per RPC.
-            AppendPrecedingOps(state, entityId, stateTypeName, allOps);
+            AppendPrecedingOps(entityId, stateTypeName, call.IsCrossOptimistic ? result.CrossEntityCalls : null, allOps);
+
+            if (call.IsCrossOptimistic)
+                await OnSequencesMissingAsync(result.MissingTargetSequences, entityId, stateTypeName, call,
+                    $"An answer to {entityId} from an entity it called was lost");
 
             if (result.CallerNotSubscribed
                 && !await TryRepairLostSubscriptionAsync(entityId, stateTypeName, grainRef, state, result.EntitySequenceNumber))
             {
                 // The client missed operations the entity never sent it, so this call's result
                 // can't be applied on top of its view — a Server-mode replay would run against
-                // stale state. Fail it instead and have the client re-subscribe: the snapshot it
-                // gets already contains this call. Deferring would park it on a gap nothing fills.
+                // stale state. Deferring would park it on a gap nothing fills.
+                LoseSession($"{entityId} had lost the player's subscription");
+                // An idempotent call is sent again in the next session and answered from its mark.
+                if (IsIdempotentCall(call)) return true;
                 allOps.Add(new SessionOp
                 {
                     EntityId = entityId,
                     RequestId = requestId,
                     Error = $"Subscription to entity {entityId} was lost on the server. The call was applied; " +
-                            "the client is reloading the entity's state.",
+                            "a new session gets the entity's state.",
                     OpBytes = ReadOnlyMemory<byte>.Empty,
                     StateTypeId = StateTypeIdOf(stateTypeName),
                 });
-                MergeOutgoingBatch(allOps);
-                var notice = new SessionNotice
-                {
-                    SubscriptionLost = new SubscriptionLostNotice { EntityId = entityId, StateTypeId = StateTypeIdOf(stateTypeName) },
-                };
-                await _observerManager.Notify(o => o.OnNotice(notice));
                 return false;
             }
 
@@ -1270,8 +1451,46 @@ namespace SharedMeta.Server.Core.Session
                 Result = result,
                 OriginalCall = call
             });
-            MergeOutgoingBatch(allOps);
+            // A run that failed takes a number as well, and only its answer, now lost, carried it.
+            await OnSequencesMissingAsync(_unanswered.Missing, entityId, stateTypeName, call, $"An answer from {entityId} was lost");
             return true;
+        }
+
+        private bool IsIdempotentCall(RpcCall call)
+            => call.CallCounter > 0 && call.ClientInstanceId != Guid.Empty && call.CallerId != null
+               && _serverSignature?.GetMethodEntry(call.MethodId) is { Idempotent: true };
+
+        /// <summary>
+        /// The call took sequence numbers this session never saw: on its entity, and for a
+        /// CrossOptimistic call, whose caller gets no broadcasts of it, on any entity it reached. The
+        /// next operation there would wait for the gap forever. After a lost answer the session ends.
+        /// After a failed write, which hits everyone at once while the storage has trouble, the client
+        /// reloads the entities; the new snapshots carry the numbers.
+        /// </summary>
+        private async Task OnSequencesMissingAsync(MissingSequences missing, string entityId, string stateTypeName, RpcCall call, string reason)
+        {
+            if (missing == MissingSequences.None) return;
+            if (missing == MissingSequences.AnswerLost)
+            {
+                LoseSession(reason);
+                return;
+            }
+            if (!call.IsCrossOptimistic)
+            {
+                await NotifySubscriptionLostAsync(entityId, stateTypeName);
+                return;
+            }
+            foreach (var sub in AllSubscriptions().ToList())
+                await NotifySubscriptionLostAsync(sub.EntityId, sub.StateTypeName);
+        }
+
+        private Task NotifySubscriptionLostAsync(string entityId, string stateTypeName)
+        {
+            var notice = new SessionNotice
+            {
+                SubscriptionLost = new SubscriptionLostNotice { EntityId = entityId, StateTypeId = StateTypeIdOf(stateTypeName) },
+            };
+            return _observerManager.Notify(o => o.OnNotice(notice));
         }
 
         private SessionOp AlreadyAppliedOp(string entityId, string stateTypeName, long requestId) => new()
@@ -1343,10 +1562,27 @@ namespace SharedMeta.Server.Core.Session
         /// directly onto <paramref name="allOps"/>. Replaces the prior pattern that allocated
         /// a fresh List per RPC just to merge into <paramref name="allOps"/>.
         /// </summary>
-        private void AppendPrecedingOps(EntityOrderingState state, string entityId, string stateTypeName, List<SessionOp> allOps)
+        /// <remarks>
+        /// Other entities move on as well: by their broadcasts and by the numbers in
+        /// <paramref name="crossEntityCalls"/>. What was held or deferred behind those is due now, and
+        /// a later broadcast alone would not release it.
+        /// </remarks>
+        private void AppendPrecedingOps(string entityId, string stateTypeName, List<CrossEntityOperationInfo>? crossEntityCalls, List<SessionOp> allOps)
         {
-            AppendBuiltPrecedingOps(allOps);
-            DrainAndResolve(state, entityId, stateTypeName);
+            AppendQueuedBroadcasts(allOps);
+            DrainAndResolve(GetOrCreateEntityState(entityId, stateTypeName), entityId, stateTypeName);
+            if (crossEntityCalls != null)
+            {
+                foreach (var crossCall in crossEntityCalls)
+                {
+                    if (crossCall.EntitySequenceNumber <= 0) continue;
+                    var crossStateType = ResolveCrossCallStateType(crossCall.EntityId, crossCall.MethodId);
+                    if (TryGetSubscription(crossCall.EntityId, crossStateType, out _))
+                        DrainAndResolve(GetOrCreateEntityState(crossCall.EntityId, crossStateType), crossCall.EntityId, crossStateType);
+                }
+            }
+            // Before the caller adds the call's result, which comes after all of these.
+            MergeOutgoingBatch(allOps);
         }
 
         // ── RPC ordering stash helpers ───────────────────────────────────
@@ -1359,6 +1595,7 @@ namespace SharedMeta.Server.Core.Session
         private void ResetRpcOrderingState()
         {
             _orderingBuffer.Reset();
+            _unanswered = default;
             StopStallClock();
         }
 
@@ -1384,6 +1621,7 @@ namespace SharedMeta.Server.Core.Session
         // A timer, not a check on the next request: a client that stopped sending must still be
         // told, and its session closed after MaxStallDuration. Each stage is sent once per gap;
         // when a drain moves the baseline but a later id is still missing, that is a new gap.
+        // A call at the head that got no answer holds the order the same way, and each tick runs it.
 
         private IGrainTimer? _stallTimer;
         private StallStage _stallStageSent;
@@ -1437,6 +1675,10 @@ namespace SharedMeta.Server.Core.Session
                 _stallStageSent = stage;
                 await PushStallNotification(stage, elapsed);
             }
+
+            // Last: it can take as long as a grain call may, and the notices above must not wait for it.
+            if (_unanswered.RequestId != 0 && _unanswered.TicksToSkip-- <= 0)
+                await RunUnansweredRequestAsync();
         }
 
         /// <summary>After a dispatch: report a closed gap, or restart the clock for the next one.</summary>
@@ -1498,25 +1740,9 @@ namespace SharedMeta.Server.Core.Session
                 await _observerManager.Notify(o => o.OnSessionTerminated(code, reason));
             }
             catch { /* best effort */ }
-            _observerManager.Clear();
 
-            // The next StartNew finds no current session and would carry these subscriptions over.
-            foreach (var sub in AllSubscriptions())
-            {
-                try { await sub.GrainRef.UnsubscribeAsync(_playerId); }
-                catch { /* best effort */ }
-            }
-            _subscribedEntities.Clear();
-
-            // Drop session state — client must reconnect (will get IsNewSession=true).
-            ResetRpcOrderingState();
             _previousSessionIds.Add(_currentSessionId);
-            _currentSessionId = Guid.Empty;
-            ReleaseAndClearPendingPackets();
-            ReleaseAndClearEntityStates();
-            ReleaseAndClearDeferredResponses();
-            ReleaseAndClearRpcBroadcastQueue();
-            _sequenceNumber = 0;
+            await CloseSessionAsync();
 
             _logger.LogWarning("[Session] Session terminated for player {Player}: {Reason}", _playerId, reason);
         }
@@ -1582,6 +1808,10 @@ namespace SharedMeta.Server.Core.Session
 
         public async Task ReceiveBroadcastAsync(string entityId, string stateTypeName, EntityBroadcast broadcast, long entitySequenceNumber)
         {
+            // From an entity the player has left, or had open in an ended session, that has not heard of
+            // it. Kept, it would reach the client of the next session.
+            if (!IsFollowed(entityId, stateTypeName)) return;
+
             var state = GetOrCreateEntityState(entityId, stateTypeName);
 
             if (_inActiveRpc)
@@ -1628,6 +1858,12 @@ namespace SharedMeta.Server.Core.Session
             // Flush all buffered operations as one batch to the client
             await FlushOutgoingBatch();
         }
+
+        // The entity starts to send before its snapshot arrives and the subscription is recorded.
+        private bool IsFollowed(string entityId, string stateTypeName)
+            => TryGetSubscription(entityId, stateTypeName, out _)
+               || (_entityStates.TryGetValue(entityId, out var byType)
+                   && byType.TryGetValue(stateTypeName, out var state) && state.PendingSnapshots > 0);
 
         /// <summary>
         /// Buffer a broadcast as a SessionOp for batch delivery. No session-level sequence assigned
@@ -1716,16 +1952,14 @@ namespace SharedMeta.Server.Core.Session
         }
 
         /// <summary>
-        /// Append preceding operations (broadcasts queued during active RPC) directly onto
+        /// Moves the broadcasts queued during active RPC, and what they release, onto
         /// <paramref name="allOps"/>. Applies per-entity ordering: in-order broadcasts append,
         /// out-of-order ones go to state.HeldBroadcasts, duplicates drop.
         /// </summary>
-        private void AppendBuiltPrecedingOps(List<SessionOp> allOps)
+        private void AppendQueuedBroadcasts(List<SessionOp> allOps)
         {
             if (_rpcBroadcastQueue.Count == 0) return;
 
-            // Sort the queue in place — _rpcBroadcastQueue is cleared by the outer caller
-            // after this method runs (see ExecuteOneCallAsync / finally block in the RPC handler).
             if (_rpcBroadcastQueue.Count > 1)
                 _rpcBroadcastQueue.Sort(QueuedBroadcastByEntityThenSequence);
 
@@ -1745,6 +1979,16 @@ namespace SharedMeta.Server.Core.Session
                 }
                 // else: duplicate / old — drop, GC reclaims.
             }
+
+            for (int i = 0; i < _rpcBroadcastQueue.Count; i++)
+            {
+                var b = _rpcBroadcastQueue[i];
+                // Sorted by entity.
+                if (i > 0 && _rpcBroadcastQueue[i - 1].EntityId == b.EntityId && _rpcBroadcastQueue[i - 1].StateTypeName == b.StateTypeName) continue;
+                DrainAndResolve(GetOrCreateEntityState(b.EntityId, b.StateTypeName), b.EntityId, b.StateTypeName);
+            }
+            _rpcBroadcastQueue.Clear();
+            MergeOutgoingBatch(allOps);
         }
 
         /// <summary>

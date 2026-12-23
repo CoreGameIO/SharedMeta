@@ -140,6 +140,8 @@ public class MetaGameClient : IDisposable
             ConnectionHealth = _connectionHealth,
             ClientSignature = GameServiceDiscoveryBase.ClientSignature,
             AccessTokenSource = tokens,
+            // The player goes on without a network: moves are kept in memory and sent when it is back.
+            Offline = new OfflineQueueOptions(),
             Telemetry = { CallObserver = _callObserver }
         });
 

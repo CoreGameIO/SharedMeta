@@ -82,6 +82,10 @@ namespace SharedMeta.Client.Network
         private bool _isConnected;
         private bool _isSessionConnected;
         private CancellationTokenSource? _pollCts;
+        // The number of the latest poll loop, the ones before it are ending, and of the first one of the
+        // current session.
+        private int _pollLoop;
+        private int _firstLoopOfSession;
 
         public string ConnectionId => _connectionId;
         public bool IsConnected => _isConnected;
@@ -89,9 +93,8 @@ namespace SharedMeta.Client.Network
         public event Action<SessionResponse>? OnBatch;
         public event Action<SessionNotice>? OnNotice;
         public event Action<string>? OnSessionTerminated;
-        // Server-push reconnect is a SignalR-only capability today: only the hub transports
-        // wire RequireSessionReconnect. This transport never raises it, so a server restart
-        // is not recovered here — the event exists purely to satisfy IConnection.
+        // The server has no separate message for this on this transport: it arrives as
+        // OnSessionTerminated, which the client answers the same way.
 #pragma warning disable CS0067 // never raised, by the above
         public event Action<string>? OnRequireSessionReconnect;
 #pragma warning restore CS0067
@@ -178,7 +181,7 @@ namespace SharedMeta.Client.Network
             if (response.Success)
             {
                 _isSessionConnected = true;
-                StartPollLoop();
+                StartPollLoop(response.IsNewSession);
             }
 
             return new ConnectionSessionConnectResult
@@ -237,6 +240,7 @@ namespace SharedMeta.Client.Network
                 LastDispatchedRequestId = response.LastDispatchedRequestId,
                 OfflineTimeWindowTicks = response.OfflineTimeWindowTicks,
                 LastClientTimeTicks = response.LastClientTimeTicks,
+                AppliedCrossCalls = response.AppliedCrossCalls,
                 IsPermanentFailure = response.IsPermanentFailure,
             };
         }
@@ -324,11 +328,15 @@ namespace SharedMeta.Client.Network
 
         #region Poll Loop
 
-        private void StartPollLoop()
+        // The loop before is not cancelled: its request can already be on the way back with messages, which
+        // the server sends once. It hands them over and ends.
+        private void StartPollLoop(bool newSession)
         {
-            StopPollLoop();
-            _pollCts = new CancellationTokenSource();
-            RunPollLoop(_pollCts.Token);
+            _pollCts ??= new CancellationTokenSource();
+            var loop = _pollLoop + 1;
+            if (newSession) _firstLoopOfSession = loop;
+            _pollLoop = loop;
+            RunPollLoop(loop, _pollCts.Token);
         }
 
         private void StopPollLoop()
@@ -341,12 +349,12 @@ namespace SharedMeta.Client.Network
             }
         }
 
-        private async void RunPollLoop(CancellationToken ct)
+        private async void RunPollLoop(int loop, CancellationToken ct)
         {
             var retryDelay = _options.InitialRetryDelay;
             var consecutiveErrors = 0;
 
-            while (!ct.IsCancellationRequested && _isConnected)
+            while (!ct.IsCancellationRequested && _isConnected && loop == _pollLoop)
             {
                 try
                 {
@@ -355,7 +363,7 @@ namespace SharedMeta.Client.Network
 
                     var pollResponse = JsonConvert.DeserializeObject<UnityPollResponse>(responseText, JsonSettings);
 
-                    if (consecutiveErrors > 0)
+                    if (consecutiveErrors > 0 && loop == _pollLoop)
                     {
                         MetaLog.Info("[UnityHttp] Poll recovered after errors");
                         OnReconnected?.Invoke();
@@ -365,6 +373,12 @@ namespace SharedMeta.Client.Network
                     retryDelay = _options.InitialRetryDelay;
 
                     if (pollResponse == null) continue;
+                    // The numbers of the last session's packets mean other packets in this one.
+                    if (loop < _firstLoopOfSession)
+                    {
+                        pollResponse.Notices = null;
+                        pollResponse.Broadcasts = null;
+                    }
 
                     // Notices first: a permission change in the same poll is then in force before
                     // any handler run by the broadcasts below issues a gated call.
@@ -386,9 +400,14 @@ namespace SharedMeta.Client.Network
                     if (pollResponse.SessionTerminated != null)
                     {
                         MetaLog.Warning($"[UnityHttp] Session terminated: {pollResponse.SessionTerminated}");
+                        // Not the end of the polling: it can be about the session that this one replaced,
+                        // and the client decides what to do about any other.
                         OnSessionTerminated?.Invoke(pollResponse.SessionTerminated);
-                        return;
                     }
+                }
+                catch (Exception) when (loop != _pollLoop)
+                {
+                    return;
                 }
                 catch (HttpGoneException)
                 {

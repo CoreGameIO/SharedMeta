@@ -209,6 +209,90 @@ public class OfflineWalStorageTests : IDisposable
         Assert.Null(storage.LoadHeader("p"));
     }
 
+    [Fact]
+    public void CrossCalls_SurviveInEntriesAndCheckpoints()
+    {
+        using (var storage = new FileOfflineStorage(_tempDir))
+        {
+            var entry = Entry(1);
+            entry.IsCrossOptimistic = true;
+            entry.CrossCalls = new List<OfflineWalCrossCall>
+            {
+                new() { Path = "0.0", EntityId = "e1", StateTypeName = "S1", MethodId = 7, ArgsBytes = [1, 2], ResultBytes = [3] },
+                new() { Path = "0", EntityId = "e2", StateTypeName = "S2", MethodId = 8 },
+            };
+            storage.AppendWalEntry("p", entry);
+            storage.AppendWalEntry("p", Entry(2));
+            storage.SaveCheckpoint("p", new OfflineEntityCheckpoint
+            {
+                EntityId = "e2",
+                StateTypeName = "S2",
+                AppliedCrossCalls = new AppliedCrossCalls
+                {
+                    CallCounter = 5,
+                    Calls = { new AppliedCrossCall { Path = "0", MethodId = 8, ArgsCrc = 77, ResultBytes = [9] } },
+                },
+            });
+            storage.SaveCheckpoint("p", new OfflineEntityCheckpoint { EntityId = "e3", StateTypeName = "S2" });
+        }
+
+        using var reopened = new FileOfflineStorage(_tempDir);
+        var entries = reopened.LoadWalEntries("p");
+        Assert.True(entries[0].IsCrossOptimistic);
+        Assert.Equal(
+            new[] { ("0.0", "e1", "S1", 7, "0102", "03"), ("0", "e2", "S2", 8, "", "") },
+            entries[0].CrossCalls!.Select(c => (c.Path, c.EntityId, c.StateTypeName, (int)c.MethodId,
+                Convert.ToHexString(c.ArgsBytes), Convert.ToHexString(c.ResultBytes))));
+        Assert.False(entries[1].IsCrossOptimistic);
+        Assert.Null(entries[1].CrossCalls);
+
+        var applied = reopened.LoadCheckpoint("p", "e2", "S2")!.AppliedCrossCalls!;
+        Assert.Equal(5, applied.CallCounter);
+        var call = Assert.Single(applied.Calls);
+        Assert.Equal(("0", 8, 77u, 9), (call.Path, call.MethodId, call.ArgsCrc, call.ResultBytes[0]));
+        Assert.Null(reopened.LoadCheckpoint("p", "e3", "S2")!.AppliedCrossCalls);
+    }
+
+    [Fact]
+    public void EntrySavedAgain_ReplacesTheFirstOne()
+    {
+        using var storage = new FileOfflineStorage(_tempDir);
+        for (int i = 1; i <= 3; i++) storage.AppendWalEntry("p", Entry(i));
+        var again = Entry(2);
+        again.EntityId = "again";
+        storage.AppendWalEntry("p", again);
+
+        var entries = storage.LoadWalEntries("p");
+        Assert.Equal(new long[] { 1, 2, 3 }, entries.Select(e => e.CallCounter));
+        Assert.Equal("again", entries[1].EntityId);
+    }
+
+    /// <summary>The game closes the storage while the network's threads still save calls or answers.</summary>
+    [Fact(Timeout = 30_000)]
+    public async Task StorageClosedWhileCallsAreBeingSaved_DoesNotThrow()
+    {
+        for (var round = 0; round < 30; round++)
+        {
+            var storage = new FileOfflineStorage(Path.Combine(_tempDir, $"r{round}"));
+            var stop = false;
+            var writers = Enumerable.Range(0, 6).Select(w => Task.Run(() =>
+            {
+                for (long i = 1; !Volatile.Read(ref stop); i++)
+                {
+                    storage.AppendWalEntry("p", Entry(w * 1_000_000 + i));
+                    if (i % 8 == 0) storage.RewriteWalEntries("p", Array.Empty<OfflineWalEntry>());
+                }
+            })).ToArray();
+            await Task.Delay(5);
+
+            storage.Dispose();
+
+            await Task.Delay(2);
+            Volatile.Write(ref stop, true);
+            await Task.WhenAll(writers);
+        }
+    }
+
     private static OfflineWalEntry Entry(long counter) => new()
     {
         CallCounter = counter,

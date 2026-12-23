@@ -68,6 +68,41 @@ public class TestClusterFixture : IAsyncLifetime
     /// </summary>
     public ExecutionModeProvider ExecutionModeProvider => SiloConfigurator.SharedModeProvider;
 
+    /// <summary>
+    /// Persistence policy of every silo until disposed. Tests of the shared cluster run one at a time.
+    /// </summary>
+    public IDisposable UsePersistencePolicy(PersistencePolicy policy)
+        => new OptionScope<EntityGrainOptions, PersistencePolicy>(SiloConfigurator.EntityOptions, o => o.PersistencePolicy, (o, v) => o.PersistencePolicy = v, policy);
+
+    /// <summary>How long every entity repeats a hop that got no answer, until disposed.</summary>
+    public IDisposable UseUnansweredCrossCallTimeout(TimeSpan timeout)
+        => new OptionScope<EntityGrainOptions, TimeSpan>(SiloConfigurator.EntityOptions, o => o.UnansweredCrossCallTimeout, (o, v) => o.UnansweredCrossCallTimeout = v, timeout);
+
+    /// <summary>Stall limit of every session until disposed.</summary>
+    public IDisposable UseMaxStallDuration(TimeSpan limit)
+        => new OptionScope<SessionManagerOptions, TimeSpan>(SiloConfigurator.SessionOptions, o => o.MaxStallDuration, (o, v) => o.MaxStallDuration = v, limit);
+
+    private sealed class OptionScope<TOptions, TValue> : IDisposable
+    {
+        private readonly List<(TOptions Options, TValue Value)> _before = new();
+        private readonly Action<TOptions, TValue> _set;
+
+        public OptionScope(IEnumerable<TOptions> all, Func<TOptions, TValue> get, Action<TOptions, TValue> set, TValue value)
+        {
+            _set = set;
+            foreach (var options in all)
+            {
+                _before.Add((options, get(options)));
+                set(options, value);
+            }
+        }
+
+        public void Dispose()
+        {
+            foreach (var (options, value) in _before) _set(options, value);
+        }
+    }
+
     public async Task InitializeAsync()
     {
         var builder = new TestClusterBuilder();
@@ -149,11 +184,15 @@ public class TestClusterFixture : IAsyncLifetime
         /// </summary>
         internal static readonly ExecutionModeProvider SharedModeProvider = new();
 
+        internal static readonly System.Collections.Concurrent.ConcurrentBag<EntityGrainOptions> EntityOptions = new();
+        internal static readonly System.Collections.Concurrent.ConcurrentBag<SessionManagerOptions> SessionOptions = new();
+
         public void Configure(ISiloBuilder siloBuilder)
         {
             siloBuilder
                 // "Default" is the counting pass-through registered below.
                 .AddMemoryGrainStorage("DefaultMemory")
+                .AddIncomingGrainCallFilter<LostAnswerFilter>()
                 // Surface Error-level diagnostics from server-side framework code (EntityGrain,
                 // MetaProviderBase, SessionManagerGrain) to the test console. Default DI logging
                 // returns NullLogger, which silently dropped every ProviderCallError — that's
@@ -177,6 +216,8 @@ public class TestClusterFixture : IAsyncLifetime
                     {
                         o.SubscriberTtl = TimeSpan.FromMinutes(5);
                         o.DeepDesyncMode = DeepDesyncMode.Forced;
+                        o.UnansweredCrossCallTimeout = TimeSpan.FromSeconds(4);
+                        EntityOptions.Add(o);
                     });
 
                     // Force-enable RPC reordering at the session manager so the in-process
@@ -191,6 +232,8 @@ public class TestClusterFixture : IAsyncLifetime
                         o.HardStallNotifyTimeout = TimeSpan.FromMilliseconds(800);
                         o.MaxStallDuration = TimeSpan.FromSeconds(30);
                         o.StallTickInterval = TimeSpan.FromMilliseconds(100);
+                        o.UnansweredCallTimeout = TimeSpan.FromSeconds(4);
+                        SessionOptions.Add(o);
                     });
 
                     // Register execution mode provider (shared with tests)

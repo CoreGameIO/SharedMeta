@@ -161,7 +161,57 @@ namespace SharedMeta.Client.Network
             if (op.IsFailureResync) RaiseStateResync(op);
         }
 
+        // Broadcasts of an entity that is being opened: some come before the answer with its snapshot,
+        // others while its configs are loaded. Null once they are delivered as they come.
+        private System.Collections.Generic.List<SessionOp>? _kept;
+        private readonly object _keptLock = new();
+
+        /// <summary>Keeps the broadcasts that come from now on until <see cref="StartDelivery"/>.</summary>
+        internal void KeepBroadcasts()
+        {
+            lock (_keptLock) _kept ??= new System.Collections.Generic.List<SessionOp>();
+        }
+
+        /// <summary>Delivers the kept broadcasts that the entity's snapshot does not contain, and from now on every one at once.</summary>
+        internal void StartDelivery()
+        {
+            while (true)
+            {
+                System.Collections.Generic.List<SessionOp> kept;
+                lock (_keptLock)
+                {
+                    if (_kept == null) return;
+                    if (_kept.Count == 0)
+                    {
+                        _kept = null;
+                        return;
+                    }
+                    kept = _kept;
+                    _kept = new System.Collections.Generic.List<SessionOp>();
+                }
+                foreach (var sessionOp in kept)
+                {
+                    if (InSnapshot(sessionOp)) continue;
+                    try { DeliverBroadcast(sessionOp); }
+                    catch (Exception ex) { SharedMeta.Core.Logging.MetaLog.Error($"[DispatcherNetworkAdapter] Broadcast of '{_entityId}' failed: {ex.Message}", ex); }
+                }
+            }
+        }
+
         private void HandleBroadcast(SessionOp sessionOp)
+        {
+            lock (_keptLock)
+            {
+                if (_kept != null)
+                {
+                    _kept.Add(sessionOp);
+                    return;
+                }
+            }
+            DeliverBroadcast(sessionOp);
+        }
+
+        private void DeliverBroadcast(SessionOp sessionOp)
         {
             var op = UnpackOp(sessionOp);
             if (op.IsFailureResync)
@@ -279,16 +329,19 @@ namespace SharedMeta.Client.Network
 
         // Wire round trip of one call, reported once it settles. The call context was set by the
         // generated API client on this flow before the call reached the adapter.
-        private async Task<SessionOp> SendTrackedAsync(RpcCall call, RpcCallFlags flags = RpcCallFlags.None, CancellationToken cancellationToken = default)
+        private async Task<SessionOp> SendTrackedAsync(RpcCall call, RpcCallFlags flags = RpcCallFlags.None, CancellationToken cancellationToken = default,
+            System.Collections.Generic.IReadOnlyList<CrossEntityLocalResult>? crossCalls = null)
         {
             var context = SharedMeta.Core.Diagnostics.MetaCallContext.Current;
             long start = System.Diagnostics.Stopwatch.GetTimestamp();
             SessionOp sessionOp;
             try
             {
-                sessionOp = cancellationToken.CanBeCanceled
-                    ? await _dispatcher.SendAsync(_entityId, call, _stateTypeName, flags, cancellationToken)
-                    : await _dispatcher.SendAsync(_entityId, call, _stateTypeName, flags);
+                sessionOp = crossCalls != null
+                    ? await _dispatcher.SendAsync(_entityId, call, _stateTypeName, flags, crossCalls)
+                    : cancellationToken.CanBeCanceled
+                        ? await _dispatcher.SendAsync(_entityId, call, _stateTypeName, flags, cancellationToken)
+                        : await _dispatcher.SendAsync(_entityId, call, _stateTypeName, flags);
             }
             catch
             {
@@ -425,7 +478,14 @@ namespace SharedMeta.Client.Network
         public Task<VoidCallResponse> CallVoidAsync(ushort methodId, ReadOnlyMemory<byte> args, bool isCrossOptimistic = false, long serverTimeTicks = 0, PayloadDebug? debug = null, RpcCallFlags flags = RpcCallFlags.None)
             => CallVoidAsync(methodId, args, isCrossOptimistic, serverTimeTicks, debug, flags, CancellationToken.None);
 
-        public async Task<VoidCallResponse> CallVoidAsync(ushort methodId, ReadOnlyMemory<byte> args, bool isCrossOptimistic, long serverTimeTicks, PayloadDebug? debug, RpcCallFlags flags, CancellationToken cancellationToken)
+        public Task<VoidCallResponse> CallVoidAsync(ushort methodId, ReadOnlyMemory<byte> args, bool isCrossOptimistic, long serverTimeTicks, PayloadDebug? debug, RpcCallFlags flags, CancellationToken cancellationToken)
+            => SendVoidAsync(methodId, args, isCrossOptimistic, serverTimeTicks, debug, flags, cancellationToken, crossCalls: null);
+
+        public Task<VoidCallResponse> CallCrossOptimisticVoidAsync(ushort methodId, ReadOnlyMemory<byte> args, System.Collections.Generic.IReadOnlyList<CrossEntityLocalResult> crossCalls, long serverTimeTicks, RpcCallFlags flags)
+            => SendVoidAsync(methodId, args, isCrossOptimistic: true, serverTimeTicks, debug: null, flags, CancellationToken.None, crossCalls);
+
+        private async Task<VoidCallResponse> SendVoidAsync(ushort methodId, ReadOnlyMemory<byte> args, bool isCrossOptimistic, long serverTimeTicks, PayloadDebug? debug, RpcCallFlags flags, CancellationToken cancellationToken,
+            System.Collections.Generic.IReadOnlyList<CrossEntityLocalResult>? crossCalls)
         {
             ThrowIfDisposed(methodId);
 
@@ -439,7 +499,7 @@ namespace SharedMeta.Client.Network
                 Debug = debug
             };
 
-            var sessionOp = await SendTrackedAsync(call, flags, cancellationToken);
+            var sessionOp = await SendTrackedAsync(call, flags, cancellationToken, crossCalls);
 
             if (sessionOp.HasError)
             {
@@ -474,7 +534,14 @@ namespace SharedMeta.Client.Network
         public Task<ByteCallResponse> CallBytesAsync(ushort methodId, ReadOnlyMemory<byte> args, bool isCrossOptimistic = false, long serverTimeTicks = 0, PayloadDebug? debug = null, RpcCallFlags flags = RpcCallFlags.None)
             => CallBytesAsync(methodId, args, isCrossOptimistic, serverTimeTicks, debug, flags, CancellationToken.None);
 
-        public async Task<ByteCallResponse> CallBytesAsync(ushort methodId, ReadOnlyMemory<byte> args, bool isCrossOptimistic, long serverTimeTicks, PayloadDebug? debug, RpcCallFlags flags, CancellationToken cancellationToken)
+        public Task<ByteCallResponse> CallBytesAsync(ushort methodId, ReadOnlyMemory<byte> args, bool isCrossOptimistic, long serverTimeTicks, PayloadDebug? debug, RpcCallFlags flags, CancellationToken cancellationToken)
+            => SendBytesAsync(methodId, args, isCrossOptimistic, serverTimeTicks, debug, flags, cancellationToken, crossCalls: null);
+
+        public Task<ByteCallResponse> CallCrossOptimisticBytesAsync(ushort methodId, ReadOnlyMemory<byte> args, System.Collections.Generic.IReadOnlyList<CrossEntityLocalResult> crossCalls, long serverTimeTicks, RpcCallFlags flags)
+            => SendBytesAsync(methodId, args, isCrossOptimistic: true, serverTimeTicks, debug: null, flags, CancellationToken.None, crossCalls);
+
+        private async Task<ByteCallResponse> SendBytesAsync(ushort methodId, ReadOnlyMemory<byte> args, bool isCrossOptimistic, long serverTimeTicks, PayloadDebug? debug, RpcCallFlags flags, CancellationToken cancellationToken,
+            System.Collections.Generic.IReadOnlyList<CrossEntityLocalResult>? crossCalls)
         {
             ThrowIfDisposed(methodId);
 
@@ -488,7 +555,7 @@ namespace SharedMeta.Client.Network
                 Debug = debug
             };
 
-            var sessionOp = await SendTrackedAsync(call, flags, cancellationToken);
+            var sessionOp = await SendTrackedAsync(call, flags, cancellationToken, crossCalls);
 
             if (sessionOp.HasError)
             {
@@ -670,8 +737,7 @@ namespace SharedMeta.Client.Network
                 if (match == serverOps.Count)
                 {
                     mismatches++;
-                    var localOnly = local.ResultType == null ? System.Array.Empty<byte>() : serializer.Pack(local.ResultType, local.Result!).ToArray();
-                    diagnostics?.OnCrossEntityResultMismatch(serviceName, methodAlias, local.EntityId, local.MethodId, System.Array.Empty<byte>(), localOnly);
+                    diagnostics?.OnCrossEntityResultMismatch(serviceName, methodAlias, local.EntityId, local.MethodId, System.Array.Empty<byte>(), local.ResultBytes);
                     SharedMeta.Core.Logging.MetaLog.Error(
                         $"[Desync] {serviceName}.{methodAlias}: cross-entity call {local.ServiceName}.{local.MethodName} on '{local.EntityId}' " +
                         "ran locally but the server made no matching call.");
@@ -685,17 +751,14 @@ namespace SharedMeta.Client.Network
                     server.ResultBytes.IsEmpty ? null : server.ResultBytes.ToArray());
 
                 if (local.ResultType == null) continue;
-                // Both serializers pack a null as the type's nil marker, which is what the server shipped.
-                var localBytes = serializer.Pack(local.ResultType, local.Result!);
-                if (localBytes.Span.SequenceEqual(server.ResultBytes.Span)) continue;
+                if (local.ResultBytes.AsSpan().SequenceEqual(server.ResultBytes.Span)) continue;
 
                 mismatches++;
                 var serverArray = server.ResultBytes.ToArray();
-                var localArray = localBytes.ToArray();
-                diagnostics?.OnCrossEntityResultMismatch(serviceName, methodAlias, server.EntityId, server.MethodId, serverArray, localArray);
+                diagnostics?.OnCrossEntityResultMismatch(serviceName, methodAlias, server.EntityId, server.MethodId, serverArray, local.ResultBytes);
                 SharedMeta.Core.Logging.MetaLog.Error(
                     $"[Desync] {serviceName}.{methodAlias}: cross-entity call {local.ServiceName}.{local.MethodName} on '{local.EntityId}' " +
-                    $"returned a different value locally ({localArray.Length} bytes) than on the server ({serverArray.Length} bytes).");
+                    $"returned a different value locally ({local.ResultBytes.Length} bytes) than on the server ({serverArray.Length} bytes).");
             }
             return mismatches;
         }

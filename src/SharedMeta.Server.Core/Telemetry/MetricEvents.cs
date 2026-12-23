@@ -71,6 +71,7 @@ namespace SharedMeta.Server.Core.Telemetry
                 MetaSessionEndReason.InactivityTimeout => "inactivity_timeout",
                 MetaSessionEndReason.ServerClose => "server_close",
                 MetaSessionEndReason.VersionRejected => "version_rejected",
+                MetaSessionEndReason.Lost => "lost",
                 _ => "other",
             };
         }

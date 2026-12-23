@@ -14,10 +14,10 @@ namespace Expedition.Shared
         [MetaMethod(Alias = "MarkAbandoned", Mode = ExecutionMode.Server, GenerateClientApi = false)]
         void MarkAbandoned();
 
-        [MetaMethod(Alias = "Move", Mode = ExecutionMode.CrossOptimistic)]
+        [MetaMethod(Alias = "Move", Mode = ExecutionMode.CrossOptimistic, Idempotent = true)]
         Task<MoveResult> Move(int dx, int dy);
 
-        [MetaMethod(Alias = "RemoveObstacle", Mode = ExecutionMode.CrossOptimistic)]
+        [MetaMethod(Alias = "RemoveObstacle", Mode = ExecutionMode.CrossOptimistic, Idempotent = true)]
         Task<bool> RemoveObstacle(int dx, int dy);
 
         /// <summary>Query: check if expedition is active (no subscription needed).</summary>

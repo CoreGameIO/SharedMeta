@@ -184,11 +184,10 @@ namespace SharedMeta.Core.Transport
         /// <summary>
         /// <see cref="SessionConnectRequest.Mode"/> was <see cref="SessionConnectMode.Resume"/>
         /// but the server doesn't recognize <see cref="SessionConnectRequest.SessionId"/>
-        /// (typical causes: server restarted without persistent session state, grain
-        /// idle-deactivated, sessionId was forged). Client should fire its
-        /// <c>IMetaSessionRecoveryHandler</c> to let the game decide the next step
-        /// (typically <c>SessionRecoveryAction.Reconnect</c> — issue a fresh
-        /// <see cref="SessionConnectMode.StartNew"/> and re-subscribe known entities).
+        /// (typical causes: the server that held the session went down, the session was ended,
+        /// sessionId was forged). Client should fire its <c>IMetaSessionRecoveryHandler</c> to let
+        /// the game decide the next step (by default <c>SessionRecoveryAction.Restart</c>: the game
+        /// starts over in a new session).
         /// </summary>
         SessionUnknown = 1,
 
@@ -345,5 +344,11 @@ namespace SharedMeta.Core.Transport
         /// replay is disabled.
         /// </summary>
         [Id(17), Key(17)] public long LastClientTimeTicks { get; set; }
+
+        /// <summary>
+        /// Part of a call made to another entity that this snapshot contains. Null when none, or when
+        /// the server does not report it.
+        /// </summary>
+        [Id(18), Key(18)] public AppliedCrossCalls? AppliedCrossCalls { get; set; }
     }
 }

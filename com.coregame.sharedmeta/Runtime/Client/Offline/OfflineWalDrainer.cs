@@ -200,7 +200,7 @@ namespace SharedMeta.Client
                         MethodId = entry.MethodId,
                         Payload = entry.Payload,
                         LastAcknowledgedSequence = lastAckSeq,
-                        IsCrossOptimistic = false,
+                        IsCrossOptimistic = entry.IsCrossOptimistic,
                         ServerTimeTicks = entry.ServerTimeTicks,
                         TraceParent = entry.TraceParent,
                         CallCounter = entry.CallCounter,

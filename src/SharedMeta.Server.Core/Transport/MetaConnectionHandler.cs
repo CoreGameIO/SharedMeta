@@ -21,7 +21,7 @@ namespace SharedMeta.Server.Core.Transport
     /// Knows about Orleans grains and ISessionManager.
     /// Transport-agnostic - receives IBroadcastSender for sending broadcasts.
     /// </summary>
-    public class MetaConnectionHandler : IMetaConnectionHandler, ISessionObserver
+    public class MetaConnectionHandler : IMetaConnectionHandler
     {
         private readonly string _connectionId;
         private readonly IGrainFactory _grainFactory;
@@ -43,7 +43,9 @@ namespace SharedMeta.Server.Core.Transport
         /// then skipped, matching pre-0.37.1 behaviour.
         /// </summary>
         private readonly IPlayerIdentityValidator? _identityValidator;
-        private ISessionObserver? _observerRef;
+        private volatile SessionObserver? _observer;
+        // Orleans holds observers weakly, and the notice that ends the previous session is still to come.
+        private SessionObserver? _previousObserver;
         private Timer? _observerRenewalTimer;
         private static readonly TimeSpan ObserverRenewalInterval = TimeSpan.FromSeconds(60);
 
@@ -72,6 +74,10 @@ namespace SharedMeta.Server.Core.Transport
 
         public string PlayerId { get; private set; } = string.Empty;
         public Guid SessionId { get; private set; }
+
+        // A call's answer and the grain's message can report the end of one session at the same time,
+        // while the client opens the next one. Held to compare SessionId and change it in one step.
+        private readonly object _sessionSync = new();
         public bool IsSessionConnected => PlayerId.Length > 0;
         /// <summary>
         /// Deep desync analysis for this connection's player. Resolved at SessionConnect and
@@ -374,6 +380,7 @@ namespace SharedMeta.Server.Core.Transport
                     AppliedCallCounter = v.AppliedCallCounter,
                     OfflineTimeWindowTicks = v.OfflineTimeWindowTicks,
                     LastClientTimeTicks = v.LastClientTimeTicks,
+                    AppliedCrossCalls = v.AppliedCrossCalls,
                 });
             }
             return wire;
@@ -523,10 +530,16 @@ namespace SharedMeta.Server.Core.Transport
                     _expectSelfSupersede = true;
 
                 // The grain attaches the observer inside ConnectAsync, so broadcasts can reach this
-                // handler before the call returns: drop the previous session's queue first, and keep
-                // one observer reference per connection (re-subscribing the same one is idempotent).
+                // handler before the call returns: turn away the previous session's messages and drop
+                // its queue first. A session keeps its observer (attaching the same one is idempotent).
+                var observer = _observer;
+                if (observer == null || observer.SessionId != effectiveSessionId)
+                {
+                    _previousObserver = observer;
+                    _observer = observer = new SessionObserver(this, effectiveSessionId);
+                    observer.Reference = _grainFactory.CreateObjectReference<ISessionObserver>(observer);
+                }
                 _broadcastSender.Reset();
-                _observerRef ??= _grainFactory.CreateObjectReference<ISessionObserver>(this);
                 var result = await grain.ConnectAsync(
                     effectiveSessionId,
                     request.LastAcknowledgedSequence,
@@ -535,7 +548,7 @@ namespace SharedMeta.Server.Core.Transport
                     await ResolveClaimsAsync(request.ClaimedSubscriptions, request.ClientSignatureHash),
                     request.ClientVersion,
                     request.ClientSignatureHash,
-                    _observerRef,
+                    observer.Reference,
                     request.ClientInstanceId);
 
                 if (result.Success)
@@ -549,14 +562,15 @@ namespace SharedMeta.Server.Core.Transport
                             Stopwatch.GetElapsedTime(previousSessionStart).TotalMilliseconds);
                     }
 
-                    SessionId = result.SessionId;
+                    lock (_sessionSync) SessionId = result.SessionId;
                     _sessionIdText = result.SessionId.ToString();
                     // Kept apart from PlayerId: a failed reconnect on this connection clears
                     // PlayerId, but the session that later ends still belongs to this player.
                     _sessionPlayerId = request.PlayerId;
+                    // A reason recorded so far is that of a previous session, or of this one, which goes on.
+                    Volatile.Write(ref _endReason, -1);
                     if (restarted || previousSessionText.Length == 0)
                     {
-                        Volatile.Write(ref _endReason, -1); // a reason recorded for the previous session is not this one's
                         _sessionStartTimestamp = Stopwatch.GetTimestamp();
                         _telemetry.SessionStarted(request.PlayerId, _sessionIdText, request.ClientVersion,
                             resumed: !result.IsNewSession);
@@ -742,7 +756,9 @@ namespace SharedMeta.Server.Core.Transport
                 // Subscribe has no RpcCall to carry the trace — the request context does (rare op).
                 using var __t = StartScope(SharedMetaActivities.SpanServerSubscribe, MetaCallOps.Subscribe,
                     null, request.EntityId, 0, stateType: stateTypeName, propagate: true);
-                var result = await grain.SubscribeToEntityAsync(SessionId, request.EntityId, stateTypeName, _clientVersion, _clientSignatureHash, _clientInstanceId);
+                var sessionId = SessionId;
+                var result = await grain.SubscribeToEntityAsync(sessionId, request.EntityId, stateTypeName, _clientVersion, _clientSignatureHash, _clientInstanceId);
+                if (result.SessionNotConnected) OnSessionNotFound(sessionId, result.Error!);
                 __t.Activity?.SetTag(SharedMetaActivities.TagResult, result.Success ? MetaCallResults.Success : MetaCallResults.Error);
 
                 _logger.HandlerSubscribe(PlayerId!, request.EntityId, result.Success);
@@ -766,6 +782,7 @@ namespace SharedMeta.Server.Core.Transport
                     LastDispatchedRequestId = result.LastDispatchedRequestId,
                     OfflineTimeWindowTicks = result.OfflineTimeWindowTicks,
                     LastClientTimeTicks = result.LastClientTimeTicks,
+                    AppliedCrossCalls = result.AppliedCrossCalls,
                     IsPermanentFailure = result.IsPermanentFailure || result.FeatureRequirement != null,
                 };
             }
@@ -805,6 +822,15 @@ namespace SharedMeta.Server.Core.Transport
             }
         }
 
+        private async Task<SessionResponse> RejectRequestAsync(RpcCallRequest request, string? stateType, string error)
+        {
+            var sessionId = SessionId;
+            var response = await SessionManagerGrainOrThrow.RejectRequestAsync(sessionId, request.RequestId,
+                request.EntityId ?? "", stateType ?? "", error, request.LastAcknowledgedSequence);
+            if (response.ErrorKind == SessionErrorKind.SessionNotConnected) OnSessionNotFound(sessionId, response.Error!);
+            return response;
+        }
+
         public async Task<SessionResponse> RpcCallAsync(RpcCallRequest request)
         {
             // End-to-end server-side timing, tagged by the server-resolved method once the
@@ -822,8 +848,7 @@ namespace SharedMeta.Server.Core.Transport
 
                 // Refusals below still pass through the session in the request's ordering turn.
                 Task<SessionResponse> Refuse(string error, string? stateType = null)
-                    => SessionManagerGrainOrThrow.RejectRequestAsync(SessionId, request.RequestId,
-                        request.EntityId ?? "", stateType ?? "", error, request.LastAcknowledgedSequence);
+                    => RejectRequestAsync(request, stateType, error);
 
                 if (string.IsNullOrEmpty(request.EntityId))
                 {
@@ -897,12 +922,12 @@ namespace SharedMeta.Server.Core.Transport
                 }
 
                 var effectiveCallCounter = _clientInstanceId == Guid.Empty ? 0 : request.CallCounter;
-                // Only genuinely Optimistic + Idempotent methods may use an entity's [OfflineReplay]
-                // historical time window; Server barriers and non-idempotent methods always stay
+                // Only methods the client runs itself, and only Idempotent ones, may use an entity's
+                // [OfflineReplay] historical time window; Server barriers and non-idempotent methods stay
                 // strictly bounded by MaxClientTimeSkew regardless of client-supplied flags.
                 var methodEntry = _serverSignature?.GetMethodEntry(serverMethodId);
                 var isOfflineTimeEligible = methodEntry != null
-                    && methodEntry.Mode == SharedMeta.Core.ExecutionMode.Optimistic
+                    && methodEntry.Mode is SharedMeta.Core.ExecutionMode.Optimistic or SharedMeta.Core.ExecutionMode.CrossOptimistic
                     && methodEntry.Idempotent;
                 var allowOfflineWindow = isOfflineTimeEligible
                     && (request.PreserveOfflineTime || effectiveCallCounter > 0);
@@ -929,13 +954,15 @@ namespace SharedMeta.Server.Core.Transport
                 __ctx = __t.Context;
                 call.TraceParent = __ctx.Trace.ToTraceParent();
 
+                var sessionId = SessionId;
                 var response = await grain.SendToEntityAsync(
                     request.EntityId,
                     stateTypeName,
                     request.RequestId,
                     call,
                     request.LastAcknowledgedSequence,
-                    SessionId).ConfigureAwait(false);
+                    sessionId).ConfigureAwait(false);
+                if (response.ErrorKind == SessionErrorKind.SessionNotConnected) OnSessionNotFound(sessionId, response.Error!);
 
                 if (response.Error != null)
                 {
@@ -999,8 +1026,7 @@ namespace SharedMeta.Server.Core.Transport
                 {
                     try
                     {
-                        return await SessionManagerGrainOrThrow.RejectRequestAsync(SessionId, request.RequestId,
-                            request.EntityId ?? "", "", ex.Message, request.LastAcknowledgedSequence);
+                        return await RejectRequestAsync(request, null, ex.Message);
                     }
                     catch (Exception rejectEx) when (IsTransient(rejectEx))
                     {
@@ -1020,13 +1046,7 @@ namespace SharedMeta.Server.Core.Transport
         }
 
         /// <summary>The grain hop failed without an answer from the session — safe to resend.</summary>
-        private static bool IsTransient(Exception ex)
-            => ex is TimeoutException
-            || ex is global::Orleans.Runtime.SiloUnavailableException
-            || ex is global::Orleans.Runtime.OrleansMessageRejectionException
-            || ex is global::Orleans.Runtime.GatewayTooBusyException
-            || ex is global::Orleans.Runtime.LimitExceededException
-            || ex is global::Orleans.Runtime.OrleansLifecycleCanceledException;
+        private static bool IsTransient(Exception ex) => IdempotentGrainCall.IsTransient(ex);
 
         public async Task<QueryCallResponse> QueryCallAsync(QueryCallRequest request)
         {
@@ -1529,7 +1549,7 @@ namespace SharedMeta.Server.Core.Transport
             try
             {
                 var grain = SessionManagerGrainOrThrow;
-                await grain.OnTransportDisconnectedAsync(SessionId);
+                await grain.OnTransportDisconnectedAsync(SessionId, _observer?.Reference);
             }
             catch (Exception ex)
             {
@@ -1539,11 +1559,12 @@ namespace SharedMeta.Server.Core.Transport
 
         private async Task RenewObserverAsync()
         {
-            if (!IsSessionConnected || _observerRef == null) return;
+            var observer = _observer?.Reference;
+            if (!IsSessionConnected || observer == null) return;
             try
             {
                 var grain = SessionManagerGrainOrThrow;
-                await grain.SetObserverAsync(SessionId, _observerRef);
+                await grain.SetObserverAsync(SessionId, observer);
             }
             catch (Exception ex)
             {
@@ -1553,16 +1574,60 @@ namespace SharedMeta.Server.Core.Transport
 
         #endregion
 
-        #region ISessionObserver (called by grain, [OneWay] fire-and-forget)
+        #region Messages of the session grain
 
-        public Task OnBatch(SessionResponse response)
+        /// <summary>
+        /// Receives the grain's messages about one session. They carry no session id and can arrive when
+        /// the connection already has the next session, which they must not reach.
+        /// </summary>
+        private sealed class SessionObserver : ISessionObserver
+        {
+            private readonly MetaConnectionHandler _handler;
+
+            public SessionObserver(MetaConnectionHandler handler, Guid sessionId)
+            {
+                _handler = handler;
+                SessionId = sessionId;
+            }
+
+            public Guid SessionId { get; }
+            public ISessionObserver? Reference { get; set; }
+
+            private bool IsCurrent => ReferenceEquals(_handler._observer, this);
+
+            public Task OnBatch(SessionResponse response)
+            {
+                if (IsCurrent) _handler.OnBatch(response);
+                return Task.CompletedTask;
+            }
+
+            public Task OnNotice(SessionNotice notice)
+            {
+                if (IsCurrent) _handler.OnNotice(notice);
+                return Task.CompletedTask;
+            }
+
+            public Task OnEntityDeactivating(string entityId)
+            {
+                if (IsCurrent) _handler._broadcastSender.SendEntityDeactivating(entityId);
+                return Task.CompletedTask;
+            }
+
+            public Task OnSessionTerminated(MetaSessionEndReason reason, string message)
+            {
+                if (IsCurrent) _handler.OnSessionTerminated(SessionId, reason, message);
+                else if (reason == MetaSessionEndReason.Superseded) _handler.OnPreviousSessionSuperseded(message);
+                return Task.CompletedTask;
+            }
+        }
+
+        private void OnBatch(SessionResponse response)
         {
             _logger.ObserverOnBatch(PlayerId, response.SequenceNumber, response.Operations.Count);
             _broadcastSender.SendBroadcast(response);
-            return Task.CompletedTask;
         }
 
-        public Task OnNotice(SessionNotice notice)
+        private void OnNotice(SessionNotice notice)
         {
             // The same message updates this connection's own copy and the client's. Adopting it here
             // is what makes a mid-session grant or revocation take effect without a reconnect —
@@ -1571,28 +1636,43 @@ namespace SharedMeta.Server.Core.Transport
                 AdoptPermissions(notice.Permissions, fromPush: true);
 
             _broadcastSender.SendNotice(notice);
-            return Task.CompletedTask;
         }
 
-        public Task OnEntityDeactivating(string entityId)
+        private void OnSessionTerminated(Guid sessionId, MetaSessionEndReason reason, string message)
         {
-            _broadcastSender.SendEntityDeactivating(entityId);
-            return Task.CompletedTask;
-        }
-
-        public Task OnSessionTerminated(MetaSessionEndReason reason, string message)
-        {
-            // This handler's own StartNew superseded its previous session: the notice is about
-            // the old session, and the new one on this connection carries on.
-            if (reason == MetaSessionEndReason.Superseded && _expectSelfSupersede)
-                _expectSelfSupersede = false;
-            else
+            if (reason != MetaSessionEndReason.Superseded)
             {
+                EndSession(sessionId, reason, message);
+                return;
+            }
+            RecordEndReason(reason);
+            ReleaseSession();
+            _broadcastSender.SendSessionTerminated(message);
+        }
+
+        // The client restarted its session on this connection. It waits for this notice, to tell it from
+        // one about another device.
+        private void OnPreviousSessionSuperseded(string message)
+        {
+            if (!_expectSelfSupersede) return;
+            _expectSelfSupersede = false;
+            _broadcastSender.SendSessionTerminated(message);
+        }
+
+        private void OnSessionNotFound(Guid sessionId, string message)
+            => EndSession(sessionId, MetaSessionEndReason.Lost, message);
+
+        // The client connects again: its Resume tells whether the session can go on.
+        private void EndSession(Guid sessionId, MetaSessionEndReason reason, string message)
+        {
+            lock (_sessionSync)
+            {
+                // Told already, or the client has connected again on this connection meanwhile.
+                if (sessionId == Guid.Empty || SessionId != sessionId) return;
                 RecordEndReason(reason);
                 ReleaseSession();
             }
-            _broadcastSender.SendSessionTerminated(message);
-            return Task.CompletedTask;
+            _broadcastSender.SendRequireSessionReconnect(message);
         }
 
         /// <summary>

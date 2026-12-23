@@ -2,7 +2,7 @@
 
 ## [0.56.0] - Unreleased
 
-Opt-in offline play: Optimistic calls keep working without a network, unsent calls survive session loss, and `[OfflineReplay]` states replay offline calls at their original time. Off by default; with `MetaClientOptions.Offline = null` and no `[OfflineReplay]`, behaviour is unchanged. Rebuild Shared and Server projects; new wire fields are optional in both directions.
+Opt-in offline play: Optimistic and CrossOptimistic calls keep working without a network, unsent calls survive session loss and app restarts, and `[OfflineReplay]` states replay offline calls at their original time. A lost session now starts the game over by default (see Changed). Rebuild Shared and Server projects; new wire fields are optional in both directions.
 
 ### Added
 
@@ -12,16 +12,39 @@ Opt-in offline play: Optimistic calls keep working without a network, unsent cal
 - Cancelling unsent non-Optimistic calls: `IClientDispatcher.SendAsync(..., CancellationToken)`, `INetwork.Call*Async(..., CancellationToken)`, `MetaClient.WithCallCancellation(ct)`. Optimistic calls ignore the token.
 - `[OfflineReplay(MaxWindowSeconds = 86_400)]` on a Private state: idempotent Optimistic calls keep their client time within the window (older ones run at the window start, future still bounded by `MaxClientTimeSkew`); a per-player watermark in `AppliedCallMarks` stops time running backwards (2 s jitter allowed). The snapshot carries the watermark (`LastClientTimeTicks`), so the client re-predicts queued calls at the time the server will use. `SHMETA_OFFLINE_REPLAY_SCOPE` error on Shared/Global states.
 - `EntityGrainOptions.MaxOfflineReplayWindowCap` caps the window cluster-wide; `TimeSpan.Zero` turns it off without a rebuild. Idempotency mark retention on such entities is raised to at least window + 1 h.
-- Persistent offline WAL and cold offline start (`OfflineQueueOptions.Storage`, `IOfflineStorage`, `FileOfflineStorage`, `OfflineStoragePath`): append-only CRC32-framed WAL for idempotent `Optimistic` calls, atomic per-entity checkpoints (`SaveOfflineCheckpointsAsync`, `FlushOfflineStorageAsync`), exclusive `storage.lock` fallback, and instant cold boot via `MetaClient.StartOfflineFirstAsync()` or `ConnectOrStartOfflineAsync()`.
+- Persistent offline WAL and cold offline start (`OfflineQueueOptions.Storage`, `IOfflineStorage`, `FileOfflineStorage`, `OfflineStoragePath`): append-only CRC32-framed WAL for idempotent `Optimistic` and `CrossOptimistic` calls, atomic per-entity checkpoints (`SaveOfflineCheckpointsAsync`, `FlushOfflineStorageAsync`), exclusive `storage.lock` fallback, and instant cold boot via `MetaClient.StartOfflineFirstAsync()` or `ConnectOrStartOfflineAsync()`.
 - App-upgrade WAL draining (`OfflineWalDrainer`, `WalVersionMismatchPolicy.DrainWithOldSignature` / `Discard`) plus `IOfflineSyncListener.OnWalDiscardedVersionMismatch`, `OnWalEntryDropped`, and `OnWalExpired`.
 - Upgrade drain retries a server error within one `ConnectAsync()` (`OfflineQueueOptions.DrainAttempts`, default 3), then throws `OfflineWalDrainException` and keeps the progress. `MetaClient.DiscardOfflineProgressAsync()` drops unsent progress so the player can continue without it; nothing drops it automatically.
 - `MetaClient.RestartSessionAsync()` sends the calls saved in `Storage`; `ConnectAsync()` in `WaitingForNetwork` resumes the session with its queue, returns without an exception when the client is left waiting, and throws `MetaSessionConnectException` with the reason on a refusal.
 - `SessionConnectFailureReason.ClientRejected`: the server refuses this client build (version range, downgrade, missing signature). The client discards a previous build's WAL only on it.
 - `AppliedCallMarks` keeps the marks of a player's 8 most recent client instances, so a WAL resent after playing on another device is not applied twice.
 - `EntityGrainOptions.PrivateIdempotencyMarkRetention` (default `null` — non-expiring owner marks on `EntityScope.Private` entities for multi-day disk WAL deduplication), `SubscribeResponse.IsPermanentFailure`, and `SessionConnectResponse.SupportsPersistentOfflineWal`.
+- `Idempotent = true` on `CrossOptimistic` methods, also through `[MetaService(Idempotent = true)]`: every entity of the call is changed exactly once, and the client predicts all of them again together after a snapshot. Such calls are written whatever the persistence policy.
+- The server repeats an idempotent call that got no answer (lost silo, failed write) instead of failing it: `SessionManagerOptions.UnansweredCallTimeout` (1 min), `EntityGrainOptions.UnansweredCrossCallTimeout` (12 s).
+- `SessionLostInfo.FailureReason`; `MetaSessionEndReason.Lost`.
+
+### Changed
+
+- **Breaking:** the default action after a lost session is `SessionRecoveryAction.Restart`, was `Reconnect`: API clients are dropped, kept calls are sent first, and `Connected` "Session restarted" tells the game to open its entities again. `Reconnect` stays the default when the server has the session but an entity refused the subscription. To keep the old behaviour return `Reconnect` from `SessionRecoveryHandler`.
+- The server ends the session when it lost something the client cannot get back: an entity's answer, a subscription with missed operations, the session itself. It used to ask for a reload of single entities, or reported "superseded".
+- A stall and a full stash start the game over instead of leaving the client disconnected.
+- `[MetaService(Idempotent = true)]` now covers CrossOptimistic methods too. Opt out with `[MetaMethod(Idempotent = false)]`.
+- `ClientDispatcher.RestartHandler` is replaced by `DropConnectionsHandler`.
+- State events of a snapshot are raised after all entities it touches are in place, on the thread the client was created on.
 
 ### Fixed
 
+- Closing the client while it reconnects no longer deletes the offline journal; neither does a session lost with its silo, or a subscription refused on a reconnect.
+- After a failed call the client reloads the entities whose updates the session may have missed; they used to stop getting answers.
+- A connection that drops while the session opens is noticed and dialled again.
+- Changes made while a new session starts are no longer missed, and an entity refused at that moment is subscribed again.
+- A late disconnect of the old connection no longer unsubscribes a session already resumed on a new one.
+- A `Notification` sent from a CrossOptimistic call reaches the caller, and triggers of a called entity run on the client.
+- `RestartSessionAsync` after a takeover by another device no longer hides the next takeover, and a device that was taken over no longer takes the player back when its network blinks.
+- `ConnectAsync`, `ResumeSessionAsync` and `RestartSessionAsync` wait for a recovery under way instead of opening a second session next to it.
+- A session that ends while the first `ConnectAsync` opens it fails the connect; the client used to stay "connected" without a session.
+- HTTP polling: messages under way when a session starts on the same connection are no longer lost.
+- An entity on a lost silo no longer delays the player's next session by a whole timeout.
 - `EntityAccessDeniedException` gets an Orleans codec: on a multi-silo cluster a denied subscribe arrived as a generic codec error, so it was not reported as access denied.
 - Pending calls are resent after a reconnect at most 64 past the oldest unanswered one: more than 256 of them could overflow the server's stash and end the session.
 - A connection that drops and returns while a session recovery is running is recovered afterwards; the request was ignored.
@@ -33,7 +56,8 @@ Opt-in offline play: Optimistic calls keep working without a network, unsent cal
 
 ### Compatibility
 
-- `AppliedCallMarks` is written in format v2 once a slot carries offline time (`[OfflineReplay]` entities) and in v3 once a player has calls from several client instances (an app restart is enough). Rolling back to 0.55.x drops the marks of such entities, i.e. their duplicate-resend protection.
+- `AppliedCallMarks` is written in format v2 once a slot carries offline time (`[OfflineReplay]` entities) and in v3 once a player has calls from several client instances (an app restart is enough). An entity called by an idempotent CrossOptimistic call uses v4. Rolling back to 0.55.x drops the marks of such entities, i.e. their duplicate-resend protection.
+- `ISessionManager.OnTransportDisconnectedAsync` has a new optional parameter: while 0.55 and 0.56 silos run together, a disconnect reported across versions fails, and the session's subscriptions stay until its next connect.
 - `OfflineQueueOptions.Storage` needs a 0.56+ server: a 0.55 server expires Private-entity marks after 2 h, so a call whose reply was lost can be applied twice after a longer offline period. The client logs a warning when the server does not report `SupportsPersistentOfflineWal`; set `MaxWalAge` below 2 h until the server is upgraded.
 
 ## [0.55.2] - 2026-12-11

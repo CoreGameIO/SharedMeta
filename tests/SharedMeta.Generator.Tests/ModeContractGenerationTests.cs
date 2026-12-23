@@ -166,9 +166,9 @@ public class ModeContractGenerationTests
 
     [Theory]
     [InlineData("Server")]
-    [InlineData("CrossOptimistic")]
     [InlineData("ServerPatch")]
-    public void Idempotent_OutsideOptimistic_IsAnError(string mode)
+    [InlineData("ServerReplace")]
+    public void Idempotent_WhereTheClientDoesNotPredict_IsAnError(string mode)
     {
         var result = RunShared(Service(
             $"[MetaMethod(Mode = ExecutionMode.{mode}, Idempotent = true)] void Bump();",
@@ -177,6 +177,17 @@ public class ModeContractGenerationTests
         var d = Assert.Single(result.GeneratorDiagnostics, x => x.Id == "SHMETA_IDEMPOTENT_MODE");
         Assert.Equal(DiagnosticSeverity.Error, d.Severity);
         Assert.Contains(mode, d.GetMessage());
+    }
+
+    [Fact]
+    public void Idempotent_OnCrossOptimistic_IsAccepted()
+    {
+        var result = RunShared(Service(
+            "[MetaMethod(Mode = ExecutionMode.CrossOptimistic, Idempotent = true)] void Bump();",
+            "public void Bump() { State.Value++; }"));
+
+        Assert.True(result.Errors.Count == 0, result.ErrorText);
+        Assert.DoesNotContain(result.GeneratorDiagnostics, x => x.Id == "SHMETA_IDEMPOTENT_MODE");
     }
 
     [Fact]

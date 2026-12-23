@@ -55,6 +55,17 @@ namespace SharedMeta.Server.Core.Session
         /// </summary>
         public TimeSpan StallTickInterval { get; set; } = TimeSpan.FromSeconds(1);
 
+        // ── Unanswered calls ──────────────────────────────────────────────
+
+        /// <summary>
+        /// How long a call to an <c>Idempotent</c> method is run again when its entity gives no answer
+        /// (lost silo, failed state write). Later calls of the session wait behind it, and the client
+        /// sees the usual stall notifications. After this the call fails, and the client drops it.
+        /// Only useful below <see cref="MaxStallDuration"/>, which ends the session.
+        /// Default: 1 minute.
+        /// </summary>
+        public TimeSpan UnansweredCallTimeout { get; set; } = TimeSpan.FromMinutes(1);
+
         // ── Logging ───────────────────────────────────────────────────────
 
         /// <summary>

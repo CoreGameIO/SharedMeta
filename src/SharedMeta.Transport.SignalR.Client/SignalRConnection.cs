@@ -228,6 +228,7 @@ namespace SharedMeta.Transport.SignalR
                 LastDispatchedRequestId = response.LastDispatchedRequestId,
                 OfflineTimeWindowTicks = response.OfflineTimeWindowTicks,
                 LastClientTimeTicks = response.LastClientTimeTicks,
+                AppliedCrossCalls = response.AppliedCrossCalls,
                 IsPermanentFailure = response.IsPermanentFailure,
             };
         }
