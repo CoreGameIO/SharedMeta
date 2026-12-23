@@ -63,6 +63,9 @@ internal sealed class ControllableConnection : IConnection
     /// <summary>Awaited before the answer to a handshake is handed to the client.</summary>
     public Func<Task>? BeforeSessionAnswer;
 
+    /// <summary>Awaited while the transport connects.</summary>
+    public Func<Task>? BeforeConnected;
+
     private readonly System.Collections.Concurrent.ConcurrentQueue<RpcCallRequest> _calls = new();
     public IReadOnlyList<RpcCallRequest> Calls => _calls.ToArray();
     private readonly System.Collections.Concurrent.ConcurrentQueue<(string EntityId, ushort StateTypeId)> _subscribes = new();
@@ -81,6 +84,15 @@ internal sealed class ControllableConnection : IConnection
         _connected = false;
         OnReconnecting?.Invoke();
         OnDisconnected?.Invoke(TransportDisconnectReason.NetworkError);
+    }
+
+    /// <summary>The transport lost the network, but still has a connection to send over, as polling does.</summary>
+    public void SimulateInterruption() => OnReconnecting?.Invoke();
+
+    public void SimulateClose()
+    {
+        _connected = false;
+        OnDisconnected?.Invoke(TransportDisconnectReason.ServerDisconnect);
     }
 
     /// <summary>The transport drops and comes back by itself; what the server bound to it before is gone.</summary>
@@ -103,6 +115,7 @@ internal sealed class ControllableConnection : IConnection
         if (!NetworkAvailable) throw new IOException("Network unreachable");
         if (RejectConnectWith401) throw new HttpRequestException("401 Unauthorized");
         if (_connected) return;
+        if (BeforeConnected is { } before) await before().ConfigureAwait(false);
         if (_inner.IsConnected) _inner = CreateInner();
         await _inner.ConnectAsync();
         _connected = true;

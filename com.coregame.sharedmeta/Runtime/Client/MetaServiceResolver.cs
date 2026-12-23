@@ -656,7 +656,7 @@ namespace SharedMeta.Client
         /// <paramref name="eligibilityCheck"/>. Used by <see cref="MetaClient.SaveOfflineCheckpointsAsync"/>.
         /// </summary>
         internal List<OfflineEntityCheckpoint> CaptureLocalCheckpoints(
-            Func<string, string, (bool Eligible, long AppliedCallCounter, long EntitySeq, long OfflineWindowTicks)> eligibilityCheck,
+            Func<string, string, (bool Eligible, long AppliedCallCounter, long EntitySeq)> eligibilityCheck,
             ulong clientSignatureHash,
             string? clientAppVersion,
             long serverTimeTicks)
@@ -709,7 +709,6 @@ namespace SharedMeta.Client
                         OptimisticRandomBytes = optimisticRandomBytes,
                         NamedRandomsBytes = namedRandomsBytes,
                         ConfigVersions = configVersions,
-                        OfflineTimeWindowTicks = info.OfflineWindowTicks,
                         AppliedCallCounter = info.AppliedCallCounter,
                         ClientSignatureHash = clientSignatureHash,
                         ClientAppVersion = clientAppVersion,

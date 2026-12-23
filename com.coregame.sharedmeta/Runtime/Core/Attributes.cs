@@ -113,24 +113,6 @@ namespace SharedMeta.Core
     }
 
     /// <summary>
-    /// Opt-in attribute on an <see cref="EntityScope.Private"/> <see cref="ISharedState"/> class
-    /// allowing offline-queued idempotent Optimistic calls to replay on the server under their
-    /// original client-captured <c>Context.ServerTimeTicks</c> within a bounded window.
-    /// Absent attribute = disabled (strict <c>MaxClientTimeSkew</c> window).
-    /// Applying this attribute to <see cref="EntityScope.Shared"/> or <see cref="EntityScope.Global"/>
-    /// state is a compile-time error (<c>SHMETA_OFFLINE_REPLAY_SCOPE</c>).
-    /// </summary>
-    [AttributeUsage(AttributeTargets.Class)]
-    public class OfflineReplayAttribute : Attribute
-    {
-        /// <summary>
-        /// Maximum age in seconds of a historical offline timestamp accepted by the server.
-        /// Default: 86400 (24 hours). Values &lt;= 0 disable historical timestamps.
-        /// </summary>
-        public int MaxWindowSeconds { get; set; } = 86_400;
-    }
-
-    /// <summary>
     /// Marks a private backing field for push-based change tracking.
     /// The source generator produces a public property with a tracking setter that
     /// records changes into ChangeTracker during method execution (client-only, zero server overhead).

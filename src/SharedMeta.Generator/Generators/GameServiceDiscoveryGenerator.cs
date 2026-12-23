@@ -121,12 +121,6 @@ namespace SharedMeta.Generator.Generators
         /// <summary>0.24.2+ Service is force-patch-able and did not opt out of patch tracking, so
         /// the server can serve a state diff for force-patch clients. See <c>PatchTrackingPolicy</c>.</summary>
         public bool PatchTrackingAvailable { get; set; }
-
-        /// <summary>
-        /// Configured <c>[OfflineReplay(MaxWindowSeconds = N)]</c> on this service's state class.
-        /// 0 when absent or disabled.
-        /// </summary>
-        public int OfflineReplayWindowSeconds { get; set; }
     }
 
     /// <summary>
@@ -172,7 +166,6 @@ namespace SharedMeta.Generator.Generators
             {
                 info.StateTypeName = stateType.Name;
                 info.StateTypeFullName = stateType.ToDisplayString();
-                info.OfflineReplayWindowSeconds = OfflineReplayScopeValidator.ReadMaxWindowSeconds(stateType);
             }
 
             // Harvest [MetaConfigStructureBoundary] from every config class the service binds.
@@ -726,20 +719,6 @@ namespace SharedMeta.Generator.Generators
             }
             sb.AppendLine("                },");
             EmitStateTypeList(sb, "StateTypes", "string[]", stateTypes);
-            var offlineWindows = services
-                .Where(s => !string.IsNullOrEmpty(s.StateTypeFullName) && s.OfflineReplayWindowSeconds > 0)
-                .GroupBy(s => s.StateTypeFullName!, System.StringComparer.Ordinal)
-                .OrderBy(g => g.Key, System.StringComparer.Ordinal)
-                .Select(g => (StateType: g.Key, Seconds: g.First().OfflineReplayWindowSeconds))
-                .ToList();
-            if (offlineWindows.Count > 0)
-            {
-                sb.AppendLine("                OfflineReplayWindows = new System.Collections.Generic.Dictionary<string, int>(System.StringComparer.Ordinal)");
-                sb.AppendLine("                {");
-                foreach (var (st, secs) in offlineWindows)
-                    sb.AppendLine($"                    [\"{st}\"] = {secs},");
-                sb.AppendLine("                },");
-            }
             sb.AppendLine("            };");
         }
 

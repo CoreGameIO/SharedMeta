@@ -70,7 +70,6 @@ public class OfflineWalStorageTests : IDisposable
                     MethodId = (ushort)(10 + i),
                     Payload = new byte[] { (byte)i, (byte)(i * 2) },
                     ServerTimeTicks = 1000L + i,
-                    PreserveOfflineTime = (i % 2 == 0),
                     TraceParent = i == 2 ? "00-trace-span-01" : null,
                     CreatedAtUtcTicks = DateTime.UtcNow.Ticks,
                 });
@@ -109,104 +108,166 @@ public class OfflineWalStorageTests : IDisposable
                 Assert.Equal(i + 1, entries[i].CallCounter);
                 Assert.Equal((ushort)(11 + i), entries[i].MethodId);
                 Assert.Equal(new byte[] { (byte)(i + 1), (byte)((i + 1) * 2) }, entries[i].Payload);
-                Assert.Equal((i + 1) % 2 == 0, entries[i].PreserveOfflineTime);
             }
             Assert.Equal("00-trace-span-01", entries[1].TraceParent);
-            // Torn tail was truncated back to validLength.
-            Assert.Equal(validLength, reopened.GetWalByteLength(playerId));
+            reopened.AppendWalEntry(playerId, Entry(6));
         }
+        // Behind the torn frame it could not be read.
+        using var last = new FileOfflineStorage(_tempDir);
+        Assert.Equal(new long[] { 1, 2, 3, 4, 5, 6 }, last.LoadWalEntries(playerId).Select(e => e.CallCounter));
     }
 
     // The disk fills up in the middle of a frame and is freed later.
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void AppendFailsHalfway_NoEntryIsLost(bool truncateFailsToo)
+    public void AppendFailsHalfway_ThrowsAndLeavesTheFileUsable(bool truncateFailsToo)
     {
-        var dir = _tempDir;
         var disk = new FakeDisk();
-        using (var storage = new FileOfflineStorage(dir, disk.Open))
+        using (var storage = new FileOfflineStorage(_tempDir, disk.Open))
         {
             storage.AppendWalEntry("p", Entry(1));
             disk.Full = true;
-            disk.TruncateFails = truncateFailsToo;
+            Assert.Throws<IOException>(() => storage.AppendWalEntry("p", Entry(2)));
+            Assert.Equal(1, storage.LoadWalEntries("p").Single().CallCounter);
+            disk.Full = false;
+            if (truncateFailsToo)
+            {
+                disk.TruncateFails = true;
+                Assert.Throws<IOException>(() => storage.AppendWalEntry("p", Entry(2)));
+                disk.TruncateFails = false;
+            }
             storage.AppendWalEntry("p", Entry(2));
-            storage.AppendWalEntry("p", Entry(3));
-            Assert.Equal(new long[] { 1, 2, 3 }, storage.LoadWalEntries("p").Select(e => e.CallCounter));
-            storage.AppendWalEntry("p", Entry(4));
-            disk.Full = disk.TruncateFails = false;
-            storage.AppendWalEntry("p", Entry(5));
         }
-        using var reopened = new FileOfflineStorage(dir);
-        Assert.Equal(new long[] { 1, 2, 3, 4, 5 }, reopened.LoadWalEntries("p").Select(e => e.CallCounter));
+        Assert.Equal(new long[] { 1, 2 }, SavedCalls("p"));
     }
 
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void UnwrittenEntries_AreWrittenOnFlush_AndForgottenOnRewrite(bool rewrite)
+    [Fact]
+    public void HeaderThatCannotBeSaved_ThrowsAndTheOldOneStays()
     {
-        var dir = _tempDir;
+        using var storage = new FileOfflineStorage(_tempDir);
+        storage.SaveHeader("p", new OfflineWalHeader { PlayerId = "p", LastCallCounter = 1 });
+        var obstacle = PutObstacle("header.bin");
+        Assert.ThrowsAny<Exception>(() => storage.SaveHeader("p", new OfflineWalHeader { PlayerId = "p", LastCallCounter = 2 }));
+        Directory.Delete(obstacle);
+        Assert.Equal(1, storage.LoadHeader("p")!.LastCallCounter);
+    }
+
+    [Fact]
+    public void Journal_CallsOfAFullDisk_AreWrittenLaterInOrder()
+    {
         var disk = new FakeDisk();
-        using (var storage = new FileOfflineStorage(dir, disk.Open))
+        using (var storage = new FileOfflineStorage(_tempDir, disk.Open))
         {
-            storage.AppendWalEntry("p", Entry(1));
-            disk.Full = true;
-            storage.AppendWalEntry("p", Entry(2));
-            disk.Full = false;
-            if (rewrite) storage.RewriteWalEntries("p", new[] { Entry(2) });
-            storage.Flush(flushToDisk: true);
-            using var copy = new FileStream(Directory.GetFiles(dir, "wal.bin", SearchOption.AllDirectories).Single(),
-                FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-            Assert.Equal(storage.GetWalByteLength("p"), copy.Length);
+            var (journal, append) = NewJournal(storage, () => "p");
+            append(1);
+            disk.Full = disk.TruncateFails = true;
+            append(2);
+            append(3);
+            Assert.Equal(new long[] { 1 }, storage.LoadWalEntries("p").Select(e => e.CallCounter));
+            Assert.Equal(new long[] { 1, 2, 3 }, journal.ReadUnsent("p").Select(e => e.CallCounter));
+            disk.Full = disk.TruncateFails = false;
+            append(4);
         }
-        using var reopened = new FileOfflineStorage(dir);
-        Assert.Equal(rewrite ? new long[] { 2 } : new long[] { 1, 2 }, reopened.LoadWalEntries("p").Select(e => e.CallCounter));
+        Assert.Equal(new long[] { 1, 2, 3, 4 }, SavedCalls("p"));
+    }
+
+    [Fact]
+    public void Journal_CallsOfAFullDisk_StayWithTheirPlayer()
+    {
+        var disk = new FakeDisk();
+        var player = "a";
+        using (var storage = new FileOfflineStorage(_tempDir, disk.Open))
+        {
+            var state = new object();
+            var (journal, append) = NewJournal(storage, () => player, state);
+            append(1);
+            disk.Full = true;
+            append(2);
+            lock (state) journal.ForgetLocked();
+            player = "b";
+            Assert.Empty(journal.ReadUnsent("b"));
+            disk.Full = false;
+            append(2);
+            disk.Full = true;
+            lock (state) journal.ForgetLocked();
+            player = "a";
+            append(3);
+            lock (state) journal.ForgetLocked();
+            player = "b";
+            append(4);
+            journal.Settle(4);
+            journal.Flush(flushToDisk: true, deleteWhenEmpty: true);
+            Assert.Empty(storage.LoadWalEntries("b"));
+            disk.Full = false;
+            journal.Close(keepFiles: true);
+        }
+        Assert.Equal(new long[] { 1, 2, 3 }, SavedCalls("a"));
+        Assert.Empty(SavedCalls("b"));
     }
 
     // Without the header the next start does not know which build and client instance the calls belong to.
     [Theory]
     [InlineData("flush")]
     [InlineData("append")]
-    [InlineData("dispose")]
-    public void HeaderThatCouldNotBeSaved_IsWrittenLater(string by)
+    [InlineData("close")]
+    public void Journal_HeaderThatCouldNotBeSaved_IsWrittenLater(string by)
     {
-        var instanceId = Guid.NewGuid();
         using (var storage = new FileOfflineStorage(_tempDir))
         {
-            storage.AppendWalEntry("p", Entry(1));
-            var obstacle = Path.Combine(Directory.GetDirectories(_tempDir).Single(), "header.bin.tmp");
-            Directory.CreateDirectory(obstacle);
-            storage.SaveHeader("p", new OfflineWalHeader { PlayerId = "p", ClientInstanceId = instanceId, LastCallCounter = 1 });
-            Assert.Empty(Directory.GetFiles(_tempDir, "header.bin", SearchOption.AllDirectories));
-            Assert.Equal(instanceId, storage.LoadHeader("p")!.ClientInstanceId);
-            storage.AppendWalEntry("p", Entry(2));
+            storage.AppendWalEntry("p", Entry(99));
+            storage.RewriteWalEntries("p", Array.Empty<OfflineWalEntry>());
+            var obstacle = PutObstacle("header.bin");
+            var (journal, append) = NewJournal(storage, () => "p");
+            append(1);
+            Assert.Null(storage.LoadHeader("p"));
 
             Directory.Delete(obstacle);
-            if (by == "flush") storage.Flush(flushToDisk: true);
-            if (by == "append") storage.AppendWalEntry("p", Entry(3));
-            if (by != "dispose") Assert.Single(Directory.GetFiles(_tempDir, "header.bin", SearchOption.AllDirectories));
+            if (by == "flush") journal.Flush(flushToDisk: true, deleteWhenEmpty: false);
+            if (by == "append") append(2);
+            if (by == "close") journal.Close(keepFiles: true);
+            Assert.NotNull(storage.LoadHeader("p"));
         }
-        using var reopened = new FileOfflineStorage(_tempDir);
-        Assert.Equal(instanceId, reopened.LoadHeader("p")!.ClientInstanceId);
-        Assert.Equal(by == "append" ? new long[] { 1, 2, 3 } : new long[] { 1, 2 }, reopened.LoadWalEntries("p").Select(e => e.CallCounter));
+        Assert.Equal(by == "append" ? new long[] { 1, 2 } : new long[] { 1 }, SavedCalls("p"));
     }
 
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void HeaderThatCouldNotBeSaved_IsNotWrittenAfterItWasDeleted(bool clearAll)
+    // Read as "nothing saved", the calls would be overwritten by the next ones.
+    [Fact]
+    public void Journal_FileThatCannotBeRead_IsReportedAndCanBeDeleted()
     {
         using var storage = new FileOfflineStorage(_tempDir);
         storage.AppendWalEntry("p", Entry(1));
-        var obstacle = Path.Combine(Directory.GetDirectories(_tempDir).Single(), "header.bin.tmp");
+        storage.LoadWalEntries("p");
+        var (journal, _) = NewJournal(storage, () => "p");
+        using (new FileStream(WalFile(), FileMode.Open, FileAccess.Read, FileShare.Delete))
+        {
+            Assert.ThrowsAny<IOException>(() => journal.Load(default!));
+            Assert.Empty(journal.ReadUnsent("p"));
+        }
+        journal.DeleteProgress("p");
+        Assert.Empty(storage.LoadWalEntries("p"));
+    }
+
+    private static (OfflineJournal Journal, Action<long> Append) NewJournal(IOfflineStorage storage, Func<string> player, object? state = null)
+    {
+        var options = new OfflineQueueOptions { Storage = storage, StorageFlushIntervalMs = 0 };
+        var journal = new OfflineJournal(state ?? new object(), () => options, () => true, player, () => new OfflineWalHeader { PlayerId = player() });
+        return (journal, counter => journal.Append(() => Entry(counter)));
+    }
+
+    private string WalFile() => Directory.GetFiles(_tempDir, "wal.bin", SearchOption.AllDirectories).Single();
+
+    private string PutObstacle(string file)
+    {
+        var obstacle = Path.Combine(Directory.GetDirectories(_tempDir).Single(), file + ".tmp");
         Directory.CreateDirectory(obstacle);
-        storage.SaveHeader("p", new OfflineWalHeader { PlayerId = "p", LastCallCounter = 1 });
-        if (clearAll) storage.ClearWalAndHeader("p");
-        else storage.DeleteHeader("p");
-        Directory.Delete(obstacle);
-        storage.Flush(flushToDisk: true);
-        Assert.Null(storage.LoadHeader("p"));
+        return obstacle;
+    }
+
+    private long[] SavedCalls(string player)
+    {
+        using var reopened = new FileOfflineStorage(_tempDir);
+        return reopened.LoadWalEntries(player).Select(e => e.CallCounter).ToArray();
     }
 
     [Fact]
@@ -1237,6 +1298,150 @@ public class OfflineWalPersistenceTests : IDisposable
         await client.ConnectAsync();
         api = await client.GetServiceAsync<OfflineBaseServiceApiClient>(entityId);
         Assert.Equal(7, api.State.CompletedBuilds);
+    }
+
+    // ── The server does not allow offline play any more ──
+
+    // The saved calls are of this build or of the previous one.
+    [Theory(Timeout = 30_000)]
+    [InlineData("1.0.0")]
+    [InlineData("2.0.0")]
+    public async Task OfflinePlayTurnedOff_SavedProgressIsRefused_AndTheGameStartsFromTheServerState(string appVersion)
+    {
+        var (dir, playerId, entityId, server) = await SaveOfflineCallsAsync("1.0.0", 11, 22);
+        using var storage = new FileOfflineStorage(dir);
+        var listener = new RecordingWalListener();
+        using (_fixture.UseOfflineReplayWindow(TimeSpan.Zero))
+        {
+            var conn = new WalControllableConnection(server.CreateConnection());
+            await using var client = CreateClient(conn, playerId, storage, clientAppVersion: appVersion, listener: listener);
+            await client.ConnectAsync();
+            Assert.Equal(new[] { 2 }, listener.Refused);
+            Assert.Empty(listener.Dropped);
+            Assert.Empty(listener.Discarded);
+            AssertNothingSaved(storage, playerId);
+
+            var api = await client.GetServiceAsync<OfflineBaseServiceApiClient>(entityId);
+            Assert.Equal(0, api.State.CompletedBuilds);
+            await api.RecordProgressAsync(5);
+            await WaitUntilAsync(() => ((ClientDispatcher)client.Dispatcher).PendingRequestCount == 0);
+            await client.SaveOfflineCheckpointsAsync();
+            AssertNothingSaved(storage, playerId);
+        }
+
+        await using var offline = CreateClient(new WalControllableConnection(server.CreateConnection()) { NetworkAvailable = false }, playerId, storage);
+        Assert.Equal(OfflineConnectResult.NoOfflineCache, await offline.StartOfflineFirstAsync());
+        Assert.Equal(new[] { "prog:5" }, (await ReadBaseStateAsync(entityId)).EventLog);
+    }
+
+    // Without unsent calls nothing is lost, but the device must not start offline from the copies.
+    [Fact(Timeout = 30_000)]
+    public async Task OfflinePlayTurnedOff_SavedCopiesAloneAreDeletedSilently()
+    {
+        var (dir, playerId, _, server) = await SaveOfflineCallsAsync("1.0.0");
+        using var storage = new FileOfflineStorage(dir);
+        Assert.Single(storage.LoadAllCheckpoints(playerId));
+        var listener = new RecordingWalListener();
+        using var off = _fixture.UseOfflineReplayWindow(TimeSpan.Zero);
+        await using var client = CreateClient(new WalControllableConnection(server.CreateConnection()), playerId, storage, listener: listener);
+        await client.ConnectAsync();
+        Assert.Empty(listener.Refused);
+        AssertNothingSaved(storage, playerId);
+    }
+
+    // The game is running: it was offline while the server was turned over.
+    [Theory(Timeout = 30_000)]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task OfflinePlayTurnedOff_WhileTheClientIsOffline_UnsentCallsAreRefusedOnReconnect(bool coldStart)
+    {
+        var (dir, playerId, entityId, server) = await SaveOfflineCallsAsync("1.0.0");
+        using var storage = new FileOfflineStorage(dir);
+        var listener = new RecordingWalListener();
+        var conn = new WalControllableConnection(server.CreateConnection()) { NetworkAvailable = !coldStart };
+        await using var client = CreateClient(conn, playerId, storage, listener: listener);
+        if (coldStart) Assert.Equal(OfflineConnectResult.Offline, await client.StartOfflineFirstAsync());
+        else await client.ConnectAsync();
+        var api = await client.GetServiceAsync<OfflineBaseServiceApiClient>(entityId);
+        if (!coldStart)
+        {
+            conn.SimulateReconnectExhausted();
+            await LoseSessionAsync(client);
+        }
+        await api.RecordProgressAsync(1);
+        await api.RecordProgressAsync(2);
+        Assert.Equal(3, api.State.CompletedBuilds);
+
+        using (_fixture.UseOfflineReplayWindow(TimeSpan.Zero))
+        {
+            conn.NetworkAvailable = true;
+            Assert.True(await client.TryReconnectNowAsync());
+            Assert.Equal(new[] { 2 }, listener.Refused);
+            Assert.Equal(0, ((ClientDispatcher)client.Dispatcher).PendingRequestCount);
+            AssertNothingSaved(storage, playerId);
+
+            // A lost session starts the game over.
+            api = await client.GetServiceAsync<OfflineBaseServiceApiClient>(entityId);
+            Assert.Equal(0, api.State.CompletedBuilds);
+            await api.RecordProgressAsync(5);
+            await WaitUntilAsync(() => ((ClientDispatcher)client.Dispatcher).PendingRequestCount == 0);
+
+            // From now on a lost session ends its unsent calls, as without the offline options.
+            conn.SimulateReconnectExhausted();
+            await LoseSessionAsync(client);
+            await api.RecordProgressAsync(7);
+            AssertNothingSaved(storage, playerId);
+            conn.NetworkAvailable = true;
+            Assert.True(await client.TryReconnectNowAsync());
+            Assert.Equal(new[] { 2 }, listener.Refused);
+            api = await client.GetServiceAsync<OfflineBaseServiceApiClient>(entityId);
+            Assert.Equal(5, api.State.CompletedBuilds);
+            conn.SimulateReconnectExhausted();
+            await LoseSessionAsync(client);
+        }
+
+        // Turned on again, it works from the next session.
+        conn.NetworkAvailable = true;
+        Assert.True(await client.TryReconnectNowAsync());
+        api = await client.GetServiceAsync<OfflineBaseServiceApiClient>(entityId);
+        conn.SimulateReconnectExhausted();
+        await LoseSessionAsync(client);
+        await api.RecordProgressAsync(9);
+        Assert.Single(storage.LoadWalEntries(playerId));
+        conn.NetworkAvailable = true;
+        Assert.True(await client.TryReconnectNowAsync());
+        await WaitUntilAsync(async () => (await ReadBaseStateAsync(entityId)).EventLog.SequenceEqual(new[] { "prog:5", "prog:9" }));
+    }
+
+    // Asked for by the game itself, resending works without offline play, as before.
+    [Fact(Timeout = 30_000)]
+    public async Task OfflinePlayOff_ResendIdempotentSetByTheGame_StillKeepsUnsentCalls()
+    {
+        using var off = _fixture.UseOfflineReplayWindow(TimeSpan.Zero);
+        var entityId = $"base-{Guid.NewGuid():N}";
+        var server = new InProcessServer(_fixture.CreateHandlerFactory());
+        using var storage = new FileOfflineStorage(NewStorageDir());
+        var listener = new RecordingWalListener();
+        var conn = new WalControllableConnection(server.CreateConnection());
+        await using var client = CreateClient(conn, $"resend-{Guid.NewGuid():N}", storage, listener: listener);
+        ((ClientDispatcher)client.Dispatcher).PendingOnSessionLost = PendingOnSessionLost.ResendIdempotent;
+        await client.ConnectAsync();
+        var api = await client.GetServiceAsync<OfflineBaseServiceApiClient>(entityId);
+        conn.SimulateReconnectExhausted();
+        await LoseSessionAsync(client);
+        await api.RecordProgressAsync(3);
+        conn.NetworkAvailable = true;
+        Assert.True(await client.TryReconnectNowAsync());
+        await WaitUntilAsync(() => ((ClientDispatcher)client.Dispatcher).PendingRequestCount == 0);
+        Assert.Equal(3, (await ReadBaseStateAsync(entityId)).CompletedBuilds);
+        Assert.Empty(listener.Refused);
+    }
+
+    private static void AssertNothingSaved(IOfflineStorage storage, string playerId)
+    {
+        Assert.Null(storage.LoadHeader(playerId));
+        Assert.Empty(storage.LoadWalEntries(playerId));
+        Assert.Empty(storage.LoadAllCheckpoints(playerId));
     }
 
     // Plays offline and exits, leaving the calls and a checkpoint of the entity (0 builds) on disk.
@@ -2278,10 +2483,98 @@ public class OfflineWalPersistenceTests : IDisposable
         for (int i = 0; i < 4; i++) await api.RecordProgressAsync(1);
         await WaitUntilAsync(() => dispatcher.PendingRequestCount == 0);
 
-        dispatcher.FlushOfflineStorage(flushToDisk: false, allowDeleteHeaderWhenEmpty: false);
+        dispatcher.Journal.Flush(flushToDisk: false, deleteWhenEmpty: false);
 
         Assert.Empty(storage.LoadWalEntries(playerId));
         Assert.Equal(4, storage.LoadHeader(playerId)!.LastCallCounter);
+    }
+
+    // The file held the only trace of the highest counter; the server would take a call that reuses it for a repeat.
+    [Fact(Timeout = 30_000)]
+    public async Task ExpiredCallsRemovedFromTheFile_HeaderKeepsTheirCounters()
+    {
+        var (dir, playerId, _, server) = await SaveOfflineCallsAsync("1.0.0", 11, 22, 33);
+        using var storage = new FileOfflineStorage(dir);
+        var entries = storage.LoadWalEntries(playerId);
+        entries[1].CreatedAtUtcTicks = entries[2].CreatedAtUtcTicks = DateTime.UtcNow.AddHours(-3).Ticks;
+        storage.RewriteWalEntries(playerId, entries);
+        var header = storage.LoadHeader(playerId)!;
+        header.LastCallCounter = 1;
+        storage.SaveHeader(playerId, header);
+        var conn = new WalControllableConnection(server.CreateConnection()) { NetworkAvailable = false };
+        await using var client = CreateClient(conn, playerId, storage, maxWalAge: TimeSpan.FromHours(1));
+
+        Assert.Equal(OfflineConnectResult.Offline, await client.StartOfflineFirstAsync());
+
+        Assert.Equal(entries[0].CallCounter, Assert.Single(storage.LoadWalEntries(playerId)).CallCounter);
+        Assert.Equal(entries[2].CallCounter, storage.LoadHeader(playerId)!.LastCallCounter);
+    }
+
+    [Fact(Timeout = 30_000)]
+    public async Task SaveOfflineCheckpoints_CallsReachTheDiskBeforeTheCheckpointThatShowsThem()
+    {
+        var server = new InProcessServer(_fixture.CreateHandlerFactory());
+        using var file = new FileOfflineStorage(NewStorageDir());
+        using var storage = new GatedCheckpointStorage(file);
+        var conn = new WalControllableConnection(server.CreateConnection());
+        await using var client = CreateClient(conn, $"order-{Guid.NewGuid():N}", storage);
+        await client.ConnectAsync();
+        var api = await client.GetServiceAsync<OfflineBaseServiceApiClient>($"base-{Guid.NewGuid():N}");
+        conn.SimulateReconnectExhausted();
+        await api.RecordProgressAsync(5);
+        storage.DiskWrites.Clear();
+
+        await client.SaveOfflineCheckpointsAsync();
+
+        Assert.Equal(new[] { "calls", "checkpoint" }, storage.DiskWrites);
+    }
+
+    // Whoever ended the client has failed the queued calls already: nobody would settle this one.
+    [Theory(Timeout = 30_000)]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CallAfterTheClientEnded_FailsAtOnceAndIsNotSaved(bool disposed)
+    {
+        var playerId = $"ended-{Guid.NewGuid():N}";
+        var server = new InProcessServer(_fixture.CreateHandlerFactory());
+        using var storage = new FileOfflineStorage(NewStorageDir());
+        var conn = new WalControllableConnection(server.CreateConnection());
+        await using var client = CreateClient(conn, playerId, storage);
+        await client.ConnectAsync();
+        var entityId = $"base-{Guid.NewGuid():N}";
+        await client.GetServiceAsync<OfflineBaseServiceApiClient>(entityId);
+        var dispatcher = (ClientDispatcher)client.Dispatcher;
+        if (disposed) dispatcher.Dispose();
+        else conn.SimulateSessionTerminated("Session superseded by another device");
+
+        var call = dispatcher.SendAsync(entityId, new RpcCall { MethodId = 1, Payload = Array.Empty<byte>() }, typeof(OfflineBaseState).FullName,
+            SharedMeta.Core.Network.RpcCallFlags.Optimistic | SharedMeta.Core.Network.RpcCallFlags.Idempotent);
+
+        Assert.True(call.IsFaulted);
+        Assert.IsAssignableFrom<InvalidOperationException>(call.Exception!.InnerException);
+        Assert.Equal(0, dispatcher.PendingRequestCount);
+        Assert.Empty(storage.LoadWalEntries(playerId));
+    }
+
+    // Another device took the session while the old build's calls were being sent. It says nothing about the calls.
+    [Fact(Timeout = 30_000)]
+    public async Task AppUpgrade_SessionTakenOverDuringDrain_KeepsTheCalls()
+    {
+        var (dir, playerId, entityId, server) = await SaveOfflineCallsAsync("1.0.0", 11, 22);
+        using var storage = new FileOfflineStorage(dir);
+        var listener = new RecordingWalListener();
+        var conn = new WalControllableConnection(server.CreateConnection()) { ForceRpcSuperseded = true };
+        await using var client = CreateClient(conn, playerId, storage, clientAppVersion: "2.0.0", listener: listener);
+        ((ClientDispatcher)client.Dispatcher).OfflineOptions!.DrainAttempts = 1;
+
+        await Assert.ThrowsAsync<OfflineWalDrainException>(() => client.ConnectAsync());
+        Assert.Empty(listener.Dropped);
+        Assert.Equal(2, storage.LoadWalEntries(playerId).Count);
+
+        conn.ForceRpcSuperseded = false;
+        await client.ConnectAsync();
+        Assert.Equal(33, (await ReadBaseStateAsync(entityId)).CompletedBuilds);
+        Assert.Empty(storage.LoadWalEntries(playerId));
     }
 
     // ── Helpers ──────────────────────────────────────────────────────────
@@ -2365,11 +2658,13 @@ public class OfflineWalPersistenceTests : IDisposable
         public List<(string Reason, int Count)> Discarded { get; } = new();
         public List<(string EntityId, ushort MethodId, string Reason)> Dropped { get; } = new();
         public List<int> Expired { get; } = new();
+        public List<int> Refused { get; } = new();
 
         public void OnOfflineSyncStateChanged(OfflineSyncState state) => States.Add(state);
         public void OnWalDiscardedVersionMismatch(string reason, int discardedCount) => Discarded.Add((reason, discardedCount));
         public void OnWalEntryDropped(string entityId, ushort methodId, string reason) => Dropped.Add((entityId, methodId, reason));
         public void OnWalExpired(int expiredCount) => Expired.Add(expiredCount);
+        public void OnOfflineProgressRefused(int callCount) => Refused.Add(callCount);
     }
 
     // Holds LoadCheckpoint until released, to open the window between the dispatcher's offline
@@ -2383,6 +2678,7 @@ public class OfflineWalPersistenceTests : IDisposable
 
         public volatile bool GateLoadCheckpoint;
         public int RewriteCount;
+        public List<string> DiskWrites { get; } = new();
         public ManualResetEventSlim LoadCheckpointEntered { get; } = new(false);
         public void ReleaseLoadCheckpoint() => _release.Set();
 
@@ -2410,9 +2706,9 @@ public class OfflineWalPersistenceTests : IDisposable
         }
         public void ClearWalAndHeader(string playerId) => _inner.ClearWalAndHeader(playerId);
         public long GetWalByteLength(string playerId) => _inner.GetWalByteLength(playerId);
-        public void Flush(bool flushToDisk) => _inner.Flush(flushToDisk);
+        public void Flush(bool flushToDisk) { DiskWrites.Add("calls"); _inner.Flush(flushToDisk); }
         public List<OfflineEntityCheckpoint> LoadAllCheckpoints(string playerId) => _inner.LoadAllCheckpoints(playerId);
-        public void SaveCheckpoint(string playerId, OfflineEntityCheckpoint checkpoint) => _inner.SaveCheckpoint(playerId, checkpoint);
+        public void SaveCheckpoint(string playerId, OfflineEntityCheckpoint checkpoint) { DiskWrites.Add("checkpoint"); _inner.SaveCheckpoint(playerId, checkpoint); }
         public void DeleteCheckpoint(string playerId, string entityId, string stateTypeName) => _inner.DeleteCheckpoint(playerId, entityId, stateTypeName);
         public void DeleteAllCheckpoints(string playerId) => _inner.DeleteAllCheckpoints(playerId);
         public void Dispose() { _release.Set(); _release.Dispose(); LoadCheckpointEntered.Dispose(); }

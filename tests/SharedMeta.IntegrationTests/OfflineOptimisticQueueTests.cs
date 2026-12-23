@@ -17,8 +17,7 @@ using Xunit;
 namespace SharedMeta.IntegrationTests;
 
 /// <summary>
-/// Wire compatibility for M2 optional fields (<c>RpcCallRequest.PreserveOfflineTime</c>,
-/// <c>SubscribeResponse.OfflineTimeWindowTicks</c>, <c>SubscriptionResult.OfflineTimeWindowTicks</c>).
+/// Wire compatibility of the optional offline fields.
 /// </summary>
 public class OfflineQueueWireCompatTests
 {
@@ -28,40 +27,28 @@ public class OfflineQueueWireCompatTests
     [Fact]
     public void NewOfflineFields_AreOptionalOnMessagePackAndJson()
     {
-        var req = new RpcCallRequest { EntityId = "e1", RequestId = 3, CallCounter = 9, PreserveOfflineTime = true };
-        var oldReq = MessagePack.MessagePackSerializer.Deserialize<TelemetryWireCompatTests.OldRpcCallRequest>(
-            MessagePack.MessagePackSerializer.Serialize(req, Msgpack), Msgpack);
-        Assert.Equal(3, oldReq.RequestId);
-
-        var fromOldReq = MessagePack.MessagePackSerializer.Deserialize<RpcCallRequest>(
-            MessagePack.MessagePackSerializer.Serialize(new TelemetryWireCompatTests.OldRpcCallRequest { EntityId = "e1", RequestId = 5 }, Msgpack), Msgpack);
-        Assert.False(fromOldReq.PreserveOfflineTime);
-
-        var sub = new SubscribeResponse { Success = true, OfflineTimeWindowTicks = TimeSpan.FromHours(24).Ticks, LastClientTimeTicks = 777, IsPermanentFailure = true };
+        var sub = new SubscribeResponse { Success = true, LastClientTimeTicks = 777, IsPermanentFailure = true };
         var roundTripJson = System.Text.Json.JsonSerializer.Deserialize<SubscribeResponse>(
             System.Text.Json.JsonSerializer.Serialize(sub, Json), Json)!;
-        Assert.Equal(TimeSpan.FromHours(24).Ticks, roundTripJson.OfflineTimeWindowTicks);
         Assert.Equal(777, roundTripJson.LastClientTimeTicks);
         Assert.True(roundTripJson.IsPermanentFailure);
 
         var fromOldSubJson = System.Text.Json.JsonSerializer.Deserialize<SubscribeResponse>(
             """{"success":true}""", Json)!;
-        Assert.Equal(0, fromOldSubJson.OfflineTimeWindowTicks);
         Assert.Equal(0, fromOldSubJson.LastClientTimeTicks);
         Assert.False(fromOldSubJson.IsPermanentFailure);
 
-        var connResp = new SessionConnectResponse { Success = true, SupportsPersistentOfflineWal = true };
+        var connResp = new SessionConnectResponse { Success = true, OfflineReplayWindowTicks = 12345 };
         var roundTripConn = System.Text.Json.JsonSerializer.Deserialize<SessionConnectResponse>(
             System.Text.Json.JsonSerializer.Serialize(connResp, Json), Json)!;
-        Assert.True(roundTripConn.SupportsPersistentOfflineWal);
+        Assert.Equal(12345, roundTripConn.OfflineReplayWindowTicks);
         var fromOldConn = System.Text.Json.JsonSerializer.Deserialize<SessionConnectResponse>(
             """{"success":true}""", Json)!;
-        Assert.False(fromOldConn.SupportsPersistentOfflineWal);
+        Assert.Equal(0, fromOldConn.OfflineReplayWindowTicks);
 
-        var verdict = new SubscriptionResult { EntityId = "e1", Status = SubscriptionStatus.Refreshed, OfflineTimeWindowTicks = 12345, LastClientTimeTicks = 678 };
+        var verdict = new SubscriptionResult { EntityId = "e1", Status = SubscriptionStatus.Refreshed, LastClientTimeTicks = 678 };
         var roundTripVerdict = MessagePack.MessagePackSerializer.Deserialize<SubscriptionResult>(
             MessagePack.MessagePackSerializer.Serialize(verdict, Msgpack), Msgpack);
-        Assert.Equal(12345, roundTripVerdict.OfflineTimeWindowTicks);
         Assert.Equal(678, roundTripVerdict.LastClientTimeTicks);
     }
 
@@ -101,8 +88,7 @@ public class OfflineQueueWireCompatTests
 /// End-to-end tests for M0 (health separation, auto-retry pause, <see cref="IOfflineSyncListener"/>),
 /// M1 (in-memory offline queue across session loss, unsent Server barriers, poisoned-entity safety,
 /// <see cref="ConnectionStatus.WaitingForNetwork"/>, <c>TryReconnectNowAsync</c>, cancellation,
-/// queue cap), and M2 (<c>[OfflineReplay]</c> historical time chains, server-gift soft conflict,
-/// security clamps, runtime cap kill switch).
+/// queue cap), and M2 (historical time chains, server-gift soft conflict, security clamps).
 /// </summary>
 [Collection(TestClusterCollection.Name)]
 public class OfflineOptimisticQueueTests
@@ -570,7 +556,7 @@ public class OfflineOptimisticQueueTests
         Assert.True(client.IsSessionConnected);
     }
 
-    // ── M2: Historical time on server ([OfflineReplay]) ──────────────────
+    // ── M2: Historical time on server ──────────────────
 
     [Fact(Timeout = 30_000)]
     public async Task M2_OfflineReplay_TimerChainWithMidOutageServerGift_SucceedsWithoutDesync()
@@ -681,7 +667,6 @@ public class OfflineOptimisticQueueTests
             MethodId = StartBuildId,
             Payload = MemoryPackSerializer.Serialize(1L),
             ServerTimeTicks = clientTicks,
-            PreserveOfflineTime = true,
         });
         Assert.InRange((await ReadBaseStateAsync(entityId)).LastClientCallTicks, before, DateTime.UtcNow.Ticks);
     }
@@ -710,7 +695,6 @@ public class OfflineOptimisticQueueTests
             Payload = MemoryPackSerializer.Serialize(1),
             ServerTimeTicks = t20m,
             CallCounter = 1,
-            PreserveOfflineTime = true,
         });
         Assert.Equal(t20m, (await ReadBaseStateAsync(entityId)).LastClientCallTicks);
 
@@ -726,7 +710,6 @@ public class OfflineOptimisticQueueTests
             Payload = MemoryPackSerializer.Serialize(1),
             ServerTimeTicks = futureTicks,
             CallCounter = 2,
-            PreserveOfflineTime = true,
         });
         var afterFuture = DateTime.UtcNow.Ticks;
         var afterFutureState = await ReadBaseStateAsync(entityId);
@@ -743,7 +726,6 @@ public class OfflineOptimisticQueueTests
             Payload = MemoryPackSerializer.Serialize(1),
             ServerTimeTicks = t10m,
             CallCounter = 3,
-            PreserveOfflineTime = true,
         });
         var afterRewindState = await ReadBaseStateAsync(entityId);
         Assert.Equal(afterFutureState.LastClientCallTicks, afterRewindState.LastClientCallTicks);
@@ -759,7 +741,6 @@ public class OfflineOptimisticQueueTests
             Payload = MemoryPackSerializer.Serialize(1),
             ServerTimeTicks = expiredTicks,
             CallCounter = 4,
-            PreserveOfflineTime = true,
         });
         var afterExpiredState = await ReadBaseStateAsync(entityId);
         Assert.Equal(afterFutureState.LastClientCallTicks, afterExpiredState.LastClientCallTicks);
@@ -777,23 +758,21 @@ public class OfflineOptimisticQueueTests
             Payload = MemoryPackSerializer.Serialize(1),
             ServerTimeTicks = expiredTicks,
             CallCounter = 5,
-            PreserveOfflineTime = true,
         });
         Assert.InRange((await ReadBaseStateAsync(freshId)).LastClientCallTicks, beforeFresh, DateTime.UtcNow.AddHours(-24).Ticks);
     }
 
     [Fact(Timeout = 30_000)]
-    public async Task M2_MaxOfflineReplayWindowCap_Zero_ActsAsEmergencyKillSwitch()
+    public async Task OfflinePlayOff_CallsOlderThanTheSkewRunAtTheServerTime()
     {
+        using var off = _fixture.UseOfflineReplayWindow(TimeSpan.Zero);
         var entityId = $"off_m2_cap_{Guid.NewGuid():N}";
         var server = new InProcessServer(_fixture.CreateHandlerFactory(
-            transportOptions: new MetaTransportOptions { MaxClientTimeSkew = TimeSpan.FromSeconds(30) },
-            maxOfflineReplayWindowCap: TimeSpan.Zero));
+            new MetaTransportOptions { MaxClientTimeSkew = TimeSpan.FromSeconds(30) }));
         await using var client = new TestClientSetup(server, $"alice-{Guid.NewGuid():N}");
         await client.ConnectAsync();
         await client.CreateResolver().GetServiceAsync<OfflineBaseServiceApiClient>(entityId);
 
-        // Historical call 10 minutes ago must be clamped to now because MaxOfflineReplayWindowCap == Zero.
         var t10m = DateTime.UtcNow.AddMinutes(-10).Ticks;
         var before = DateTime.UtcNow.Ticks;
         await client.Connection.RpcCallAsync(new RpcCallRequest
@@ -805,7 +784,6 @@ public class OfflineOptimisticQueueTests
             Payload = MemoryPackSerializer.Serialize(1),
             ServerTimeTicks = t10m,
             CallCounter = 1,
-            PreserveOfflineTime = true,
         });
         var after = DateTime.UtcNow.Ticks;
 
@@ -813,36 +791,70 @@ public class OfflineOptimisticQueueTests
         Assert.InRange(state.LastClientCallTicks, before, after);
     }
 
+    // A tunnel: the session goes on, and nothing in the call says that it is late. Entities of every
+    // scope take it, on both sides at the time it was made.
     [Fact(Timeout = 30_000)]
-    public async Task M2_EntityWithoutOfflineReplay_EnforcesStrictSkew()
+    public async Task LateCallWithinASession_KeepsItsTimeOnASharedEntity()
     {
-        var entityId = $"off_m2_noattr_{Guid.NewGuid():N}";
+        var entityId = $"clan-{Guid.NewGuid():N}";
         var server = new InProcessServer(_fixture.CreateHandlerFactory(
             new MetaTransportOptions { MaxClientTimeSkew = TimeSpan.FromSeconds(30) }));
-        await using var client = new TestClientSetup(server, $"alice-{Guid.NewGuid():N}");
+        var conn = new ControllableConnection(server);
+        var issues = new List<string>();
+        await using var client = CreateOfflineClient(conn, $"tunnel-{Guid.NewGuid():N}", ManualProbe(), diagnostics: new RecordingDesyncDiagnostics(issues));
         await client.ConnectAsync();
-        await client.CreateResolver().GetServiceAsync<CounterServiceApiClient>(entityId);
-
-        // CounterState has NO [OfflineReplay] -> even with PreserveOfflineTime=true, 10m ago is clamped!
-        var t10m = DateTime.UtcNow.AddMinutes(-10).Ticks;
-        var before = DateTime.UtcNow.Ticks;
-        await client.Connection.RpcCallAsync(new RpcCallRequest
+        await client.GetServiceAsync<OfflineSharedClanServiceApiClient>(entityId);
+        conn.SimulateReconnectExhausted();
+        var made = DateTime.UtcNow.AddSeconds(-40).Ticks;
+        var call = ((ClientDispatcher)client.Dispatcher).SendAsync(entityId, new RpcCall
         {
-            EntityId = entityId,
-            StateTypeId = TestStateTypeIds.Of<CounterState>(),
-            RequestId = 1,
-            MethodId = global::SharedMeta.Test.Meta1.Generated.GameMethodIds.ICounterService_Add_v0,
-            Payload = PackAddArgs(5, 1),
-            ServerTimeTicks = t10m,
-            CallCounter = 1,
-            PreserveOfflineTime = true,
-        });
-        var after = DateTime.UtcNow.Ticks;
+            MethodId = global::SharedMeta.Test.Meta1.Generated.GameMethodIds.IOfflineSharedClanService_Contribute_v0,
+            Payload = MemoryPackSerializer.Serialize(5),
+            ServerTimeTicks = made,
+        }, typeof(OfflineSharedClanState).FullName!, RpcCallFlags.Optimistic | RpcCallFlags.Idempotent);
 
-        var bytes = await _fixture.GrainFactory.GetGrain<IEntityGrain<CounterState>>(entityId).GetEntityStateAsync();
-        var state = _fixture.Serializer.Unpack<CounterState>(bytes!)!;
-        Assert.InRange(state.LastServerTimeTicks, before, after);
+        conn.NetworkAvailable = true;
+        Assert.True(await client.TryReconnectNowAsync());
+        await call;
+
+        var bytes = await _fixture.GrainFactory.GetGrain<IEntityGrain<OfflineSharedClanState>>(entityId).GetEntityStateAsync();
+        var state = _fixture.Serializer.Unpack<OfflineSharedClanState>(bytes!)!;
+        Assert.Equal((5, made), (state.Score, state.LastContributionTicks));
+        Assert.Empty(issues);
     }
+
+    // The marks of a shared entity are limited. Visitors without idempotent calls must not push out the
+    // marks of those who have them: a repeated call would run twice.
+    [Fact(Timeout = 30_000)]
+    public async Task PlainCallsOfOthers_DoNotPushOutTheMarksOfAnIdempotentCall()
+    {
+        using var small = _fixture.UseIdempotencyMaxCallers(2);
+        var grain = _fixture.GrainFactory.GetGrain<IEntityGrain<OfflineSharedClanState>>($"clan-{Guid.NewGuid():N}");
+        RpcCall Contribute() => new()
+        {
+            MethodId = global::SharedMeta.Test.Meta1.Generated.GameMethodIds.IOfflineSharedClanService_Contribute_v0,
+            Payload = MemoryPackSerializer.Serialize(5),
+            CallerId = "member",
+            ClientInstanceId = _member,
+            CallCounter = 1,
+            ServerTimeTicks = DateTime.UtcNow.Ticks,
+        };
+        Assert.Null((await grain.HandleCallAsync(Contribute())).Error);
+        for (int i = 0; i < 5; i++)
+            Assert.Null((await grain.HandleCallAsync(new RpcCall
+            {
+                MethodId = global::SharedMeta.Test.Meta1.Generated.GameMethodIds.IOfflineSharedClanService_Visit_v0,
+                Payload = ReadOnlyMemory<byte>.Empty,
+                CallerId = $"visitor{i}",
+                ServerTimeTicks = DateTime.UtcNow.Ticks,
+            })).Error);
+        await grain.HandleCallAsync(Contribute());
+
+        var state = _fixture.Serializer.Unpack<OfflineSharedClanState>((await grain.GetEntityStateAsync())!)!;
+        Assert.Equal((5, 5), (state.Score, state.Visits));
+    }
+
+    private readonly Guid _member = Guid.NewGuid();
 
     [Fact(Timeout = 30_000)]
     public async Task M2_ServerMethodAndNonIdempotentOptimistic_WithForgedOfflineTime_AreStrictlyClamped()
@@ -857,7 +869,7 @@ public class OfflineOptimisticQueueTests
         var stateTypeId = TestStateTypeIds.Of<OfflineBaseState>();
         var forged23hAgo = DateTime.UtcNow.AddHours(-23).Ticks;
 
-        // 1. Server barrier (ClaimReward) with forged PreserveOfflineTime=true & CallCounter=1 -> MUST clamp to now!
+        // 1. Server barrier (ClaimReward) with forged CallCounter=1 -> MUST clamp to now!
         var beforeServer = DateTime.UtcNow.Ticks;
         await client.Connection.RpcCallAsync(new RpcCallRequest
         {
@@ -868,7 +880,6 @@ public class OfflineOptimisticQueueTests
             Payload = ReadOnlyMemory<byte>.Empty,
             ServerTimeTicks = forged23hAgo,
             CallCounter = 1,
-            PreserveOfflineTime = true,
         });
         var afterServer = DateTime.UtcNow.Ticks;
 
@@ -887,7 +898,6 @@ public class OfflineOptimisticQueueTests
             Payload = MemoryPackSerializer.Serialize(1),
             ServerTimeTicks = forged23hAgo,
             CallCounter = 2,
-            PreserveOfflineTime = true,
         });
         var afterNonIdem = DateTime.UtcNow.Ticks;
 
@@ -919,7 +929,6 @@ public class OfflineOptimisticQueueTests
             Payload = MemoryPackSerializer.Serialize(1),
             ServerTimeTicks = t5m,
             CallCounter = 1,
-            PreserveOfflineTime = true,
         });
         Assert.Equal(t5m, (await ReadBaseStateAsync(entityId)).LastClientCallTicks);
 
@@ -934,7 +943,6 @@ public class OfflineOptimisticQueueTests
             Payload = MemoryPackSerializer.Serialize(1),
             ServerTimeTicks = tJitter,
             CallCounter = 2,
-            PreserveOfflineTime = true,
         });
         Assert.Equal(tJitter, (await ReadBaseStateAsync(entityId)).LastClientCallTicks);
 
@@ -949,7 +957,6 @@ public class OfflineOptimisticQueueTests
             Payload = MemoryPackSerializer.Serialize(1),
             ServerTimeTicks = t20m,
             CallCounter = 3,
-            PreserveOfflineTime = true,
         });
         Assert.Equal(t5m, (await ReadBaseStateAsync(entityId)).LastClientCallTicks);
     }

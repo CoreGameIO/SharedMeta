@@ -1,6 +1,5 @@
 using System;
 using System.Threading.Tasks;
-using SharedMeta.Core;
 using SharedMeta.Core.Transport;
 
 namespace SharedMeta.Debug.Mux
@@ -18,189 +17,75 @@ namespace SharedMeta.Debug.Mux
     /// <see cref="MuxHub"/> so it can tear down the per-tag handler explicitly.
     /// </para>
     /// </summary>
-    public sealed class MuxConnection : IConnection
+    public sealed class MuxConnection : MetaHubConnection
     {
         private readonly MuxChannel _channel;
         private readonly IMuxMetaHub _hub;
+        private readonly TaggedHub _taggedHub;
         private readonly int _sessionTag;
         private readonly string _connectionId;
         private bool _disposed;
 
         public int SessionTag => _sessionTag;
-        public string ConnectionId => _connectionId;
-        public bool IsConnected => _channel.IsConnected && !_disposed;
-
-        public event Action<SessionResponse>? OnBatch;
-        public event Action<SessionNotice>? OnNotice;
-        public event Action<string>? OnSessionTerminated;
-        // The server has no separate message for this on this transport: it arrives as
-        // OnSessionTerminated, which the client answers the same way.
-#pragma warning disable CS0067 // never raised, by the above
-        public event Action<string>? OnRequireSessionReconnect;
-#pragma warning restore CS0067
-        public event Action<TransportDisconnectReason>? OnDisconnected;
-        public event Action? OnReconnecting;
-        public event Action? OnReconnected;
+        public override string ConnectionId => _connectionId;
+        public override bool IsConnected => _channel.IsConnected && !_disposed;
 
         internal MuxConnection(MuxChannel channel, IMuxMetaHub hub, int sessionTag, string physicalConnectionId)
         {
             _channel = channel;
             _hub = hub;
+            _taggedHub = new TaggedHub(channel, hub, sessionTag);
             _sessionTag = sessionTag;
             // Composite id mirrors server-side handler key — useful in logs and avoids two
             // tags on the same socket collapsing onto the same connection identifier.
             _connectionId = $"{physicalConnectionId}#{sessionTag}";
         }
 
-        public Task ConnectAsync() => Task.CompletedTask;
+        protected override IMetaHub RequireHub()
+            => IsConnected ? _taggedHub : throw new InvalidOperationException("Not connected");
 
-        public Task DisconnectAsync()
-        {
-            // Best-effort: most tests dispose the whole channel; this path covers a single
-            // player closing while siblings keep going.
-            if (!_disposed && _channel.IsConnected)
-                return _hub.GracefulDisconnect(_sessionTag);
-            return Task.CompletedTask;
-        }
+        public override Task ConnectAsync() => Task.CompletedTask;
 
-        public Task GracefulDisconnectAsync()
-            => _channel.IsConnected ? _hub.GracefulDisconnect(_sessionTag) : Task.CompletedTask;
+        // The channel stays open for the other players.
+        public override Task DisconnectAsync() => GracefulDisconnectAsync();
 
-        public Task<ConnectionSessionConnectResult> SessionConnectAsync(string playerId, Guid? sessionId = null, long lastAcknowledgedSequence = 0, string? clientAppVersion = null, ulong clientSignatureHash = 0, SessionConnectMode mode = SessionConnectMode.StartNew, long lastCompletedRequestId = 0, List<SubscriptionClaim>? claimedSubscriptions = null)
-            => SessionConnectAsync(playerId, sessionId, lastAcknowledgedSequence, clientAppVersion, clientSignatureHash, mode, lastCompletedRequestId, claimedSubscriptions, Guid.Empty);
+        public override Task GracefulDisconnectAsync()
+            => IsConnected ? _hub.GracefulDisconnect(_sessionTag) : Task.CompletedTask;
 
-        public async Task<ConnectionSessionConnectResult> SessionConnectAsync(string playerId, Guid? sessionId, long lastAcknowledgedSequence, string? clientAppVersion, ulong clientSignatureHash, SessionConnectMode mode, long lastCompletedRequestId, List<SubscriptionClaim>? claimedSubscriptions, Guid clientInstanceId)
-        {
-            var resp = await _hub.SessionConnect(_sessionTag, new SessionConnectRequest
-            {
-                PlayerId = playerId,
-                SessionId = sessionId,
-                LastAcknowledgedSequence = lastAcknowledgedSequence,
-                ClientVersion = clientAppVersion,
-                ClientSignatureHash = clientSignatureHash,
-                Mode = mode,
-                LastCompletedRequestId = lastCompletedRequestId,
-                ClaimedSubscriptions = claimedSubscriptions,
-                ClientInstanceId = clientInstanceId,
-            });
-            return new ConnectionSessionConnectResult
-            {
-                Success = resp.Success,
-                Error = resp.Error,
-                SessionId = resp.SessionId,
-                IsNewSession = resp.IsNewSession,
-                MissedPackets = resp.MissedPackets ?? new(),
-                ServerTimeTicks = resp.ServerTimeTicks,
-                Subscriptions = resp.Subscriptions,
-                ServerVersion = resp.ServerVersion,
-                MinClientVersion = resp.MinClientVersion,
-                MaxClientVersion = resp.MaxClientVersion,
-                NeedsSignatureRegistration = resp.NeedsSignatureRegistration,
-                ServerSignatureHash = resp.ServerSignatureHash,
-                Annotated = resp.Annotated,
-                FailureReason = resp.FailureReason,
-                DeepDesyncActive = resp.DeepDesyncActive,
-                SupportsTraceContext = resp.SupportsTraceContext,
-                SupportsIdempotentCalls = resp.SupportsIdempotentCalls,
-                LastDispatchedRequestId = resp.LastDispatchedRequestId,
-                SupportsPersistentOfflineWal = resp.SupportsPersistentOfflineWal,
-                Permissions = resp.Permissions,
-            };
-        }
-
-        public Task<RegisterClientSignatureResponse> RegisterClientSignatureAsync(Guid sessionId, MetaClientSignature signature)
-            => _hub.RegisterClientSignature(_sessionTag, new RegisterClientSignatureRequest
-            {
-                SessionId = sessionId,
-                Signature = signature,
-            });
-
-        public async Task<ConnectionSubscribeResult> SubscribeAsync(string entityId, ushort stateTypeId)
-        {
-            var resp = await _hub.Subscribe(_sessionTag, new SubscribeRequest
-            {
-                EntityId = entityId,
-                StateTypeId = stateTypeId,
-            });
-            return new ConnectionSubscribeResult
-            {
-                Success = resp.Success,
-                Error = resp.Error,
-                StateBytes = resp.StateBytes ?? Array.Empty<byte>(),
-                OptimisticRandomBytes = resp.OptimisticRandomBytes,
-                NamedRandomsBytes = resp.NamedRandomsBytes,
-                ConfigVersions = resp.ConfigVersions,
-                FeatureRequirement = resp.FeatureRequirement,
-                AugmentedCapabilities = resp.AugmentedCapabilities,
-                AppliedCallCounter = resp.AppliedCallCounter,
-                LastDispatchedRequestId = resp.LastDispatchedRequestId,
-                OfflineTimeWindowTicks = resp.OfflineTimeWindowTicks,
-                LastClientTimeTicks = resp.LastClientTimeTicks,
-                AppliedCrossCalls = resp.AppliedCrossCalls,
-                IsPermanentFailure = resp.IsPermanentFailure,
-            };
-        }
-
-        public async Task<bool> UnsubscribeAsync(string entityId, ushort stateTypeId)
-        {
-            var resp = await _hub.Unsubscribe(_sessionTag, new UnsubscribeRequest { EntityId = entityId, StateTypeId = stateTypeId });
-            return resp.Success;
-        }
-
-        public Task<SessionResponse> RpcCallAsync(RpcCallRequest request)
-            => _channel.BatchingEnabled
-                ? _channel.SubmitBatchedRpcCall(_sessionTag, request)
-                : _hub.RpcCall(_sessionTag, request);
-
-        public Task<QueryCallResponse> QueryCallAsync(QueryCallRequest request)
-            => _hub.QueryCall(_sessionTag, request);
-
-        public Task SignalCallAsync(SignalCallRequest request)
-            => _hub.SignalCall(_sessionTag, request);
-
-        public Task<bool> SetDebugOptionsAsync(DebugOptionsRequest request)
-        {
-            // MuxHub intentionally does not bridge SetDebugOptions / DesyncReport — they are
-            // debug-time features on the SAME path the load test exercises. Tests that need
-            // these should use the regular MetaHub.
-            return Task.FromResult(false);
-        }
-
-        public Task<DesyncReportResponse> SendDesyncReportAsync(DesyncReportRequest request)
-            => Task.FromResult(new DesyncReportResponse { Status = "disabled" });
-
-        public async Task AcknowledgeSequenceAsync(long sequenceNumber)
-        {
-            await _hub.AcknowledgeSequence(_sessionTag, new AcknowledgeRequest { SequenceNumber = sequenceNumber });
-        }
-
-        public async Task<string?> GetConfigDownloadUrlAsync(string configTypeName, MetaConfigVersion version)
-        {
-            var resp = await _hub.GetConfigDownloadUrl(_sessionTag, new ConfigDownloadUrlRequest {
-                ConfigTypeName = configTypeName,
-                ConfigMajorVersion = version.Major,
-                ConfigMinorVersion = version.Minor,
-            });
-            return resp.DownloadUrl;
-        }
-
-        // ── Channel-callback hooks (invoked by MuxChannel on inbound dispatch) ───────
-
-        internal void RaiseBatch(SessionResponse msg) => OnBatch?.Invoke(msg);
-        internal void RaiseNotice(SessionNotice notice) => OnNotice?.Invoke(notice);
-        internal void RaiseSessionTerminated(string reason) => OnSessionTerminated?.Invoke(reason);
-        internal void RaiseEntityDeactivating(string entityId) { /* no IConnection event for this — kept hook for parity if added later */ }
-        internal void RaiseDisconnected(TransportDisconnectReason reason) => OnDisconnected?.Invoke(reason);
-        internal void RaiseReconnecting() => OnReconnecting?.Invoke();
-        internal void RaiseReconnected() => OnReconnected?.Invoke();
-
-        public void Dispose()
+        public override void Dispose()
         {
             if (_disposed) return;
             _disposed = true;
             _channel.RemoveConnection(_sessionTag);
         }
+
+        // For the channel, which receives for all its connections.
+        internal new void RaiseBatch(SessionResponse message) => base.RaiseBatch(message);
+        internal new void RaiseNotice(SessionNotice notice) => base.RaiseNotice(notice);
+        internal new void RaiseSessionTerminated(string reason) => base.RaiseSessionTerminated(reason);
+        internal new void RaiseDisconnected(TransportDisconnectReason reason) => base.RaiseDisconnected(reason);
+        internal new void RaiseReconnecting() => base.RaiseReconnecting();
+        internal new void RaiseReconnected() => base.RaiseReconnected();
+
+        /// <summary>The methods of the shared hub, for one session.</summary>
+        private sealed class TaggedHub(MuxChannel channel, IMuxMetaHub hub, int tag) : IMetaHub
+        {
+            public Task<SessionConnectResponse> SessionConnect(SessionConnectRequest request) => hub.SessionConnect(tag, request);
+            public Task<RegisterClientSignatureResponse> RegisterClientSignature(RegisterClientSignatureRequest request) => hub.RegisterClientSignature(tag, request);
+            public Task<SubscribeResponse> Subscribe(SubscribeRequest request) => hub.Subscribe(tag, request);
+            public Task<UnsubscribeResponse> Unsubscribe(UnsubscribeRequest request) => hub.Unsubscribe(tag, request);
+            public Task<SessionResponse> RpcCall(RpcCallRequest request)
+                => channel.BatchingEnabled ? channel.SubmitBatchedRpcCall(tag, request) : hub.RpcCall(tag, request);
+            public Task<QueryCallResponse> QueryCall(QueryCallRequest request) => hub.QueryCall(tag, request);
+            public Task SignalCall(SignalCallRequest request) => hub.SignalCall(tag, request);
+            public Task<AcknowledgeResponse> AcknowledgeSequence(AcknowledgeRequest request) => hub.AcknowledgeSequence(tag, request);
+            public Task<ConfigDownloadUrlResponse> GetConfigDownloadUrl(ConfigDownloadUrlRequest request) => hub.GetConfigDownloadUrl(tag, request);
+            public Task<ResolveStatelessConfigVersionResponse> ResolveStatelessConfigVersion(ResolveStatelessConfigVersionRequest request) => hub.ResolveStatelessConfigVersion(tag, request);
+            public Task GracefulDisconnect() => hub.GracefulDisconnect(tag);
+
+            // Debug-time features are not for a load test; a test that needs them uses the regular hub.
+            public Task<DebugOptionsResponse> SetDebugOptions(DebugOptionsRequest request) => Task.FromResult(new DebugOptionsResponse { Success = false });
+            public Task<DesyncReportResponse> SendDesyncReport(DesyncReportRequest request) => Task.FromResult(new DesyncReportResponse { Status = "disabled" });
+        }
     }
 }
-
-

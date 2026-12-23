@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Linq;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -5,11 +6,15 @@ using Orleans;
 using Orleans.Concurrency;
 using Orleans.Runtime;
 using SharedMeta.Core;
+using SharedMeta.Core.Diagnostics;
 using SharedMeta.Core.Network;
 using SharedMeta.Core.Packets;
+using SharedMeta.Core.Patch;
 using SharedMeta.Core.Transport;
 using SharedMeta.Server;
+using SharedMeta.Server.Core.Diagnostics;
 using SharedMeta.Server.Core.Session;
+using SharedMeta.Server.Core.Telemetry;
 
 namespace SharedMeta.Server.Core.Grains
 {
@@ -53,27 +58,19 @@ namespace SharedMeta.Server.Core.Grains
         private readonly IEntityGrainResolver _entityGrainResolver;
         private readonly IExecutionModeProvider? _executionModeProvider;
         private readonly IConfigVersionResolver? _configVersionResolver;
-        // Resolves capabilities from the caller's signature hash at Subscribe time.
-        // Null = host hasn't wired negotiation; grain stays in pass-through mode.
+        // Null when the host has not set up negotiation: every client counts as up to date then.
         private readonly IClientSignatureRegistry? _signatureRegistry;
 
-        private IMetaProvider<TState>? _provider;
-
-        // 0.25.1+: typed alias for _provider when it's a MetaProviderBase<TState>, set once in
-        // OnActivateAsync. The cross-entity instance-method handlers (HandleCrossEntityCallAsync
-        // etc.) read it to short-circuit self-targeting calls via HandleNestedCallAsync without
-        // re-casting on every cross-entity hop.
+        // Both set on activation. The second is the same provider, null only for a hand-written one
+        // that does not derive from the base class.
+        private IMetaProvider<TState> _provider = null!;
         private MetaProviderBase<TState>? _activeProviderBase;
 
-        // Per-activation scratch pool + grain-scoped serializer. All intermediate Pack(value)
-        // calls inside HandleCallAsync / SubscribeAsync write into
-        // this pool's byte[] and return ROM slices — no per-call GC alloc. Reset before each
-        // grain method entry; the rom slices from the previous call become invalid then.
+        // What one call serializes on the way goes into this pool, which the provider resets when it
+        // starts the next: such bytes are never handed to another grain.
         private readonly Memory.ScratchBufferPool _scratchPool = new(initialCapacity: 8192);
-        private SharedMeta.Server.Core.Memory.GrainScopedSerializer? _scopedSerializer;
 
-        // Cached once in OnActivateAsync — GetPrimaryKeyString allocates a fresh
-        // string on every call and hot paths read this 5-10× per RPC.
+        // GetPrimaryKeyString allocates a new string each time.
         private string _entityId = string.Empty;
 
         // Persistence policy tracking
@@ -81,32 +78,9 @@ namespace SharedMeta.Server.Core.Grains
         private DateTime _lastSaveTime = DateTime.UtcNow;
         private bool _isDirty;
 
-        /// <summary>
-        /// Runtime grain references for subscribers.
-        /// Reconstructed from persisted PlayerId on activation.
-        /// </summary>
+        // The sessions broadcasts go to, by player. Restored from the persisted subscribers on activation.
         private readonly Dictionary<string, ISessionManagerReference> _subscriberRefs = new();
-
-        // Force-ServerPatch refcounts aggregated across active subscribers. HandleCallAsync
-        // consults these to activate patch tracking on dispatches whose declared mode isn't
-        // ServerPatch, so the broadcast carries both replay and patch and per-subscriber
-        // tailoring can ship only what each player needs.
-        //
-        // Two granularities, OR'd at dispatch time:
-        //   Method-level — driven by per-subscriber capabilities (MinCompatibleVersion).
-        //   Service-level — driven by per-entity ConfigStructureBoundary effects.
-        //
-        // Per-subscriber contribution snapshots so Unsubscribe decrements deterministically
-        // without re-asking the session.
-        //
-        // 0.24.0+ Method-level refcounts are indexed by server-side global MethodId rather
-        // than a (Service, Alias, Version) string tuple — ~200 bytes for 100 methods vs
-        // ~6 KB of dictionary overhead, and ContainsKey on the RPC hot path becomes a single
-        // bounds check + int read. Lazily allocated on first subscribe (depends on signature).
-        private int[]? _forcePatchMethodRefs;
-        private readonly Dictionary<string, List<ushort>> _subscriberForcePatchContributions = new();
-        private readonly Dictionary<string, int> _forcePatchServiceRefs = new();
-        private readonly Dictionary<string, List<string>> _subscriberForcePatchServiceContributions = new();
+        private readonly ForcePatchSubscribers _forcePatch;
 
         public EntityGrain(
             [PersistentState("entity", "Default")] IPersistentState<EntityGrainState<TState>> persistentState,
@@ -120,10 +94,10 @@ namespace SharedMeta.Server.Core.Grains
             IExecutionModeProvider? executionModeProvider = null,
             IConfigVersionResolver? configVersionResolver = null,
             IClientSignatureRegistry? signatureRegistry = null,
-            SharedMeta.Server.Core.Telemetry.SharedMetaTelemetry? telemetry = null,
-            SharedMeta.Server.Core.Diagnostics.IMetaCallTap? callTap = null)
+            SharedMetaTelemetry? telemetry = null,
+            IMetaCallTap? callTap = null)
         {
-            _telemetry = telemetry ?? SharedMeta.Server.Core.Telemetry.SharedMetaTelemetry.Default;
+            _telemetry = telemetry ?? SharedMetaTelemetry.Default;
             _callTap = callTap;
             _persistentState = persistentState ?? throw new ArgumentNullException(nameof(persistentState));
             _subscribersState = subscribersState ?? throw new ArgumentNullException(nameof(subscribersState));
@@ -136,16 +110,15 @@ namespace SharedMeta.Server.Core.Grains
             _configVersionResolver = configVersionResolver;
             _serverSignature = serverSignature;
             _signatureRegistry = signatureRegistry;
+            _forcePatch = new ForcePatchSubscribers(serverSignature.MethodIdCapacity);
         }
 
-        // ConfigBoundaries + service-to-config bindings. Null = host hasn't wired
-        // MetaServerSignature in DI; Subscribe emits no per-entity capability overlay.
         private readonly MetaServerSignature _serverSignature;
 
-        private readonly SharedMeta.Server.Core.Telemetry.SharedMetaTelemetry _telemetry;
-        private readonly SharedMeta.Server.Core.Diagnostics.IMetaCallTap? _callTap;
+        private readonly SharedMetaTelemetry _telemetry;
+        private readonly IMetaCallTap? _callTap;
 
-        private SharedMeta.Server.Core.Telemetry.MethodTags TagsOf(ushort methodId)
+        private MethodTags TagsOf(ushort methodId)
             => _telemetry.GetTags(_serverSignature, methodId);
 
         /// <summary>
@@ -154,12 +127,12 @@ namespace SharedMeta.Server.Core.Grains
         /// none — ServerApi, timers), call context, log scope. Cross-entity calls made inside read
         /// the hop's trace from <c>MetaCallContext.Current</c> into their own RpcCall.
         /// </summary>
-        private SharedMeta.Server.Core.Telemetry.TelemetryScope StartHop(
-            string spanName, string op, SharedMeta.Server.Core.Telemetry.MethodTags? tags, string? callerId,
+        private TelemetryScope StartHop(
+            string spanName, string op, MethodTags? tags, string? callerId,
             string? traceParent)
-            => SharedMeta.Server.Core.Telemetry.TelemetryScope.Start(
+            => TelemetryScope.Start(
                 spanName, System.Diagnostics.ActivityKind.Internal,
-                SharedMeta.Server.Core.Telemetry.TelemetryScope.ResolveIncoming(traceParent),
+                TelemetryScope.ResolveIncoming(traceParent),
                 _logger, _telemetry.Options.LogScopes,
                 op,
                 playerId: callerId,
@@ -170,16 +143,14 @@ namespace SharedMeta.Server.Core.Grains
 
         public override async Task OnActivateAsync(CancellationToken cancellationToken)
         {
-            _entityId = this.GetPrimaryKeyString();   // cache once for the grain lifetime
-            var entityId = _entityId;
+            _entityId = this.GetPrimaryKeyString();
             var state = _persistentState.State;
 
-            _logger.EntityGrainActivated(typeof(TState).Name, entityId);
-
-            SharedMeta.Server.Core.Telemetry.MetricEvents.Grain.Activated(typeof(TState).Name);
+            _logger.EntityGrainActivated(typeof(TState).Name, _entityId);
+            MetricEvents.Grain.Activated(typeof(TState).Name);
 
             var subscribers = Subscribers;
-            _logger.EntityStateLoaded(typeof(TState).Name, entityId, subscribers.Count, state.EntitySequenceNumber);
+            _logger.EntityStateLoaded(typeof(TState).Name, _entityId, subscribers.Count, state.EntitySequenceNumber);
 
             // Prune expired subscribers. LastActiveUtc is refreshed on graceful deactivation, so this
             // removes entries left behind by a crash, not live subscribers of an idle entity.
@@ -190,7 +161,7 @@ namespace SharedMeta.Server.Core.Grains
                 foreach (var playerId in expired)
                     subscribers.Remove(playerId);
 
-                _logger.ExpiredSubscribersPruned(entityId, expired.Count);
+                _logger.ExpiredSubscribersPruned(_entityId, expired.Count);
                 await WriteSubscribersAsync();
             }
 
@@ -198,93 +169,12 @@ namespace SharedMeta.Server.Core.Grains
             var normalizedOnLoad = state.UserState is IStateLoadedHook loadedHook
                 && loadedHook.OnLoadedFromStorage();
 
-            // Create and initialize provider with persisted state
-            _provider = _providerFactory.Create();
+            InitializeProvider(state);
 
-            // Wire execution mode provider and cross-entity call handlers.
-            // 0.25.1+: extracted from local lambdas to instance method-group references so each
-            // OnActivateAsync skips the four delegate-closure allocations and stack traces show
-            // named frames (HandleCrossEntityCallAsync etc.) instead of `<>c__DisplayClass…`.
-            if (_provider is MetaProviderBase<TState> providerBase)
-            {
-                providerBase.ExecutionModeProvider = _executionModeProvider;
-                providerBase.CallTap = _callTap;
-                providerBase.SeedEntitySequence(state.EntitySequenceNumber);
-                _activeProviderBase = providerBase;
-                providerBase.EntityCallHandler = HandleCrossEntityCallAsync;
-                providerBase.EntityQueryHandler = HandleCrossEntityQueryAsync;
-                providerBase.EntityCallOneWayHandler = HandleCrossEntityOneWayAsync;
-                providerBase.EntityStateHandler = LoadCrossEntityStateAsync;
-                providerBase.SaveStateHandler = ForcePersistStateAsync;
-                providerBase.TriggerForcePatchQuery = IsMethodForcePatched;
+            // [MetaInit] and migrations do not run here: they need a client version, and nobody has
+            // called yet. The first subscribe or call runs them.
 
-                // 0.24.0+ Forward the server signature so the provider can do reverse
-                // methodId → (Service, Alias, Version) resolution for diagnostics. Trigger
-                // method ids no longer need a runtime lookup — the dispatcher emits
-                // GameMethodIds constants directly into DispatchResult.TriggersToExecute.
-                if (_serverSignature != null)
-                {
-                    providerBase.ServerSignature = _serverSignature;
-                }
-
-                // Forward optional global seed factory so MetaProviderBase.CreateFreshRandomSeed
-                // can mix in non-deterministic entropy when host opts in. Must be set BEFORE
-                // Initialize() — Initialize seeds fresh randoms during its body.
-                providerBase.FreshRandomSeedFactory = _options.FreshRandomSeedFactory;
-            }
-
-            // Wrap the silo-singleton IMetaSerializer with a per-grain GrainScopedSerializer
-            // that routes Pack<T>(T) through this grain's scratch pool — every intermediate
-            // serialization (dispatcher result, patch tree, state pack, triggers) goes into
-            // pool-rented memory instead of allocating a fresh byte[] per call.
-            _scopedSerializer = new Memory.GrainScopedSerializer(_serializer, _scratchPool);
-            var context = new MetaProviderContext(entityId, _scopedSerializer, GrainFactory, _logger, state.NamedRandomsBytes);
-            _provider.Initialize(context, state.UserState, state.ServerRandomBytes, state.OptimisticRandomBytes);
-
-            // Silo-wide deep desync activation. Always applied — the mode has a real default
-            // (PerPlayer), so there is no "unset" case for the provider to fall back on.
-            if (_provider is MetaProviderBase<TState> ddProvider)
-                ddProvider.DeepDesyncMode = _options.DeepDesyncMode;
-
-            // Seed the provider's schema version from persisted state.Version so the
-            // fresh-entity-floor rule doesn't re-run [MetaInit] on every activation.
-            // Migration itself is deferred to Subscribe/HandleCall (client version unknown here).
-            if (_provider is MetaProviderBase<TState> seedProvider)
-                seedProvider.SeedSchemaVersion(state.Version);
-
-            // [MetaInit] migration is intentionally NOT run here. The client triggering
-            // activation isn't known yet, so we can't pick a config branch to migrate to.
-            // Migration is deferred to SubscribeAsync (capped to subscriber's branch) and
-            // HandleCallAsync (lazy, capped to call.CallerClientVersion). Fresh entities
-            // run base init through the same path via the "fresh entity floor" rule.
-
-            // Restore surviving subscribers through the subscribe-time registration so broadcast
-            // targets and both force-patch granularities come back without the client re-subscribing.
-            // After provider init: the service-level overlay reads the provider's config versions.
-            foreach (var (playerId, sub) in subscribers.ToList())
-            {
-                try
-                {
-                    // Pins are runtime-only and died with the old activation. A surviving subscriber
-                    // is still running under the branch it pinned, so the first one re-pins as its
-                    // subscribe did — otherwise lazy migration could move the state off that branch.
-                    if (_provider is MetaProviderBase<TState> mpbPin && mpbPin.Scope != EntityScope.Global
-                        && mpbPin.ActiveConfigPins.Count == 0)
-                        mpbPin.EstablishConfigPinsFromClientVersion(sub.ClientVersion);
-
-                    await RegisterSubscriberAsync(playerId, GrainFactory.GetGrain<ISessionManagerReference>(playerId),
-                        sub.ClientVersion, sub.ClientSignatureHash, ComputePerEntityCapabilities(sub.ClientVersion, out _));
-                    _logger.SubscriberRestored(entityId, playerId);
-                }
-                catch (Exception ex)
-                {
-                    // A stale record (no version, its config branch unpublished since) must not keep
-                    // the entity from activating. Dropped: the client resubscribes or gets a
-                    // structured refusal on its next call.
-                    Subscribers.Remove(playerId);
-                    _logger.LogWarning(ex, "[EntityGrain] Dropped persisted subscriber {PlayerId} of {EntityId}: its config could not be resolved", playerId, entityId);
-                }
-            }
+            await RestoreSubscribersAsync();
 
             ResetPersistenceTracking();
 
@@ -296,19 +186,83 @@ namespace SharedMeta.Server.Core.Grains
             await base.OnActivateAsync(cancellationToken);
         }
 
+        private void InitializeProvider(EntityGrainState<TState> state)
+        {
+            _provider = _providerFactory.Create();
+            _activeProviderBase = _provider as MetaProviderBase<TState>;
+
+            if (_activeProviderBase is { } provider)
+            {
+                provider.ExecutionModeProvider = _executionModeProvider;
+                provider.CallTap = _callTap;
+                provider.SeedEntitySequence(state.EntitySequenceNumber);
+                provider.EntityCallHandler = HandleCrossEntityCallAsync;
+                provider.EntityQueryHandler = HandleCrossEntityQueryAsync;
+                provider.EntityCallOneWayHandler = HandleCrossEntityOneWayAsync;
+                provider.EntityStateHandler = LoadCrossEntityStateAsync;
+                provider.SaveStateHandler = ForcePersistStateAsync;
+                provider.TriggerForcePatchQuery = _forcePatch.AnyoneNeedsMethod;
+                provider.ServerSignature = _serverSignature;
+                // Before Initialize, which draws the seeds of a new entity.
+                provider.FreshRandomSeedFactory = _options.FreshRandomSeedFactory;
+            }
+
+            _provider.Initialize(
+                new MetaProviderContext(_entityId, new Memory.GrainScopedSerializer(_serializer, _scratchPool), GrainFactory, _logger, state.NamedRandomsBytes),
+                state.UserState, state.ServerRandomBytes, state.OptimisticRandomBytes);
+
+            if (_activeProviderBase is { } initialized)
+            {
+                initialized.DeepDesyncMode = _options.DeepDesyncMode;
+                // Unseeded, every activation would take the entity for a new one and run [MetaInit].
+                initialized.SeedSchemaVersion(state.Version);
+            }
+        }
+
+        /// <summary>
+        /// Registers the persisted subscribers as a subscribe does, so that their clients notice nothing.
+        /// </summary>
+        private async Task RestoreSubscribersAsync()
+        {
+            var dropped = false;
+            foreach (var (playerId, subscriber) in Subscribers.ToList())
+            {
+                try
+                {
+                    // Pins are not persisted. The client still runs under the branch it pinned, and an
+                    // entity without a pin could migrate off it.
+                    PinConfigsIfUnpinned(subscriber.ClientVersion);
+                    await RegisterSubscriberAsync(playerId, GrainFactory.GetGrain<ISessionManagerReference>(playerId),
+                        subscriber.ClientVersion, subscriber.ClientSignatureHash, ComputePerEntityCapabilities(subscriber.ClientVersion, out _));
+                    _logger.SubscriberRestored(_entityId, playerId);
+                }
+                catch (Exception ex)
+                {
+                    // A stale record (no version, its config branch unpublished since) must not keep
+                    // the entity from activating. Dropped: the client resubscribes or gets a
+                    // structured refusal on its next call.
+                    DropSubscriber(playerId);
+                    // Its pin must not hold for the others.
+                    if (_subscriberRefs.Count == 0) _activeProviderBase?.ClearConfigPins();
+                    dropped = true;
+                    _logger.LogWarning(ex, "[EntityGrain] Dropped persisted subscriber {PlayerId} of {EntityId}: its config could not be resolved", playerId, _entityId);
+                }
+            }
+            if (dropped) await WriteSubscribersAsync();
+        }
+
         public override async Task OnDeactivateAsync(DeactivationReason reason, CancellationToken cancellationToken)
         {
-            var entityId = _entityId;
-            _logger.EntityGrainDeactivating(typeof(TState).Name, entityId);
+            _logger.EntityGrainDeactivating(typeof(TState).Name, _entityId);
 
+            // Null when the activation failed.
             _provider?.OnDeactivating();
 
-            // Only persist if there were actual player interactions
+            // Nothing is written for an entity nobody has called.
             if (_isDirty)
             {
-                SyncAppliedMarks();
                 await _persistentState.WriteStateAsync();
-                _logger.EntityStatePersisted(entityId);
+                _logger.EntityStatePersisted(_entityId);
             }
 
             // Subscribers outlive this activation (idle collection, rebalancing) and the next one
@@ -323,7 +277,8 @@ namespace SharedMeta.Server.Core.Grains
                 await WriteSubscribersAsync();
             }
 
-            SharedMeta.Server.Core.Telemetry.MetricEvents.Grain.Deactivated(
+            if (_subscriberRefs.Count > 0) MetricEvents.Subscriber.Removed(typeof(TState).Name, _subscriberRefs.Count);
+            MetricEvents.Grain.Deactivated(
                 typeof(TState).Name, reason.ReasonCode.ToString());
 
             await base.OnDeactivateAsync(reason, cancellationToken);
@@ -332,98 +287,71 @@ namespace SharedMeta.Server.Core.Grains
         public async Task<EntitySnapshot> SubscribeAsync(string playerId, ISessionManagerReference sessionManager, string? clientVersion = null, ulong clientSignatureHash = 0, Guid clientInstanceId = default)
         {
             using var __frame = CrossEntityCallScope.Enter(null, SelfChainKey);
-            using var __t = StartHop(SharedMeta.Server.Core.Telemetry.SharedMetaActivities.SpanEntitySubscribe,
-                SharedMeta.Core.Diagnostics.MetaCallOps.Subscribe, null, playerId, null);
-            using var __m = SharedMeta.Server.Core.Telemetry.SubscribeMeasurement.Start(typeof(TState).Name, __t.Activity);
+            using var __t = StartHop(SharedMetaActivities.SpanEntitySubscribe,
+                MetaCallOps.Subscribe, null, playerId, null);
+            using var __m = SubscribeMeasurement.Start(typeof(TState).Name, __t.Activity);
             try
             {
+                return await SubscribeCoreAsync(playerId, sessionManager, clientVersion, clientSignatureHash, clientInstanceId);
+            }
+            catch
+            {
+                __m.MarkError();
+                // Set for this player; refused, they must not hold the entity on their branch for the next.
+                ClearPinsWhenUnsubscribed();
+                throw;
+            }
+        }
+
+        private async Task<EntitySnapshot> SubscribeCoreAsync(
+            string playerId, ISessionManagerReference sessionManager, string? clientVersion, ulong clientSignatureHash, Guid clientInstanceId)
+        {
             await EnsureSubscriberAccessAsync(playerId);
-
-            var state = _persistentState.State;
-
             await InitOrMigrateForSubscriberAsync(clientVersion);
 
-            // Reject clients whose resolved config version is below the minimum required for
-            // the entity's current state schema — but only when the schema bump was marked
-            // Breaking=true on [MetaStateVersion]. Non-breaking bumps let old clients subscribe
-            // and rely on VersionTolerant deserialization to skip new fields.
-            if (_provider != null)
+            // Only a schema step marked Breaking refuses older clients: the others can skip fields
+            // they do not know.
+            if (!_provider.IsClientConfigCompatible(clientVersion, out var requirement))
             {
-                if (!_provider.IsClientConfigCompatible(clientVersion, out var requirement))
+                _logger.LogWarning(
+                    "[EntityGrain] Subscribe rejected (breaking schema): entity={EntityId} player={PlayerId} " +
+                    "client configs do not meet {Requirement} required by the current state schema.",
+                    _entityId, playerId, requirement);
+                throw new IncompatibleFeatureException(new FeatureRequirement
                 {
-                    _logger.LogWarning(
-                        "[EntityGrain] Subscribe rejected (breaking schema): entity={EntityId} player={PlayerId} " +
-                        "client configs do not meet {Requirement} required by the current state schema.",
-                        _entityId, playerId, requirement);
-                    // Throw structured exception so SessionManagerGrain / MetaConnectionHandler
-                    // can propagate FeatureRequirement to the client via SubscribeResponse.
-                    throw new IncompatibleFeatureException(new FeatureRequirement
-                    {
-                        FeatureKind = "State",
-                        Identifier = typeof(TState).FullName ?? typeof(TState).Name,
-                        MinRequiredVersion = requirement ?? "",
-                        Reason = "State schema introduced a structural change ([MetaStateVersion(..., Breaking = true)]). Update the client to use this entity.",
-                    });
-                }
+                    FeatureKind = "State",
+                    Identifier = StateTypeName,
+                    MinRequiredVersion = requirement ?? "",
+                    Reason = "State schema introduced a structural change ([MetaStateVersion(..., Breaking = true)]). Update the client to use this entity.",
+                });
             }
 
-            // Establish runtime config-version pin (first subscriber) or validate against
-            // an existing pin (subsequent Shared joiners). Global scope never pins — it
-            // resolves freshly from IConfigVersionResolver.CurrentClientVersion every call.
-            // A Shared joiner runs under the session's pin whatever its own branch; one whose
-            // branch lies across a [MetaConfigStructureBoundary] is force-patched instead.
-            if (_provider is MetaProviderBase<TState> mpbPin && mpbPin.Scope != EntityScope.Global)
+            if (!TryJoinConfigPins(clientVersion, out var pinReason))
             {
-                if (mpbPin.ActiveConfigPins.Count == 0)
-                {
-                    mpbPin.EstablishConfigPinsFromClientVersion(clientVersion);
-                }
-                else if (mpbPin.Scope == EntityScope.Shared
-                    && !mpbPin.ValidateClientCompatibleWithPins(clientVersion, out var pinReason))
-                {
-                    _logger.LogWarning(
-                        "[EntityGrain] Shared-session pin mismatch: entity={EntityId} player={PlayerId} reason={Reason}",
-                        _entityId, playerId, pinReason);
-                    throw new EntityAccessDeniedException(
-                        $"Cannot join this shared session — your app version is on a different config branch. {pinReason}");
-                }
+                _logger.LogWarning(
+                    "[EntityGrain] Shared-session pin mismatch: entity={EntityId} player={PlayerId} reason={Reason}",
+                    _entityId, playerId, pinReason);
+                throw new EntityAccessDeniedException(
+                    $"Cannot join this shared session — your app version is on a different config branch. {pinReason}");
             }
 
-            // Async pre-warm every [ServiceConfig] provider for this subscriber's resolved
-            // version(s) — see MetaProviderBase.InitializeConfigsAsync doc. Idempotent (each
-            // generated branch checks its own cache before fetching), safe to call on every
-            // subscribe including resubscribes. Failure here must not block the subscribe
-            // itself — the sync accessor on the first real call falls back to today's
-            // behavior (cold fetch, or a clear cold-call exception) if warmup didn't land.
-            if (_provider is MetaProviderBase<TState> mpbWarm)
+            // Not a reason to refuse: a call fetches what is still missing.
+            try
             {
-                try
-                {
-                    await mpbWarm.InitializeConfigsAsync(clientVersion);
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogWarning(ex,
-                        "[EntityGrain] InitializeConfigsAsync failed for entity={EntityId} player={PlayerId} — " +
-                        "[ServiceConfig] providers may still be cold on first call.", _entityId, playerId);
-                }
+                if (_activeProviderBase != null) await _activeProviderBase.InitializeConfigsAsync(clientVersion);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex,
+                    "[EntityGrain] InitializeConfigsAsync failed for entity={EntityId} player={PlayerId} — " +
+                    "[ServiceConfig] providers may still be cold on first call.", _entityId, playerId);
             }
 
-            // Per-entity [MetaConfigStructureBoundary] overlay for this subscriber. Computed once
-            // here (before any state mutation) so a hard rejection can short-circuit cleanly, then
-            // reused below for the force-patch contributions.
             var augmentedCaps = ComputePerEntityCapabilities(clientVersion, out var boundaryRequirements);
             if (augmentedCaps is { RejectedServices.Count: > 0 })
             {
-                // A structural boundary force-patches these services for this old client, but they
-                // can't produce a patch (PatchTracking = false). There is no safe way to serve the
-                // diverged body — reject the subscription so the client updates, rather than
-                // shipping an empty patch / letting it replay a diverged body and desync.
+                // This client would need patches of these services, which do not produce any.
                 var rejectedCsv = string.Join(",", augmentedCaps.RejectedServices);
-                // The pin above was set for this subscriber; refused, it must not hold the entity
-                // on its branch for the next one.
-                if (Subscribers.Count == 0 && _provider is MetaProviderBase<TState> mpbRejected)
-                    mpbRejected.ClearConfigPins();
                 _logger.LogWarning(
                     "[EntityGrain] Subscribe rejected (config boundary, no patch tracking): entity={EntityId} " +
                     "player={PlayerId} services={Services} — client config is below a structural boundary and " +
@@ -440,69 +368,46 @@ namespace SharedMeta.Server.Core.Grains
             }
 
             await RegisterSubscriberAsync(playerId, sessionManager, clientVersion, clientSignatureHash, augmentedCaps);
-
             _logger.PlayerSubscribed(_entityId, playerId);
-
             await WriteSubscribersAsync();
 
-            // Snapshot StateBytes is NOT pool-tracked: Orleans's in-silo copier shares the
-            // ROM by reference (no defensive copy of the inner byte[]) for cross-grain hops,
-            // so releasing the pool slot at the next HandleCallAsync entry would recycle the
-            // buffer while the receiving SessionManager / client still references the same
-            // bytes. Allocate a fresh byte[] for the snapshot — the cost is a single state
-            // serialization per subscribe (not on the per-RPC hot path).
-            ReadOnlyMemory<byte> stateBytes = _provider?.GetStateBytes() ?? _serializer.Pack(state.UserState);
-
-            var namedBytes = _provider?.GetNamedRandomsBytes();
+            var namedBytes = _provider.GetNamedRandomsBytes();
             return new EntitySnapshot
             {
-                StateBytes = stateBytes,
-                CurrentSequenceNumber = state.EntitySequenceNumber,
-                OptimisticRandomBytes = _provider?.GetOptimisticRandomBytes(),
+                StateBytes = _provider.GetStateBytes(),
+                CurrentSequenceNumber = _persistentState.State.EntitySequenceNumber,
+                OptimisticRandomBytes = _provider.GetOptimisticRandomBytes(),
                 NamedRandomsBytes = namedBytes is { Length: > 0 } ? namedBytes : null,
-                // Scope-aware effective version: pinned for Private/Shared, resolver-driven
-                // for Global — so the client materializes the same config the server will
-                // dispatch under, not its own natural branch. One keyed entry per config type.
-                ConfigVersions = BuildConfigVersionsList(clientVersion),
+                // Those the server runs the calls under, which need not be the client's own.
+                ConfigVersions = _activeProviderBase?.ToConfigVersionEntries(
+                    _activeProviderBase.ResolveEffectiveServiceConfigVersions(clientVersion)),
                 AugmentedCapabilities = augmentedCaps,
                 AppliedCallCounter = AppliedCallCounterFor(playerId, clientInstanceId),
-                OfflineTimeWindowTicks = EffectiveOfflineWindowTicks,
-                LastClientTimeTicks = EffectiveOfflineWindowTicks > 0 ? LastClientTimeFor(playerId) : 0,
+                LastClientTimeTicks = AllowsOfflinePlay ? LastClientTimeFor(playerId) : 0,
                 AppliedCrossCalls = AppliedCrossCallsFor(playerId, clientInstanceId),
             };
-            }
-            catch
-            {
-                __m.MarkError();
-                throw;
-            }
         }
 
         // ── Idempotent calls ─────────────────────────────────────────────
-        // Unpacked on first use, so entities without idempotent methods never pay for it.
-        private AppliedCallMarks? _appliedCallMarks;
+        private AppliedCallMarks? KnownMarks => _persistentState.State.AppliedCallMarks;
 
-        private AppliedCallMarks AppliedMarks
-            => _appliedCallMarks ??= AppliedCallMarks.Unpack(_persistentState.State.AppliedCallMarksBytes);
+        private AppliedCallMarks MarksToChange => _persistentState.State.AppliedCallMarks ??= new AppliedCallMarks();
 
-        private long EffectiveOfflineWindowTicks =>
-            EntityGrainOptions.ComputeEffectiveOfflineWindowTicks(
-                _activeProviderBase?.OfflineReplayWindowSeconds ?? 0,
-                _options.MaxOfflineReplayWindowCap);
+        private bool AllowsOfflinePlay => _options.OfflineReplayWindowTicks > 0;
+
+        private bool IsPrivate => _activeProviderBase == null || _activeProviderBase.Scope == EntityScope.Private;
 
         private TimeSpan? EffectiveIdempotencyRetention
         {
             get
             {
-                var isPrivate = _activeProviderBase == null || _activeProviderBase.Scope == EntityScope.Private;
-                var baseRetention = isPrivate
+                var baseRetention = IsPrivate
                     ? _options.PrivateIdempotencyMarkRetention
                     : (TimeSpan?)_options.IdempotencyMarkRetention;
                 if (!baseRetention.HasValue) return null; // Non-expiring (Private default)
 
-                var windowTicks = EffectiveOfflineWindowTicks;
-                if (windowTicks <= 0) return baseRetention;
-                var minTicks = windowTicks + TimeSpan.FromHours(1).Ticks;
+                if (!AllowsOfflinePlay) return baseRetention;
+                var minTicks = _options.OfflineReplayWindowTicks + TimeSpan.FromHours(1).Ticks;
                 return minTicks > baseRetention.Value.Ticks
                     ? TimeSpan.FromTicks(minTicks)
                     : baseRetention;
@@ -510,23 +415,14 @@ namespace SharedMeta.Server.Core.Grains
         }
 
         private long AppliedCallCounterFor(string playerId, Guid clientInstanceId)
-        {
-            if (clientInstanceId == Guid.Empty) return 0;
-            if (_appliedCallMarks == null && _persistentState.State.AppliedCallMarksBytes == null) return 0;
-            return AppliedMarks.AppliedCounter(playerId, clientInstanceId, DateTime.UtcNow.Ticks, EffectiveIdempotencyRetention);
-        }
+            => KnownMarks?.AppliedCounter(playerId, clientInstanceId, DateTime.UtcNow.Ticks, EffectiveIdempotencyRetention) ?? 0;
 
         private AppliedCrossCalls? AppliedCrossCallsFor(string playerId, Guid clientInstanceId)
-        {
-            if (clientInstanceId == Guid.Empty) return null;
-            if (_appliedCallMarks == null && _persistentState.State.AppliedCallMarksBytes == null) return null;
-            return AppliedMarks.LatestCrossCalls(playerId, clientInstanceId, DateTime.UtcNow.Ticks, EffectiveIdempotencyRetention);
-        }
+            => clientInstanceId == Guid.Empty
+                ? null
+                : KnownMarks?.LatestCrossCalls(playerId, clientInstanceId, DateTime.UtcNow.Ticks, EffectiveIdempotencyRetention);
 
-        private long LastClientTimeFor(string playerId)
-            => _appliedCallMarks != null || _persistentState.State.AppliedCallMarksBytes != null
-                ? AppliedMarks.LastClientTimeTicks(playerId)
-                : 0;
+        private long LastClientTimeFor(string playerId) => KnownMarks?.LastClientTimeTicks(playerId) ?? 0;
 
         private bool IsIdempotentCall(RpcCall call)
             => call.CallCounter > 0
@@ -542,30 +438,51 @@ namespace SharedMeta.Server.Core.Grains
         private static readonly long OfflineTimeJitterToleranceTicks = TimeSpan.FromSeconds(2).Ticks;
 
         private void RecordAppliedCall(RpcCall call, long effectiveClientTimeTicks)
-            => AppliedMarks.Record(call.CallerId!, call.ClientInstanceId, call.CallCounter,
+            => MarksToChange.Record(call.CallerId!, call.ClientInstanceId, call.CallCounter,
                 DateTime.UtcNow.Ticks, EffectiveIdempotencyRetention, _options.IdempotencyMaxCallers,
                 effectiveClientTimeTicks);
 
-        // ── Idempotent calls that reach other entities ───────────────────
-        // The client call this grain is working for and this grain's place in its tree of calls. Set
-        // at each entry; one call at a time, so a field suffices. CallCounter 0 = not idempotent.
-        private struct IdempotentOrigin
+        // On an entity of many players only for one it has marks of: a new entry for everybody who calls
+        // it would push out marks of others, whose repeated calls would then run twice.
+        private void RecordClientTime(string playerId, long clientTimeTicks)
         {
-            public Guid ClientInstanceId;
+            if (IsPrivate || KnownMarks?.Players.ContainsKey(playerId) == true)
+                MarksToChange.RecordClientTime(playerId, clientTimeTicks, DateTime.UtcNow.Ticks, EffectiveIdempotencyRetention, _options.IdempotencyMaxCallers);
+        }
+
+        // ── Idempotent calls that reach other entities ───────────────────
+
+        /// <summary>
+        /// What the call this grain is running was sent with, and what its own hops add. Set at each
+        /// entry and cleared at the end; one call at a time, so a field suffices.
+        /// </summary>
+        private struct RunningCall
+        {
+            /// <summary>Entities waiting for this one; null for a call of a client or of server code.</summary>
+            public string[]? Chain;
+
+            /// <summary>0 = not inside an idempotent call; the fields up to ChangedOthers mean nothing then.</summary>
             public long CallCounter;
+            public Guid ClientInstanceId;
+            /// <summary>This grain's place in the tree of calls; null for the entity the client called.</summary>
             public string? Path;
             public int NextOrdinal;
             public bool ChangedOthers;
+
+            /// <summary>Numbers the hops took and could not tell. Kept for any call.</summary>
+            public MissingSequences MissingTargetSequences;
         }
 
-        private IdempotentOrigin _origin;
+        private RunningCall _running;
 
-        // Numbers the hops of the current call took and could not tell. Set for any call, reset at each entry.
-        private MissingSequences _missingTargetSequences;
+        private static RunningCall RunningFrom(RpcCall call, bool insideIdempotent)
+            => insideIdempotent
+                ? new RunningCall { Chain = call.CallChain, ClientInstanceId = call.ClientInstanceId, CallCounter = call.CallCounter, Path = call.CrossCallPath }
+                : new RunningCall { Chain = call.CallChain };
 
         private void AddMissingTargetSequences(MissingSequences missing)
         {
-            if (missing > _missingTargetSequences) _missingTargetSequences = missing;
+            if (missing > _running.MissingTargetSequences) _running.MissingTargetSequences = missing;
         }
 
         /// <summary>
@@ -575,10 +492,10 @@ namespace SharedMeta.Server.Core.Grains
         /// </summary>
         private string? NextCrossCallPath(bool changesTarget)
         {
-            if (_origin.CallCounter == 0) return null;
-            _origin.ChangedOthers |= changesTarget;
-            var ordinal = (_origin.NextOrdinal++).ToString(System.Globalization.CultureInfo.InvariantCulture);
-            return _origin.Path == null ? ordinal : _origin.Path + "." + ordinal;
+            if (_running.CallCounter == 0) return null;
+            _running.ChangedOthers |= changesTarget;
+            var ordinal = (_running.NextOrdinal++).ToString(System.Globalization.CultureInfo.InvariantCulture);
+            return _running.Path == null ? ordinal : _running.Path + "." + ordinal;
         }
 
         private static bool IsInsideIdempotentCall(RpcCall call)
@@ -587,10 +504,12 @@ namespace SharedMeta.Server.Core.Grains
                && call.ClientInstanceId != Guid.Empty
                && call.CallerId != null;
 
-        private bool TryGetRecordedCrossCall(RpcCall call, uint argsCrc, out AppliedCallMarks.CrossCallRecord record)
+        private bool TryGetRecordedCrossCall(RpcCall call, uint argsCrc, [NotNullWhen(true)] out CrossCallAnswer? answer)
         {
-            var match = AppliedMarks.FindCrossCall(call.CallerId!, call.ClientInstanceId, call.CallCounter,
-                call.CrossCallPath!, call.MethodId, argsCrc, DateTime.UtcNow.Ticks, EffectiveIdempotencyRetention, out record);
+            answer = null;
+            if (KnownMarks is not { } marks) return false;
+            var match = marks.FindCrossCall(call.CallerId!, call.ClientInstanceId, call.CallCounter,
+                call.CrossCallPath!, call.MethodId, argsCrc, DateTime.UtcNow.Ticks, EffectiveIdempotencyRetention, out answer);
             if (match == AppliedCallMarks.CrossCallMatch.Repeat)
             {
                 _logger.LogInformation(
@@ -604,7 +523,7 @@ namespace SharedMeta.Server.Core.Grains
                 _logger.LogError(
                     "[EntityGrain] Repeated call took another path: entity={EntityId} player={PlayerId} counter={Counter} path={Path} " +
                     "first ran methodId={FirstMethodId}, now asks methodId={MethodId}. Both are applied.",
-                    _entityId, call.CallerId, call.CallCounter, call.CrossCallPath, record.MethodId, call.MethodId);
+                    _entityId, call.CallerId, call.CallCounter, call.CrossCallPath, answer!.MethodId, call.MethodId);
             return false;
         }
 
@@ -619,17 +538,18 @@ namespace SharedMeta.Server.Core.Grains
 
         private void RecordCrossCall(RpcCall call, uint argsCrc, long entitySequence, ReadOnlyMemory<byte> resultBytes,
             List<CrossEntityOperationInfo>? nested = null)
-            => AppliedMarks.RecordCrossCall(call.CallerId!, call.ClientInstanceId, call.CallCounter,
-                new AppliedCallMarks.CrossCallRecord(call.CrossCallPath!, call.MethodId, argsCrc, entitySequence, resultBytes, nested, _missingTargetSequences),
+            => MarksToChange.RecordCrossCall(call.CallerId!, call.ClientInstanceId, call.CallCounter,
+                new CrossCallAnswer
+                {
+                    Path = call.CrossCallPath!,
+                    MethodId = call.MethodId,
+                    ArgsCrc = argsCrc,
+                    EntitySequence = entitySequence,
+                    ResultBytes = resultBytes.ToArray(),
+                    Nested = nested?.ConvertAll(NestedCallAnswer.From),
+                    MissingTargetSequences = _running.MissingTargetSequences,
+                },
                 DateTime.UtcNow.Ticks, EffectiveIdempotencyRetention, _options.IdempotencyMaxCallers);
-
-        // Called before every state write: whichever write persists a call's effect persists its
-        // mark with it. Packed only when a mark changed — a deferred policy skips the work.
-        private void SyncAppliedMarks()
-        {
-            if (_appliedCallMarks is { Dirty: true } marks)
-                _persistentState.State.AppliedCallMarksBytes = marks.Pack();
-        }
 
         public Task<bool> IsCallAppliedAsync(string playerId, Guid clientInstanceId, ushort methodId, long callCounter)
             => Task.FromResult(callCounter > 0
@@ -673,20 +593,18 @@ namespace SharedMeta.Server.Core.Grains
         }
 
         /// <summary>
-        /// Writes everything the grain keeps per subscriber: the persisted entry (with the client
-        /// version server-originated calls resolve configs against), the broadcast target, and
-        /// the method- and service-level force-patch contributions. Shared by subscribe, the
-        /// reclaim cheap path and activation restore — a path that restored only the broadcast
-        /// target would leave a legacy client receiving replay variants of methods it was told to
-        /// take as patches. Does not persist; callers write the record.
+        /// Everything the grain keeps of a subscriber, for a subscribe, a reclaim and an activation
+        /// alike. Does not persist; callers write the record.
         /// </summary>
         private async Task RegisterSubscriberAsync(
-            string playerId,
-            ISessionManagerReference sessionManager,
-            string? clientVersion,
-            ulong clientSignatureHash,
-            SharedMeta.Core.Transport.EntityAugmentedCapabilities? augmentedCaps)
+            string playerId, ISessionManagerReference sessionManager, string? clientVersion, ulong clientSignatureHash,
+            EntityAugmentedCapabilities? augmentedCaps)
         {
+            // First: when it fails, the player is not half registered.
+            var signature = clientSignatureHash != 0 && _signatureRegistry != null
+                ? await _signatureRegistry.TryGetAnnotatedAsync(clientSignatureHash)
+                : null;
+
             Subscribers[playerId] = new PersistedSubscriberInfo
             {
                 PlayerId = playerId,
@@ -694,74 +612,10 @@ namespace SharedMeta.Server.Core.Grains
                 ClientVersion = clientVersion,
                 ClientSignatureHash = clientSignatureHash,
             };
+            if (!_subscriberRefs.ContainsKey(playerId)) MetricEvents.Subscriber.Added(typeof(TState).Name);
             _subscriberRefs[playerId] = sessionManager;
-
-            // Force-patch declarations come from the silo-local annotation cache. Walk
-            // ServerToClient[serverId] → clientId and check Statuses[clientId] == ForceServerPatch.
-            // Walking ServerToClient (rather than clientToServer) covers both client-callable
-            // methods and server-only broadcast methods (Notification / GenerateClientApi=false),
-            // whose clientToServer entries stay at ushort.MaxValue to block forged client RPCs.
-            ClientSignatureAnnotated? annotated = null;
-            if (clientSignatureHash != 0 && _signatureRegistry != null)
-            {
-                annotated = await _signatureRegistry.TryGetAnnotatedAsync(clientSignatureHash);
-            }
-
-            // Always drop prior contributions unconditionally — even when the new list is
-            // null/empty — otherwise refcounts drift permanently upward when a resubscribe
-            // brings a smaller force-patch set (e.g. client upgraded out of legacy path).
-            if (_subscriberForcePatchContributions.Remove(playerId, out var prior))
-            {
-                foreach (var id in prior)
-                    DecrementMethodRef(id);
-            }
-            if (annotated != null && _serverSignature != null)
-            {
-                EnsureForcePatchRefs();
-                var contributions = new List<ushort>();
-                var statuses = annotated.Statuses;
-                var serverToClient = annotated.ServerToClient;
-                for (int i = 0; i < serverToClient.Length; i++)
-                {
-                    var clientId = serverToClient[i];
-                    if (clientId == ClientSignatureAnnotated.UnknownClientMethodId || clientId >= statuses.Length)
-                        continue;
-                    if (statuses[clientId] != MethodStatus.ForceServerPatch) continue;
-                    var serverId = (ushort)i;
-                    contributions.Add(serverId);
-                    IncrementMethodRef(serverId);
-                }
-                if (contributions.Count > 0)
-                    _subscriberForcePatchContributions[playerId] = contributions;
-            }
-
-            // Per-entity service-level overlay. Callers have already rejected subscribers whose
-            // overlay names non-trackable services. Same unconditional-drop pattern as above.
-            if (_subscriberForcePatchServiceContributions.Remove(playerId, out var priorSvc))
-            {
-                foreach (var svc in priorSvc)
-                    DecrementServiceRef(svc);
-            }
-            if (augmentedCaps is { ForceServerPatchServices.Count: > 0 })
-            {
-                var svcContributions = new List<string>(augmentedCaps.ForceServerPatchServices.Count);
-                foreach (var svc in augmentedCaps.ForceServerPatchServices)
-                {
-                    svcContributions.Add(svc);
-                    IncrementServiceRef(svc);
-                }
-                _subscriberForcePatchServiceContributions[playerId] = svcContributions;
-            }
-        }
-
-        /// <summary>
-        /// Keyed config versions for a subscribe snapshot: the scope-aware effective version of
-        /// every <c>[ServiceConfig]</c> type of the state (pin, or Global's current version).
-        /// </summary>
-        private List<ConfigVersionEntry>? BuildConfigVersionsList(string? clientVersion)
-        {
-            if (_provider is not MetaProviderBase<TState> providerBase) return null;
-            return providerBase.ToConfigVersionEntries(providerBase.ResolveEffectiveServiceConfigVersions(clientVersion));
+            _forcePatch.Set(playerId, ForcePatchSubscribers.MethodsOf(signature),
+                augmentedCaps?.ForceServerPatchServices.ToArray() ?? Array.Empty<string>());
         }
 
         public async Task<SubscriptionResult> ReclaimSubscriptionAsync(
@@ -773,69 +627,49 @@ namespace SharedMeta.Server.Core.Grains
             Guid clientInstanceId = default)
         {
             using var __frame = CrossEntityCallScope.Enter(null, SelfChainKey);
+            SubscriptionResult Failed(string reason)
+            {
+                ClearPinsWhenUnsubscribed();
+                return new SubscriptionResult
+                {
+                    EntityId = _entityId,
+                    Status = SubscriptionStatus.Failed,
+                    FailureReason = reason,
+                    StateTypeName = StateTypeName,
+                };
+            }
+
             try
             {
-                var state = _persistentState.State;
-
-                // The claim list comes from the client, so the reclaim is a subscribe like any
-                // other: the access policy is checked on every path, Continued included.
+                // The claims come from the client: no path may skip the check.
                 await EnsureSubscriberAccessAsync(playerId);
 
-                // Cheap path. Truth-source for "data is in sync" is state.EntitySequenceNumber
-                // (the persisted grain state advances strictly through dispatched calls). The
-                // Subscribers map is derivable bookkeeping — it can be lost across grain
-                // deactivation/reactivation, subscriber-TTL expiry, or server restart without
-                // any underlying state change. So:
-                //   * Seq matches AND signature matches → no data divergence; either re-attach
-                //     to existing Subscribers entry OR re-register the player. Either way,
-                //     ship Continued with no state snapshot, because the client's view is
-                //     already current.
-                //   * Seq mismatch OR signature change → fall through to the full Subscribe
-                //     path which ships a fresh snapshot.
-                // Prior behaviour required Subscribers.TryGetValue to succeed before allowing
-                // Continued, which caused state-clobbering Refreshed verdicts every time the
-                // subscriber bookkeeping was lost while the underlying state was identical
-                // (e.g. server stop+restart cycle with offline-client optimistic moves —
-                // local mutations got wiped by the snapshot even though data was synchronized).
-                if (state.EntitySequenceNumber == lastKnownEntitySequence)
+                // The sequence number alone tells whether the client's copy is current. The list of
+                // subscribers does not: an unsubscribe on a dropped connection, a restart or the
+                // expiry of an entry leave the state as it was, and a snapshot sent then would undo
+                // what the player did offline.
+                var sameClient = !Subscribers.TryGetValue(playerId, out var existing) || existing.ClientSignatureHash == clientSignatureHash;
+                if (_persistentState.State.EntitySequenceNumber == lastKnownEntitySequence && sameClient
+                    // Init or a migration that runs now changes the state under the client.
+                    && !await InitOrMigrateForSubscriberAsync(clientVersion)
+                    && _provider.IsClientConfigCompatible(clientVersion, out _)
+                    && TryJoinConfigPins(clientVersion, out _)
+                    && ComputePerEntityCapabilities(clientVersion, out _) is var augmentedCaps
+                    && augmentedCaps is not { RejectedServices.Count: > 0 })
                 {
-                    // Signature change at the same seq is rare but possible (client rebuild
-                    // between disconnect and reconnect without touching state). Fall through
-                    // to full Subscribe so access-policy + capability cache re-run.
-                    if (Subscribers.TryGetValue(playerId, out var existing)
-                        && existing.ClientSignatureHash != clientSignatureHash)
+                    await RegisterSubscriberAsync(playerId, sessionManager, clientVersion, clientSignatureHash, augmentedCaps);
+                    await WriteSubscribersAsync();
+                    return new SubscriptionResult
                     {
-                        // fall through to Refreshed path
-                    }
-                    // Init / migration that runs now changes state the client doesn't have, and an
-                    // incompatible client is rejected by the full path — both leave Continued.
-                    else if (!await InitOrMigrateForSubscriberAsync(clientVersion)
-                        && (_provider == null || _provider.IsClientConfigCompatible(clientVersion, out _))
-                        && TryPrepareCheapReclaim(clientVersion, out var augmentedCaps))
-                    {
-                        // Data is in sync — ship Continued, no snapshot. The subscriber entry is
-                        // usually missing here (every transport disconnect unsubscribes), so
-                        // re-register in full rather than just the broadcast target: client
-                        // version and force-patch contributions go with it.
-                        await RegisterSubscriberAsync(playerId, sessionManager, clientVersion, clientSignatureHash, augmentedCaps);
-                        // Persist like subscribe does: the disconnect before this persisted the
-                        // removal, so without it a crash would restore the entity without this player.
-                        await WriteSubscribersAsync();
-                        return new SubscriptionResult
-                        {
-                            EntityId = _entityId,
-                            Status = SubscriptionStatus.Continued,
-                            EntitySequenceNumber = state.EntitySequenceNumber,
-                            StateTypeName = StateTypeName,
-                            AugmentedCapabilities = augmentedCaps,
-                            OfflineTimeWindowTicks = EffectiveOfflineWindowTicks,
-                        };
-                    }
+                        EntityId = _entityId,
+                        Status = SubscriptionStatus.Continued,
+                        EntitySequenceNumber = _persistentState.State.EntitySequenceNumber,
+                        StateTypeName = StateTypeName,
+                        AugmentedCapabilities = augmentedCaps,
+                    };
                 }
 
-                // Full path — sequence gap or signature change. Run the canonical Subscribe to
-                // re-establish access policy, migration, config pin, force-patch refs, snapshot.
-                // Caller treats the result as Refreshed.
+                // Also for a client the checks above declined: this one says why.
                 var snapshot = await SubscribeAsync(playerId, sessionManager, clientVersion, clientSignatureHash, clientInstanceId);
                 return new SubscriptionResult
                 {
@@ -849,7 +683,6 @@ namespace SharedMeta.Server.Core.Grains
                     StateTypeName = StateTypeName,
                     AugmentedCapabilities = snapshot.AugmentedCapabilities,
                     AppliedCallCounter = snapshot.AppliedCallCounter,
-                    OfflineTimeWindowTicks = snapshot.OfflineTimeWindowTicks,
                     LastClientTimeTicks = snapshot.LastClientTimeTicks,
                     AppliedCrossCalls = snapshot.AppliedCrossCalls,
                 };
@@ -857,42 +690,23 @@ namespace SharedMeta.Server.Core.Grains
             catch (EntityAccessDeniedException ex)
             {
                 _logger.LogWarning("[EntityGrain] Reclaim denied: entity={EntityId} player={PlayerId} reason={Reason}", _entityId, playerId, ex.Message);
-                return new SubscriptionResult
-                {
-                    EntityId = _entityId,
-                    Status = SubscriptionStatus.Failed,
-                    FailureReason = ex.Message,
-                    StateTypeName = StateTypeName,
-                };
+                return Failed(ex.Message);
             }
             catch (IncompatibleFeatureException ex)
             {
                 _logger.LogWarning("[EntityGrain] Reclaim schema-incompatible: entity={EntityId} player={PlayerId} reason={Reason}", _entityId, playerId, ex.Requirement.Reason);
-                return new SubscriptionResult
-                {
-                    EntityId = _entityId,
-                    Status = SubscriptionStatus.Failed,
-                    FailureReason = $"Schema incompatible: {ex.Requirement.Reason}",
-                    StateTypeName = StateTypeName,
-                };
+                return Failed($"Schema incompatible: {ex.Requirement.Reason}");
             }
             catch (Exception ex)
             {
                 _logger.LogError(ex, "[EntityGrain] Reclaim unexpected error: entity={EntityId} player={PlayerId}", _entityId, playerId);
-                return new SubscriptionResult
-                {
-                    EntityId = _entityId,
-                    Status = SubscriptionStatus.Failed,
-                    FailureReason = $"Reclaim failed: {ex.Message}",
-                    StateTypeName = StateTypeName,
-                };
+                return Failed($"Reclaim failed: {ex.Message}");
             }
         }
 
         /// <summary>Throws <see cref="EntityAccessDeniedException"/> when the entity's access policy refuses the player.</summary>
         private async Task EnsureSubscriberAccessAsync(string playerId)
         {
-            if (_provider == null) return;
             var policy = _provider.AccessPolicy;
             if (policy == EntityAccessPolicy.Open) return;
 
@@ -916,7 +730,7 @@ namespace SharedMeta.Server.Core.Grains
         /// </summary>
         private async Task<bool> InitOrMigrateForSubscriberAsync(string? clientVersion)
         {
-            if (_provider is not MetaProviderBase<TState> mpbInit) return false;
+            if (_activeProviderBase is not { } mpbInit) return false;
             // A live session holds the pin and the state shape it was opened under. A joiner on a
             // newer client must not migrate it underneath the subscribers already there (who would
             // never hear of it), nor run [MetaInit] under their pin — calls follow the same rule.
@@ -939,41 +753,35 @@ namespace SharedMeta.Server.Core.Grains
         }
 
         /// <summary>
-        /// The subscribe-time checks a Continued reclaim still owes: config pins (cleared when the
-        /// last subscriber left) re-established as a first subscribe would, a Shared pin mismatch
-        /// and a rejecting per-entity overlay both declined. Declined → the caller takes the full
-        /// subscribe path, which reports the rejection.
+        /// The first subscriber of an entity decides which config versions it runs under; a Shared entity
+        /// refuses those who cannot join them. A Global one always runs under the server's current versions.
         /// </summary>
-        private bool TryPrepareCheapReclaim(string? clientVersion, out SharedMeta.Core.Transport.EntityAugmentedCapabilities? augmentedCaps)
+        private bool TryJoinConfigPins(string? clientVersion, out string? reason)
         {
-            augmentedCaps = null;
-            if (_provider is MetaProviderBase<TState> mpbPin && mpbPin.Scope != EntityScope.Global)
-            {
-                if (mpbPin.ActiveConfigPins.Count == 0)
-                    mpbPin.EstablishConfigPinsFromClientVersion(clientVersion);
-                else if (mpbPin.Scope == EntityScope.Shared && !mpbPin.ValidateClientCompatibleWithPins(clientVersion, out _))
-                    return false;
-            }
-
-            augmentedCaps = ComputePerEntityCapabilities(clientVersion, out _);
-            return augmentedCaps is not { RejectedServices.Count: > 0 };
+            reason = null;
+            if (PinConfigsIfUnpinned(clientVersion)) return true;
+            return _activeProviderBase is not { Scope: EntityScope.Shared } shared
+                || shared.ValidateClientCompatibleWithPins(clientVersion, out reason);
         }
 
-        // Full type name of TState, matching the format the client resolver keys its
-        // config-by-state-type-name registry on (config.StateType.FullName ?? config.StateType.Name).
+        private bool PinConfigsIfUnpinned(string? clientVersion)
+        {
+            if (_activeProviderBase is not { ActiveConfigPins.Count: 0 } provider || provider.Scope == EntityScope.Global) return false;
+            provider.EstablishConfigPinsFromClientVersion(clientVersion);
+            return true;
+        }
+
+        // As the client spells it in its list of state types.
         private static string StateTypeName => typeof(TState).FullName ?? typeof(TState).Name;
 
         // Delegates the boundary check to ConfigBoundaryEvaluator (pure, unit-tested).
         // Returns null when no boundaries apply; requirements lists every triggered boundary.
-        private SharedMeta.Core.Transport.EntityAugmentedCapabilities? ComputePerEntityCapabilities(
+        private EntityAugmentedCapabilities? ComputePerEntityCapabilities(
             string? clientVersion, out List<string> requirements)
         {
             requirements = new List<string>();
-            if (_serverSignature == null
-                || _serverSignature.ConfigBoundaries == null
-                || _serverSignature.ConfigBoundaries.Count == 0
-                || _provider is not MetaProviderBase<TState> provider
-                || provider.ServiceConfigTypes.Length == 0)
+            if (_serverSignature.ConfigBoundaries is not { Count: > 0 }
+                || _activeProviderBase is not { ServiceConfigTypes.Length: > 0 } provider)
                 return null;
 
             // Two versions per config type:
@@ -985,17 +793,17 @@ namespace SharedMeta.Server.Core.Grains
             var pinned = ByConfigType(provider.ServiceConfigTypes, provider.ResolveEffectiveServiceConfigVersions(clientVersion));
             var clientCode = ByConfigType(provider.ServiceConfigTypes, provider.ResolveClientServiceConfigVersions(clientVersion));
 
-            var services = SharedMeta.Server.Core.Session.ConfigBoundaryEvaluator.ComputeAffectedServices(
+            var services = ConfigBoundaryEvaluator.ComputeAffectedServices(
                 _serverSignature.ConfigBoundaries, _serverSignature.Methods, pinned, clientCode, requirements);
             if (services.Count == 0) return null;
 
             // Split by whether the server can actually produce a patch: a boundary force-patching a
             // service that opted out of patch tracking (no copy → no diff) goes to RejectedServices,
             // and the subscribe path rejects rather than mis-serving an empty patch.
-            SharedMeta.Server.Core.Session.ConfigBoundaryEvaluator.SplitByPatchTrackability(
+            ConfigBoundaryEvaluator.SplitByPatchTrackability(
                 services, _serverSignature.Methods, out var forcePatch, out var rejected);
 
-            return new SharedMeta.Core.Transport.EntityAugmentedCapabilities
+            return new EntityAugmentedCapabilities
             {
                 ForceServerPatchServices = forcePatch,
                 RejectedServices = rejected,
@@ -1021,26 +829,9 @@ namespace SharedMeta.Server.Core.Grains
         // Everything RegisterSubscriberAsync wrote for the player; does not persist.
         private void DropSubscriber(string playerId)
         {
-            // Telemetry: decrement subscriber gauge regardless of whether the player was
-            // actually present (idempotency — UnsubscribeAsync may fire from disposed sessions).
-            if (Subscribers.ContainsKey(playerId))
-            {
-                SharedMeta.Server.Core.Telemetry.MetricEvents.Subscriber.Removed(typeof(TState).Name);
-            }
             Subscribers.Remove(playerId);
-            _subscriberRefs.Remove(playerId);
-
-            // Decrement force-patch refcounts for this player's prior contributions.
-            if (_subscriberForcePatchContributions.Remove(playerId, out var contributions))
-            {
-                foreach (var id in contributions)
-                    DecrementMethodRef(id);
-            }
-            if (_subscriberForcePatchServiceContributions.Remove(playerId, out var svcContributions))
-            {
-                foreach (var svc in svcContributions)
-                    DecrementServiceRef(svc);
-            }
+            if (_subscriberRefs.Remove(playerId)) MetricEvents.Subscriber.Removed(typeof(TState).Name);
+            _forcePatch.Remove(playerId);
         }
 
         // Pin lives only while there are active subscribers. When the last leaves, drop pins so
@@ -1048,11 +839,9 @@ namespace SharedMeta.Server.Core.Grains
         // entity was effectively idle.
         private void ClearPinsWhenUnsubscribed()
         {
-            if (Subscribers.Count == 0
-                && _provider is MetaProviderBase<TState> mpbClear
-                && mpbClear.ActiveConfigPins.Count > 0)
+            if (Subscribers.Count == 0 && _activeProviderBase is { ActiveConfigPins.Count: > 0 } provider)
             {
-                mpbClear.ClearConfigPins();
+                provider.ClearConfigPins();
                 _logger.LogDebug(
                     "[EntityGrain] Cleared config pins on '{EntityId}' — no active subscribers remain.",
                     _entityId);
@@ -1062,31 +851,23 @@ namespace SharedMeta.Server.Core.Grains
         public async ValueTask<EntityCallResult> HandleCallAsync(RpcCall call)
         {
             using var __frame = CrossEntityCallScope.Enter(null, SelfChainKey);
-            if (_provider == null)
-            {
-                return new EntityCallResult { Error = "Provider not initialized" };
-            }
 
-            // 0.24.0+ Resolve names once via the server signature — RpcCall no longer carries
-            // the strings. Empty strings when the id is unknown; downstream sites must tolerate
-            // that (logs / telemetry / refcount lookup all degrade gracefully).
-            var sigEntry = _serverSignature?.GetMethodEntry(call.MethodId);
+            var sigEntry = _serverSignature.GetMethodEntry(call.MethodId);
             var callServiceName = sigEntry?.ServiceName ?? string.Empty;
             var callMethodName = sigEntry?.Alias ?? string.Empty;
 
             var tags = TagsOf(call.MethodId);
-            using var __t = StartHop(SharedMeta.Server.Core.Telemetry.SharedMetaActivities.SpanEntityRpc,
-                SharedMeta.Core.Diagnostics.MetaCallOps.Rpc, tags, call.CallerId, call.TraceParent);
-            using var __m = SharedMeta.Server.Core.Telemetry.RpcMeasurement.Start(tags, call.Payload.Length, __t.Activity);
+            using var __t = StartHop(SharedMetaActivities.SpanEntityRpc,
+                MetaCallOps.Rpc, tags, call.CallerId, call.TraceParent);
+            using var __m = RpcMeasurement.Start(tags, call.Payload.Length, __t.Activity);
 
             var state = _persistentState.State;
 
             // Before the sequence number: a repeat runs nothing and must not leave a number that
             // no subscriber ever receives an op for.
-            var effectiveOfflineWindowTicks = EffectiveOfflineWindowTicks;
             var idempotent = IsIdempotentCall(call);
-            if (idempotent && AppliedMarks.IsApplied(call.CallerId!, call.ClientInstanceId, call.CallCounter,
-                    DateTime.UtcNow.Ticks, EffectiveIdempotencyRetention))
+            if (idempotent && KnownMarks?.IsApplied(call.CallerId!, call.ClientInstanceId, call.CallCounter,
+                    DateTime.UtcNow.Ticks, EffectiveIdempotencyRetention) == true)
             {
                 _logger.LogInformation(
                     "[EntityGrain] Idempotent call already applied: entity={EntityId} player={PlayerId} counter={Counter}",
@@ -1100,7 +881,7 @@ namespace SharedMeta.Server.Core.Grains
             // previously applied call, while server-originated notifications/cross-entity calls do
             // not advance this player watermark. A small jitter tolerance absorbs normal online
             // clock re-sync drift; genuine rewinds clamp minimally to lastClientTime (not now).
-            if (effectiveOfflineWindowTicks > 0 && call.CallerId != null && call.ServerTimeTicks > 0)
+            if (AllowsOfflinePlay && call.CallerId != null && call.ServerTimeTicks > 0)
             {
                 var lastClientTime = LastClientTimeFor(call.CallerId);
                 if (lastClientTime > 0 && call.ServerTimeTicks < lastClientTime - OfflineTimeJitterToleranceTicks)
@@ -1125,15 +906,14 @@ namespace SharedMeta.Server.Core.Grains
             // lookup; the session repairs it. (Server-side callers never read the flag.)
             var callerNotSubscribed = call.CallerId != null && !_subscriberRefs.ContainsKey(call.CallerId);
 
-            _origin = idempotent
-                ? new IdempotentOrigin { ClientInstanceId = call.ClientInstanceId, CallCounter = call.CallCounter }
+            _running = idempotent
+                ? new RunningCall { ClientInstanceId = call.ClientInstanceId, CallCounter = call.CallCounter }
                 : default;
-            _missingTargetSequences = MissingSequences.None;
             List<CrossEntityOperationInfo>? crossEntityCalls = null;
 
             try
             {
-                bool requirePatchForFanOut = ShouldForcePatchForFanOut(call.MethodId, callServiceName, callMethodName);
+                bool requirePatchForFanOut = ShouldForcePatchForFanOut(call.MethodId, callServiceName);
 
                 // isClientOriginated: true → provider rejects [MetaMethod(GenerateClientApi=false)]
                 // methods. Cross-entity peers land at HandleCallFromEntityAsync below with false.
@@ -1141,18 +921,14 @@ namespace SharedMeta.Server.Core.Grains
                 forcePersist = providerResult.ForcePersist;
                 crossEntityCalls = providerResult.CrossEntityCalls;
 
-                // Take outgoing bytes from the provider. ROM-backed by GC byte[]; the receiving
-                // grain (SessionManager / sibling EntityGrain) holds the reference until GC
-                // reclaims. Orleans [Immutable] markers on wire DTOs (EntityCallResult,
-                // EntityBroadcast) avoid in-silo defensive deep-copy.
                 ReadOnlyMemory<byte> responsePayload = default;
                 ReadOnlyMemory<byte> replayPayload = default;
                 ReadOnlyMemory<byte> patchPayload = default;
-                if (_provider is MetaProviderBase<TState> mpbTake)
+                if (_activeProviderBase is { } outgoing)
                 {
-                    responsePayload = mpbTake.TakeOutgoingResponse();
-                    replayPayload = mpbTake.TakeOutgoingBroadcastReplay();
-                    patchPayload = mpbTake.TakeOutgoingBroadcastPatch();
+                    responsePayload = outgoing.TakeOutgoingResponse();
+                    replayPayload = outgoing.TakeOutgoingBroadcastReplay();
+                    patchPayload = outgoing.TakeOutgoingBroadcastPatch();
                 }
 
                 forcePersist |= AdoptLazyMigration();
@@ -1161,8 +937,8 @@ namespace SharedMeta.Server.Core.Grains
                 {
                     failed = true;
                     __m.MarkError(providerResult.Rejected
-                        ? SharedMeta.Core.Diagnostics.MetaCallErrorKinds.Rejected
-                        : SharedMeta.Core.Diagnostics.MetaCallErrorKinds.ProviderError);
+                        ? MetaCallErrorKinds.Rejected
+                        : MetaCallErrorKinds.ProviderError);
                     // The caller takes the resync from its response, not from the fan-out.
                     var (sequence, opBytes) = await SettleFailedCallAsync(
                         call, providerResult.Error, providerResult.Rejected, operationSequence, responsePayload,
@@ -1176,20 +952,20 @@ namespace SharedMeta.Server.Core.Grains
                         CrossEntityCalls = crossEntityCalls,
                         Error = providerResult.Error,
                         CallerNotSubscribed = callerNotSubscribed,
-                        MissingTargetSequences = _missingTargetSequences,
+                        MissingTargetSequences = _running.MissingTargetSequences,
                     };
                 }
 
                 PersistRandomBytes();
                 if (idempotent)
                 {
-                    RecordAppliedCall(call, effectiveOfflineWindowTicks > 0 ? call.ServerTimeTicks : 0);
+                    RecordAppliedCall(call, AllowsOfflinePlay ? call.ServerTimeTicks : 0);
                     // The targets are written already. Left to a lazy policy, this entity could lose
                     // its half of the call in a crash after the client was told it is done.
-                    if (_origin.ChangedOthers) forcePersist = _writeOwed = true;
+                    if (_running.ChangedOthers) forcePersist = _writeOwed = true;
                 }
-                else if (effectiveOfflineWindowTicks > 0 && call.CallerId != null && call.ServerTimeTicks > 0)
-                    AppliedMarks.RecordClientTime(call.CallerId, call.ServerTimeTicks, DateTime.UtcNow.Ticks, EffectiveIdempotencyRetention, _options.IdempotencyMaxCallers);
+                else if (AllowsOfflinePlay && call.CallerId != null && call.ServerTimeTicks > 0)
+                    RecordClientTime(call.CallerId, call.ServerTimeTicks);
 
                 await DistributeBroadcasts(
                     replayPayload,
@@ -1205,17 +981,17 @@ namespace SharedMeta.Server.Core.Grains
                     CrossEntityCalls = crossEntityCalls,
                     Error = providerResult.Error,
                     CallerNotSubscribed = callerNotSubscribed,
-                    MissingTargetSequences = _missingTargetSequences,
+                    MissingTargetSequences = _running.MissingTargetSequences,
                 };
             }
             catch (Exception ex)
             {
                 __m.MarkError(MetaProviderBase<TState>.IsRejection(ex)
-                    ? SharedMeta.Core.Diagnostics.MetaCallErrorKinds.Rejected
-                    : SharedMeta.Core.Diagnostics.MetaCallErrorKinds.Exception);
+                    ? MetaCallErrorKinds.Rejected
+                    : MetaCallErrorKinds.Exception);
                 _logger.ErrorHandlingCall(ex);
                 failed = true;
-                _activeProviderBase?.ReportCallFailure(SharedMeta.Server.Core.Diagnostics.MetaDispatchKind.Rpc,
+                _activeProviderBase?.ReportCallFailure(MetaDispatchKind.Rpc,
                     call, ex, ex.Message, MetaProviderBase<TState>.IsRejection(ex));
                 // Reaches here only from outside the provider's own catch — a permission gate in
                 // the generated override, or the grain's own post-dispatch work.
@@ -1229,17 +1005,12 @@ namespace SharedMeta.Server.Core.Grains
                     CrossEntityCalls = crossEntityCalls,
                     Error = ex.Message,
                     CallerNotSubscribed = callerNotSubscribed,
-                    MissingTargetSequences = _missingTargetSequences,
+                    MissingTargetSequences = _running.MissingTargetSequences,
                 };
             }
             finally
             {
-                // Outgoing pool tokens are NOT released here — receivers own them once the
-                // payload crosses the grain boundary. Untaken tokens (e.g. exception path) are
-                // released as a safety net by MetaProviderBase.FlushPendingOutgoing at the
-                // next provider entry.
-                // Lifecycle work only — telemetry flushes via RpcMeasurement.Dispose.
-                _origin = default;
+                _running = default;
                 _activeProviderBase?.EndFailureScope();
                 if (!failed) await PersistIfNeeded(forcePersist);
             }
@@ -1274,7 +1045,7 @@ namespace SharedMeta.Server.Core.Grains
             // Not marked dirty: with nothing else pending, deactivation leaves the store as it was.
             PersistRandomBytes();
 
-            var named = _provider!.GetNamedRandomsBytes();
+            var named = _provider.GetNamedRandomsBytes();
             var resync = (ReadOnlyMemory<byte>)_serializer.PackForExternalUsage(new MetaOperation
             {
                 MethodId = call.MethodId,
@@ -1302,27 +1073,21 @@ namespace SharedMeta.Server.Core.Grains
         public async ValueTask<CrossEntityCallReturn> HandleCallFromEntityAsync(RpcCall call)
         {
             using var __frame = CrossEntityCallScope.Enter(call.CallChain, SelfChainKey);
-            if (_provider == null)
-            {
-                return new CrossEntityCallReturn { Error = "Provider not initialized" };
-            }
 
-            // 0.24.0+ Resolve names from the server signature — cross-entity peers already
-            // populated call.MethodId on the recorder side, so no string fallback is needed.
-            var sigEntry = _serverSignature?.GetMethodEntry(call.MethodId);
+            var sigEntry = _serverSignature.GetMethodEntry(call.MethodId);
             var callServiceName = sigEntry?.ServiceName ?? string.Empty;
             var callMethodName = sigEntry?.Alias ?? string.Empty;
 
             // kind="normal" splits the awaited cross-entity path from the [OneWay] notification
             // path (kind="notification") in the same histogram.
             var tags = TagsOf(call.MethodId);
-            using var __t = StartHop(SharedMeta.Server.Core.Telemetry.SharedMetaActivities.SpanCrossEntityCall,
-                SharedMeta.Core.Diagnostics.MetaCallOps.CrossEntity, tags, call.CallerId, call.TraceParent);
-            using var __m = SharedMeta.Server.Core.Telemetry.CrossEntityCallMeasurement.Start(tags, "normal", __t.Activity);
+            using var __t = StartHop(SharedMetaActivities.SpanCrossEntityCall,
+                MetaCallOps.CrossEntity, tags, call.CallerId, call.TraceParent);
+            using var __m = CrossEntityCallMeasurement.Start(tags, "normal", __t.Activity);
 
             // Before the sequence number, as for a client's repeat.
             var insideIdempotent = IsInsideIdempotentCall(call);
-            var argsCrc = insideIdempotent ? SharedMeta.Core.Patch.PatchCrc.Compute(call.Payload) : 0u;
+            var argsCrc = insideIdempotent ? PatchCrc.Compute(call.Payload) : 0u;
             if (insideIdempotent && TryGetRecordedCrossCall(call, argsCrc, out var recorded))
             {
                 await FinishOwedWriteAsync();
@@ -1332,7 +1097,7 @@ namespace SharedMeta.Server.Core.Grains
                     // fills its gap when it does not.
                     EntitySequenceNumber = recorded.EntitySequence,
                     ResultBytes = recorded.ResultBytes,
-                    NestedCrossEntityCalls = recorded.Nested,
+                    NestedCrossEntityCalls = recorded.Nested?.ConvertAll(n => n.ToOperation()),
                     MissingTargetSequences = recorded.MissingTargetSequences,
                 };
             }
@@ -1341,9 +1106,7 @@ namespace SharedMeta.Server.Core.Grains
             var operationSequence = ++state.EntitySequenceNumber;
             var forcePersist = false;
             var failed = false;
-            _incomingCallChain = call.CallChain;
-            _origin = OriginOf(call, insideIdempotent);
-            _missingTargetSequences = MissingSequences.None;
+            _running = RunningFrom(call, insideIdempotent);
             List<CrossEntityOperationInfo>? nestedCalls = null;
 
             try
@@ -1352,13 +1115,12 @@ namespace SharedMeta.Server.Core.Grains
                 // calling entity's public method already authorized the originating client
                 // through its own access policy. [MetaMethod(GenerateClientApi=false)] methods
                 // are reachable here.
-                bool requirePatchForFanOut = ShouldForcePatchForFanOut(call.MethodId, callServiceName, callMethodName);
+                bool requirePatchForFanOut = ShouldForcePatchForFanOut(call.MethodId, callServiceName);
 
                 // No client behind this call, so hand the provider the version of the player the
                 // entity belongs to. Recomputed per call rather than cached at activation: the
                 // subscriber set changes underneath us as players connect and drop.
-                if (_provider is MetaProviderBase<TState> mpbOwner)
-                    mpbOwner.OwnerClientVersion = ResolveOwnerClientVersion();
+                if (_activeProviderBase != null) _activeProviderBase.OwnerClientVersion = ResolveOwnerClientVersion();
 
                 var providerResult = await _provider.HandleCallAsync(
                     call,
@@ -1372,11 +1134,11 @@ namespace SharedMeta.Server.Core.Grains
                 ReadOnlyMemory<byte> resultPayload = default;
                 ReadOnlyMemory<byte> replayPayload = default;
                 ReadOnlyMemory<byte> patchPayload = default;
-                if (_provider is MetaProviderBase<TState> mpbTake)
+                if (_activeProviderBase is { } outgoing)
                 {
-                    resultPayload = mpbTake.TakeOutgoingResult();
-                    replayPayload = mpbTake.TakeOutgoingBroadcastReplay();
-                    patchPayload = mpbTake.TakeOutgoingBroadcastPatch();
+                    resultPayload = outgoing.TakeOutgoingResult();
+                    replayPayload = outgoing.TakeOutgoingBroadcastReplay();
+                    patchPayload = outgoing.TakeOutgoingBroadcastPatch();
                 }
 
                 if (providerResult.Error != null)
@@ -1393,7 +1155,7 @@ namespace SharedMeta.Server.Core.Grains
                         EntitySequenceNumber = sequence,
                         Error = providerResult.Error,
                         NestedCrossEntityCalls = nestedCalls,
-                        MissingTargetSequences = _missingTargetSequences,
+                        MissingTargetSequences = _running.MissingTargetSequences,
                     };
                 }
 
@@ -1421,16 +1183,13 @@ namespace SharedMeta.Server.Core.Grains
                     callServiceName, callMethodName, call.MethodId,
                     operationSequence, excludePlayerId: excludeCaller);
 
-                // Slim return — source grain only reads ResultBytes / EntitySequenceNumber.
-                // ResultBytes is the SOURCE grain's responsibility to release (we are the
-                // receiver of this outgoing token).
                 return new CrossEntityCallReturn
                 {
                     EntitySequenceNumber = operationSequence,
                     ResultBytes = resultPayload,
                     Error = providerResult.Error,
                     NestedCrossEntityCalls = nestedCalls,
-                    MissingTargetSequences = _missingTargetSequences,
+                    MissingTargetSequences = _running.MissingTargetSequences,
                 };
             }
             catch (Exception ex)
@@ -1438,7 +1197,7 @@ namespace SharedMeta.Server.Core.Grains
                 __m.MarkError();
                 _logger.ErrorHandlingCrossEntityCall(ex);
                 failed = true;
-                _activeProviderBase?.ReportCallFailure(SharedMeta.Server.Core.Diagnostics.MetaDispatchKind.CrossEntity,
+                _activeProviderBase?.ReportCallFailure(MetaDispatchKind.CrossEntity,
                     call, ex, ex.Message, MetaProviderBase<TState>.IsRejection(ex));
                 var (sequence, _) = await SettleFailedCallAsync(
                     call, ex.Message, MetaProviderBase<TState>.IsRejection(ex), operationSequence, default,
@@ -1448,16 +1207,13 @@ namespace SharedMeta.Server.Core.Grains
                     EntitySequenceNumber = sequence,
                     Error = ex.Message,
                     NestedCrossEntityCalls = nestedCalls,
-                    MissingTargetSequences = _missingTargetSequences,
+                    MissingTargetSequences = _running.MissingTargetSequences,
                 };
             }
             finally
             {
-                _incomingCallChain = null;
-                _origin = default;
+                _running = default;
                 _activeProviderBase?.EndFailureScope();
-                // Outgoing pool tokens are NOT released here — receivers own them.
-                // Lifecycle work only — telemetry flushes via CrossEntityCallMeasurement.Dispose.
                 if (!failed) await PersistIfNeeded(forcePersist);
             }
         }
@@ -1470,8 +1226,8 @@ namespace SharedMeta.Server.Core.Grains
             // Notification-kind count is recorded both here and as "normal" inside
             // HandleCallFromEntityAsync — intentional, gives "outer dispatch" and "inner
             // execution" perspectives in the same histogram.
-            SharedMeta.Server.Core.Telemetry.MetricEvents.CrossEntity.OneWayDispatched(
-                _serverSignature?.GetMethodEntry(call.MethodId)?.ServiceName ?? "?");
+            MetricEvents.CrossEntity.OneWayDispatched(
+                _serverSignature.GetMethodEntry(call.MethodId)?.ServiceName ?? "?");
             try
             {
                 await HandleCallFromEntityAsync(call);
@@ -1485,24 +1241,17 @@ namespace SharedMeta.Server.Core.Grains
         public async ValueTask<QueryCallResponse> HandleQueryAsync(RpcCall call)
         {
             using var __frame = CrossEntityCallScope.Enter(null, SelfChainKey);
-            if (_provider == null)
-                return new QueryCallResponse { Error = "Provider not initialized" };
-
-            // Method-level (IsQueryMethod / IsClientCallable / IsOpenAccessQuery) and
-            // entity-level (AccessPolicy / CheckAccessAsync) validation lives inside
-            // MetaProviderBase.HandleQueryAsync. EntityGrain just routes. 0.24.0+ RpcCall
-            // carries only MethodId; the MetaConnectionHandler already translated client→server
-            // and rejected unknown ids before reaching the grain.
+            // Whether the client may ask this is checked by the provider.
             var tags = TagsOf(call.MethodId);
-            using var __t = StartHop(SharedMeta.Server.Core.Telemetry.SharedMetaActivities.SpanEntityQuery,
-                SharedMeta.Core.Diagnostics.MetaCallOps.Query, tags, call.CallerId, call.TraceParent);
-            using var __m = SharedMeta.Server.Core.Telemetry.RpcMeasurement.StartQuery(tags, __t.Activity);
+            using var __t = StartHop(SharedMetaActivities.SpanEntityQuery,
+                MetaCallOps.Query, tags, call.CallerId, call.TraceParent);
+            using var __m = RpcMeasurement.StartQuery(tags, __t.Activity);
             try
             {
                 var response = await _provider.HandleQueryAsync(call);
                 if (response.Error != null)
                 {
-                    __m.MarkError(SharedMeta.Core.Diagnostics.MetaCallErrorKinds.ProviderError);
+                    __m.MarkError(MetaCallErrorKinds.ProviderError);
                     ReportRefusedQuery(call, response.Error);
                 }
                 return response;
@@ -1511,7 +1260,7 @@ namespace SharedMeta.Server.Core.Grains
             {
                 __m.MarkError();
                 _logger.ErrorHandlingCall(ex);
-                _activeProviderBase?.ReportCallFailure(SharedMeta.Server.Core.Diagnostics.MetaDispatchKind.Query,
+                _activeProviderBase?.ReportCallFailure(MetaDispatchKind.Query,
                     call, ex, ex.Message, MetaProviderBase<TState>.IsRejection(ex));
                 return new QueryCallResponse { Error = ex.Message };
             }
@@ -1528,28 +1277,23 @@ namespace SharedMeta.Server.Core.Grains
         public async ValueTask<QueryCallResponse> HandleQueryFromEntityAsync(RpcCall call)
         {
             using var __frame = CrossEntityCallScope.Enter(call.CallChain, SelfChainKey);
-            if (_provider == null)
-                return new QueryCallResponse { Error = "Provider not initialized" };
-
             // Same anchor as HandleCallFromEntityAsync for a hop that carries no client version.
-            if (_provider is MetaProviderBase<TState> mpbOwner)
-                mpbOwner.OwnerClientVersion = ResolveOwnerClientVersion();
+            if (_activeProviderBase != null) _activeProviderBase.OwnerClientVersion = ResolveOwnerClientVersion();
 
             var tags = TagsOf(call.MethodId);
-            using var __t = StartHop(SharedMeta.Server.Core.Telemetry.SharedMetaActivities.SpanEntityQuery,
-                SharedMeta.Core.Diagnostics.MetaCallOps.CrossEntity, tags, call.CallerId, call.TraceParent);
-            using var __m = SharedMeta.Server.Core.Telemetry.CrossEntityCallMeasurement.Start(tags, "query", __t.Activity);
+            using var __t = StartHop(SharedMetaActivities.SpanEntityQuery,
+                MetaCallOps.CrossEntity, tags, call.CallerId, call.TraceParent);
+            using var __m = CrossEntityCallMeasurement.Start(tags, "query", __t.Activity);
             // The calling method may read this entity first and change it next. After a crash in
             // between, its repeat must read what it read then, not its own change — or it would
             // decide differently and leave half of the call applied.
             var insideIdempotent = IsInsideIdempotentCall(call);
-            var argsCrc = insideIdempotent ? SharedMeta.Core.Patch.PatchCrc.Compute(call.Payload) : 0u;
+            var argsCrc = insideIdempotent ? PatchCrc.Compute(call.Payload) : 0u;
             if (insideIdempotent && TryGetRecordedCrossCall(call, argsCrc, out var recorded))
                 return new QueryCallResponse { Success = true, ResultBytes = recorded.ResultBytes };
 
             // A query may still reach other entities (sibling hops): the chain must carry on.
-            _incomingCallChain = call.CallChain;
-            _origin = OriginOf(call, insideIdempotent);
+            _running = RunningFrom(call, insideIdempotent);
             try
             {
                 var response = await _provider.HandleQueryFromEntityAsync(call);
@@ -1561,47 +1305,33 @@ namespace SharedMeta.Server.Core.Grains
                 // In memory only: the answer matters once this entity is changed by the same call,
                 // and that change writes it.
                 else if (insideIdempotent)
-                    RecordCrossCall(call, argsCrc, 0, response.ResultBytes.ToArray());
+                    RecordCrossCall(call, argsCrc, 0, response.ResultBytes);
                 return response;
             }
             catch (Exception ex)
             {
                 __m.MarkError();
                 _logger.ErrorHandlingCrossEntityCall(ex);
-                _activeProviderBase?.ReportCallFailure(SharedMeta.Server.Core.Diagnostics.MetaDispatchKind.Query,
+                _activeProviderBase?.ReportCallFailure(MetaDispatchKind.Query,
                     call, ex, ex.Message, MetaProviderBase<TState>.IsRejection(ex));
                 return new QueryCallResponse { Error = ex.Message };
             }
             finally
             {
-                _incomingCallChain = null;
-                _origin = default;
+                _running = default;
                 _activeProviderBase?.EndFailureScope();
             }
         }
 
-        private static IdempotentOrigin OriginOf(RpcCall call, bool insideIdempotent)
-            => insideIdempotent
-                ? new IdempotentOrigin { ClientInstanceId = call.ClientInstanceId, CallCounter = call.CallCounter, Path = call.CrossCallPath }
-                : default;
-
         public async Task HandleSignalAsync(RpcCall call)
         {
             using var __frame = CrossEntityCallScope.Enter(null, SelfChainKey);
-            if (_provider == null)
-            {
-                _logger.ErrorHandlingCall(new InvalidOperationException("Provider not initialized"));
-                return;
-            }
-
-            // Method-level (IsSignalMethod / IsClientCallable) and entity-level (AccessPolicy /
-            // CheckAccessAsync) validation lives inside MetaProviderBase.HandleSignalAsync.
-            // Fire-and-forget by contract: provider errors are logged and swallowed there.
-            // 0.24.0+ RpcCall carries only MethodId; MetaConnectionHandler resolved the wire id.
+            // Whether the client may send this is checked by the provider, which also logs and
+            // swallows its errors: nobody waits for an answer.
             var tags = TagsOf(call.MethodId);
-            using var __t = StartHop(SharedMeta.Server.Core.Telemetry.SharedMetaActivities.SpanEntitySignal,
-                SharedMeta.Core.Diagnostics.MetaCallOps.Signal, tags, call.CallerId, call.TraceParent);
-            using var __m = SharedMeta.Server.Core.Telemetry.RpcMeasurement.StartSignal(tags, __t.Activity);
+            using var __t = StartHop(SharedMetaActivities.SpanEntitySignal,
+                MetaCallOps.Signal, tags, call.CallerId, call.TraceParent);
+            using var __m = RpcMeasurement.StartSignal(tags, __t.Activity);
             try
             {
                 await _provider.HandleSignalAsync(call);
@@ -1609,7 +1339,7 @@ namespace SharedMeta.Server.Core.Grains
             catch (Exception ex)
             {
                 __m.MarkError();
-                _activeProviderBase?.ReportCallFailure(SharedMeta.Server.Core.Diagnostics.MetaDispatchKind.Signal,
+                _activeProviderBase?.ReportCallFailure(MetaDispatchKind.Signal,
                     call, ex, ex.Message, MetaProviderBase<TState>.IsRejection(ex));
                 throw;
             }
@@ -1625,7 +1355,7 @@ namespace SharedMeta.Server.Core.Grains
         {
             var provider = _activeProviderBase;
             if (provider == null || provider.IsFailureReported(call)) return;
-            provider.ReportCallFailure(SharedMeta.Server.Core.Diagnostics.MetaDispatchKind.Query, call, null, error, rejected: true);
+            provider.ReportCallFailure(MetaDispatchKind.Query, call, null, error, rejected: true);
         }
 
         public Task<byte[]?> GetEntityStateAsync() => Task.FromResult(PackStateIfExists());
@@ -1643,7 +1373,7 @@ namespace SharedMeta.Server.Core.Grains
 
         public async Task<ForceMigrateOutcome> ForceMigrateToFloorAsync(string floorClientVersion, bool evenWithSubscribers = false)
         {
-            if (_provider is not MetaProviderBase<TState> mpb) return ForceMigrateOutcome.AlreadyAtFloor;
+            if (_activeProviderBase is not { } mpb) return ForceMigrateOutcome.AlreadyAtFloor;
             if (Subscribers.Count > 0 && !evenWithSubscribers)
                 return ForceMigrateOutcome.SkippedActiveSubscribers;
 
@@ -1656,7 +1386,7 @@ namespace SharedMeta.Server.Core.Grains
             // The state changed outside any call: a new sequence number, so a session that knew the
             // old one sees a gap on its next reclaim and gets the new state instead of Continued.
             var sequence = ++state.EntitySequenceNumber;
-            _activeProviderBase?.SeedEntitySequence(sequence);
+            mpb.SeedEntitySequence(sequence);
 
             // Every live subscription was admitted against the old schema: its pin, config versions,
             // force-patch overlay and Breaking check all describe a branch the state has left. They
@@ -1712,10 +1442,8 @@ namespace SharedMeta.Server.Core.Grains
         }
 
         /// <summary>
-        /// Persist state if the policy allows it. Always updates tracking counters.
-        /// Non-async outer: when persistence is debounced (the dominant case under load —
-        /// e.g. PersistencePolicy.EveryNMinutes(10) means most RPCs skip the write), we
-        /// return `default` ValueTask without constructing a state-machine struct.
+        /// Writes the state if the policy asks for it. Not async: most calls write nothing, and then no
+        /// state machine is created.
         /// </summary>
         private ValueTask PersistIfNeeded(bool forcePersist)
         {
@@ -1739,14 +1467,12 @@ namespace SharedMeta.Server.Core.Grains
         private async Task PersistIfNeededImpl(bool forcePersist)
         {
             _writeOwed = true;
-            using (SharedMeta.Server.Core.Telemetry.PersistenceWriteMeasurement.Start(typeof(TState).Name))
+            using (PersistenceWriteMeasurement.Start(typeof(TState).Name))
             {
-                SyncAppliedMarks();
                 await _persistentState.WriteStateAsync();
             }
-            var entityId = _entityId;
             if (forcePersist || _options.PersistencePolicy.Mode != PersistenceMode.EveryCall)
-                _logger.PersistenceForced(entityId, _requestsSinceLastSave);
+                _logger.PersistenceForced(_entityId, _requestsSinceLastSave);
             ResetPersistenceTracking();
         }
 
@@ -1757,34 +1483,6 @@ namespace SharedMeta.Server.Core.Grains
             _requestsSinceLastSave = 0;
             _lastSaveTime = DateTime.UtcNow;
             _isDirty = false;
-        }
-
-        // Force-patch refcount helpers — indexed by server-side global MethodId.
-        // Sized by the highest method id, not the method count: ids are sparse across service assemblies.
-
-        private void EnsureForcePatchRefs()
-        {
-            if (_forcePatchMethodRefs == null && _serverSignature != null)
-                _forcePatchMethodRefs = new int[_serverSignature.MethodIdCapacity];
-        }
-
-        private void IncrementMethodRef(ushort methodId)
-        {
-            if (_forcePatchMethodRefs == null || methodId >= _forcePatchMethodRefs.Length) return;
-            _forcePatchMethodRefs[methodId]++;
-        }
-
-        private void DecrementMethodRef(ushort methodId)
-        {
-            if (_forcePatchMethodRefs == null || methodId >= _forcePatchMethodRefs.Length) return;
-            if (_forcePatchMethodRefs[methodId] > 0) _forcePatchMethodRefs[methodId]--;
-        }
-
-        private void IncrementServiceRef(string serviceName)
-        {
-            ref var count = ref System.Runtime.InteropServices.CollectionsMarshal
-                .GetValueRefOrAddDefault(_forcePatchServiceRefs, serviceName, out _);
-            count++;
         }
 
         /// <summary>
@@ -1800,18 +1498,12 @@ namespace SharedMeta.Server.Core.Grains
         /// replay-only broadcast to such a client makes it replay a body it is known to
         /// disagree with, which is a silent desync.
         /// </remarks>
-        private bool IsMethodForcePatched(ushort methodId)
-            => _forcePatchMethodRefs != null
-                && methodId < _forcePatchMethodRefs.Length
-                && _forcePatchMethodRefs[methodId] > 0;
-
-        private bool ShouldForcePatchForFanOut(ushort methodId, string serviceName, string methodName)
+        private bool ShouldForcePatchForFanOut(ushort methodId, string serviceName)
         {
-            bool byMethod = IsMethodForcePatched(methodId);
-            bool byService = _forcePatchServiceRefs.ContainsKey(serviceName);
-            if (!byMethod && !byService) return false;
+            bool byService = _forcePatch.AnyoneNeedsService(serviceName);
+            if (!byService && !_forcePatch.AnyoneNeedsMethod(methodId)) return false;
 
-            SharedMeta.Server.Core.Telemetry.MetricEvents.Compat.ForcePatchApplied(
+            MetricEvents.Compat.ForcePatchApplied(
                 TagsOf(methodId), byService ? "service" : "method");
             return true;
         }
@@ -1833,116 +1525,37 @@ namespace SharedMeta.Server.Core.Grains
         private string? ResolveOwnerClientVersion()
         {
             string? lowest = null;
+            var lowestVersion = default(MetaConfigVersion);
             foreach (var subscriber in Subscribers.Values)
             {
-                var version = subscriber.ClientVersion;
-                if (string.IsNullOrEmpty(version)) continue;
-                if (lowest == null || CompareClientVersions(version!, lowest) < 0) lowest = version;
+                if (string.IsNullOrEmpty(subscriber.ClientVersion)) continue;
+                var version = MetaConfigVersion.Parse(subscriber.ClientVersion);
+                if (lowest != null && version >= lowestVersion) continue;
+                (lowest, lowestVersion) = (subscriber.ClientVersion, version);
             }
             return lowest;
         }
 
-        /// <summary>
-        /// Ordinal Major.Minor.Patch comparison. Unparsable versions sort as 0.0.0, which keeps
-        /// them "oldest" and therefore the conservative pick.
-        /// </summary>
-        private static int CompareClientVersions(string left, string right)
-        {
-            ParseVersion(left, out var lMajor, out var lMinor, out var lPatch);
-            ParseVersion(right, out var rMajor, out var rMinor, out var rPatch);
-            if (lMajor != rMajor) return lMajor.CompareTo(rMajor);
-            if (lMinor != rMinor) return lMinor.CompareTo(rMinor);
-            return lPatch.CompareTo(rPatch);
-        }
-
-        private static void ParseVersion(string value, out int major, out int minor, out int patch)
-        {
-            major = minor = patch = 0;
-            var parts = value.Split('.');
-            if (parts.Length > 0) int.TryParse(parts[0], out major);
-            if (parts.Length > 1) int.TryParse(parts[1], out minor);
-            if (parts.Length > 2) int.TryParse(parts[2], out patch);
-        }
-
-        private void DecrementServiceRef(string serviceName)
-        {
-            ref var count = ref System.Runtime.InteropServices.CollectionsMarshal
-                .GetValueRefOrNullRef(_forcePatchServiceRefs, serviceName);
-            if (System.Runtime.CompilerServices.Unsafe.IsNullRef(ref count)) return;
-            if (count <= 1) _forcePatchServiceRefs.Remove(serviceName);
-            else count--;
-        }
-
-        // 0.25.1+ Cross-entity handler instance methods. Assigned as method-group references to
-        // the provider's delegate properties in OnActivateAsync — replaces four per-activation
-        // lambda closures. Logic preserved verbatim from the previous lambda bodies.
+        // ── Calls to other entities ──────────────────────────────────────
 
         private async Task<CrossEntityOperationInfo> HandleCrossEntityCallAsync(
             string targetEntityId, ushort methodId, ReadOnlyMemory<byte> argsBytes, long serverTimeTicks)
         {
-            var serviceName = _serverSignature.GetMethodEntry(methodId)?.ServiceName;
-            if (serviceName == null)
-                throw new InvalidOperationException(
-                    $"Cannot resolve entity grain service name for method {methodId}, entity {targetEntityId}");
+            var target = ResolveTarget(targetEntityId, methodId, out _)
+                ?? throw UnresolvedTarget(targetEntityId, methodId);
+            if (IsSelf(target, targetEntityId))
+                return await _activeProviderBase!.HandleNestedCallAsync(targetEntityId, methodId, argsBytes.ToArray());
 
-            // Self-targeting cross-entity call (gift-to-self, sibling service on the same state):
-            // dispatch locally as a nested op instead of routing through Orleans. EntityGrain is
-            // non-reentrant — a self-call through the grain reference would deadlock against the
-            // outer call's held scheduler turn.
-            if (targetEntityId == _entityId && _activeProviderBase != null)
-            {
-                var resolved = _entityGrainResolver.GetEntityGrainByService(
-                    GrainFactory, serviceName, targetEntityId);
-                if (resolved is IEntityGrain<TState>)
-                {
-                    // Self-call short-circuit doesn't go through Orleans — pass ROM bytes directly
-                    // (no copy). HandleNestedCallAsync still uses byte[] for now to keep its
-                    // internal recorder/replay shape stable; cheap .ToArray() copy here is the
-                    // only allocation on this very-rare path.
-                    return await _activeProviderBase.HandleNestedCallAsync(targetEntityId, methodId, argsBytes.ToArray());
-                }
-            }
-
-            var targetGrain = _entityGrainResolver.GetEntityGrainByService(
-                GrainFactory, serviceName, targetEntityId);
-            if (targetGrain == null)
-                throw new InvalidOperationException(
-                    $"Cannot resolve entity grain for service {serviceName}, entity {targetEntityId}");
-
-            // Propagate the originating client's app version so the target resolves schema cap
-            // against the same version as the session-level call. Fall back to the resolver when
-            // no MetaContext is present (server-internal call from a timer / background job /
-            // server-only service).
-            var callerCtx = MetaContextAccessor.Current;
-            var callerClientVersion = callerCtx?.CallerClientVersion ?? _configVersionResolver?.CurrentClientVersion;
-            // Propagate CrossOptimistic flag so the target excludes the originating caller from
-            // its broadcast — the effect is already inlined in the outer's replay payload; a
-            // duplicate would double-apply.
-            var callerId = callerCtx?.CallerId;
-            var isCrossOptimistic = callerCtx?.IsCrossOptimistic ?? false;
-            var callChain = OutgoingCallChain(targetEntityId, methodId);
-            var crossCallPath = NextCrossCallPath(changesTarget: true);
-
-            var hop = new RpcCall
-            {
-                ClientInstanceId = _origin.ClientInstanceId,
-                CallCounter = _origin.CallCounter,
-                CrossCallPath = crossCallPath,
-                MethodId = methodId,
-                Payload = argsBytes,
-                ServerTimeTicks = serverTimeTicks,
-                CallerClientVersion = callerClientVersion,
-                CallerId = callerId,
-                IsCrossOptimistic = isCrossOptimistic,
-                TraceParent = SharedMeta.Core.Diagnostics.MetaCallContext.Current?.Trace.ToTraceParent(),
-                CallChain = callChain,
-            };
+            var hop = NewHop(methodId, argsBytes, serverTimeTicks, changesTarget: true, OutgoingCallChain(targetEntityId, methodId));
+            // The target does not broadcast to the client then, which applies this call with the answer
+            // to its own.
+            hop.IsCrossOptimistic = MetaContextAccessor.Current?.IsCrossOptimistic ?? false;
             CrossEntityCallReturn result;
             try
             {
-                result = crossCallPath == null
-                    ? await targetGrain.HandleCallFromEntityAsync(hop)
-                    : await IdempotentGrainCall.RunAsync(() => targetGrain.HandleCallFromEntityAsync(hop), _options.UnansweredCrossCallTimeout,
+                result = hop.CrossCallPath == null
+                    ? await target.HandleCallFromEntityAsync(hop)
+                    : await IdempotentGrainCall.RunAsync(() => target.HandleCallFromEntityAsync(hop), _options.UnansweredCrossCallTimeout,
                         ex => LogHopRetry(ex, targetEntityId, methodId));
             }
             catch (Exception ex)
@@ -1960,138 +1573,104 @@ namespace SharedMeta.Server.Core.Grains
 
             if (result.HasError)
                 throw new InvalidOperationException($"Cross-entity call failed: {result.Error}");
-
-            // Cross-entity result: target grain produced ResultBytes as GC byte[]
-            // (PackForExternalUsage on the wire-exit boundary). The Orleans [Immutable] marker on
-            // CrossEntityCallReturn shared the ROM by reference on this in-silo hop; we can use
-            // the bytes as-is.
-            return new CrossEntityOperationInfo
-            {
-                EntityId = targetEntityId,
-                EntitySequenceNumber = result.EntitySequenceNumber,
-                MethodId = methodId,
-                ResultBytes = result.ResultBytes,
-                StateTypeId = _serverSignature.StateTypeIdOfMethod(methodId),
-            };
+            return HopResult(targetEntityId, methodId, result.EntitySequenceNumber, result.ResultBytes);
         }
 
-        private void LogHopRetry(Exception ex, string targetEntityId, ushort methodId)
-            => _logger.LogWarning(ex, "[EntityGrain] Hop {EntityId} → {TargetEntityId} (methodId={MethodId}) failed inside an idempotent call; sending it again",
-                _entityId, targetEntityId, methodId);
-
-        // Read-only counterpart of HandleCrossEntityCallAsync for Query methods: the target runs
-        // the method through HandleQueryFromEntityAsync, so its sequence stays put and its
-        // subscribers get no broadcast. EntitySequenceNumber = 0 tells session/client sequence
-        // tracking there is nothing to advance.
+        /// <summary>
+        /// The target changes nothing and tells nobody, so there is no sequence number: 0 says so to the
+        /// session and the client.
+        /// </summary>
         private async Task<CrossEntityOperationInfo> HandleCrossEntityQueryAsync(
             string targetEntityId, ushort methodId, ReadOnlyMemory<byte> argsBytes, long serverTimeTicks)
         {
-            var serviceName = _serverSignature.GetMethodEntry(methodId)?.ServiceName;
-            if (serviceName == null)
-                throw new InvalidOperationException(
-                    $"Cannot resolve entity grain service name for method {methodId}, entity {targetEntityId}");
+            var target = ResolveTarget(targetEntityId, methodId, out _)
+                ?? throw UnresolvedTarget(targetEntityId, methodId);
+            if (IsSelf(target, targetEntityId))
+                return await _activeProviderBase!.HandleNestedCallAsync(targetEntityId, methodId, argsBytes.ToArray());
 
-            // Self-target: a grain call to ourselves would deadlock (non-reentrant). The nested
-            // dispatch already reports no sequence advance.
-            if (targetEntityId == _entityId && _activeProviderBase != null)
-            {
-                var resolved = _entityGrainResolver.GetEntityGrainByService(
-                    GrainFactory, serviceName, targetEntityId);
-                if (resolved is IEntityGrain<TState>)
-                    return await _activeProviderBase.HandleNestedCallAsync(targetEntityId, methodId, argsBytes.ToArray());
-            }
-
-            var targetGrain = _entityGrainResolver.GetEntityGrainByService(
-                GrainFactory, serviceName, targetEntityId);
-            if (targetGrain == null)
-                throw new InvalidOperationException(
-                    $"Cannot resolve entity grain for service {serviceName}, entity {targetEntityId}");
-
-            var callerCtx = MetaContextAccessor.Current;
-            var callChain = OutgoingCallChain(targetEntityId, methodId);
-            var crossCallPath = NextCrossCallPath(changesTarget: false);
-            var hop = new RpcCall
-            {
-                ClientInstanceId = _origin.ClientInstanceId,
-                CallCounter = _origin.CallCounter,
-                CrossCallPath = crossCallPath,
-                MethodId = methodId,
-                Payload = argsBytes,
-                ServerTimeTicks = serverTimeTicks,
-                CallerClientVersion = callerCtx?.CallerClientVersion ?? _configVersionResolver?.CurrentClientVersion,
-                CallerId = callerCtx?.CallerId,
-                TraceParent = SharedMeta.Core.Diagnostics.MetaCallContext.Current?.Trace.ToTraceParent(),
-                CallChain = callChain,
-            };
-            var result = crossCallPath == null
-                ? await targetGrain.HandleQueryFromEntityAsync(hop)
-                : await IdempotentGrainCall.RunAsync(() => targetGrain.HandleQueryFromEntityAsync(hop), _options.UnansweredCrossCallTimeout,
+            var hop = NewHop(methodId, argsBytes, serverTimeTicks, changesTarget: false, OutgoingCallChain(targetEntityId, methodId));
+            var result = hop.CrossCallPath == null
+                ? await target.HandleQueryFromEntityAsync(hop)
+                : await IdempotentGrainCall.RunAsync(() => target.HandleQueryFromEntityAsync(hop), _options.UnansweredCrossCallTimeout,
                     ex => LogHopRetry(ex, targetEntityId, methodId));
 
             if (!result.Success)
                 throw new InvalidOperationException($"Cross-entity query failed: {result.Error}");
-
-            return new CrossEntityOperationInfo
-            {
-                EntityId = targetEntityId,
-                EntitySequenceNumber = 0,
-                MethodId = methodId,
-                ResultBytes = result.ResultBytes,
-                StateTypeId = _serverSignature.StateTypeIdOfMethod(methodId),
-            };
+            return HopResult(targetEntityId, methodId, 0, result.ResultBytes);
         }
 
-        // Fire-and-forget cross-entity dispatch for [MetaMethod(Mode = ExecutionMode.Notification)].
-        // Routes through the [OneWay]-marked grain entry, then RETURNS the Orleans-dispatch Task —
-        // so the source can `await` to ensure the call left this silo before continuing (send-flush
-        // semantics), while still not waiting for the receiver's processing.
+        /// <summary>
+        /// Completes when the call has been sent, so a caller that awaits it knows the call left this
+        /// silo; the receiver is never waited for. An unknown target is logged and dropped.
+        /// </summary>
         private Task HandleCrossEntityOneWayAsync(
             string targetEntityId, ushort methodId, ReadOnlyMemory<byte> argsBytes, long serverTimeTicks)
         {
-            var serviceName = _serverSignature.GetMethodEntry(methodId)?.ServiceName;
-            if (serviceName == null)
-            {
-                _logger.LogWarning("[EntityGrain] OneWay for {MethodId} dropped: cannot resolve service Name for entity {EntityId}",
-                    methodId, targetEntityId);
-                return Task.CompletedTask;
-            }
-            var targetGrain = _entityGrainResolver.GetEntityGrainByService(GrainFactory, serviceName, targetEntityId);
-            if (targetGrain == null)
+            if (ResolveTarget(targetEntityId, methodId, out var serviceName) is not { } target)
             {
                 _logger.LogWarning("[EntityGrain] OneWay {Service}.{MethodId} dropped: cannot resolve grain for entity {EntityId}",
-                    serviceName, methodId, targetEntityId);
+                    serviceName ?? "?", methodId, targetEntityId);
                 return Task.CompletedTask;
             }
 
-            var callerCtx = MetaContextAccessor.Current;
-            var callerClientVersion = callerCtx?.CallerClientVersion ?? _configVersionResolver?.CurrentClientVersion;
-            var callerId = callerCtx?.CallerId;
-
-            // Return the [OneWay] grain-call Task — Orleans completes it on dispatch (not on
-            // receiver completion), giving callers await-the-send semantics without waiting for
-            // the reply envelope (which [OneWay] suppresses anyway).
-            var crossCallPath = NextCrossCallPath(changesTarget: true);
-            var dispatch = targetGrain.HandleCallFromEntityOneWayAsync(new RpcCall
-            {
-                ClientInstanceId = _origin.ClientInstanceId,
-                CallCounter = _origin.CallCounter,
-                CrossCallPath = crossCallPath,
-                MethodId = methodId,
-                Payload = argsBytes,
-                ServerTimeTicks = serverTimeTicks,
-                CallerClientVersion = callerClientVersion,
-                CallerId = callerId,
-                // Also inside a CrossOptimistic call: the client does not predict this one and nothing
-                // in the answer tells about it, so it needs the target's broadcast.
-                IsCrossOptimistic = false,
-                TraceParent = SharedMeta.Core.Diagnostics.MetaCallContext.Current?.Trace.ToTraceParent(),
-            });
+            // Not marked as CrossOptimistic, even inside such a call: the client does not predict this
+            // one and nothing in the answer tells about it, so it needs the target's broadcast. No
+            // chain: nobody waits, so there is no cycle.
+            var dispatch = target.HandleCallFromEntityOneWayAsync(
+                NewHop(methodId, argsBytes, serverTimeTicks, changesTarget: true, callChain: null));
             // The synchronous Notification caller drops this Task, so a failed send is logged here
             // or nowhere.
             return dispatch.IsCompletedSuccessfully
                 ? dispatch
-                : LogFailedOneWayDispatchAsync(dispatch, serviceName, methodId, targetEntityId);
+                : LogFailedOneWayDispatchAsync(dispatch, serviceName!, methodId, targetEntityId);
         }
+
+        private IEntityGrainBase? ResolveTarget(string targetEntityId, ushort methodId, out string? serviceName)
+        {
+            serviceName = _serverSignature.GetMethodEntry(methodId)?.ServiceName;
+            return serviceName == null ? null : _entityGrainResolver.GetEntityGrainByService(GrainFactory, serviceName, targetEntityId);
+        }
+
+        private InvalidOperationException UnresolvedTarget(string targetEntityId, ushort methodId)
+            => new($"Cannot resolve entity grain for service {_serverSignature.GetMethodEntry(methodId)?.ServiceName ?? "?"}, method {methodId}, entity {targetEntityId}");
+
+        // A call to itself (a gift to oneself, another service on the same state) runs right here: sent
+        // through its reference, it would wait for the call that makes it.
+        private bool IsSelf(IEntityGrainBase target, string targetEntityId)
+            => targetEntityId == _entityId && _activeProviderBase != null && target is IEntityGrain<TState>;
+
+        private RpcCall NewHop(ushort methodId, ReadOnlyMemory<byte> argsBytes, long serverTimeTicks, bool changesTarget, string[]? callChain)
+        {
+            var caller = MetaContextAccessor.Current;
+            return new RpcCall
+            {
+                ClientInstanceId = _running.ClientInstanceId,
+                CallCounter = _running.CallCounter,
+                CrossCallPath = NextCrossCallPath(changesTarget),
+                MethodId = methodId,
+                Payload = argsBytes,
+                ServerTimeTicks = serverTimeTicks,
+                // The target picks its config and schema by the same version. Without a client behind the
+                // call (a timer, a background job) that is the server's.
+                CallerClientVersion = caller?.CallerClientVersion ?? _configVersionResolver?.CurrentClientVersion,
+                CallerId = caller?.CallerId,
+                TraceParent = MetaCallContext.Current?.Trace.ToTraceParent(),
+                CallChain = callChain,
+            };
+        }
+
+        private CrossEntityOperationInfo HopResult(string targetEntityId, ushort methodId, long sequence, ReadOnlyMemory<byte> resultBytes) => new()
+        {
+            EntityId = targetEntityId,
+            EntitySequenceNumber = sequence,
+            MethodId = methodId,
+            ResultBytes = resultBytes,
+            StateTypeId = _serverSignature.StateTypeIdOfMethod(methodId),
+        };
+
+        private void LogHopRetry(Exception ex, string targetEntityId, ushort methodId)
+            => _logger.LogWarning(ex, "[EntityGrain] Hop {EntityId} → {TargetEntityId} (methodId={MethodId}) failed inside an idempotent call; sending it again",
+                _entityId, targetEntityId, methodId);
 
         private async Task LogFailedOneWayDispatchAsync(Task dispatch, string serviceName, ushort methodId, string targetEntityId)
         {
@@ -2107,10 +1686,6 @@ namespace SharedMeta.Server.Core.Grains
             }
         }
 
-        // Chain of the call this grain is executing (null for a client call or server code outside
-        // an entity call). Set at each entry; one call at a time, so a field suffices.
-        private string[]? _incomingCallChain;
-
         private string SelfChainKey => CrossEntityCallScope.Key(StateTypeName, _entityId);
 
         /// <summary>
@@ -2123,7 +1698,7 @@ namespace SharedMeta.Server.Core.Grains
             var targetStateName = targetStateId < _serverSignature.StateTypes.Count
                 ? _serverSignature.StateTypes[targetStateId]
                 : null;
-            var incoming = _incomingCallChain;
+            var incoming = _running.Chain;
             if (targetStateName != null && incoming != null)
             {
                 var targetKey = targetStateName + "|" + targetEntityId;
@@ -2170,7 +1745,7 @@ namespace SharedMeta.Server.Core.Grains
         /// </summary>
         private bool AdoptLazyMigration()
         {
-            if (_provider is not MetaProviderBase<TState> mpb || !mpb.LazyMigrationCompleted) return false;
+            if (_activeProviderBase is not { LazyMigrationCompleted: true } mpb) return false;
             _persistentState.State.Version = mpb.LazyMigrationNewVersion;
             mpb.LazyMigrationCompleted = false;
             _migrationNotPersisted = true;
@@ -2183,21 +1758,15 @@ namespace SharedMeta.Server.Core.Grains
 
         private void PersistRandomBytes()
         {
-            if (_provider == null)
-                return;
             var state = _persistentState.State;
             state.ServerRandomBytes = _provider.GetServerRandomBytes();
             state.OptimisticRandomBytes = _provider.GetOptimisticRandomBytes();
             var namedBytes = _provider.GetNamedRandomsBytes();
             state.NamedRandomsBytes = namedBytes.Length > 0 ? namedBytes : null;
-            SyncAppliedMarks();
         }
 
-        // Fan-out: each broadcast variant is a ROM-over-byte[] from the provider. The same
-        // ROM is handed to every subscriber via EntityBroadcast.OpBytes; Orleans honors the
-        // class-level [Immutable] marker on EntityBroadcast and shares by reference on
-        // in-silo hops (no defensive deep-copy). GC reclaims the byte[] once all subscriber
-        // packets evict from SessionManager's _pendingPackets and the wire-send completes.
+        // All subscribers on this silo share the same bytes: EntityBroadcast is [Immutable], so Orleans
+        // does not copy it.
         private ValueTask DistributeBroadcasts(
             ReadOnlyMemory<byte> replayPayload,
             ReadOnlyMemory<byte> patchPayload,
@@ -2227,10 +1796,9 @@ namespace SharedMeta.Server.Core.Grains
             IReadOnlyList<ushort>? patchedTriggers,
             long operationSequence, string? excludePlayerId)
         {
-            var entityId = _entityId;
             var subscriberCount = _subscriberRefs.Count;
 
-            _logger.DistributingBroadcasts(entityId, operationSequence, 1, subscriberCount, excludePlayerId ?? "none");
+            _logger.DistributingBroadcasts(_entityId, operationSequence, 1, subscriberCount, excludePlayerId ?? "none");
 
             bool replayAvailable = !replayPayload.IsEmpty;
             bool patchAvailable = !patchPayload.IsEmpty;
@@ -2248,11 +1816,8 @@ namespace SharedMeta.Server.Core.Grains
 
                 try
                 {
-                    // Pick variant: subscriber's force-patch contributions (method-level OR
-                    // service-level) dictate the patch variant; everyone else gets replay.
                     bool subscriberNeedsPatch = patchAvailable
-                        && (SubscriberNeedsPatch(playerId, serviceName, methodId)
-                            || (patchedTriggers != null && SubscriberNeedsAnyPatch(playerId, patchedTriggers)));
+                        && _forcePatch.NeedsPatch(playerId, serviceName, methodId, patchedTriggers);
                     var opPayload = subscriberNeedsPatch ? patchPayload : replayPayload;
                     if (opPayload.IsEmpty) continue;
 
@@ -2262,8 +1827,8 @@ namespace SharedMeta.Server.Core.Grains
                         OpBytes = opPayload,
                         MethodId = methodId
                     };
-                    _logger.SendingBroadcast(playerId, entityId, operationSequence, serviceName, methodName);
-                    await sessionManager.ReceiveBroadcastAsync(entityId, StateTypeName, broadcast, operationSequence);
+                    _logger.SendingBroadcast(playerId, _entityId, operationSequence, serviceName, methodName);
+                    await sessionManager.ReceiveBroadcastAsync(_entityId, StateTypeName, broadcast, operationSequence);
                     sentCount++;
                     if (subscriberNeedsPatch) patchSent++;
                     else replaySent++;
@@ -2276,33 +1841,10 @@ namespace SharedMeta.Server.Core.Grains
 
             _logger.BroadcastSent(sentCount, subscriberCount, serviceName, methodName);
 
-            SharedMeta.Server.Core.Telemetry.MetricEvents.Broadcast.Recorded(
+            MetricEvents.Broadcast.Recorded(
                 typeof(TState).Name, sentCount,
                 replayLength: replayAvailable ? replayPayload.Length : 0, replaySent: replaySent,
                 patchLength: patchAvailable ? patchPayload.Length : 0, patchSent: patchSent);
-        }
-
-        private bool SubscriberNeedsPatch(string playerId, string serviceName, ushort methodId)
-        {
-            if (_subscriberForcePatchServiceContributions.TryGetValue(playerId, out var svc))
-            {
-                for (int i = 0; i < svc.Count; i++)
-                    if (svc[i] == serviceName) return true;
-            }
-            if (_subscriberForcePatchContributions.TryGetValue(playerId, out var meth))
-            {
-                for (int i = 0; i < meth.Count; i++)
-                    if (meth[i] == methodId) return true;
-            }
-            return false;
-        }
-
-        private bool SubscriberNeedsAnyPatch(string playerId, IReadOnlyList<ushort> methodIds)
-        {
-            if (!_subscriberForcePatchContributions.TryGetValue(playerId, out var meth)) return false;
-            for (int i = 0; i < methodIds.Count; i++)
-                if (meth.Contains(methodIds[i])) return true;
-            return false;
         }
     }
 }

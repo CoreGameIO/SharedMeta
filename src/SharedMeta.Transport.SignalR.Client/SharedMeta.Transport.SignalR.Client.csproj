@@ -16,6 +16,11 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Compile Include="..\..\com.coregame.sharedmeta\Runtime\Transport\SignalR\SignalRConnection.cs" Link="SignalRConnection.cs" />
+    <Compile Include="..\..\com.coregame.sharedmeta\Runtime\Transport\SignalR\MetaHubProxy.cs" Link="MetaHubProxy.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="..\SharedMeta.Core\SharedMeta.Core.csproj" />
   </ItemGroup>
 

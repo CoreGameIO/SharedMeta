@@ -11,7 +11,7 @@ namespace Expedition.Shared
         Task<string> DummyChange();
 
 
-        [MetaMethod(Alias = "BuyEnergy", Mode = ExecutionMode.Optimistic, SkipServerOnFalse = true)]
+        [MetaMethod(Alias = "BuyEnergy", Mode = ExecutionMode.Optimistic, SkipServerOnFalse = true, Idempotent = true)]
         Task<bool> BuyEnergy();
 
         [MetaMethod(Alias = "AddMoney", Mode = ExecutionMode.Server, GenerateClientApi = false)]
@@ -43,7 +43,7 @@ namespace Expedition.Shared
         [MetaMethod(Alias = "SendGift", Mode = ExecutionMode.Server)]
         Task<bool> SendGift(string targetPlayerId, int amount);
 
-        [MetaMethod(Alias = "UpdateEnergy", Mode = ExecutionMode.Optimistic)]
+        [MetaMethod(Alias = "UpdateEnergy", Mode = ExecutionMode.Optimistic, Idempotent = true)]
         Task UpdateEnergy();
     }
 }

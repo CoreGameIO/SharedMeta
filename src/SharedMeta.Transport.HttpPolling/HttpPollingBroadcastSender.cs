@@ -1,148 +1,112 @@
-using System.Collections.Concurrent;
 using SharedMeta.Core.Transport;
 using SharedMeta.Server.Core.Transport;
 
 namespace SharedMeta.Transport.HttpPolling
 {
     /// <summary>
-    /// IBroadcastSender implementation for HTTP long polling.
-    /// Queues messages that are drained by the poll endpoint.
-    /// Uses TaskCompletionSource to wake up long-poll waiters when data arrives.
+    /// What the server has for one polling connection, until a poll takes it. Each message is taken once.
     /// </summary>
     internal class HttpPollingBroadcastSender : IBroadcastSender
     {
-        private readonly ConcurrentQueue<SessionResponse> _broadcasts = new();
-        private readonly ConcurrentQueue<SessionNotice> _notices = new();
-        private readonly ConcurrentQueue<string> _deactivatingEntities = new();
-        private volatile string? _sessionTerminated;
-        private volatile TaskCompletionSource _signal = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly object _lock = new();
+        private readonly List<Action<PollResponse>> _queue = new();
+        // The place of the queue's head among all the messages there have been.
+        private long _taken;
+        private int _handshakes;
+        private Guid _session;
+        private TaskCompletionSource _changed = NewSignal();
 
-        public void SendBroadcast(SessionResponse message)
-        {
-            _broadcasts.Enqueue(message);
-            SignalWaiter();
-        }
+        public void SendBroadcast(SessionResponse message) => Enqueue(r => (r.Broadcasts ??= new()).Add(message));
+        public void SendNotice(SessionNotice notice) => Enqueue(r => (r.Notices ??= new()).Add(notice));
+        public void SendSessionTerminated(string reason) => Enqueue(r => r.SessionTerminated = reason);
+        public void SendEntityDeactivating(string entityId) => Enqueue(r => (r.DeactivatingEntities ??= new()).Add(entityId));
 
-        public void SendNotice(SessionNotice notice)
+        /// <summary>
+        /// Takes everything there is, or waits for something. Empty after the timeout, or when another
+        /// session replaces the one the poll is for.
+        /// </summary>
+        /// <param name="session">Null when the client does not say it: the current one.</param>
+        public async Task<PollResponse> WaitForMessagesAsync(Guid? session, TimeSpan timeout, CancellationToken ct)
         {
-            _notices.Enqueue(notice);
-            SignalWaiter();
-        }
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            cts.CancelAfter(timeout);
+            var wasCurrent = false;
+            while (true)
+            {
+                Task changed;
+                lock (_lock)
+                {
+                    session ??= _session;
+                    // The client would drop what is meant for its new session. One that did not hear of
+                    // it goes on polling, so a poll that comes too late has to wait like any other.
+                    var isCurrent = session == _session;
+                    if (wasCurrent && !isCurrent) return new PollResponse();
+                    wasCurrent = isCurrent;
+                    if (isCurrent && _queue.Count > 0 && _handshakes == 0 && !cts.IsCancellationRequested) return Take();
+                    changed = _changed.Task;
+                }
 
-        public void SendSessionTerminated(string reason)
-        {
-            _sessionTerminated = reason;
-            SignalWaiter();
-        }
-
-        public void SendEntityDeactivating(string entityId)
-        {
-            _deactivatingEntities.Enqueue(entityId);
-            SignalWaiter();
+                try { await changed.WaitAsync(cts.Token); }
+                catch (OperationCanceledException) { return new PollResponse(); }
+            }
         }
 
         /// <summary>
-        /// Called by poll endpoint. Blocks until data arrives or timeout.
-        /// Returns all queued messages in one batch.
+        /// Until the handshake ends it is not known whose the messages are, so no poll gets any.
         /// </summary>
-        public async Task<PollResponse> WaitForMessagesAsync(TimeSpan timeout, CancellationToken ct)
+        /// <returns>For <see cref="EndHandshake"/>.</returns>
+        public long BeginHandshake()
         {
-            // Check if there's already data
-            if (!IsEmpty())
-                return Drain();
-
-            // Wait for signal or timeout
-            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            cts.CancelAfter(timeout);
-
-            try
+            lock (_lock)
             {
-                await _signal.Task.WaitAsync(cts.Token);
+                _handshakes++;
+                return _taken + _queue.Count;
             }
-            catch (OperationCanceledException)
-            {
-                // Timeout or cancellation — return whatever we have (may be empty)
-            }
-
-            return Drain();
         }
 
-        private PollResponse Drain()
+        /// <param name="begun">What <see cref="BeginHandshake"/> returned.</param>
+        /// <param name="opened">The session the connection has now; null when the handshake failed.</param>
+        public void EndHandshake(long begun, Guid? opened)
+        {
+            lock (_lock)
+            {
+                _handshakes--;
+                if (opened is { } session && session != _session)
+                {
+                    _session = session;
+                    // Messages of the session before.
+                    var old = (int)Math.Max(0, begun - _taken);
+                    _queue.RemoveRange(0, old);
+                    _taken += old;
+                }
+                Signal();
+            }
+        }
+
+        private void Enqueue(Action<PollResponse> addTo)
+        {
+            lock (_lock)
+            {
+                _queue.Add(addTo);
+                Signal();
+            }
+        }
+
+        private PollResponse Take()
         {
             var response = new PollResponse();
-
-            // Drain broadcasts
-            List<SessionResponse>? broadcasts = null;
-            while (_broadcasts.TryDequeue(out var msg))
-            {
-                broadcasts ??= new();
-                broadcasts.Add(msg);
-            }
-            response.Broadcasts = broadcasts;
-
-            List<SessionNotice>? notices = null;
-            while (_notices.TryDequeue(out var notice))
-            {
-                notices ??= new();
-                notices.Add(notice);
-            }
-            response.Notices = notices;
-
-            // Drain deactivating entities
-            List<string>? deactivating = null;
-            while (_deactivatingEntities.TryDequeue(out var entityId))
-            {
-                deactivating ??= new();
-                deactivating.Add(entityId);
-            }
-            response.DeactivatingEntities = deactivating;
-
-            // Session terminated (one-shot — clear after reading)
-            response.SessionTerminated = _sessionTerminated;
-            _sessionTerminated = null;
-
-            // Reset signal for next wait
-            ResetSignal();
-
+            foreach (var addTo in _queue) addTo(response);
+            _taken += _queue.Count;
+            _queue.Clear();
             return response;
         }
 
-        private void SignalWaiter()
+        private void Signal()
         {
-            _signal.TrySetResult();
+            _changed.SetResult();
+            _changed = NewSignal();
         }
 
-        private void ResetSignal()
-        {
-            var current = _signal;
-            if (current.Task.IsCompleted)
-            {
-                Interlocked.CompareExchange(
-                    ref _signal,
-                    new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously),
-                    current);
-            }
-        }
-
-        /// <summary>
-        /// Clear all queued data. Called when a new session is established
-        /// on the same connection, to prevent stale data from the old session.
-        /// </summary>
-        public void Reset()
-        {
-            while (_broadcasts.TryDequeue(out _)) { }
-            while (_notices.TryDequeue(out _)) { }
-            while (_deactivatingEntities.TryDequeue(out _)) { }
-            _sessionTerminated = null;
-            ResetSignal();
-        }
-
-        private bool IsEmpty()
-        {
-            return _broadcasts.IsEmpty
-                   && _notices.IsEmpty
-                   && _deactivatingEntities.IsEmpty
-                   && _sessionTerminated == null;
-        }
+        private static TaskCompletionSource NewSignal() => new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
 }

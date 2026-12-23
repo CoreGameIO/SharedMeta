@@ -61,6 +61,9 @@ namespace SharedMeta.Transport.BestHttp
         public Task<ConfigDownloadUrlResponse> GetConfigDownloadUrl(ConfigDownloadUrlRequest request)
             => InvokeAsync<ConfigDownloadUrlResponse>(nameof(GetConfigDownloadUrl), request);
 
+        public Task<ResolveStatelessConfigVersionResponse> ResolveStatelessConfigVersion(ResolveStatelessConfigVersionRequest request)
+            => InvokeAsync<ResolveStatelessConfigVersionResponse>(nameof(ResolveStatelessConfigVersion), request);
+
         public Task GracefulDisconnect()
             => InvokeAsync<object>(nameof(GracefulDisconnect));
 

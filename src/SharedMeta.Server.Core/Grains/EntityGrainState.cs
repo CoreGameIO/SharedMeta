@@ -33,12 +33,14 @@ public partial class EntityGrainState<TState> where TState : class, ISharedState
     /// </summary>
     [Id(7), Key(7), MemoryPackOrder(7)] public byte[]? NamedRandomsBytes { get; set; }
 
+    // Id(8) was the marks below, packed into bytes. Never reuse Id(8).
+
     /// <summary>
-    /// Packed <see cref="AppliedCallMarks"/>: per player, the highest idempotent call this entity
-    /// applied. Written in the same record as <see cref="UserState"/>, so a call's effect and its
-    /// mark are durable — or lost — together. Null for entities that never ran an idempotent call.
+    /// Per player, the idempotent calls this entity applied. In the same record as
+    /// <see cref="UserState"/>, so a call's effect and its mark are durable — or lost — together.
+    /// Null for entities that never ran an idempotent call.
     /// </summary>
-    [Id(8), Key(8), MemoryPackOrder(8)] public byte[]? AppliedCallMarksBytes { get; set; }
+    [Id(9), Key(9), MemoryPackOrder(9)] public AppliedCallMarks? AppliedCallMarks { get; set; }
 }
 
 /// <summary>

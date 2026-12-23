@@ -2042,9 +2042,9 @@ everywhere else). Requires an explicit host opt-in:
 builder.Services.AddGeneratedStatelessConfigVersionSource();
 ```
 
-Only SignalR and HttpPolling transports implement the version-resolve RPC (client + server).
-Unity BestHttp variants and the Debug Mux/InProcess transports fall back to `IConnection`'s
-default, which throws `NotSupportedException` rather than silently no-op'ing.
+All bundled transports implement the version-resolve RPC. `InProcessServer` takes the source as the
+`configVersionSource` constructor argument. A custom transport derived from `MetaHubConnection` has
+it too; one that implements `IConnection` directly throws `NotSupportedException` until it does.
 
 ### Checklist — `[StatelessMetaService]`
 
@@ -2636,7 +2636,7 @@ Endpoints:
 | POST | `/unsubscribe` | Unsubscribe |
 | POST | `/rpc` | Execute RPC call |
 | POST | `/ack` | Acknowledge received packets |
-| POST | `/poll` | Long-poll for broadcasts (30s hold) |
+| POST | `/poll?session={id}` | Long-poll for broadcasts (30s hold); `session` is optional, polls that name a replaced session get no messages |
 | POST | `/graceful-disconnect` | Clean disconnect |
 | POST | `/disconnect` | Transport disconnect |
 
@@ -2683,16 +2683,17 @@ var connection = new BestHttpPollingConnection(new BestHttpPollingConnectionOpti
 ### InProcess (Testing)
 
 ```csharp
-var server = new InProcessServer(grainFactory, serializer, loggerFactory);
-var connection = new InProcessConnection(server);
+var server = new InProcessServer(handlerFactory);   // IMetaConnectionHandlerFactory from DI
+var connection = server.CreateConnection();
 
 // Failure simulation
-server.FailureSimulation = new FailureSimulationSettings
-{
-    BroadcastLossProbability = 0.1,  // 10% packet loss
-    DisconnectProbability = 0.05     // 5% disconnect chance
-};
+server.FailureSettings.BroadcastLossProbability = 0.1;  // 10% packet loss
+server.FailureSettings.DisconnectProbability = 0.05;    // 5% disconnect chance
 ```
+
+### Custom transports
+
+Derive from `MetaHubConnection` and offer the server's methods as an `IMetaHub`; the base class makes the calls, reads the answers and holds the events, so a new wire field needs no change in the transport. For another HTTP client over the polling endpoints derive from `LongPollingConnection` and implement `SendAsync`: the poll loop, reconnect events and session changes are in the base.
 
 ---
 
@@ -3017,9 +3018,15 @@ var client = new MetaClient(connection, serializer, new MetaClientOptions
 - Marks are kept `EntityGrainOptions.IdempotencyMarkRetention` (2 h), for at most `IdempotencyMaxCallers` (256) players per entity and the 8 most recent client instances (app launches, devices) of each; a client that held its queue longer can see a call applied twice.
 - A `Refreshed` snapshot on a live session (Resume after a sequence gap, or a reload after a lost subscription) also erases local predictions: calls the session had not dispatched are re-predicted on it, idempotent or not. Re-predicted calls skip their desync checks.
 
-### Offline Optimistic Queue & Historical Replay (`MetaClientOptions.Offline`, `[OfflineReplay]`)
+### Offline Optimistic Queue & Historical Replay (`MetaClientOptions.Offline`, `OfflineReplayWindow`)
 
-Games that want players to keep making `Optimistic` and `CrossOptimistic` moves while offline and naturally stop on `Server` barriers (e.g. end-of-level reward claim) can opt into `MetaClientOptions.Offline`:
+Games that want players to keep making `Optimistic` and `CrossOptimistic` moves while offline and naturally stop on `Server` barriers (e.g. end-of-level reward claim) allow it on the server:
+
+```csharp
+services.Configure<EntityGrainOptions>(o => o.OfflineReplayWindow = TimeSpan.FromHours(24)); // on every silo
+```
+
+and opt in on the client with `MetaClientOptions.Offline`:
 
 ```csharp
 var client = new MetaClient(connection, serializer, new MetaClientOptions
@@ -3039,14 +3046,16 @@ var client = new MetaClient(connection, serializer, new MetaClientOptions
 - **Create `MetaClient` on the main thread.** Replaced states are installed, and their events raised, in the `SynchronizationContext` it was created in. Without one (a console program, `ImmediateMode`) a state can be replaced from the transport's thread while a call runs, and the call's prediction is lost until the next snapshot.
 - While disconnected, auto-retries pause on the dead transport and unsent calls are queued locally without throwing into a closed socket. Calling `client.TryReconnectNowAsync()` (e.g. on app focus or reachability change) triggers an immediate reconnect probe.
 - Unsent `Server` barriers can be cancelled via `IClientDispatcher.SendAsync(..., ct)` or `using (client.WithCallCancellation(ct))` provided neither that call nor any later call in the session's `RequestId` stream has started transmission. Cancellation and `RejectWhenQueueFull` are intentionally ignored for `Optimistic` and `CrossOptimistic` calls (whose bodies already executed locally) so local state never silently diverges from the server; `MaxQueuedCalls` still notifies `OnQueueLimitReached`.
-- **Live-session `Resume` without `[OfflineReplay]`:** if an outage lasts longer than `MaxClientTimeSkew` (default 30 s) while the server session stays alive (`Resume` succeeds with `Continued`), queued calls on states without `[OfflineReplay]` keep their original timestamps and are clamped to server `now` by `MetaConnectionHandler`, which will flag a desync on time-dependent methods. For time-dependent offline gameplay, either annotate the `Private` state with `[OfflineReplay]` or avoid reading `Context.ServerTimeTicks` in offline-queued `Optimistic` methods.
-- For timer-based mechanics on single-owner `EntityScope.Private` states (e.g. start building at `10:05`, collect at `10:20`, reconnect at `10:30`), decorate the state class with `[OfflineReplay(MaxWindowSeconds = 86_400)]` (`SHMETA_OFFLINE_REPLAY_SCOPE` error on `Shared` / `Global` states).
-  - Historical timestamps are honored **only** for `Optimistic` and `CrossOptimistic` methods with `Idempotent = true`; `Server` barriers and non-idempotent methods always remain strictly bounded by `MaxClientTimeSkew`.
-  - The server validates historical timestamps in two tiers: stateless window check in `MetaConnectionHandler` (`t <= now + MaxClientTimeSkew`; a call older than the window runs at the window start, so the calls after it keep their own time), plus a per-player monotonic watermark (`t >= LastClientTimeTicks`, with a 2 s clock-sync jitter tolerance) inside `EntityGrain`. Genuine rewinds clamp minimally to `LastClientTimeTicks` with a warning.
-  - `EntityGrainOptions.MaxOfflineReplayWindowCap` can cap or disable (`TimeSpan.Zero`) the window cluster-wide without rebuilding.
+- **The server decides whether the game can be played offline.** The client gets `OfflineReplayWindow` with every session. While it is zero (the default, and any server before 0.56), nothing is saved on the device, unsent calls end with the session (unless the game itself sets `PendingOnSessionLost.ResendIdempotent`), and `HoldUnsentCallsAcrossSessionLoss` and `Storage` have no effect; waiting for the network keeps working.
+- **Turning it off is final for unsent progress.** A client that starts a new session and learns that offline play is off deletes its journal and checkpoints, also those of a previous app build, calls `IOfflineSyncListener.OnOfflineProgressRefused(callCount)` if calls were lost, and goes on from the server's state. The same happens when the setting is forgotten in a deployment or the server is rolled back below 0.56. Set it on every silo; a host that only serves connections does not need it.
+- **Late calls keep their time.** With the window set, an `Optimistic` or `CrossOptimistic` call with `Idempotent = true` runs at the time the player made it, on entities of every scope: building started at `10:05`, collected at `10:20`, connected again at `10:30`. It does not matter whether the player was offline for hours or in a tunnel for 40 seconds.
+  - All other calls, and all calls while the window is zero, are bounded by `MaxClientTimeSkew` (30 s): an older one runs at the server's current time, and a method that reads `Context.ServerTimeTicks` then gives another result than the client showed.
+  - The server checks the time twice: against the window in `MetaConnectionHandler` (not later than now + `MaxClientTimeSkew`; a call older than the window runs at the window start, so the calls after it keep their own time), and in `EntityGrain` against the player's previous call to the entity (`LastClientTimeTicks`, with a 2 s tolerance for clock sync). An earlier call moves up to that time, with a warning.
+  - The time comes from the client. A modified client can claim to have played while it did not, back to its previous call or the window start; an honest offline player looks the same. Make a method `Server` where that matters.
+  - On `Shared` and `Global` entities the previous call is known only for players whose idempotent calls the entity remembers, and marks are kept at least for the window plus an hour (`IdempotencyMarkRetention` if that is longer).
   - **Two devices:** if Device B plays online at `10:25` while Device A is offline, Device B advances the player's `LastClientTimeTicks` watermark to `10:25`. When Device A reconnects and replays calls stamped `10:05–10:20`, the server clamps them forward to `10:25` (the minimal shift). Device A gets the watermark with the snapshot and re-predicts the calls at the same time, so its view matches; a timer it showed as finished offline can be running again.
   - **Server calls in the queue** run at the current time, and so do the calls queued behind them on that entity.
-  - **Negative time deltas after soft conflicts:** `LastClientTimeTicks` tracks only client-originated calls of that player — server-originated notifications or cross-entity calls (e.g. a server gift delivered at `10:15`) do not advance it. When the player later replays an offline call stamped `10:05`, `Context.ServerTimeTicks` inside the method body can be **smaller** than a timestamp written by that `10:15` server event. Always guard elapsed-time calculations on `[OfflineReplay]` states against negative deltas (e.g. `Math.Max(0, Context.ServerTimeTicks - state.LastEventTicks)`).
+  - **Negative time deltas after soft conflicts:** `LastClientTimeTicks` tracks only client-originated calls of that player — server-originated notifications or cross-entity calls (e.g. a server gift delivered at `10:15`) do not advance it. When the player later replays an offline call stamped `10:05`, `Context.ServerTimeTicks` inside the method body can be **smaller** than a timestamp written by that `10:15` server event, or, on a shared entity, by another player. Guard elapsed-time calculations in idempotent methods against negative deltas (e.g. `Math.Max(0, Context.ServerTimeTicks - state.LastEventTicks)`).
 
 #### Persistent Offline WAL & Cold Offline Start (`FileOfflineStorage`, `StartOfflineFirstAsync`)
 
@@ -3082,13 +3091,15 @@ if (boot == OfflineConnectResult.NoOfflineCache || boot == OfflineConnectResult.
 - **Going offline is silent:** `ConnectOrStartOfflineAsync` does not ask the player. To offer a choice, show it when the result is `Offline`; the client keeps reconnecting in the background, so "wait" means waiting for `ConnectionStatus.Connected`. After `NoOfflineCache` or `RequiresOnlineDrainForUpgrade` there is nothing to play offline: call `ConnectAsync()`, which first waits for the timed-out attempt to end (30 s at most).
 - **`ConnectAsync()` can return without a session:** if the WAL holds unsent calls and the server reports a transient failure while re-subscribing their entities (e.g. a grain or its storage is temporarily down), `ConnectAsync()` completes without an exception, with `IsSessionConnected == false` and status `WaitingForNetwork` (when `WaitForNetworkOnExhaustedReconnect` is on; otherwise it throws `OfflineWalDrainException`, an `IOException`). The WAL stays on disk and is sent on the next reconnect. Check `client.IsSessionConnected` after `ConnectAsync()` instead of assuming the client is online.
 
-- **Server 0.56+ required for multi-day WAL:** persistent WAL deduplication on `EntityScope.Private` entities relies on server 0.56+ (`EntityGrainOptions.PrivateIdempotencyMarkRetention = null` and structured `SubscribeResponse.IsPermanentFailure`). Connecting a client with `Offline.Storage` enabled to a pre-0.56 server logs a warning because Private marks still expire after 2 hours on older servers.
+- **The server has to allow it:** server 0.56+ with `EntityGrainOptions.OfflineReplayWindow` set. Otherwise nothing is saved, and what is on the device is deleted (see above).
 - **`EntityScope.Private` by default:** when `CheckpointStateTypes` is `null` (default), **only `EntityScope.Private`** entities are written to WAL and saved as checkpoints; `Shared` and `Global` entities stay in-memory only. Opting a `Shared` or `Global` state type into `CheckpointStateTypes` additionally requires setting `OfflineQueueOptions.MaxWalAge` strictly below the server's `IdempotencyMarkRetention` (default 2 h) to prevent duplicate execution.
 - **`CrossOptimistic` calls** are saved with the changes they made to other entities. After a restart each entity is rebuilt from its own checkpoint and these records, whichever is opened first. The call is saved only if every entity it changes may be: one `Shared` / `Global` target without the settings above keeps the whole call in memory only, and the checkpoints of its entities wait until it is answered.
-- **Pause / quit hook:** call `await client.SaveOfflineCheckpointsAsync()` in `OnApplicationPause(true)` and `OnApplicationQuit()` — **both online and offline** — so local checkpoints stay fresh (not only from rare subscribe snapshots) and buffered WAL frames are `fsync`ed (runs synchronously on the calling thread so OS suspension waits for persistence). Checkpointing skips any entity that has pending unjournaled mutations (non-idempotent `Optimistic` or `CrossOptimistic` calls) and logs a warning.
+- **Pause / quit hook:** call `await client.SaveOfflineCheckpointsAsync()` in `OnApplicationPause(true)` and `OnApplicationQuit()` — **both online and offline** — so local checkpoints stay fresh (not only from rare subscribe snapshots) and buffered WAL frames are `fsync`ed (runs synchronously on the calling thread so OS suspension waits for persistence). `FlushOfflineStorageAsync()` only `fsync`s the journal, without new checkpoints. Checkpointing skips any entity that has pending unjournaled mutations (non-idempotent `Optimistic` or `CrossOptimistic` calls) and logs a warning.
 - **Write performance & ephemeral `ClientInstanceId`:** idempotent `Optimistic` and `CrossOptimistic` calls append CRC32-framed entries to an open `wal.bin` via plain `write()` (survives OS/OOM kills without blocking the game loop on `fsync`). Entries that could not be written (disk full) stay in memory and are written before the next one. The ephemeral `header.bin` carrying `ClientInstanceId` is written buffered once per process and deleted on explicit pause / flush / dispose once all WAL entries settle (never churned on the 30 s background timer). `OfflineStoragePath.GetDefaultDirectory()` (in Unity: asmdef `SharedMeta.Client.Config`) stores files outside cloud backups (`iOS` `SetNoBackupFlag`, `Android` `Context.getNoBackupFilesDir()` via `AndroidJavaObject`, desktop `LocalApplicationData`).
 - **Process lock:** `FileOfflineStorage` takes an exclusive lock on `storage.lock` (`FileShare.None`). If another process holds the directory (e.g. Unity Editor + standalone build), `IsAvailable` degrades safely to `false` (in-memory-only mode) with a warning instead of sharing one `ClientInstanceId` (note: advisory file locking on some Unix/macOS Unity Mono builds may not block sibling processes).
 - **Reconnecting by hand:** `ConnectAsync()` and `TryReconnectNowAsync()` are both safe in `WaitingForNetwork` (a "retry" button): the queue is kept and sent in order, also after an attempt that failed because of the network or a server error. `ConnectAsync()` then either returns with `IsWaitingForNetwork == true`, or throws the network error if the transport could not connect. When the server refuses the session, it throws `MetaSessionConnectException` with the `FailureReason`, and the wait is over. `RestartSessionAsync()` drops all connections but still sends the calls saved in `Storage`, while the tasks of the queued calls fail.
+- **Saved calls that cannot be read** (the file is locked or damaged on the disk level): starting and connecting throw an `IOException` instead of continuing without them. Try again, or let the player give them up with `DiscardOfflineProgressAsync()`. A cut-off end of the file is not an error: everything before it is used.
+- **Your own `IOfflineStorage`:** a method that could not save or delete throws, and `SaveHeader` / `RewriteWalEntries` replace everything or nothing. The client keeps what failed and writes it again; the storage does not have to.
 - **WebGL:** `FileOfflineStorage` is not supported on WebGL (synchronous file writes do not persist across page reloads without `FS.syncfs`); `OfflineStoragePath.GetDefaultDirectory()` throws `PlatformNotSupportedException` on WebGL.
 - **Non-expiring `Private` idempotency marks:** by default `EntityGrainOptions.PrivateIdempotencyMarkRetention` is `null` (marks on `EntityScope.Private` entities do not expire by age, preventing duplicate replay after multi-day offline sessions). Configure `OfflineQueueOptions.MaxWalAge` if you want the client to drop stale WAL entries locally (also before an upgrade drain) and notify `IOfflineSyncListener.OnWalExpired`.
 - **Clock rewind while offline:** if the device clock is turned backward between or during offline sessions, `ClientDispatcher.ServerTimeTicks` freezes at the highest persisted WAL timestamp until the real clock catches up, preserving monotonicity.
@@ -4898,6 +4909,7 @@ The source generator (`SharedMeta.Generator`) scans assemblies for attributes an
 |----|-------------|
 | `SHMETA_OPT_GLOBAL` | `Optimistic` / `CrossOptimistic` method (including no `Mode`) on an `[EntityScope(Global)]` service that declares a config — opt out with `AllowOptimisticOnGlobal = true` |
 | `SHMETA_DSC_MODE` | `DeepStateCheck` on a method whose effective mode is not `Optimistic` |
+| `SHMETA_IDEMPOTENT_MODE` | `Idempotent = true` on a method that is not `Optimistic` or `CrossOptimistic` |
 | `#error` | read-only contract violations, misdeclared `[Tracked]` fields, `Sync` on non-Optimistic methods, `SkipServerOnFalse` on void / non-Optimistic methods, value-returning Notification, LocalQuery returning a `Task`, missing transformer configs, and similar |
 
 ### Dispatcher Pattern (generated)

@@ -149,11 +149,11 @@ namespace SharedMeta.Core.Transport
         [Id(21), Key(21)] public long LastDispatchedRequestId { get; set; }
 
         /// <summary>
-        /// True when the server supports long-lived idempotency marks on <c>EntityScope.Private</c>
-        /// entities and structured permanent/transient subscribe failures (server 0.56+). False on
-        /// older servers, where Private marks still expire after 2 hours.
+        /// How old a call made offline may be to run at the time it was made. 0 = the server does not
+        /// allow offline play, as every server before 0.56: a client that starts a new session then
+        /// drops the calls and saved files it has from offline play.
         /// </summary>
-        [Id(22), Key(22)] public bool SupportsPersistentOfflineWal { get; set; }
+        [Id(22), Key(22)] public long OfflineReplayWindowTicks { get; set; }
 
         /// <summary>
         /// The canonical shape of an authentication rejection. Both server transports answer with
@@ -333,22 +333,25 @@ namespace SharedMeta.Core.Transport
         [Id(15), Key(15)] public long AppliedCallCounter { get; set; }
 
         /// <summary>
-        /// Effective <c>[OfflineReplay]</c> historical time window in ticks for this entity.
-        /// 0 when historical offline replay is disabled (or server does not support it).
-        /// </summary>
-        [Id(16), Key(16)] public long OfflineTimeWindowTicks { get; set; }
-
-        /// <summary>
         /// Latest client time the server accepted from this player on this entity, from any device.
-        /// Calls sent with an earlier time run at this one. 0 when none, or when historical offline
-        /// replay is disabled.
+        /// Calls sent with an earlier time run at this one. 0 when none, or when the server does not
+        /// allow offline play.
         /// </summary>
-        [Id(17), Key(17)] public long LastClientTimeTicks { get; set; }
+        [Id(16), Key(16)] public long LastClientTimeTicks { get; set; }
 
         /// <summary>
         /// Part of a call made to another entity that this snapshot contains. Null when none, or when
         /// the server does not report it.
         /// </summary>
-        [Id(18), Key(18)] public AppliedCrossCalls? AppliedCrossCalls { get; set; }
+        [Id(17), Key(17)] public AppliedCrossCalls? AppliedCrossCalls { get; set; }
+
+        /// <summary>A copy that names the state type by id, as clients know it, instead of by name.</summary>
+        public SubscriptionResult ForClient(ushort stateTypeId)
+        {
+            var copy = (SubscriptionResult)MemberwiseClone();
+            copy.StateTypeId = stateTypeId;
+            copy.StateTypeName = "";
+            return copy;
+        }
     }
 }

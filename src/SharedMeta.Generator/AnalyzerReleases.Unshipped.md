@@ -8,7 +8,6 @@ Rule ID | Category | Severity | Notes
 SHMETA_OPT_GLOBAL | SharedMeta | Error | GlobalScopeModeValidator
 SHMETA_DSC_MODE | SharedMeta | Error | DeepStateCheckModeValidator
 SHMETA_IDEMPOTENT_MODE | SharedMeta | Error | IdempotentModeValidator
-SHMETA_OFFLINE_REPLAY_SCOPE | SharedMeta | Error | OfflineReplayScopeValidator
 SHMETA_ID_RANGE | SharedMeta | Error | MethodIdRangeValidator
 SHMETA_ID_OVERFLOW | SharedMeta | Error | MethodIdRangeValidator
 SHMETA_SERVICE_NS | SharedMeta | Error | MethodIdRangeValidator

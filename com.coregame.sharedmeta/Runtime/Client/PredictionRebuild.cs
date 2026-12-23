@@ -11,7 +11,7 @@ namespace SharedMeta.Client
     /// <summary>A copy of an entity that a snapshot from the server (or a saved one) replaced.</summary>
     internal sealed class ReplacedEntity
     {
-        public (string EntityId, string StateTypeName) Key { get; init; }
+        public EntityKey Key { get; init; }
 
         /// <summary>The session had run the calls up to this request id when it took the snapshot.</summary>
         public long LastDispatchedRequestId { get; init; }
@@ -89,10 +89,10 @@ namespace SharedMeta.Client
     /// </remarks>
     internal sealed class PredictionRebuild
     {
-        private readonly Dictionary<(string EntityId, string StateTypeName), ReplacedEntity> _replaced = new();
+        private readonly Dictionary<EntityKey, ReplacedEntity> _replaced = new();
         private readonly List<PendingRequest> _calls;
         private readonly HashSet<PendingRequest> _restamped;
-        private readonly Func<(string EntityId, string StateTypeName), bool> _isOpen;
+        private readonly Func<EntityKey, bool> _isOpen;
         private readonly Func<ushort, ushort?> _toClientMethodId;
         private readonly Action<PredictionRebuild> _finished;
         private readonly bool _fromSavedCopy;
@@ -109,7 +109,7 @@ namespace SharedMeta.Client
             IEnumerable<ReplacedEntity> replaced,
             List<PendingRequest> calls,
             HashSet<PendingRequest> restamped,
-            Func<(string EntityId, string StateTypeName), bool> isOpen,
+            Func<EntityKey, bool> isOpen,
             Func<ushort, ushort?> toClientMethodId,
             Action<PredictionRebuild> finished,
             bool fromSavedCopy = false)
@@ -126,13 +126,13 @@ namespace SharedMeta.Client
         public IReadOnlyList<PendingRequest> Calls => _calls;
 
         /// <summary>Copies that now differ from what the server will have.</summary>
-        public HashSet<(string EntityId, string StateTypeName)> Stale { get; } = new();
+        public HashSet<EntityKey> Stale { get; } = new();
 
         /// <summary>
         /// Calls the server ran, or will run, differently than this client can tell, and where that was
         /// noticed. Another snapshot now would say the same, so it waits for the call's answer.
         /// </summary>
-        public List<(PendingRequest Call, (string EntityId, string StateTypeName) Key)> UnclearUntilAnswered { get; } = new();
+        public List<(PendingRequest Call, EntityKey Key)> UnclearUntilAnswered { get; } = new();
 
         /// <summary>False when every pending call is in all the copies, with the same answers.</summary>
         public bool HasWork
@@ -141,7 +141,7 @@ namespace SharedMeta.Client
             {
                 foreach (var call in _calls)
                 {
-                    if (_replaced.TryGetValue((call.EntityId, call.StateTypeName), out var entity)
+                    if (_replaced.TryGetValue(call.Key, out var entity)
                         && entity.IsOpen && entity.Missing.Contains(call)) return true;
                     if (call.CrossCalls == null) continue;
                     foreach (var record in call.CrossCalls)
@@ -168,7 +168,7 @@ namespace SharedMeta.Client
         {
             foreach (var call in _calls)
             {
-                var key = (call.EntityId, call.StateTypeName);
+                var key = call.Key;
                 bool runBody = _replaced.TryGetValue(key, out var entity) && entity.IsOpen && entity.Missing.Contains(call);
                 if (!call.IsCrossOptimistic)
                 {
@@ -199,20 +199,20 @@ namespace SharedMeta.Client
         {
             if (runBody)
             {
-                RunCall((call.EntityId, call.StateTypeName), call.MethodId, call.Payload, call, new Replay(this, call, path: null, new List<CrossEntityLocalResult>()));
+                RunCall(call.Key, call.MethodId, call.Payload, call, new Replay(this, call, path: null, new List<CrossEntityLocalResult>()));
                 return;
             }
             if (call.CrossCalls == null) return;
             foreach (var record in call.CrossCalls)
                 if (IsMissingFrom(record, call))
-                    RunCall((record.EntityId, record.StateTypeName), record.MethodId, record.ArgsBytes, call,
+                    RunCall(new EntityKey(record.EntityId, record.StateTypeName), record.MethodId, record.ArgsBytes, call,
                         new Replay(this, call, record.Path, new List<CrossEntityLocalResult>()));
         }
 
         private bool RunBody(PendingRequest call, List<CrossEntityLocalResult> results)
         {
             var replay = new Replay(this, call, path: null, results);
-            if (RunCall((call.EntityId, call.StateTypeName), call.MethodId, call.Payload, call, replay) == Outcome.NotHandled)
+            if (RunCall(call.Key, call.MethodId, call.Payload, call, replay) == Outcome.NotHandled)
                 return false;
             if (call.CrossCalls != null) MarkAbandoned(call, call.CrossCalls, replay);
             return true;
@@ -222,11 +222,11 @@ namespace SharedMeta.Client
         /// Runs the recorded cross-entity call, or the calls it made in turn, where the effect is
         /// missing. True when the records changed.
         /// </summary>
-        private bool Visit(PendingRequest call, CrossEntityLocalResult record, (string EntityId, string StateTypeName) caller,
+        private bool Visit(PendingRequest call, CrossEntityLocalResult record, EntityKey caller,
             List<CrossEntityLocalResult> results, HashSet<string>? visited)
         {
             visited?.Add(record.Path);
-            var key = (record.EntityId, record.StateTypeName);
+            var key = new EntityKey(record.EntityId, record.StateTypeName);
             if (IsRunByServer(record, call, out var entity))
             {
                 var applied = entity.FindApplied(call, record.Path);
@@ -267,7 +267,7 @@ namespace SharedMeta.Client
             foreach (var nested in Below(call, path))
             {
                 visited?.Add(nested.Path);
-                var key = (nested.EntityId, nested.StateTypeName);
+                var key = new EntityKey(nested.EntityId, nested.StateTypeName);
                 if (asPredicted) results.Add(nested);
                 else if (HasPrediction(key, call)) Stale.Add(key);
             }
@@ -292,10 +292,10 @@ namespace SharedMeta.Client
             ResultBytes = resultBytes,
         };
 
-        private bool RunRecorded(PendingRequest call, CrossEntityLocalResult record, (string EntityId, string StateTypeName) caller,
+        private bool RunRecorded(PendingRequest call, CrossEntityLocalResult record, EntityKey caller,
             List<CrossEntityLocalResult> results)
         {
-            var key = (record.EntityId, record.StateTypeName);
+            var key = new EntityKey(record.EntityId, record.StateTypeName);
             var replay = new Replay(this, call, record.Path, new List<CrossEntityLocalResult>());
             if (RunCall(key, record.MethodId, record.ArgsBytes, call, replay) == Outcome.NotHandled)
             {
@@ -319,7 +319,7 @@ namespace SharedMeta.Client
 
         private enum Outcome { Done, Failed, NotHandled }
 
-        private Outcome RunCall((string EntityId, string StateTypeName) key, ushort methodId, ReadOnlyMemory<byte> args,
+        private Outcome RunCall(EntityKey key, ushort methodId, ReadOnlyMemory<byte> args,
             PendingRequest call, Replay? replay)
         {
             var outerContext = MetaContextAccessor.Current;
@@ -348,22 +348,22 @@ namespace SharedMeta.Client
             foreach (var record in records)
             {
                 if (replay.Visited.Contains(record.Path)) continue;
-                var key = (record.EntityId, record.StateTypeName);
+                var key = new EntityKey(record.EntityId, record.StateTypeName);
                 if (HasPrediction(key, call)) Stale.Add(key);
             }
         }
 
         // The copy contains the call as this client predicted it, not as the server ran it.
-        private bool HasPrediction((string EntityId, string StateTypeName) key, PendingRequest call)
+        private bool HasPrediction(EntityKey key, PendingRequest call)
             => _replaced.TryGetValue(key, out var entity) ? call.EnqueueSeq > entity.InstalledAtSeq : _isOpen(key);
 
         private bool IsRunByServer(CrossEntityLocalResult record, PendingRequest call, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out ReplacedEntity? entity)
-            => _replaced.TryGetValue((record.EntityId, record.StateTypeName), out entity)
+            => _replaced.TryGetValue(new EntityKey(record.EntityId, record.StateTypeName), out entity)
                && call.EnqueueSeq <= entity.InstalledAtSeq
                && entity.Contains(call, record.Path);
 
         private bool IsMissingFrom(CrossEntityLocalResult record, PendingRequest call)
-            => _replaced.TryGetValue((record.EntityId, record.StateTypeName), out var entity)
+            => _replaced.TryGetValue(new EntityKey(record.EntityId, record.StateTypeName), out var entity)
                && entity.IsOpen
                && call.EnqueueSeq <= entity.InstalledAtSeq
                && !entity.Contains(call, record.Path);
@@ -423,18 +423,18 @@ namespace SharedMeta.Client
             /// <summary>Recorded calls that this run made too, or that were taken care of with one it made.</summary>
             public HashSet<string> Visited { get; } = new();
 
-            private (string EntityId, string StateTypeName) CallerOf(string path)
+            private EntityKey CallerOf(string path)
             {
                 var dot = path.LastIndexOf('.');
                 var caller = dot < 0 ? null : Find(_call.CrossCalls, path.Substring(0, dot));
-                return caller == null ? (_call.EntityId, _call.StateTypeName) : (caller.EntityId, caller.StateTypeName);
+                return caller == null ? _call.Key : new EntityKey(caller.EntityId, caller.StateTypeName);
             }
 
             public bool TryGetResult(string path, string entityId, string stateTypeName, ushort methodId,
                 byte[] argsBytes, out ReadOnlyMemory<byte> resultBytes)
             {
                 resultBytes = default;
-                var key = (entityId, stateTypeName);
+                var key = new EntityKey(entityId, stateTypeName);
                 var sameMethod = Find(_call.CrossCalls, path);
                 if (sameMethod != null && (sameMethod.EntityId != entityId || sameMethod.StateTypeName != stateTypeName
                                            || sameMethod.MethodId != methodId))

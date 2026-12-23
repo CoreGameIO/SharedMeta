@@ -11,15 +11,6 @@ internal static class IdempotentGrainCall
     // The last one repeats.
     private static readonly TimeSpan[] Pauses = { TimeSpan.FromMilliseconds(200), TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(2) };
 
-    /// <summary>The hop failed without an answer from the target's code.</summary>
-    public static bool IsTransient(Exception ex)
-        => ex is TimeoutException
-        || ex is global::Orleans.Runtime.SiloUnavailableException
-        || ex is global::Orleans.Runtime.OrleansMessageRejectionException
-        || ex is global::Orleans.Runtime.GatewayTooBusyException
-        || ex is global::Orleans.Runtime.LimitExceededException
-        || ex is global::Orleans.Runtime.OrleansLifecycleCanceledException;
-
     /// <summary>
     /// The call has no answer and may or may not have run. Besides a lost hop this is a failed state
     /// write, which Orleans reports as its own exception; what game code throws comes back as an

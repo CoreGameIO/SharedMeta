@@ -78,6 +78,14 @@ public class TestClusterFixture : IAsyncLifetime
     public IDisposable UseUnansweredCrossCallTimeout(TimeSpan timeout)
         => new OptionScope<EntityGrainOptions, TimeSpan>(SiloConfigurator.EntityOptions, o => o.UnansweredCrossCallTimeout, (o, v) => o.UnansweredCrossCallTimeout = v, timeout);
 
+    /// <summary>Whether and for how long the cluster allows offline play, until disposed.</summary>
+    public IDisposable UseOfflineReplayWindow(TimeSpan window)
+        => new OptionScope<EntityGrainOptions, TimeSpan>(SiloConfigurator.EntityOptions, o => o.OfflineReplayWindow, (o, v) => o.OfflineReplayWindow = v, window);
+
+    /// <summary>Marks kept by an entity until disposed.</summary>
+    public IDisposable UseIdempotencyMaxCallers(int count)
+        => new OptionScope<EntityGrainOptions, int>(SiloConfigurator.EntityOptions, o => o.IdempotencyMaxCallers, (o, v) => o.IdempotencyMaxCallers = v, count);
+
     /// <summary>Stall limit of every session until disposed.</summary>
     public IDisposable UseMaxStallDuration(TimeSpan limit)
         => new OptionScope<SessionManagerOptions, TimeSpan>(SiloConfigurator.SessionOptions, o => o.MaxStallDuration, (o, v) => o.MaxStallDuration = v, limit);
@@ -139,8 +147,7 @@ public class TestClusterFixture : IAsyncLifetime
         MetaTransportOptions? transportOptions = null,
         IPlayerIdentityValidator? identityValidator = null,
         DeepDesyncMode deepDesyncMode = DeepDesyncMode.Forced,
-        SharedMeta.Server.Core.Telemetry.SharedMetaTelemetry? telemetry = null,
-        TimeSpan? maxOfflineReplayWindowCap = null)
+        SharedMeta.Server.Core.Telemetry.SharedMetaTelemetry? telemetry = null)
     {
         // 0.24.0+ Construct IClientSignatureRegistry + MetaServerSignature outside the silo
         // DI graph so MetaConnectionHandler can translate client→server MethodId on every RPC.
@@ -165,7 +172,6 @@ public class TestClusterFixture : IAsyncLifetime
                 new EntityGrainOptions
                 {
                     DeepDesyncMode = deepDesyncMode,
-                    MaxOfflineReplayWindowCap = maxOfflineReplayWindowCap,
                 }),
             // Same store the silo's gate reads, so the connect-time set a client receives and the
             // set the server enforces against cannot disagree.
@@ -217,6 +223,7 @@ public class TestClusterFixture : IAsyncLifetime
                         o.SubscriberTtl = TimeSpan.FromMinutes(5);
                         o.DeepDesyncMode = DeepDesyncMode.Forced;
                         o.UnansweredCrossCallTimeout = TimeSpan.FromSeconds(4);
+                        o.OfflineReplayWindow = TimeSpan.FromHours(24);
                         EntityOptions.Add(o);
                     });
 

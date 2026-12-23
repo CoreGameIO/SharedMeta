@@ -1124,7 +1124,7 @@ No entity to pin a `MetaConfigVersion` from, so this path resolves the version v
 builder.Services.AddGeneratedStatelessConfigVersionSource();
 ```
 
-Only implemented for SignalR and HttpPolling transports (client + server). Unity BestHttp variants and the Debug Mux/InProcess transports fall back to `IConnection`'s default, which throws `NotSupportedException` rather than silently no-op'ing.
+All bundled transports implement it (0.56.0+; before, only .NET HTTP polling did). `InProcessServer` takes the source as its `configVersionSource` constructor argument. Custom transports: derive from `MetaHubConnection` (offer the server's methods as an `IMetaHub`) or, for HTTP polling, from `LongPollingConnection` (implement `SendAsync`); one that implements `IConnection` directly throws `NotSupportedException` until it adds the method.
 
 ### Checklist for `[StatelessMetaService]`
 
@@ -2271,6 +2271,35 @@ new MetaClient(connection, serializer, new MetaClientOptions
 - Optimistic and CrossOptimistic only: a repeat returns no result. Marks live `EntityGrainOptions.IdempotencyMarkRetention` (2 h), at most `IdempotencyMaxCallers` (256) players per entity.
 - Independently of idempotency, pending Optimistic calls are re-predicted on any `Refreshed` snapshot (Resume after a gap, subscription reload) instead of being erased; re-predicted calls skip desync checks.
 - All wire fields are optional: with an old server or a transport without the `clientInstanceId` overload the feature is simply off.
+
+### Offline Play (0.56.0+, opt-in)
+
+```csharp
+var client = new MetaClient(connection, serializer, new MetaClientOptions   // create on the main thread
+{
+    PlayerId = playerId,
+    ClientAppVersion = "1.2.0",
+    Offline = new OfflineQueueOptions                       // null = online only
+    {
+        Storage = new FileOfflineStorage(OfflineStoragePath.GetDefaultDirectory()), // omit = in memory only
+        SyncListener = myOfflineUi,                         // IOfflineSyncListener
+    }
+});
+
+var boot = await client.StartOfflineFirstAsync();           // or ConnectOrStartOfflineAsync(timeout)
+if (boot == OfflineConnectResult.NoOfflineCache || boot == OfflineConnectResult.RequiresOnlineDrainForUpgrade)
+    await client.ConnectAsync();                            // nothing to play offline yet
+```
+
+- **What works offline:** `Optimistic` and `CrossOptimistic` calls run locally and are queued. `Server` calls wait for the network; cancel unsent ones with `using (client.WithCallCancellation(ct))`. Everything is sent in the original order.
+- **Mark offline methods `Idempotent = true`.** Only idempotent calls go to the journal on disk and survive an app restart, a lost session after they were sent, or a repeat.
+- **Status:** `ConnectionStatus.WaitingForNetwork` once reconnect attempts run out; the client probes every `NetworkWaitProbeIntervalMs`. Call `TryReconnectNowAsync()` on app focus. `ConnectAsync()` can return in this status: check `IsSessionConnected`.
+- **Save on pause / quit:** `await client.SaveOfflineCheckpointsAsync()`, online too.
+- **Saved by default:** `EntityScope.Private` states only. A `Shared` / `Global` type needs `CheckpointStateTypes` and `MaxWalAge` below the server's `IdempotencyMarkRetention`. A `CrossOptimistic` call is saved only if every entity it changes may be.
+- **The server must allow it:** `services.Configure<EntityGrainOptions>(o => o.OfflineReplayWindow = TimeSpan.FromHours(24))` on every silo. Zero (the default) = off: nothing is saved, and a client that starts a session drops its unsent offline progress for good (`IOfflineSyncListener.OnOfflineProgressRefused`). Never turn it off in a live game without asking.
+- **Time:** with the window set, idempotent `Optimistic` / `CrossOptimistic` calls run at the time the player made them, on every scope. Other calls sent more than 30 s late run at the current time. Guard elapsed time with `Math.Max(0, ...)`: server events and other players may have written a later time.
+- **After an app upgrade** `ConnectAsync()` first sends the old build's journal. On `OfflineWalDrainException` with `ServerResponded` ask the player, then `DiscardOfflineProgressAsync()` and connect again; never discard silently.
+- `OfflineStoragePath` is Unity only (asmdef `SharedMeta.Client.Config`); elsewhere pass any directory of your own. `FileOfflineStorage` is not supported on WebGL.
 
 ---
 

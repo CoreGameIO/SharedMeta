@@ -18,8 +18,9 @@ using Expedition.Shared.Client;
 /// Demonstrates Query calls (check expedition without subscribing) and generation mode choice
 /// (ServerReplace vs Optimistic).
 /// UI updates are driven by [Tracked] field subscriptions.
-/// Moves work without a network. When the server loses the session, the client starts a new one and
-/// the game opens its entities again, the same way as after the first connect.
+/// Moves and energy work without a network, also when the app is started without one. When the server
+/// loses the session, the client starts a new one and the game opens its entities again, the same way
+/// as after the first connect.
 /// </summary>
 public class ExpeditionGameManager : MonoBehaviour
 {
@@ -72,6 +73,8 @@ public class ExpeditionGameManager : MonoBehaviour
 
     public ExpeditionProfileServiceApiClient ProfileApi => _profileApi;
     public ExpeditionServiceApiClient ExpeditionApi => _expApi;
+    /// <summary>Whether the server can answer now. Moves and energy do not need it.</summary>
+    public bool IsOnline => Client?.IsSessionConnected == true;
     public bool IsConnected => Client != null && _expeditionEntityId != null && !(_connectionHealth?.IsBlocked == true);
 
     private bool _useHttpPolling;
@@ -141,40 +144,41 @@ public class ExpeditionGameManager : MonoBehaviour
             ui?.UpdateRequestTracking(cd.CurrentRequestId, cd.LastCompletedRequestId, cd.PendingRequestCount);
 
         _pingTimer -= Time.deltaTime;
-        if (_pingTimer <= 0 && ProfileApi != null)
+        // A signal is not queued: without a connection it throws.
+        if (_pingTimer <= 0 && ProfileApi != null && IsOnline)
         {
             _pingTimer = 5f;
             ProfileApi.PingSignal($"Current time: {Time.time}");
         }
     }
 
-#if SHAREDMETA_BACKEND_LOCAL
     // OnDestroy is not a reliable save point on its own: a force quit, a mobile task-switch
     // kill, or an editor crash never reaches it. Pause/focus fire while the process is still
     // alive, so they are the last moment a save is guaranteed to land.
     void OnApplicationPause(bool paused)
     {
-        if (paused) SaveLocalProgress();
+        if (paused) SaveProgress();
     }
 
     void OnApplicationFocus(bool focused)
     {
-        if (!focused) SaveLocalProgress();
+        if (!focused) SaveProgress();
     }
 
-    private void SaveLocalProgress()
+    // Blocking rather than awaiting: during teardown Unity has stopped pumping the synchronization
+    // context, so an await continuation would never run. The offline storage and every built-in
+    // ILocalBackend complete synchronously, so this does not actually block.
+    private void SaveProgress()
     {
-        if (_metaClient?.LocalServer == null) return;
         try
         {
-            // Blocking rather than awaiting: during teardown Unity has stopped pumping the
-            // synchronization context, so an await continuation would never run. Every
-            // built-in ILocalBackend completes synchronously, so this does not actually block.
-            _metaClient.LocalServer.SaveAllAsync().GetAwaiter().GetResult();
+            Client?.SaveOfflineCheckpointsAsync().GetAwaiter().GetResult();
+#if SHAREDMETA_BACKEND_LOCAL
+            _metaClient?.LocalServer?.SaveAllAsync().GetAwaiter().GetResult();
+#endif
         }
         catch (Exception ex) { Debug.LogException(ex); }
     }
-#endif
 
     void OnDestroy()
     {
@@ -183,9 +187,7 @@ public class ExpeditionGameManager : MonoBehaviour
             TrackedProfileState.Unregister();
             TrackedExpeditionState.Unregister();
         }
-#if SHAREDMETA_BACKEND_LOCAL
-        SaveLocalProgress();
-#endif
+        SaveProgress();
         _metaClient?.Dispose();
     }
 
@@ -332,28 +334,31 @@ public class ExpeditionGameManager : MonoBehaviour
             await profileApi.UpdateEnergyAsync();
             _pendingRender = true;
 
-            // Check if there's an existing expedition via Query (no subscription)
+            // Check if there's an existing expedition via Query (no subscription). Without the server
+            // the saved one is opened as it is, complete or not.
             var currentExpId = ProfileState?.CurrentExpeditionEntityId;
             if (!string.IsNullOrEmpty(currentExpId))
             {
                 ui.SetStatus("Checking expedition status...");
-                var active = await _expeditionQuery
-                    .EntityApi(currentExpId)
-                    .IsActiveAsync();
-
-                if (active)
+                if (!IsOnline || await _expeditionQuery.EntityApi(currentExpId).IsActiveAsync())
                 {
                     await OpenExpeditionAsync(currentExpId);
                     _profileApi = profileApi;
-                    ui.SetStatus("Expedition resumed!");
+                    ui.SetStatus(IsOnline ? "Expedition resumed!" : NoNetworkStatus);
                     return;
                 }
             }
 
             // No expedition yet, or it is complete — prompt for generation mode
             _profileApi = profileApi;
-            ui.SetStatus("");
+            ui.SetStatus(IsOnline ? "" : "No network. A new expedition needs the server.");
             ui.ShowGenerationModeChoice();
+        }
+        catch (InvalidOperationException) when (!IsOnline)
+        {
+            // It was never opened on this device. _profileApi stays null, so the game is opened again
+            // as soon as the network is back.
+            ui.SetStatus("No network, and the expedition is not saved on this device.");
         }
         catch (Exception ex)
         {
@@ -459,6 +464,8 @@ public class ExpeditionGameManager : MonoBehaviour
         }
     }
 
+    private const string NoNetworkStatus = "No network. Go on playing, moves are sent when it is back.";
+
     private void OnConnectionStatusChanged(ConnectionStatus status, string detail)
     {
         switch (status)
@@ -471,7 +478,11 @@ public class ExpeditionGameManager : MonoBehaviour
                 _pendingRender = true;
                 break;
             case ConnectionStatus.WaitingForNetwork:
-                ui.SetStatus("No network. Go on playing, moves are sent when it is back.");
+                ui.SetStatus(NoNetworkStatus);
+                // The network can go away right after the server lost the session and with it all open
+                // entities. The saved ones are opened then.
+                if (_profileApi == null)
+                    _openRequested = true;
                 break;
             case ConnectionStatus.Connected:
                 ui.SetStatus("");

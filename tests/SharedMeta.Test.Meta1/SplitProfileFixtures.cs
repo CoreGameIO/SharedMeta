@@ -11,7 +11,6 @@ namespace SharedMeta.Test.Meta1
 
     [MemoryPackable]
     [EntityScope(EntityScope.Private)]
-    [OfflineReplay(MaxWindowSeconds = 86_400)]
     public partial class SplitBagState : ISharedState
     {
         [MemoryPackOrder(0)] public List<int> Items { get; set; } = new();

@@ -39,8 +39,8 @@ namespace SharedMeta.Server.Core.Transport
         /// </summary>
         private readonly Session.IClientSignatureRegistry? _signatureRegistry;
         /// <summary>
-        /// Null when the host registered no identity source — the SessionConnect identity gate is
-        /// then skipped, matching pre-0.37.1 behaviour.
+        /// Null when the host registered no identity source: SessionConnect does not check then that the
+        /// player exists.
         /// </summary>
         private readonly IPlayerIdentityValidator? _identityValidator;
         private volatile SessionObserver? _observer;
@@ -98,29 +98,18 @@ namespace SharedMeta.Server.Core.Transport
         private Guid _clientInstanceId;
 
         /// <summary>
-        /// 0.24.0+ Session-scoped annotation. Populated from
-        /// <see cref="Session.IClientSignatureRegistry"/> at SessionConnect (phase-1) or
-        /// RegisterClientSignature (phase-2). Consulted on every RpcCall as a back-stop:
-        /// even forged clients that bypassed their local <c>CapabilitiesGate</c> get rejected
-        /// here via O(1) <c>Statuses[methodId]</c> lookup.
+        /// What the client's signature allows. Checked on every RpcCall: a forged client may have
+        /// skipped its own check.
         /// </summary>
         private SharedMeta.Core.Transport.ClientSignatureAnnotated? _clientAnnotated;
 
         /// <summary>
-        /// Negotiated signature hash for this connection. Captured from
-        /// <c>SessionConnectRequest.ClientSignatureHash</c> on phase-1 (or zero if absent),
-        /// and overwritten by <c>RegisterClientSignatureRequest.Signature.Hash</c> after
-        /// phase-2 registration. Forwarded into every <c>SubscribeToEntityAsync</c> call so
-        /// the target <c>EntityGrain</c> can resolve the caller's compatibility capabilities
-        /// via <c>IClientSignatureRegistry</c> locally — replaces the 0.22.x push-the-list
-        /// flow into <c>SessionManagerGrain._clientCapabilities</c>.
+        /// The client's signature: sent with SessionConnect (0 = none) or registered afterwards. The
+        /// entities read from it which methods this client needs patches for.
         /// </summary>
         private ulong _clientSignatureHash;
 
-        // 0.24.0+ Reverse lookup MethodId → ServerMethodEntry for resolving (service, method,
-        // version) from the wire's ushort identifier. Required since RpcCallRequest /
-        // SignalCallRequest / QueryCallRequest no longer carry the strings. Null only when
-        // host hasn't wired the signature in DI (legacy / pure-test setup).
+        // Names of the method ids. Null only when the host has not registered it (bare test setups).
         private readonly SharedMeta.Core.Transport.MetaServerSignature? _serverSignature;
 
         public MetaConnectionHandler(
@@ -154,11 +143,12 @@ namespace SharedMeta.Server.Core.Transport
             _serverSignature = serverSignature;
             _identityValidator = identityValidator;
             _deepDesyncMode = entityGrainOptions?.Value.DeepDesyncMode ?? Grains.DeepDesyncMode.PerPlayer;
-            _maxOfflineReplayWindowCap = entityGrainOptions?.Value.MaxOfflineReplayWindowCap;
             _entitlements = entitlements;
         }
 
-        private readonly TimeSpan? _maxOfflineReplayWindowCap;
+        // As the silo told it with the session: this host may be another one, without the option, and a
+        // client told "no offline play" by mistake drops the player's progress.
+        private long _offlineReplayWindowTicks;
 
         private readonly SharedMetaTelemetry _telemetry;
 
@@ -317,6 +307,37 @@ namespace SharedMeta.Server.Core.Transport
             return (entry.ServiceName, entry.Alias, entry.Version);
         }
 
+        private enum MethodLookup { Found, NotNegotiated, SignatureUnknown, OutOfRange, NotCallable }
+
+        /// <summary>
+        /// The server's id of a method the client named by its own. Every value can be a real id, 0 too.
+        /// </summary>
+        private async ValueTask<(MethodLookup Result, ushort ServerMethodId)> ResolveMethodAsync(ushort clientMethodId)
+        {
+            if (_clientSignatureHash == 0 || _signatureRegistry == null) return (MethodLookup.NotNegotiated, 0);
+            var clientToServer = await _signatureRegistry.TryGetClientToServerMapAsync(_clientSignatureHash);
+            if (clientToServer == null) return (MethodLookup.SignatureUnknown, 0);
+            if (clientMethodId >= clientToServer.Length) return (MethodLookup.OutOfRange, 0);
+            var serverMethodId = clientToServer[clientMethodId];
+            return serverMethodId == ushort.MaxValue ? (MethodLookup.NotCallable, (ushort)0) : (MethodLookup.Found, serverMethodId);
+        }
+
+        private static string Describe(MethodLookup result, ushort clientMethodId) => result switch
+        {
+            MethodLookup.NotNegotiated => "Cannot dispatch: client signature not negotiated. Call RegisterClientSignatureAsync first.",
+            MethodLookup.SignatureUnknown => "The client's signature is not registered on this server yet.",
+            MethodLookup.OutOfRange => $"Method id {clientMethodId} is out of range for client signature.",
+            _ => $"Method id {clientMethodId} is not callable by this client.",
+        };
+
+        private static string TagOf(MethodLookup result) => result switch
+        {
+            MethodLookup.NotNegotiated => "not_negotiated",
+            MethodLookup.SignatureUnknown => "signature_unknown",
+            MethodLookup.OutOfRange => "out_of_range",
+            _ => "not_callable",
+        };
+
         // State types cross the wire as ids — the client's on the way in, the server's on the way
         // out — and stay names inside the server. These are the only translation points.
 
@@ -364,24 +385,8 @@ namespace SharedMeta.Server.Core.Transport
             var wire = new List<SubscriptionResult>(verdicts.Count);
             foreach (var v in verdicts)
             {
-                wire.Add(new SubscriptionResult
-                {
-                    EntityId = v.EntityId,
-                    Status = v.Status,
-                    EntitySequenceNumber = v.EntitySequenceNumber,
-                    StateBytes = v.StateBytes,
-                    OptimisticRandomBytes = v.OptimisticRandomBytes,
-                    NamedRandomsBytes = v.NamedRandomsBytes,
-                    FailureReason = v.FailureReason,
-                    ConfigVersions = v.ConfigVersions,
-                    StateTypeId = _serverSignature?.StateTypeIdOrUnknown(v.StateTypeName)
-                                  ?? ClientSignatureAnnotated.UnknownClientStateTypeId,
-                    AugmentedCapabilities = v.AugmentedCapabilities,
-                    AppliedCallCounter = v.AppliedCallCounter,
-                    OfflineTimeWindowTicks = v.OfflineTimeWindowTicks,
-                    LastClientTimeTicks = v.LastClientTimeTicks,
-                    AppliedCrossCalls = v.AppliedCrossCalls,
-                });
+                wire.Add(v.ForClient(_serverSignature?.StateTypeIdOrUnknown(v.StateTypeName)
+                                     ?? ClientSignatureAnnotated.UnknownClientStateTypeId));
             }
             return wire;
         }
@@ -405,106 +410,12 @@ namespace SharedMeta.Server.Core.Transport
                     return new SessionConnectResponse { Success = false, Error = "PlayerId is required" };
                 }
 
-                // Identity gate. A stateless JWT keeps authenticating a PlayerId whose account no
-                // longer exists (auth store wiped / account deleted) until the token expires, and
-                // every downstream grain — version grain, session manager, entity — would then
-                // materialise state for a player nobody can ever log in as again. Must run before
-                // those, since they all persist on first touch. Only meaningful when the PlayerId
-                // is claim-derived: with RequireAuthentication off it's whatever the client sent.
-                if (_identityValidator != null
-                    && _transportOptions?.RequireAuthentication == true
-                    && _transportOptions.ValidatePlayerIdentity)
-                {
-                    var identityKnown = await _identityValidator.ExistsAsync(request.PlayerId);
-                    if (!identityKnown)
-                    {
-                        _logger.LogWarning(
-                            "[Handler] Authentication rejected — PlayerId {PlayerId} carries a valid token but is unknown to the auth store",
-                            request.PlayerId);
-                        return new SessionConnectResponse
-                        {
-                            Success = false,
-                            FailureReason = SessionConnectFailureReason.IdentityUnknown,
-                            // Wording matters: client-side auth-failure detection commonly keys off
-                            // "Authentication" / "Unauthorized" in the message, and this rejection
-                            // must route to a full re-login rather than a plain connect retry.
-                            Error = $"Authentication rejected: player '{request.PlayerId}' is not known to this server. " +
-                                    "The token outlived its account — discard the cached token and log in again.",
-                        };
-                    }
-                }
+                if (await RefuseClientAsync(request) is { } refusal) return refusal;
 
-                // 0.24.0+ Optionally reject Hash=0 (legacy / opt-out clients). Hosts that have
-                // moved every supported client to a generated ClientSignature flip this on so
-                // the wire packets carry MethodId without needing string-fallback resolution
-                // on every cross-grain hop.
-                if (_transportOptions?.RequireClientSignature == true && request.ClientSignatureHash == 0)
-                {
-                    return new SessionConnectResponse
-                    {
-                        Success = false,
-                        FailureReason = SessionConnectFailureReason.ClientRejected,
-                        Error = "ClientSignature is required (server rejects Hash=0). Wire the generated " +
-                                "MetaClientSignature on MetaClientOptions.ClientSignature."
-                    };
-                }
-
-                // Version gate — policy encapsulates TTL caching, grain refresh, and parsing.
-                if (_versionPolicy != null)
-                {
-                    var versionResult = await _versionPolicy.ValidateAsync(request.ClientVersion);
-                    _logger.LogTrace(
-                        "[Handler] SessionConnect version check player={PlayerId} client={ClientVersion} server={ServerVersion} min={MinClientVersion} allowed={Allowed} error={Error}",
-                        request.PlayerId,
-                        request.ClientVersion ?? "<null>",
-                        versionResult.ServerVersion ?? "<null>",
-                        versionResult.MinClientVersion ?? "<null>",
-                        versionResult.IsAllowed,
-                        versionResult.Error ?? "<none>");
-                    if (!versionResult.IsAllowed)
-                    {
-                        _logger.LogWarning("[Handler] Version rejected for {PlayerId}: {Error}",
-                            request.PlayerId, versionResult.Error);
-                        return new SessionConnectResponse
-                        {
-                            Success = false,
-                            FailureReason = SessionConnectFailureReason.ClientRejected,
-                            Error = versionResult.Error,
-                            ServerVersion = versionResult.ServerVersion,
-                            MinClientVersion = versionResult.MinClientVersion,
-                            MaxClientVersion = versionResult.MaxClientVersion
-                        };
-                    }
-                }
-                else
-                {
-                    _logger.LogWarning(
-                        "[Handler] SessionConnect: ClientVersionPolicy is null — version gate is OFF. " +
-                        "Check that ConfigureMeta() / AddMetaServices() was called so the policy gets registered.");
-                }
-
-                // Per-player version gate: reject downgrade by Major or Minor.
-                // Patch-only changes are allowed (patch = content update, no schema impact).
-                if (!string.IsNullOrEmpty(request.ClientVersion) && !string.IsNullOrEmpty(request.PlayerId))
-                {
-                    var versionGrain = _grainFactory.GetGrain<IPlayerVersionGrain>(request.PlayerId);
-                    var versionCheck = await versionGrain.RecordClientVersionAsync(request.ClientVersion);
-                    if (!versionCheck.Accepted)
-                    {
-                        _logger.LogWarning(
-                            "[Handler] Player version downgrade rejected: PlayerId={PlayerId} client={ClientVersion} max={MaxVersion}",
-                            request.PlayerId, request.ClientVersion, versionCheck.MaxVersion);
-                        return new SessionConnectResponse
-                        {
-                            Success = false,
-                            FailureReason = SessionConnectFailureReason.ClientRejected,
-                            Error = $"Your profile was last used on a newer client version " +
-                                    $"({versionCheck.MaxVersion}). Please upgrade your app to continue.",
-                            MinClientVersion = versionCheck.MaxVersion
-                        };
-                    }
-                }
-
+                // Queries go straight to the entities, so what the previous player of this connection was
+                // allowed must not outlast their name. The new one's permissions are read below, once a
+                // change of them would be pushed here.
+                if (PlayerId != request.PlayerId) AdoptPermissions(null);
                 PlayerId = request.PlayerId;
                 _clientVersion = request.ClientVersion; // stored for per-client config resolution at subscribe time
                 _clientInstanceId = request.ClientInstanceId;
@@ -515,11 +426,6 @@ namespace SharedMeta.Server.Core.Transport
                 var grain = _grainFactory.GetGrain<ISessionManager>(request.PlayerId);
                 _sessionManagerGrain = grain;
 
-                // 0.24.0+ Honor explicit SessionConnectMode. StartNew → allocate a fresh
-                // SessionId (handler-side, grain doesn't synthesize ids). Resume → forward
-                // the client-supplied SessionId for grain-side match; on mismatch the grain
-                // returns SessionUnknown, which we propagate as wire FailureReason so the
-                // client fires its IMetaSessionRecoveryHandler.
                 Guid effectiveSessionId = request.Mode == SessionConnectMode.StartNew
                     ? Guid.NewGuid()
                     : request.SessionId ?? Guid.Empty;
@@ -540,6 +446,10 @@ namespace SharedMeta.Server.Core.Transport
                     observer.Reference = _grainFactory.CreateObjectReference<ISessionObserver>(observer);
                 }
                 _broadcastSender.Reset();
+                // Null when the client opted out of the negotiation or has to register its signature.
+                var annotated = request.ClientSignatureHash != 0 && _signatureRegistry != null
+                    ? await _signatureRegistry.TryGetAnnotatedAsync(request.ClientSignatureHash)
+                    : null;
                 var result = await grain.ConnectAsync(
                     effectiveSessionId,
                     request.LastAcknowledgedSequence,
@@ -562,6 +472,12 @@ namespace SharedMeta.Server.Core.Transport
                             Stopwatch.GetElapsedTime(previousSessionStart).TotalMilliseconds);
                     }
 
+                    // First: the session serves requests from here on, while the handshake still goes on.
+                    // Without the signature their ids mean nothing, and without the annotation methods
+                    // refused to this client would run.
+                    _clientAnnotated = annotated;
+                    _clientSignatureHash = request.ClientSignatureHash;
+                    _offlineReplayWindowTicks = result.OfflineReplayWindowTicks;
                     lock (_sessionSync) SessionId = result.SessionId;
                     _sessionIdText = result.SessionId.ToString();
                     // Kept apart from PlayerId: a failed reconnect on this connection clears
@@ -598,17 +514,11 @@ namespace SharedMeta.Server.Core.Transport
 
                 _logger.HandlerSessionConnect(request.PlayerId, result.Success, result.IsNewSession);
 
-                // Compatibility negotiation: non-zero ClientSignatureHash means the client
-                // opted in. Registry lookup is silo-cache-first → cluster directory on miss.
-                // Unknown signature ships NeedsSignatureRegistration so the client follows up
-                // with phase-2 (RegisterClientSignature). Hash == 0 = legacy / opted-out =
-                // no capabilities attached (server treats client as fully compatible).
+                // Unknown signature: the client follows up with phase-2 (RegisterClientSignature).
                 bool needsSignatureRegistration = false;
-                ClientSignatureAnnotated? annotated = null;
                 var serverSignatureHash = _signatureRegistry?.ServerSignatureHash ?? 0UL;
                 if (request.ClientSignatureHash != 0 && _signatureRegistry != null && result.Success)
                 {
-                    annotated = await _signatureRegistry.TryGetAnnotatedAsync(request.ClientSignatureHash);
                     needsSignatureRegistration = annotated == null;
                     if (annotated != null)
                     {
@@ -620,14 +530,6 @@ namespace SharedMeta.Server.Core.Transport
                         _logger.HandshakeNeedsRegistration(request.PlayerId, request.ClientSignatureHash, serverSignatureHash);
                     }
                 }
-                // Stash for the per-RPC back-stop. Null annotation (negotiation disabled, or
-                // pending phase-2) means the back-stop runs in pass-through mode.
-                _clientAnnotated = annotated;
-
-                // Stash the hash for forwarding through SubscribeToEntityAsync. EntityGrain
-                // resolves its own capabilities from IClientSignatureRegistry — no caps blob
-                // pushed into SessionManagerGrain.
-                _clientSignatureHash = request.ClientSignatureHash;
 
                 __scResponse = new SessionConnectResponse
                 {
@@ -640,7 +542,7 @@ namespace SharedMeta.Server.Core.Transport
                     ServerVersion = _versionPolicy?.ServerVersion ?? _transportOptions?.ServerVersion,
                     NeedsSignatureRegistration = needsSignatureRegistration,
                     ServerSignatureHash = serverSignatureHash,
-                    Annotated = annotated,
+                    Annotated = result.Success ? annotated : null,
                     FailureReason = result.FailureReason,
                     DeepDesyncActive = DeepDesyncActive,
                     Permissions = Permissions,
@@ -649,7 +551,7 @@ namespace SharedMeta.Server.Core.Transport
                     // Only with an instance id: a transport that did not forward one leaves every
                     // call unkeyed, and the client must not count on resends being recognised.
                     SupportsIdempotentCalls = request.ClientInstanceId != Guid.Empty,
-                    SupportsPersistentOfflineWal = true,
+                    OfflineReplayWindowTicks = result.OfflineReplayWindowTicks,
                     LastDispatchedRequestId = result.LastDispatchedRequestId,
                 };
                 return __scResponse;
@@ -673,6 +575,107 @@ namespace SharedMeta.Server.Core.Transport
                         : __scResponse?.NeedsSignatureRegistration == true ? "needs_signature_registration"
                         : "rejected");
             }
+        }
+
+        /// <summary>Everything that keeps a client out before a session is touched; null lets it in.</summary>
+        private async Task<SessionConnectResponse?> RefuseClientAsync(SessionConnectRequest request)
+        {
+            // Identity gate. A stateless JWT keeps authenticating a PlayerId whose account no
+            // longer exists (auth store wiped / account deleted) until the token expires, and
+            // every downstream grain — version grain, session manager, entity — would then
+            // materialise state for a player nobody can ever log in as again. Must run before
+            // those, since they all persist on first touch. Only meaningful when the PlayerId
+            // is claim-derived: with RequireAuthentication off it's whatever the client sent.
+            if (_identityValidator != null
+                && _transportOptions?.RequireAuthentication == true
+                && _transportOptions.ValidatePlayerIdentity)
+            {
+                var identityKnown = await _identityValidator.ExistsAsync(request.PlayerId);
+                if (!identityKnown)
+                {
+                    _logger.LogWarning(
+                        "[Handler] Authentication rejected — PlayerId {PlayerId} carries a valid token but is unknown to the auth store",
+                        request.PlayerId);
+                    return new SessionConnectResponse
+                    {
+                        Success = false,
+                        FailureReason = SessionConnectFailureReason.IdentityUnknown,
+                        // Wording matters: client-side auth-failure detection commonly keys off
+                        // "Authentication" / "Unauthorized" in the message, and this rejection
+                        // must route to a full re-login rather than a plain connect retry.
+                        Error = $"Authentication rejected: player '{request.PlayerId}' is not known to this server. " +
+                                "The token outlived its account — discard the cached token and log in again.",
+                    };
+                }
+            }
+
+            if (_transportOptions?.RequireClientSignature == true && request.ClientSignatureHash == 0)
+            {
+                return new SessionConnectResponse
+                {
+                    Success = false,
+                    FailureReason = SessionConnectFailureReason.ClientRejected,
+                    Error = "ClientSignature is required (server rejects Hash=0). Wire the generated " +
+                            "MetaClientSignature on MetaClientOptions.ClientSignature."
+                };
+            }
+
+            // Version gate — policy encapsulates TTL caching, grain refresh, and parsing.
+            if (_versionPolicy != null)
+            {
+                var versionResult = await _versionPolicy.ValidateAsync(request.ClientVersion);
+                _logger.LogTrace(
+                    "[Handler] SessionConnect version check player={PlayerId} client={ClientVersion} server={ServerVersion} min={MinClientVersion} allowed={Allowed} error={Error}",
+                    request.PlayerId,
+                    request.ClientVersion ?? "<null>",
+                    versionResult.ServerVersion ?? "<null>",
+                    versionResult.MinClientVersion ?? "<null>",
+                    versionResult.IsAllowed,
+                    versionResult.Error ?? "<none>");
+                if (!versionResult.IsAllowed)
+                {
+                    _logger.LogWarning("[Handler] Version rejected for {PlayerId}: {Error}",
+                        request.PlayerId, versionResult.Error);
+                    return new SessionConnectResponse
+                    {
+                        Success = false,
+                        FailureReason = SessionConnectFailureReason.ClientRejected,
+                        Error = versionResult.Error,
+                        ServerVersion = versionResult.ServerVersion,
+                        MinClientVersion = versionResult.MinClientVersion,
+                        MaxClientVersion = versionResult.MaxClientVersion
+                    };
+                }
+            }
+            else
+            {
+                _logger.LogWarning(
+                    "[Handler] SessionConnect: ClientVersionPolicy is null — version gate is OFF. " +
+                    "Check that ConfigureMeta() / AddMetaServices() was called so the policy gets registered.");
+            }
+
+            // Per-player version gate: reject downgrade by Major or Minor.
+            // Patch-only changes are allowed (patch = content update, no schema impact).
+            if (!string.IsNullOrEmpty(request.ClientVersion))
+            {
+                var versionGrain = _grainFactory.GetGrain<IPlayerVersionGrain>(request.PlayerId);
+                var versionCheck = await versionGrain.RecordClientVersionAsync(request.ClientVersion);
+                if (!versionCheck.Accepted)
+                {
+                    _logger.LogWarning(
+                        "[Handler] Player version downgrade rejected: PlayerId={PlayerId} client={ClientVersion} max={MaxVersion}",
+                        request.PlayerId, request.ClientVersion, versionCheck.MaxVersion);
+                    return new SessionConnectResponse
+                    {
+                        Success = false,
+                        FailureReason = SessionConnectFailureReason.ClientRejected,
+                        Error = $"Your profile was last used on a newer client version " +
+                                $"({versionCheck.MaxVersion}). Please upgrade your app to continue.",
+                        MinClientVersion = versionCheck.MaxVersion
+                    };
+                }
+            }
+            return null;
         }
 
         public async Task<RegisterClientSignatureResponse> RegisterClientSignatureAsync(RegisterClientSignatureRequest request)
@@ -749,7 +752,9 @@ namespace SharedMeta.Server.Core.Transport
                 var stateTypeName = await ResolveClientStateTypeAsync(request.StateTypeId, _clientSignatureHash);
                 if (stateTypeName == null)
                 {
-                    return new SubscribeResponse { Success = false, Error = $"State type id {request.StateTypeId} is unknown to this server for the client's signature", IsPermanentFailure = true };
+                    // A signature that is not registered yet says nothing about the type.
+                    var signatureKnown = _clientStateTypeNames != null && _clientStateTypeNamesHash == _clientSignatureHash;
+                    return new SubscribeResponse { Success = false, Error = $"State type id {request.StateTypeId} is unknown to this server for the client's signature", IsPermanentFailure = signatureKnown };
                 }
 
                 var grain = SessionManagerGrainOrThrow;
@@ -780,7 +785,6 @@ namespace SharedMeta.Server.Core.Transport
                     AugmentedCapabilities = result.AugmentedCapabilities,
                     AppliedCallCounter = result.AppliedCallCounter,
                     LastDispatchedRequestId = result.LastDispatchedRequestId,
-                    OfflineTimeWindowTicks = result.OfflineTimeWindowTicks,
                     LastClientTimeTicks = result.LastClientTimeTicks,
                     AppliedCrossCalls = result.AppliedCrossCalls,
                     IsPermanentFailure = result.IsPermanentFailure || result.FeatureRequirement != null,
@@ -856,40 +860,15 @@ namespace SharedMeta.Server.Core.Transport
                     return await Refuse("EntityId is required");
                 }
 
-                // 0.24.0+ Translate client's MethodId → server's via per-signature mapping.
-                // MethodId=0 is a real client id (alphabetical-first slot in the per-assembly
-                // GameMethodIds table) so we must always run translation — no special-case
-                // bypass for 0. Sentinel ushort.MaxValue in the map means the signature
-                // flagged this method as not callable by this client (e.g. GenerateClientApi
-                // = false, ArgHash mismatch, unknown to server). When the client never
-                // negotiated a signature (_clientSignatureHash=0) calls are rejected — the
-                // wire no longer carries enough info to dispatch without the per-signature map.
-                ushort serverMethodId;
-                if (_clientSignatureHash == 0 || _signatureRegistry == null)
+                var (lookup, serverMethodId) = await ResolveMethodAsync(request.MethodId);
+                if (lookup != MethodLookup.Found)
                 {
                     __m.MarkRejected();
-                    MetricEvents.Compat.MethodRejected(tags, "not_negotiated");
-                    return await Refuse(
-                        "Cannot dispatch RPC: client signature not negotiated. Call RegisterClientSignatureAsync first.");
-                }
-                {
-                    var c2s = await _signatureRegistry.TryGetClientToServerMapAsync(_clientSignatureHash);
-                    if (c2s == null || request.MethodId >= c2s.Length)
-                    {
-                        __m.MarkRejected();
-                        MetricEvents.Compat.MethodRejected(tags, "out_of_range");
-                        return await Refuse(
-                            $"Method id {request.MethodId} is out of range for client signature.");
-                    }
-                    var mapped = c2s[request.MethodId];
-                    if (mapped == ushort.MaxValue)
-                    {
-                        __m.MarkRejected();
-                        MetricEvents.Compat.MethodRejected(tags, "not_callable");
-                        return await Refuse(
-                            $"Method id {request.MethodId} is not callable by this client.");
-                    }
-                    serverMethodId = mapped;
+                    MetricEvents.Compat.MethodRejected(tags, TagOf(lookup));
+                    // The client has yet to register its signature, and keeps the call until then.
+                    if (lookup == MethodLookup.SignatureUnknown)
+                        return SessionResponse.ForError(Describe(lookup, request.MethodId), SessionErrorKind.Retryable);
+                    return await Refuse(Describe(lookup, request.MethodId));
                 }
 
                 tags = _telemetry.GetTags(_serverSignature, serverMethodId);
@@ -922,15 +901,12 @@ namespace SharedMeta.Server.Core.Transport
                 }
 
                 var effectiveCallCounter = _clientInstanceId == Guid.Empty ? 0 : request.CallCounter;
-                // Only methods the client runs itself, and only Idempotent ones, may use an entity's
-                // [OfflineReplay] historical time window; Server barriers and non-idempotent methods stay
-                // strictly bounded by MaxClientTimeSkew regardless of client-supplied flags.
-                var methodEntry = _serverSignature?.GetMethodEntry(serverMethodId);
-                var isOfflineTimeEligible = methodEntry != null
-                    && methodEntry.Mode is SharedMeta.Core.ExecutionMode.Optimistic or SharedMeta.Core.ExecutionMode.CrossOptimistic
-                    && methodEntry.Idempotent;
-                var allowOfflineWindow = isOfflineTimeEligible
-                    && (request.PreserveOfflineTime || effectiveCallCounter > 0);
+                // Only a call the client ran itself and can send again may come late.
+                var mayComeLate = _serverSignature?.GetMethodEntry(serverMethodId) is
+                {
+                    Idempotent: true,
+                    Mode: SharedMeta.Core.ExecutionMode.Optimistic or SharedMeta.Core.ExecutionMode.CrossOptimistic,
+                };
                 var call = new RpcCall
                 {
                     MethodId = serverMethodId,
@@ -938,13 +914,12 @@ namespace SharedMeta.Server.Core.Transport
                     CallerClientVersion = _clientVersion,
                     Payload = request.Payload,
                     IsCrossOptimistic = request.IsCrossOptimistic,
-                    ServerTimeTicks = ClampClientTime(request.ServerTimeTicks, serverMethodId, stateTypeName, allowOfflineWindow),
+                    ServerTimeTicks = ClampClientTime(request.ServerTimeTicks, serverMethodId, mayComeLate ? _offlineReplayWindowTicks : 0),
                     DeepDesyncActive = DeepDesyncActive,
                     CallerPermissions = _permissionNames,
-                    Debug = request.Debug,  // 0.26.6+ piggybacked PayloadDebug (deep-state CRCs)
+                    Debug = request.Debug,
                     ClientInstanceId = _clientInstanceId,
                     CallCounter = effectiveCallCounter,
-                    PreserveOfflineTime = isOfflineTimeEligible && request.PreserveOfflineTime,
                 };
 
                 var grain = SessionManagerGrainOrThrow;
@@ -979,34 +954,8 @@ namespace SharedMeta.Server.Core.Transport
                 __t.Activity?.SetTag(SharedMetaActivities.TagResult, __m.Result);
                 ReportCall(__ctx, MetaCallOps.Rpc, tags, __m.Result, __m.ErrorKind, __m.ElapsedMs);
 
-                // Cache server patch for desync reporting (if enabled). OpBytes is the
-                // pre-serialized MetaOperation; we deserialize lazily only for this
-                // diagnostic path — production has DesyncReporting off.
-                // The request already ran: a diagnostic failure here must not turn its response
-                // into an error.
-                if (_transportOptions?.DesyncReportingEnabled == true && response.Operations != null && _serializer != null
-                    && resolvedService != null && resolvedMethod != null)
-                {
-                    try
-                    {
-                        foreach (var op in response.Operations)
-                        {
-                            if (op.RequestId == request.RequestId && op.OpBytes.Length > 0)
-                            {
-                                var meta = _serializer.Unpack<MetaOperation>(op.OpBytes);
-                                if (meta != null && !meta.PatchBytes.IsEmpty)
-                                {
-                                    CachePatch(request.EntityId, resolvedService, resolvedMethod, meta.PatchBytes);
-                                }
-                                break;
-                            }
-                        }
-                    }
-                    catch (Exception cacheEx)
-                    {
-                        _logger.LogDebug(cacheEx, "[Handler] Desync patch cache skipped for request {RequestId}", request.RequestId);
-                    }
-                }
+                if (_transportOptions?.DesyncReportingEnabled == true && resolvedService != null && resolvedMethod != null)
+                    CachePatchOf(response, request, resolvedService, resolvedMethod);
 
                 return response;
             }
@@ -1015,10 +964,10 @@ namespace SharedMeta.Server.Core.Transport
                 __m.MarkError();
                 _logger.HandlerRpcCallError(ex);
                 ReportCall(__ctx, MetaCallOps.Rpc, tags, __m.Result, __m.ErrorKind, __m.ElapsedMs);
-                // The session could not be reached: the client must keep the request and resend
-                // it (a resend of one that did run returns the cached result). A final error here
-                // would drop an id the session may never have seen and stall the ones after it.
-                if (IsTransient(ex))
+                // The session could not be reached, or a storage read on the way failed: the client must
+                // keep the request and send it again (one that did run is answered from the cache). A
+                // final error would drop an id the session may never have seen and stall those after it.
+                if (IdempotentGrainCall.IsUnanswered(ex))
                     return SessionResponse.ForError(ex.Message, SessionErrorKind.Retryable);
                 // Anything else failed before or around the session hop: let the id take its turn
                 // as a refusal (a resend of an id that did run finds the cache or Stale).
@@ -1028,7 +977,7 @@ namespace SharedMeta.Server.Core.Transport
                     {
                         return await RejectRequestAsync(request, null, ex.Message);
                     }
-                    catch (Exception rejectEx) when (IsTransient(rejectEx))
+                    catch (Exception rejectEx) when (IdempotentGrainCall.IsUnanswered(rejectEx))
                     {
                         return SessionResponse.ForError(ex.Message, SessionErrorKind.Retryable);
                     }
@@ -1045,9 +994,6 @@ namespace SharedMeta.Server.Core.Transport
             }
         }
 
-        /// <summary>The grain hop failed without an answer from the session — safe to resend.</summary>
-        private static bool IsTransient(Exception ex) => IdempotentGrainCall.IsTransient(ex);
-
         public async Task<QueryCallResponse> QueryCallAsync(QueryCallRequest request)
         {
             MetaCallContext? __ctx = null;
@@ -1061,20 +1007,9 @@ namespace SharedMeta.Server.Core.Transport
                 if (string.IsNullOrEmpty(request.EntityId))
                     return new QueryCallResponse { Error = "EntityId is required" };
 
-                // 0.24.0+ Translate client's MethodId → server's via per-signature mapping.
-                // MethodId=0 is a real id, not a sentinel — translate unconditionally.
-                if (_clientSignatureHash == 0 || _signatureRegistry == null)
-                    return new QueryCallResponse { Error = "Cannot dispatch query: client signature not negotiated." };
-                ushort serverMethodId;
-                {
-                    var c2s = await _signatureRegistry.TryGetClientToServerMapAsync(_clientSignatureHash);
-                    if (c2s == null || request.MethodId >= c2s.Length)
-                        return new QueryCallResponse { Error = $"Query method id {request.MethodId} is out of range for client signature." };
-                    var mapped = c2s[request.MethodId];
-                    if (mapped == ushort.MaxValue)
-                        return new QueryCallResponse { Error = $"Query method id {request.MethodId} is not callable by this client." };
-                    serverMethodId = mapped;
-                }
+                var (lookup, serverMethodId) = await ResolveMethodAsync(request.MethodId);
+                if (lookup != MethodLookup.Found)
+                    return new QueryCallResponse { Error = Describe(lookup, request.MethodId) };
 
                 // Resolve service name for grain routing (`QueryEntityAsync` keys by it).
                 var (resolvedService, _, _) = ResolveServerMethodEntry(serverMethodId);
@@ -1137,28 +1072,11 @@ namespace SharedMeta.Server.Core.Transport
                     return;
                 }
 
-                // 0.24.0+ Translate client's MethodId → server's via per-signature mapping.
-                // MethodId=0 is a real id, not a sentinel — translate unconditionally.
-                if (_clientSignatureHash == 0 || _signatureRegistry == null)
+                var (lookup, serverMethodId) = await ResolveMethodAsync(request.MethodId);
+                if (lookup != MethodLookup.Found)
                 {
-                    _logger.LogWarning("[Handler] Signal rejected — client signature not negotiated");
+                    _logger.LogWarning("[Handler] Signal rejected — {Reason}", Describe(lookup, request.MethodId));
                     return;
-                }
-                ushort serverMethodId;
-                {
-                    var c2s = await _signatureRegistry.TryGetClientToServerMapAsync(_clientSignatureHash);
-                    if (c2s == null || request.MethodId >= c2s.Length)
-                    {
-                        _logger.LogWarning("[Handler] Signal rejected — method id {MethodId} out of range for client signature", request.MethodId);
-                        return;
-                    }
-                    var mapped = c2s[request.MethodId];
-                    if (mapped == ushort.MaxValue)
-                    {
-                        _logger.LogWarning("[Handler] Signal rejected — method id {MethodId} not callable by this client", request.MethodId);
-                        return;
-                    }
-                    serverMethodId = mapped;
                 }
 
                 // Resolve service name for grain routing (`SignalEntityAsync` keys by it).
@@ -1401,6 +1319,26 @@ namespace SharedMeta.Server.Core.Transport
             {
                 _logger.LogError(ex, "[Handler] SendDesyncReportAsync error");
                 return new DesyncReportResponse { Status = "error", Error = ex.Message };
+            }
+        }
+
+        // The request has run already: a failure here must not turn its answer into an error.
+        private void CachePatchOf(SessionResponse response, RpcCallRequest request, string serviceName, string methodName)
+        {
+            if (response.Operations == null || _serializer == null) return;
+            try
+            {
+                foreach (var op in response.Operations)
+                {
+                    if (op.RequestId != request.RequestId || op.OpBytes.IsEmpty) continue;
+                    if (_serializer.Unpack<MetaOperation>(op.OpBytes) is { PatchBytes.IsEmpty: false } operation)
+                        CachePatch(request.EntityId, serviceName, methodName, operation.PatchBytes);
+                    return;
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "[Handler] Desync patch cache skipped for request {RequestId}", request.RequestId);
             }
         }
 
@@ -1687,17 +1625,12 @@ namespace SharedMeta.Server.Core.Transport
             _observerRenewalTimer = null;
             PlayerId = string.Empty;
             SessionId = Guid.Empty;
+            _offlineReplayWindowTicks = 0;
             AdoptPermissions(null);
         }
 
         #endregion
 
-        // 0.24.0+ Structured "session not connected" check. Returns true when the handler
-        // is bound; otherwise pushes the recovery prompt to the client and returns false so
-        // the caller bails out gracefully. Replaces the older throw-then-log-ERR flow which
-        // produced operator-noise spam during server restarts (every in-flight RPC/Signal
-        // landed on the unbound handler and logged ERR; now they all early-return one INFO
-        // line each, and the client recovers off the single push notification).
         /// <summary>
         /// Bound an RPC's client-supplied instant to the silo clock.
         /// </summary>
@@ -1712,49 +1645,35 @@ namespace SharedMeta.Server.Core.Transport
         /// the client's optimistic result diverging from the server's is exactly what the desync
         /// channel already reports.
         /// </remarks>
-        private long ClampClientTime(long clientTicks, ushort serverMethodId, string? stateTypeName, bool allowOfflineWindow)
+        /// <param name="offlineWindowTicks">
+        /// How old the call may be; 0 = no more than the skew. Nothing on the wire marks a late call: it
+        /// can also have been stuck in the network, and then the client does not know. An old time is all
+        /// there is to tell it by.
+        /// </param>
+        private long ClampClientTime(long clientTicks, ushort serverMethodId, long offlineWindowTicks)
         {
             var skew = _transportOptions?.MaxClientTimeSkew ?? MetaTransportOptions.DefaultMaxClientTimeSkew;
             if (skew <= TimeSpan.Zero) return clientTicks;
 
             var now = DateTime.UtcNow.Ticks;
-            // No time was sent. Read as an old time, it would run an offline-replay call at the start
-            // of the window.
+            // No time was sent. Read as an old time, it would run the call at the start of the window.
             if (clientTicks <= 0) return now;
             var delta = clientTicks - now;
 
-            if (allowOfflineWindow && _serverSignature != null)
-            {
-                var offlineWindowSeconds = _serverSignature.GetOfflineReplayWindowSeconds(stateTypeName);
-                var offlineWindowTicks = Grains.EntityGrainOptions.ComputeEffectiveOfflineWindowTicks(
-                    offlineWindowSeconds, _maxOfflineReplayWindowCap);
-                if (offlineWindowTicks > 0)
-                {
-                    // Historical offline timestamps may trail silo time up to offlineWindowTicks,
-                    // while future timestamps remain strictly bounded by MaxClientTimeSkew. The skew
-                    // extends the window too: the client moves older calls to the start of the window
-                    // before sending them, and the window moves on while they travel.
-                    if (delta <= skew.Ticks && -delta <= offlineWindowTicks + skew.Ticks)
-                        return clientTicks;
-
-                    var reportedWindowSeconds = delta > 0 ? skew.TotalSeconds : TimeSpan.FromTicks(offlineWindowTicks).TotalSeconds;
-                    _logger.ClientTimeClamped(
-                        PlayerId ?? _connectionId, serverMethodId,
-                        TimeSpan.FromTicks(delta).TotalSeconds, reportedWindowSeconds);
-                    // Not "now" for an old call: later calls cannot run before it, so all of them
-                    // would lose the time that passed between them.
-                    return delta > 0 ? now : now - offlineWindowTicks;
-                }
-            }
-
-            if (Math.Abs(delta) <= skew.Ticks) return clientTicks;
+            // The skew extends the window: the client moves older calls to the start of the window before
+            // sending them, and the window moves on while they travel.
+            if (delta <= skew.Ticks && -delta <= offlineWindowTicks + skew.Ticks) return clientTicks;
 
             _logger.ClientTimeClamped(
                 PlayerId ?? _connectionId, serverMethodId,
-                TimeSpan.FromTicks(delta).TotalSeconds, skew.TotalSeconds);
-            return now;
+                TimeSpan.FromTicks(delta).TotalSeconds,
+                TimeSpan.FromTicks(delta > 0 ? skew.Ticks : Math.Max(offlineWindowTicks, skew.Ticks)).TotalSeconds);
+            // Not "now" for an old call: later calls cannot run before it, so all of them would lose the
+            // time that passed between them.
+            return delta > 0 ? now : now - offlineWindowTicks;
         }
 
+        // Not an exception: after a restart of the server every call in flight ends up here.
         private bool TryEnsureSessionConnected(string operation)
         {
             if (IsSessionConnected) return true;
@@ -1771,9 +1690,7 @@ namespace SharedMeta.Server.Core.Transport
             // Remaining cleanup is handled by OnDisconnectedAsync which is called from MetaHub.OnDisconnectedAsync
         }
 
-        // 0.24.0+ Handshake-tracing helpers: small status-array scans so the log
-        // messages can quote concrete numbers ("0 rejected, 3 force-patch") without
-        // each call site doing its own LINQ.
+        // For the handshake's log messages.
         private static (int rejected, int forcePatch) CountStatuses(MethodStatus[] statuses)
         {
             int rej = 0, fp = 0;

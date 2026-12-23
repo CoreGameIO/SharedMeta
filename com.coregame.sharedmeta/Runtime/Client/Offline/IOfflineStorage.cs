@@ -88,7 +88,6 @@ namespace SharedMeta.Client
         public ushort MethodId { get; set; }
         public byte[] Payload { get; set; } = Array.Empty<byte>();
         public long ServerTimeTicks { get; set; }
-        public bool PreserveOfflineTime { get; set; }
         public string? TraceParent { get; set; }
         public long CreatedAtUtcTicks { get; set; }
         /// <summary>
@@ -107,6 +106,8 @@ namespace SharedMeta.Client
         /// of the call. Null for a call to one entity.
         /// </summary>
         public List<OfflineWalCrossCall>? CrossCalls { get; set; }
+
+        internal OfflineWalEntry Clone() => (OfflineWalEntry)MemberwiseClone();
     }
 
     /// <summary>One cross-entity call made by a saved CrossOptimistic call, with the answer it got.</summary>
@@ -135,7 +136,6 @@ namespace SharedMeta.Client
         public byte[]? OptimisticRandomBytes { get; set; }
         public byte[]? NamedRandomsBytes { get; set; }
         public List<ConfigVersionEntry>? ConfigVersions { get; set; }
-        public long OfflineTimeWindowTicks { get; set; }
         /// <summary>
         /// Highest <c>CallCounter</c> already reflected inside <see cref="StateBytes"/>, with every
         /// call below it, made to the entity or from another one.
@@ -159,6 +159,13 @@ namespace SharedMeta.Client
     /// per-entity checkpoints. Implementations should store files outside cloud backup directories
     /// and hold an exclusive lock to prevent two processes from sharing one <c>ClientInstanceId</c>.
     /// </summary>
+    /// <remarks>
+    /// A method that could not write or delete throws; the client repeats it later. Calls
+    /// (<see cref="AppendWalEntry"/>, <see cref="RewriteWalEntries"/>, <see cref="SaveHeader"/>,
+    /// <see cref="ClearWalAndHeader"/>) come one at a time, while <see cref="Flush"/> and the checkpoint
+    /// methods can run at the same time as them. Without <see cref="IsAvailable"/> every method does
+    /// nothing.
+    /// </remarks>
     public interface IOfflineStorage : IDisposable
     {
         /// <summary>
@@ -173,17 +180,25 @@ namespace SharedMeta.Client
         /// </summary>
         string? TryGetLastPlayerId();
 
+        /// <summary>Null when there is none, or it is damaged. Throws when it cannot be read.</summary>
         OfflineWalHeader? LoadHeader(string playerId);
+        /// <summary>Replaces the header; after a failure the previous one is still there.</summary>
         void SaveHeader(string playerId, OfflineWalHeader header);
         void DeleteHeader(string playerId);
 
-        /// <summary>The saved entries, one per <see cref="OfflineWalEntry.CallCounter"/>.</summary>
+        /// <summary>
+        /// The saved entries, one per <see cref="OfflineWalEntry.CallCounter"/>. Throws when they cannot be
+        /// read: taken for "none", the player's progress would be lost.
+        /// </summary>
         List<OfflineWalEntry> LoadWalEntries(string playerId);
         /// <summary>Saves an entry. One with the same <see cref="OfflineWalEntry.CallCounter"/> is replaced.</summary>
         void AppendWalEntry(string playerId, OfflineWalEntry entry);
+        /// <summary>Leaves only these entries; after a failure all the previous ones are still there.</summary>
         void RewriteWalEntries(string playerId, IReadOnlyList<OfflineWalEntry> remainingEntries);
+        /// <summary>Deletes the entries, then the header.</summary>
         void ClearWalAndHeader(string playerId);
         long GetWalByteLength(string playerId);
+        /// <param name="flushToDisk">Also waits until the device has what was written.</param>
         void Flush(bool flushToDisk);
 
         OfflineEntityCheckpoint? LoadCheckpoint(string playerId, string entityId, string stateTypeName);

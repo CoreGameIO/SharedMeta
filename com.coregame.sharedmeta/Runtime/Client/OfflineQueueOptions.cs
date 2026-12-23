@@ -8,6 +8,10 @@ namespace SharedMeta.Client
     /// while offline. Leaving <see cref="MetaClientOptions.Offline"/> <c>null</c> preserves
     /// standard online-only behavior.
     /// </summary>
+    /// <remarks>
+    /// The server has to allow offline play (<c>EntityGrainOptions.OfflineReplayWindow</c>). While it does
+    /// not, <see cref="HoldUnsentCallsAcrossSessionLoss"/> and <see cref="Storage"/> have no effect.
+    /// </remarks>
     public sealed class OfflineQueueOptions
     {
         /// <summary>
@@ -105,7 +109,8 @@ namespace SharedMeta.Client
         /// Expected server <c>EntityGrainOptions.IdempotencyMarkRetention</c> for non-<c>Private</c>
         /// (<c>Shared</c> / <c>Global</c>) entities. Used to validate <see cref="MaxWalAge"/> when
         /// a non-<c>Private</c> state type is explicitly opted into <see cref="CheckpointStateTypes"/>.
-        /// Default: 2 hours (matches server default).
+        /// Default: 2 hours (matches server default). A server with <c>OfflineReplayWindow</c> set keeps the
+        /// marks at least for that window plus an hour, so this can be raised to it.
         /// </summary>
         public TimeSpan ServerNonPrivateMarkRetention { get; set; } = TimeSpan.FromHours(2);
 

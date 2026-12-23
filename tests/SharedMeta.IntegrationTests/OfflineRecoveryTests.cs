@@ -433,6 +433,22 @@ public class OfflineRecoveryTests : IDisposable
         Assert.Equal(3, api.State.CompletedBuilds);
     }
 
+    [Fact(Timeout = 30_000)]
+    public async Task SessionOpenedWhileTheTransportIsReconnecting_ALaterCloseIsNotAGiveUp()
+    {
+        var conn = new ControllableConnection(new InProcessServer(_fixture.CreateHandlerFactory()));
+        await using var client = Client(conn, "interrupted_" + Guid.NewGuid().ToString("N"), storage: null, waitForNetwork: false);
+        await client.ConnectAsync();
+        conn.SimulateInterruption();
+        Assert.True(await client.TryReconnectNowAsync());
+        var statuses = new List<ConnectionStatus>();
+        client.Dispatcher.OnConnectionStatusChanged += (st, _) => { lock (statuses) statuses.Add(st); };
+
+        conn.SimulateClose();
+
+        lock (statuses) Assert.Equal([ConnectionStatus.Disconnected], statuses);
+    }
+
     [Theory(Timeout = 30_000)]
     [InlineData(false, true)]
     [InlineData(true, true)]
@@ -858,6 +874,89 @@ public class OfflineRecoveryTests : IDisposable
         Assert.Equal(resent ? 4 : 5, api.State.CompletedBuilds);
     }
 
+    // The answer was lost with the session. The next one refuses the entity, so sending the call there
+    // would only have it refused and reported a second time.
+    [Fact(Timeout = 30_000)]
+    public async Task CallSentInTheLostSession_EntityRefusedByTheNext_IsDroppedOnceAndNotSent()
+    {
+        var player = $"rec-{Guid.NewGuid():N}";
+        var entity = $"base-{Guid.NewGuid():N}";
+        var conn = new Conn(new InProcessServer(_fixture.CreateHandlerFactory()));
+        var listener = new Listener();
+        using var storage = new FileOfflineStorage(Dir());
+        await using var client = Client(conn, player, storage, listener);
+        await client.ConnectAsync();
+        var api = await client.GetServiceAsync<OfflineBaseServiceApiClient>(entity);
+        conn.HangNextRpc = true;
+        await api.RecordProgressAsync(1);
+        Assert.True(await Until(() => !conn.HangNextRpc));
+        await LoseSession(client);
+        conn.Drop();
+
+        conn.RefuseSubscribe = entity;
+        conn.Rpcs = 0;
+        conn.Online = true;
+        await client.TryReconnectNowAsync();
+        Assert.True(await Until(() => Pending(client) == 0));
+        Assert.Equal(1, listener.Dropped);
+        Assert.Equal(0, conn.Rpcs);
+        Assert.Empty(storage.LoadWalEntries(player));
+    }
+
+    [Fact(Timeout = 30_000)]
+    public async Task CallBeingWrittenToTheJournal_IsNotSentByAResumeMeanwhile()
+    {
+        var player = $"rec-{Guid.NewGuid():N}";
+        var entity = $"base-{Guid.NewGuid():N}";
+        var conn = new Conn(new InProcessServer(_fixture.CreateHandlerFactory()));
+        using var file = new FileOfflineStorage(Dir());
+        var storage = new AppendHookStorage(file);
+        await using var client = Client(conn, player, storage);
+        await client.ConnectAsync();
+        var api = await client.GetServiceAsync<OfflineBaseServiceApiClient>(entity);
+        conn.Rpcs = 0;
+        var resumed = false;
+        var sentBeforeWrite = -1;
+        storage.BeforeAppend = () =>
+        {
+            storage.BeforeAppend = null;
+            resumed = Task.Run(() => client.ResumeSessionAsync()).Wait(TimeSpan.FromSeconds(10));
+            sentBeforeWrite = conn.Rpcs;
+        };
+
+        await api.RecordProgressAsync(1);
+        Assert.True(resumed);
+        Assert.Equal(0, sentBeforeWrite);
+        Assert.True(await Until(() => Pending(client) == 0));
+        Assert.Equal(1, (await Server(entity)).CompletedBuilds);
+        Assert.Equal(1, api.State.CompletedBuilds);
+    }
+
+    private sealed class AppendHookStorage : IOfflineStorage
+    {
+        private readonly IOfflineStorage _inner;
+        public AppendHookStorage(IOfflineStorage inner) => _inner = inner;
+        public Action? BeforeAppend;
+
+        public bool IsAvailable => _inner.IsAvailable;
+        public void AppendWalEntry(string playerId, OfflineWalEntry entry) { BeforeAppend?.Invoke(); _inner.AppendWalEntry(playerId, entry); }
+        public string? TryGetLastPlayerId() => _inner.TryGetLastPlayerId();
+        public OfflineWalHeader? LoadHeader(string playerId) => _inner.LoadHeader(playerId);
+        public void SaveHeader(string playerId, OfflineWalHeader header) => _inner.SaveHeader(playerId, header);
+        public void DeleteHeader(string playerId) => _inner.DeleteHeader(playerId);
+        public List<OfflineWalEntry> LoadWalEntries(string playerId) => _inner.LoadWalEntries(playerId);
+        public void RewriteWalEntries(string playerId, IReadOnlyList<OfflineWalEntry> remainingEntries) => _inner.RewriteWalEntries(playerId, remainingEntries);
+        public void ClearWalAndHeader(string playerId) => _inner.ClearWalAndHeader(playerId);
+        public long GetWalByteLength(string playerId) => _inner.GetWalByteLength(playerId);
+        public void Flush(bool flushToDisk) => _inner.Flush(flushToDisk);
+        public OfflineEntityCheckpoint? LoadCheckpoint(string playerId, string entityId, string stateTypeName) => _inner.LoadCheckpoint(playerId, entityId, stateTypeName);
+        public List<OfflineEntityCheckpoint> LoadAllCheckpoints(string playerId) => _inner.LoadAllCheckpoints(playerId);
+        public void SaveCheckpoint(string playerId, OfflineEntityCheckpoint checkpoint) => _inner.SaveCheckpoint(playerId, checkpoint);
+        public void DeleteCheckpoint(string playerId, string entityId, string stateTypeName) => _inner.DeleteCheckpoint(playerId, entityId, stateTypeName);
+        public void DeleteAllCheckpoints(string playerId) => _inner.DeleteAllCheckpoints(playerId);
+        public void Dispose() { }
+    }
+
     [Theory(Timeout = 30_000)]
     [InlineData(false, SessionConnectFailureReason.ClientRejected)]
     [InlineData(true, SessionConnectFailureReason.ClientRejected)]
@@ -984,6 +1083,8 @@ public class OfflineRecoveryTests : IDisposable
         }
         public volatile bool Online = true;
         public string? FailSubscribe;
+        public string? RefuseSubscribe;
+        public int Rpcs;
         public Task? SubscribeGate;
         public long RetryableOnceForRequestId;
         public bool FailSessionConnectOnce;
@@ -1030,6 +1131,7 @@ public class OfflineRecoveryTests : IDisposable
         public Task GracefulDisconnectAsync() => _i.GracefulDisconnectAsync();
         public async Task<SessionResponse> RpcCallAsync(RpcCallRequest r)
         {
+            Interlocked.Increment(ref Rpcs);
             if (DropAtRequestId != 0 && r.RequestId == DropAtRequestId)
             {
                 DropAtRequestId = 0;
@@ -1082,6 +1184,7 @@ public class OfflineRecoveryTests : IDisposable
         public async Task<ConnectionSubscribeResult> SubscribeAsync(string e, ushort t)
         {
             if (SubscribeGate is { } g) await g;
+            if (RefuseSubscribe == e) return new ConnectionSubscribeResult { Success = false, Error = "Access revoked", IsPermanentFailure = true };
             if (FailSubscribe == e) return new ConnectionSubscribeResult { Success = false, Error = "Corrupt state" };
             var result = await _i.SubscribeAsync(e, t);
             if (SubscribeReplyGate is { } reply)

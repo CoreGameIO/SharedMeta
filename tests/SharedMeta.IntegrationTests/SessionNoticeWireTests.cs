@@ -1,13 +1,7 @@
 using Microsoft.AspNetCore.Builder;
-using Microsoft.AspNetCore.Hosting;
-using Microsoft.AspNetCore.Hosting.Server;
-using Microsoft.AspNetCore.Hosting.Server.Features;
-using Microsoft.Extensions.DependencyInjection;
-using Microsoft.Extensions.Logging;
 using SharedMeta.Core;
 using SharedMeta.IntegrationTests.Infrastructure;
 using SharedMeta.Server.Core.Grains;
-using SharedMeta.Server.Core.Transport;
 using SharedMeta.Test.Meta1;
 using SharedMeta.Test.Meta1.Client;
 using SharedMeta.Transport.HttpPolling;
@@ -35,7 +29,7 @@ public class SessionNoticeWireTests
     [Fact(Timeout = 60_000)]
     public async Task GrantWhileConnected_ReachesClientOverHttpPolling()
     {
-        await using var host = await StartHttpPollingHostAsync();
+        await using var host = await WireHost.StartAsync(_fixture);
 
         var playerId = "notice_http_" + Guid.NewGuid().ToString("N");
         var connection = new HttpPollingConnection(new HttpPollingConnectionOptions
@@ -74,7 +68,7 @@ public class SessionNoticeWireTests
     public async Task RestartOverHttpPolling_NewSessionKeepsPolling()
     {
         int connects = 0;
-        await using var host = await StartHttpPollingHostAsync(app => app.Use(async (http, next) =>
+        await using var host = await WireHost.StartAsync(_fixture, app => app.Use(async (http, next) =>
         {
             var path = http.Request.Path.Value ?? "";
             if (path.EndsWith("/session-connect")) Interlocked.Increment(ref connects);
@@ -110,44 +104,5 @@ public class SessionNoticeWireTests
         await using var tablet = new TestClientSetup(new SharedMeta.Debug.InProcess.InProcessServer(_fixture.CreateHandlerFactory()), playerId);
         await tablet.ConnectAsync();
         await superseded.Task.WaitAsync(TimeSpan.FromSeconds(15));
-    }
-
-    private async Task<HostHandle> StartHttpPollingHostAsync(Action<WebApplication>? configure = null)
-    {
-        var builder = WebApplication.CreateSlimBuilder();
-        builder.WebHost.UseUrls("http://127.0.0.1:0");
-        builder.Logging.ClearProviders();
-        builder.Services.AddSingleton(new HttpPollingConnectionManager(
-            _fixture.CreateHandlerFactory(), _fixture.LoggerFactory));
-        // Resolved by the endpoints as an optional service; left unregistered, minimal APIs would
-        // bind it from the request body instead.
-        builder.Services.AddSingleton(new MetaTransportOptions());
-
-        var app = builder.Build();
-        configure?.Invoke(app);
-        app.MapMetaHttpPolling("/meta");
-        await app.StartAsync();
-
-        var address = app.Services.GetRequiredService<IServer>()
-            .Features.Get<IServerAddressesFeature>()!.Addresses.First();
-        return new HostHandle(app, address.TrimEnd('/'));
-    }
-
-    private sealed class HostHandle : IAsyncDisposable
-    {
-        private readonly WebApplication _app;
-        public string BaseUrl { get; }
-
-        public HostHandle(WebApplication app, string baseUrl)
-        {
-            _app = app;
-            BaseUrl = baseUrl;
-        }
-
-        public async ValueTask DisposeAsync()
-        {
-            await _app.StopAsync();
-            await _app.DisposeAsync();
-        }
     }
 }

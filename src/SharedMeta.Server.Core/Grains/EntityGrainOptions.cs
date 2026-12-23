@@ -86,21 +86,24 @@ public class EntityGrainOptions
     public TimeSpan UnansweredCrossCallTimeout { get; set; } = TimeSpan.FromSeconds(12);
 
     /// <summary>
-    /// Optional cluster-wide upper bound on <c>[OfflineReplay(MaxWindowSeconds = ...)]</c>.
-    /// Default <c>null</c> honors the attribute's declared window. Set to <see cref="TimeSpan.Zero"/>
-    /// as an emergency kill switch to disable historical offline timestamps without rebuilding.
+    /// Allows offline play: how old a call may be that a client sends late. Every
+    /// <c>Optimistic</c> / <c>CrossOptimistic</c> method with <c>Idempotent = true</c> then runs at the
+    /// time the player made the call, whether the network was away for seconds or for hours; a call
+    /// older than this runs at the start of the window.
+    /// Default: <see cref="TimeSpan.Zero"/>, no offline play. 24 hours suit most games.
+    /// <para>
+    /// A client gets this value with every session and plays offline only when it is set.
+    /// <b>Turning it off cannot be undone for the players:</b> a client that starts a session then drops
+    /// the offline progress it has not sent yet. Set it on every silo of the cluster.
+    /// </para>
+    /// <para>
+    /// The time of such a call comes from the client. A modified client can claim to have played while it
+    /// did not, but not before the player's previous call to the entity.
+    /// </para>
     /// </summary>
-    public TimeSpan? MaxOfflineReplayWindowCap { get; set; }
+    public TimeSpan OfflineReplayWindow { get; set; }
 
-    internal static long ComputeEffectiveOfflineWindowTicks(int attributeWindowSeconds, TimeSpan? cap)
-    {
-        if (attributeWindowSeconds <= 0) return 0;
-        long ticks = TimeSpan.FromSeconds(attributeWindowSeconds).Ticks;
-        if (cap.HasValue)
-        {
-            if (cap.Value <= TimeSpan.Zero) return 0;
-            if (cap.Value.Ticks < ticks) ticks = cap.Value.Ticks;
-        }
-        return ticks;
-    }
+    // Limited, so that sums with TimeSpan.MaxValue, set to mean "any age", do not overflow.
+    internal long OfflineReplayWindowTicks
+        => Math.Min(Math.Max(0, OfflineReplayWindow.Ticks), TimeSpan.FromDays(3650).Ticks);
 }

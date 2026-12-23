@@ -43,19 +43,16 @@ namespace SharedMeta.Server.Core.Session
         /// <summary>Highest RequestId the session had applied when the snapshot was taken.</summary>
         [Id(12)] public long LastDispatchedRequestId { get; set; }
 
-        /// <summary>See <see cref="EntitySnapshot.OfflineTimeWindowTicks"/>.</summary>
-        [Id(13)] public long OfflineTimeWindowTicks { get; set; }
-
         /// <summary>See <see cref="SubscribeResponse.IsPermanentFailure"/>.</summary>
-        [Id(14)] public bool IsPermanentFailure { get; set; }
+        [Id(13)] public bool IsPermanentFailure { get; set; }
 
         /// <summary>See <see cref="SubscriptionResult.LastClientTimeTicks"/>.</summary>
-        [Id(15)] public long LastClientTimeTicks { get; set; }
+        [Id(14)] public long LastClientTimeTicks { get; set; }
 
         /// <summary>See <see cref="SubscriptionResult.AppliedCrossCalls"/>.</summary>
-        [Id(16)] public AppliedCrossCalls? AppliedCrossCalls { get; set; }
+        [Id(15)] public AppliedCrossCalls? AppliedCrossCalls { get; set; }
 
         /// <summary>The session has to be connected again, see <see cref="SessionErrorKind.SessionNotConnected"/>.</summary>
-        [Id(17)] public bool SessionNotConnected { get; set; }
+        [Id(16)] public bool SessionNotConnected { get; set; }
     }
 }

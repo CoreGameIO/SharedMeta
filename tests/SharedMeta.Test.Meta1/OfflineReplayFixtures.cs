@@ -7,7 +7,6 @@ namespace SharedMeta.Test.Meta1
 {
     [MemoryPackable]
     [EntityScope(EntityScope.Private)]
-    [OfflineReplay(MaxWindowSeconds = 86_400)]
     public partial class OfflineBaseState : ISharedState
     {
         [MemoryPackOrder(0)] public long BuildStartedAtTicks { get; set; }
@@ -143,6 +142,8 @@ namespace SharedMeta.Test.Meta1
     public partial class OfflineSharedClanState : ISharedState
     {
         [MemoryPackOrder(0)] public int Score { get; set; }
+        [MemoryPackOrder(1)] public long LastContributionTicks { get; set; }
+        [MemoryPackOrder(2)] public int Visits { get; set; }
     }
 
     [MetaService(StateType = typeof(OfflineSharedClanState), Idempotent = true)]
@@ -150,11 +151,20 @@ namespace SharedMeta.Test.Meta1
     {
         [MetaMethod(Alias = "Contribute", Mode = ExecutionMode.Optimistic)]
         void Contribute(int amount);
+
+        [MetaMethod(Alias = "Visit", Mode = ExecutionMode.Optimistic, Idempotent = false)]
+        void Visit();
     }
 
     [MetaServiceImpl(typeof(IOfflineSharedClanService), typeof(OfflineSharedClanState))]
     public partial class OfflineSharedClanService : IOfflineSharedClanService
     {
-        public void Contribute(int amount) => State.Score += amount;
+        public void Contribute(int amount)
+        {
+            State.Score += amount;
+            State.LastContributionTicks = Context.ServerTimeTicks;
+        }
+
+        public void Visit() => State.Visits++;
     }
 }

@@ -3,78 +3,52 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
 using SharedMeta.Core;
+using SharedMeta.Core.Auth;
 using SharedMeta.Core.Diagnostics;
 using SharedMeta.Core.Logging;
 using SharedMeta.Core.Transport;
 
 namespace SharedMeta.Client
 {
+    /// <summary>What became of the calls given to <see cref="OfflineWalDrainer"/>.</summary>
+    internal sealed class OfflineDrainResult
+    {
+        public OfflineDrainResult(IEnumerable<OfflineWalEntry> calls) => Unsent = calls.OrderBy(e => e.CallCounter).ToList();
+
+        /// <summary>Calls without an answer, in order.</summary>
+        public List<OfflineWalEntry> Unsent { get; }
+
+        /// <summary>Calls the server refused.</summary>
+        public List<(OfflineWalEntry Call, string Reason)> Dropped { get; } = new();
+
+        /// <summary>Set when the server does not serve the old build, so <see cref="Unsent"/> can never be sent.</summary>
+        public string? BuildRejection { get; set; }
+
+        /// <summary>The server does not allow offline play, so <see cref="Unsent"/> will never be taken.</summary>
+        public bool OfflineRefused { get; set; }
+
+        /// <summary>Set when the attempt broke off: <see cref="Unsent"/> has to be kept.</summary>
+        public Exception? Failure { get; set; }
+    }
+
     /// <summary>
-    /// Headless WAL drainer used when the app was upgraded (<c>ClientSignatureHash</c> or
-    /// <c>ClientAppVersion</c> changed) while a persisted WAL from the previous build is still
-    /// non-empty. Runs over the already-connected <see cref="IConnection"/> before
-    /// <see cref="MetaClient"/> opens its normal session or exposes any entities to game code:
-    /// <list type="number">
-    ///   <item>Connects a temporary session under the persisted old <c>(ClientAppVersion, MetaClientSignature, ClientInstanceId)</c>.</item>
-    ///   <item>Subscribes to each entity referenced in the WAL and reads <c>AppliedCallCounter</c>.</item>
-    ///   <item>Sends unapplied raw WAL payloads in ascending <c>CallCounter</c> order without local <c>Repredict</c>.</item>
-    ///   <item>Closes the drain session cleanly and deletes the old WAL, header, and checkpoints.</item>
-    /// </list>
-    /// Falls back to discarding the old WAL + notifying <see cref="IOfflineSyncListener.OnWalDiscardedVersionMismatch"/>
-    /// if the server refuses the old client build
-    /// (<see cref="SessionConnectFailureReason.ClientRejected"/>, e.g. below <c>MinClientVersion</c>).
-    /// Any other failure keeps the WAL for the next attempt.
+    /// Sends the calls saved by a previous build of the app, in a session of their own opened under that
+    /// build's version, signature and client instance id. Nothing is predicted locally: this build may
+    /// not have the methods. Only talks to the server; what follows from the result is the caller's.
     /// </summary>
     internal static class OfflineWalDrainer
     {
-        /// <summary>
-        /// Drains (or discards on rejection/policy) an old-version WAL over an already-connected
-        /// <paramref name="connection"/>. Returns <c>null</c> when completed or discarded, with the
-        /// old WAL and checkpoints cleared on disk; on a transient transport or server failure
-        /// returns it and leaves the WAL on disk. Settled entries are removed from
-        /// <paramref name="entries"/>, so a retry with the same list continues where this one stopped.
-        /// </summary>
-        public static async Task<OfflineWalDrainException?> DrainAsync(
+        /// <summary>Uses the connected <paramref name="connection"/> and leaves it without a session. Does not throw.</summary>
+        public static async Task<OfflineDrainResult> DrainAsync(
             IConnection connection,
             IMetaSerializer serializer,
-            IOfflineStorage storage,
             string playerId,
             OfflineWalHeader header,
-            List<OfflineWalEntry> entries,
-            WalVersionMismatchPolicy policy,
-            IOfflineSyncListener? listener,
+            IReadOnlyList<OfflineWalEntry> calls,
             Func<Exception, bool> isNetworkError)
         {
-            OfflineWalDrainException ServerFailure(string? error)
-                => new(error ?? "unknown server error", entries.Count, serverResponded: true);
-
-            if (entries.Count == 0)
-            {
-                storage.ClearWalAndHeader(playerId);
-                storage.DeleteAllCheckpoints(playerId);
-                return null;
-            }
-
-            if (policy == WalVersionMismatchPolicy.Discard)
-            {
-                MetaLog.Warning($"[OfflineWalDrainer] Discarding {entries.Count} WAL entries from previous build (policy=Discard).");
-                storage.ClearWalAndHeader(playerId);
-                storage.DeleteAllCheckpoints(playerId);
-                NotifyDiscarded(listener, "WalVersionMismatchPolicy.Discard", entries.Count);
-                return null;
-            }
-
-            MetaClientSignature? oldSignature = null;
-            if (header.ClientSignatureBytes is { Length: > 0 })
-            {
-                try { oldSignature = serializer.Unpack<MetaClientSignature>(header.ClientSignatureBytes); }
-                catch (Exception ex)
-                {
-                    MetaLog.Warning($"[OfflineWalDrainer] Failed to unpack persisted old MetaClientSignature: {ex.Message}");
-                }
-            }
-
-            bool drainSessionOpened = false;
+            var result = new OfflineDrainResult(calls);
+            bool sessionOpened = false;
             try
             {
                 var connect = await connection.SessionConnectAsync(
@@ -87,203 +61,141 @@ namespace SharedMeta.Client
                     lastCompletedRequestId: 0,
                     claimedSubscriptions: null,
                     clientInstanceId: header.ClientInstanceId);
+                sessionOpened = connect.Success;
 
-                if (!connect.Success)
+                result.OfflineRefused = connect.Success && connect.OfflineReplayWindowTicks == 0;
+                if (!result.OfflineRefused)
                 {
-                    // Credential and account rejections say nothing about the build: they go to
-                    // MetaClient.ConnectAsync's auth recovery, and the WAL stays.
-                    if (connect.FailureReason is SessionConnectFailureReason.AuthenticationRequired
-                        or SessionConnectFailureReason.IdentityUnknown)
-                        throw new MetaSessionConnectException(connect.FailureReason, connect.Error);
-
-                    if (SessionConnectFailure.ReasonOf(connect) != SessionConnectFailureReason.ClientRejected)
-                    {
-                        MetaLog.Warning($"[OfflineWalDrainer] Server could not open the drain session ({connect.Error}) — keeping old WAL for retry.");
-                        return ServerFailure(connect.Error);
-                    }
-
-                    var reason = connect.Error ?? "Server rejected old build";
-                    MetaLog.Warning($"[OfflineWalDrainer] Old build rejected by server ({reason}) — discarding {entries.Count} WAL entries.");
-                    storage.ClearWalAndHeader(playerId);
-                    storage.DeleteAllCheckpoints(playerId);
-                    NotifyDiscarded(listener, reason, entries.Count);
-                    return null;
+                    var capabilities = await AcceptBuildAsync(connection, serializer, header, connect, result);
+                    if (result.BuildRejection == null)
+                        await SendAsync(connection, capabilities, result);
                 }
-
-                drainSessionOpened = true;
-                var annotated = connect.Annotated;
-
-                if (connect.NeedsSignatureRegistration)
-                {
-                    if (oldSignature == null)
-                    {
-                        var reason = "Server requested phase-2 signature registration for old build, but no persisted MetaClientSignature was found.";
-                        MetaLog.Warning($"[OfflineWalDrainer] {reason} Discarding {entries.Count} WAL entries.");
-                        await SafeGracefulDisconnectAsync(connection);
-                        storage.ClearWalAndHeader(playerId);
-                        storage.DeleteAllCheckpoints(playerId);
-                        NotifyDiscarded(listener, reason, entries.Count);
-                        return null;
-                    }
-
-                    var reg = await connection.RegisterClientSignatureAsync(connect.SessionId, oldSignature);
-                    if (!reg.Success)
-                    {
-                        // The server never refuses a signature here, it only fails to store one.
-                        MetaLog.Warning($"[OfflineWalDrainer] Signature registration for the old build failed ({reg.Error}) — keeping old WAL for retry.");
-                        await SafeGracefulDisconnectAsync(connection);
-                        return ServerFailure(reg.Error);
-                    }
-                    annotated = reg.Annotated;
-                }
-
-                var ordered = entries.OrderBy(e => e.CallCounter).ToList();
-
-                // Subscribe to every entity referenced in the old WAL using the old build's StateTypeId.
-                var appliedByEntity = new Dictionary<(string EntityId, ushort StateTypeId), long>();
-                var failedEntities = new HashSet<(string EntityId, ushort StateTypeId)>();
-                foreach (var entry in ordered)
-                {
-                    var key = (entry.EntityId, entry.StateTypeId);
-                    if (appliedByEntity.ContainsKey(key) || failedEntities.Contains(key)) continue;
-
-                    var sub = await connection.SubscribeAsync(entry.EntityId, entry.StateTypeId);
-                    if (!sub.Success)
-                    {
-                        if (sub.IsPermanentFailure || sub.FeatureRequirement != null)
-                        {
-                            failedEntities.Add(key);
-                            MetaLog.Warning($"[OfflineWalDrainer] Old-build subscribe to '{entry.EntityId}' permanently refused ({sub.Error}) — dropping its WAL entries.");
-                            continue;
-                        }
-
-                        // Transient server error (silo restart, Orleans timeout, re-handshake):
-                        // abort the drain and keep the old WAL intact on disk for the next retry.
-                        MetaLog.Warning($"[OfflineWalDrainer] Transient subscribe failure for '{entry.EntityId}' ({sub.Error}) — keeping old WAL for retry.");
-                        await SafeGracefulDisconnectAsync(connection);
-                        return ServerFailure(sub.Error);
-                    }
-                    appliedByEntity[key] = sub.AppliedCallCounter;
-                }
-
-                long requestId = 0;
-                long lastAckSeq = 0;
-                int drained = 0;
-                foreach (var entry in ordered)
-                {
-                    var key = (entry.EntityId, entry.StateTypeId);
-                    if (failedEntities.Contains(key))
-                    {
-                        NotifyDropped(listener, entry.EntityId, entry.MethodId, "Entity subscribe refused during upgrade drain");
-                        entries.Remove(entry);
-                        continue;
-                    }
-
-                    if (appliedByEntity.TryGetValue(key, out var appliedCounter) && entry.CallCounter <= appliedCounter)
-                    {
-                        entries.Remove(entry);
-                        continue;
-                    }
-
-                    if (CapabilitiesGate.IsRejected(annotated, entry.MethodId))
-                    {
-                        NotifyDropped(listener, entry.EntityId, entry.MethodId, "Method rejected for old client signature");
-                        entries.Remove(entry);
-                        continue;
-                    }
-
-                    var response = await connection.RpcCallAsync(new RpcCallRequest
-                    {
-                        EntityId = entry.EntityId,
-                        StateTypeId = entry.StateTypeId,
-                        RequestId = ++requestId,
-                        MethodId = entry.MethodId,
-                        Payload = entry.Payload,
-                        LastAcknowledgedSequence = lastAckSeq,
-                        IsCrossOptimistic = entry.IsCrossOptimistic,
-                        ServerTimeTicks = entry.ServerTimeTicks,
-                        TraceParent = entry.TraceParent,
-                        CallCounter = entry.CallCounter,
-                        PreserveOfflineTime = entry.PreserveOfflineTime,
-                    });
-
-                    if (response.SequenceNumber > lastAckSeq)
-                        lastAckSeq = response.SequenceNumber;
-
-                    if (response.HasError)
-                    {
-                        if (response.ErrorKind == SessionErrorKind.Retryable
-                            || response.ErrorKind == SessionErrorKind.SessionNotConnected)
-                        {
-                            // Transient failure: close temporary drain session and keep remaining WAL intact for the next attempt.
-                            await SafeGracefulDisconnectAsync(connection);
-                            return ServerFailure(response.Error);
-                        }
-                        NotifyDropped(listener, entry.EntityId, entry.MethodId, response.Error ?? "RPC error during upgrade drain");
-                        entries.Remove(entry);
-                        continue;
-                    }
-
-                    if (response.Operations != null)
-                    {
-                        foreach (var op in response.Operations)
-                        {
-                            if (op.RequestId == requestId && op.HasError)
-                                NotifyDropped(listener, entry.EntityId, entry.MethodId, op.ErrorMessage ?? "Method error during upgrade drain");
-                        }
-                    }
-
-                    entries.Remove(entry);
-                    drained++;
-                }
-
-                MetaLog.Info($"[OfflineWalDrainer] Drained {drained}/{ordered.Count} WAL entries under old build '{header.ClientAppVersion}'.");
-                await SafeGracefulDisconnectAsync(connection);
-                storage.ClearWalAndHeader(playerId);
-                storage.DeleteAllCheckpoints(playerId);
-                return null;
-            }
-            catch (MetaSessionConnectException)
-            {
-                throw;
-            }
-            catch (Exception ex) when (SharedMeta.Core.Auth.AuthFailureHeuristic.LooksLikeAuthFailure(ex))
-            {
-                throw;
             }
             catch (Exception ex)
             {
-                MetaLog.Warning($"[OfflineWalDrainer] Transient error while draining old WAL (kept on disk for retry): {ex.Message}");
-                var networkError = isNetworkError(ex);
-                if (drainSessionOpened)
-                    await SafeGracefulDisconnectAsync(connection);
-                return new OfflineWalDrainException(ex.Message, entries.Count, serverResponded: !networkError, ex);
+                result.Failure = ex is OfflineWalDrainException or MetaSessionConnectException || AuthFailureHeuristic.LooksLikeAuthFailure(ex)
+                    ? ex
+                    : new OfflineWalDrainException(ex.Message, result.Unsent.Count, serverResponded: !isNetworkError(ex), ex);
             }
-        }
 
-        private static async Task SafeGracefulDisconnectAsync(IConnection connection)
-        {
-            try
+            if (sessionOpened)
             {
-                if (connection.IsConnected)
-                    await connection.GracefulDisconnectAsync();
+                try { if (connection.IsConnected) await connection.GracefulDisconnectAsync(); }
+                catch { /* the server ends the session by itself */ }
             }
-            catch
+            return result;
+        }
+
+        private static async Task<ClientSignatureAnnotated?> AcceptBuildAsync(IConnection connection, IMetaSerializer serializer,
+            OfflineWalHeader header, ConnectionSessionConnectResult connect, OfflineDrainResult result)
+        {
+            if (!connect.Success)
             {
-                // Best-effort cleanup of temporary drain session.
+                // Credential and account rejections say nothing about the build: they go to
+                // MetaClient.ConnectAsync's auth recovery.
+                if (connect.FailureReason is SessionConnectFailureReason.AuthenticationRequired
+                    or SessionConnectFailureReason.IdentityUnknown)
+                    throw new MetaSessionConnectException(connect.FailureReason, connect.Error);
+                if (SessionConnectFailure.ReasonOf(connect) != SessionConnectFailureReason.ClientRejected)
+                    throw ServerFailure(connect.Error, result);
+
+                result.BuildRejection = connect.Error ?? "Server rejected old build";
+                return null;
+            }
+            if (!connect.NeedsSignatureRegistration) return connect.Annotated;
+
+            if (UnpackSignature(serializer, header) is not { } signature)
+            {
+                result.BuildRejection = "Server requested phase-2 signature registration for old build, but no persisted MetaClientSignature was found.";
+                return null;
+            }
+            var registration = await connection.RegisterClientSignatureAsync(connect.SessionId, signature);
+            // The server never refuses a signature here, it only fails to store one.
+            if (!registration.Success) throw ServerFailure(registration.Error, result);
+            return registration.Annotated;
+        }
+
+        private static MetaClientSignature? UnpackSignature(IMetaSerializer serializer, OfflineWalHeader header)
+        {
+            if (header.ClientSignatureBytes is not { Length: > 0 }) return null;
+            try { return serializer.Unpack<MetaClientSignature>(header.ClientSignatureBytes); }
+            catch (Exception ex)
+            {
+                MetaLog.Warning($"[OfflineWalDrainer] Failed to unpack the saved MetaClientSignature: {ex.Message}");
+                return null;
             }
         }
 
-        private static void NotifyDiscarded(IOfflineSyncListener? listener, string reason, int count)
+        private static async Task SendAsync(IConnection connection, ClientSignatureAnnotated? capabilities, OfflineDrainResult result)
         {
-            try { listener?.OnWalDiscardedVersionMismatch(reason, count); }
-            catch (Exception ex) { MetaLog.Error($"[OfflineWalDrainer] OnWalDiscardedVersionMismatch threw: {ex.Message}", ex); }
+            // Null for an entity the server refuses to open.
+            var appliedUpTo = new Dictionary<(string EntityId, ushort StateTypeId), long?>();
+            foreach (var call in result.Unsent)
+            {
+                var key = (call.EntityId, call.StateTypeId);
+                if (appliedUpTo.ContainsKey(key)) continue;
+
+                var subscription = await connection.SubscribeAsync(call.EntityId, call.StateTypeId);
+                if (subscription.Success)
+                    appliedUpTo[key] = subscription.AppliedCallCounter;
+                else if (subscription.IsPermanentFailure || subscription.FeatureRequirement != null)
+                    appliedUpTo[key] = null;
+                else
+                    throw ServerFailure(subscription.Error, result);
+            }
+
+            long requestId = 0;
+            long acknowledged = 0;
+            foreach (var call in result.Unsent.ToList())
+            {
+                string? refusal = null;
+                if (appliedUpTo[(call.EntityId, call.StateTypeId)] is not { } applied)
+                    refusal = "Entity subscribe refused during upgrade drain";
+                else if (call.CallCounter > applied)
+                {
+                    if (CapabilitiesGate.IsRejected(capabilities, call.MethodId))
+                        refusal = "Method rejected for old client signature";
+                    else
+                    {
+                        var response = await connection.RpcCallAsync(ToRequest(call, ++requestId, acknowledged));
+                        acknowledged = Math.Max(acknowledged, response.SequenceNumber);
+                        // These are about the session, not about the call.
+                        if (response.HasError && response.ErrorKind is SessionErrorKind.Retryable
+                                or SessionErrorKind.SessionNotConnected or SessionErrorKind.SessionSuperseded)
+                            throw ServerFailure(response.Error, result);
+                        refusal = RefusalIn(response, requestId);
+                    }
+                }
+
+                result.Unsent.Remove(call);
+                if (refusal != null) result.Dropped.Add((call, refusal));
+            }
         }
 
-        private static void NotifyDropped(IOfflineSyncListener? listener, string entityId, ushort methodId, string reason)
+        private static RpcCallRequest ToRequest(OfflineWalEntry call, long requestId, long acknowledged) => new()
         {
-            try { listener?.OnWalEntryDropped(entityId, methodId, reason); }
-            catch (Exception ex) { MetaLog.Error($"[OfflineWalDrainer] OnWalEntryDropped threw: {ex.Message}", ex); }
+            EntityId = call.EntityId,
+            StateTypeId = call.StateTypeId,
+            RequestId = requestId,
+            MethodId = call.MethodId,
+            Payload = call.Payload,
+            LastAcknowledgedSequence = acknowledged,
+            IsCrossOptimistic = call.IsCrossOptimistic,
+            ServerTimeTicks = call.ServerTimeTicks,
+            TraceParent = call.TraceParent,
+            CallCounter = call.CallCounter,
+        };
+
+        private static string? RefusalIn(SessionResponse response, long requestId)
+        {
+            if (response.HasError) return response.Error ?? "RPC error during upgrade drain";
+            if (response.Operations != null)
+                foreach (var op in response.Operations)
+                    if (op.RequestId == requestId && op.HasError) return op.ErrorMessage ?? "Method error during upgrade drain";
+            return null;
         }
+
+        private static OfflineWalDrainException ServerFailure(string? error, OfflineDrainResult result)
+            => new(error ?? "unknown server error", result.Unsent.Count, serverResponded: true);
     }
 }

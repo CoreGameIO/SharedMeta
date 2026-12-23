@@ -51,8 +51,6 @@ namespace SharedMeta.Server.Core.Telemetry
             SharedMetaMeters.SubscribeDuration.Record(elapsed, st,
                 new KeyValuePair<string, object?>("result", _result));
             SharedMetaMeters.SubscribeCount.Add(1, st);
-            if (_result == MetaCallResults.Success)
-                SharedMetaMeters.SubscribersActive.Add(1, st);
             _activity?.SetTag(SharedMetaActivities.TagResult, _result);
         }
     }

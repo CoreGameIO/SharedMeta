@@ -48,5 +48,8 @@ namespace SharedMeta.Server.Core.Session
 
         /// <summary>On Resume: highest RequestId applied when the verdicts' snapshots were taken.</summary>
         [Id(8)] public long LastDispatchedRequestId { get; set; }
+
+        /// <summary>See <see cref="SessionConnectResponse.OfflineReplayWindowTicks"/>.</summary>
+        [Id(9)] public long OfflineReplayWindowTicks { get; set; }
     }
 }

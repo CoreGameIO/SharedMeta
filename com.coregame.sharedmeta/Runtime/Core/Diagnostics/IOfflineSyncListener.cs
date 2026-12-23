@@ -77,6 +77,13 @@ namespace SharedMeta.Core.Diagnostics
         void OnWalEntryDropped(string entityId, ushort methodId, string reason) { }
 
         /// <summary>
+        /// Called when a new session starts on a server that does not allow offline play
+        /// (<c>EntityGrainOptions.OfflineReplayWindow</c>): the calls made offline and not sent yet are
+        /// dropped, and the game goes on from the server's state.
+        /// </summary>
+        void OnOfflineProgressRefused(int callCount) { }
+
+        /// <summary>
         /// Called when persisted WAL entries older than <c>OfflineQueueOptions.MaxWalAge</c>
         /// were dropped on startup.
         /// </summary>

@@ -6,6 +6,9 @@
     <Nullable>enable</Nullable>
     <LangVersion>latest</LangVersion>
     <IsPackable>false</IsPackable>
+    <!-- MessagePack generates an internal resolver of the same name into every assembly, and the
+         server core shows its internals to these tests. Their own one is used, as it should be. -->
+    <NoWarn>$(NoWarn);CS0436</NoWarn>
   </PropertyGroup>
 
   <ItemGroup>
@@ -38,6 +41,8 @@
          header, so the id↔subject binding is a security boundary that needs coverage here —
          every other transport finding lives in code no test executes. -->
     <ProjectReference Include="..\..\src\SharedMeta.Transport.HttpPolling\SharedMeta.Transport.HttpPolling.csproj" />
+    <ProjectReference Include="..\..\src\SharedMeta.Transport.SignalR\SharedMeta.Transport.SignalR.csproj" />
+    <ProjectReference Include="..\..\src\SharedMeta.Transport.SignalR.Client\SharedMeta.Transport.SignalR.Client.csproj" />
     <!-- Cross-assembly DefaultConfig regression fixture (0.20.2). The consumer project
          references SplitConfig.Models for the [MetaConfig(Default = true)] type — without
          the cross-assembly walk in FindDefaultConfigType the generator would silently emit

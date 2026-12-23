@@ -171,7 +171,7 @@ namespace SharedMeta.Debug.Mux
             });
             _hub.On<int, string>(nameof(IMuxMetaHubClient.EntityDeactivating), (tag, entityId) =>
             {
-                if (_connections.TryGetValue(tag, out var c)) c.RaiseEntityDeactivating(entityId);
+                MetaLog.Info($"[MuxChannel] Entity deactivating: {entityId} (tag {tag})");
             });
 
             _hub.Closed += OnHubClosed;
@@ -295,6 +295,9 @@ namespace SharedMeta.Debug.Mux
 
         public Task<ConfigDownloadUrlResponse> GetConfigDownloadUrl(int t, ConfigDownloadUrlRequest r)
             => _hub.InvokeAsync<ConfigDownloadUrlResponse>(nameof(IMuxMetaHub.GetConfigDownloadUrl), t, r);
+
+        public Task<ResolveStatelessConfigVersionResponse> ResolveStatelessConfigVersion(int t, ResolveStatelessConfigVersionRequest r)
+            => _hub.InvokeAsync<ResolveStatelessConfigVersionResponse>(nameof(IMuxMetaHub.ResolveStatelessConfigVersion), t, r);
 
         public Task GracefulDisconnect(int t)
             => _hub.SendAsync(nameof(IMuxMetaHub.GracefulDisconnect), t);

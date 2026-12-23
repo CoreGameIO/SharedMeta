@@ -1,4 +1,3 @@
-using SharedMeta.Core.Packets;
 using SharedMeta.Server.Core.Grains;
 using Xunit;
 
@@ -36,7 +35,7 @@ public class AppliedCallMarksTests
         marks.Record("p1", first, 10, now, Retention, 256);
         marks.Record("p1", second, 1, now, Retention, 256);
 
-        Assert.Equal(1, marks.Count);
+        Assert.Single(marks.Players);
         Assert.Equal(10, marks.AppliedCounter("p1", first, now, Retention));
         Assert.Equal(1, marks.AppliedCounter("p1", second, now, Retention));
     }
@@ -58,39 +57,11 @@ public class AppliedCallMarksTests
         Assert.Equal(0, marks.AppliedCounter("p1", ids[1], now + 101, null));
         Assert.Equal(3, marks.AppliedCounter("p1", ids[2], now + 101, null));
         Assert.Equal(1, marks.AppliedCounter("p1", ids[^1], now + 101, null));
-        Assert.Equal(1, marks.Count);
+        Assert.Single(marks.Players);
     }
 
-    [Fact]
-    public void FormatV3_WrittenOnlyForSeveralInstances_RoundTrips_AndDamageNeverThrows()
-    {
-        var marks = new AppliedCallMarks();
-        var now = DateTime.UtcNow.Ticks;
-        var first = Guid.NewGuid();
-        var second = Guid.NewGuid();
-
-        marks.Record("p1", first, 10, now, null, 256, clientTimeTicks: now - 5);
-        marks.RecordClientTime("p2", now - 7, now, null, 256);
-        Assert.Equal((byte)2, marks.Pack()![0]);
-
-        marks.Record("p1", second, 4, now + 1, null, 256);
-        var bytes = marks.Pack()!;
-        Assert.Equal((byte)3, bytes[0]);
-
-        var restored = AppliedCallMarks.Unpack(bytes);
-        Assert.Equal(2, restored.Count);
-        Assert.Equal(10, restored.AppliedCounter("p1", first, now, null));
-        Assert.Equal(4, restored.AppliedCounter("p1", second, now, null));
-        Assert.Equal(now - 5, restored.LastClientTimeTicks("p1"));
-        Assert.Equal(now - 7, restored.LastClientTimeTicks("p2"));
-        Assert.Equal(bytes, restored.Pack());
-
-        for (int length = 0; length < bytes.Length; length++)
-            Assert.Equal(0, AppliedCallMarks.Unpack(bytes.Take(length).ToArray()).Count);
-    }
-
-    private static AppliedCallMarks.CrossCallRecord Answer(string path, byte result, ushort methodId = 7, uint args = 11)
-        => new(path, methodId, args, 5, new[] { result });
+    private static CrossCallAnswer Answer(string path, byte result, ushort methodId = 7, uint args = 11)
+        => new() { Path = path, MethodId = methodId, ArgsCrc = args, EntitySequence = 5, ResultBytes = [result] };
 
     [Fact]
     public void CrossCalls_AnswersOfTheLatestOuterCallAreKept()
@@ -98,14 +69,14 @@ public class AppliedCallMarksTests
         var marks = new AppliedCallMarks();
         var instance = Guid.NewGuid();
         var now = DateTime.UtcNow.Ticks;
-        AppliedCallMarks.CrossCallMatch Find(long outer, string path, uint args, out AppliedCallMarks.CrossCallRecord record)
-            => marks.FindCrossCall("p1", instance, outer, path, 7, args, now, Retention, out record);
+        AppliedCallMarks.CrossCallMatch Find(long outer, string path, uint args, out CrossCallAnswer? answer)
+            => marks.FindCrossCall("p1", instance, outer, path, 7, args, now, Retention, out answer);
 
         marks.RecordCrossCall("p1", instance, 4, Answer("0", 1), now, Retention, 256);
         marks.RecordCrossCall("p1", instance, 4, Answer("1.0", 2), now, Retention, 256);
 
         Assert.Equal(AppliedCallMarks.CrossCallMatch.Repeat, Find(4, "1.0", 11, out var found));
-        Assert.Equal(new byte[] { 2 }, found.ResultBytes.ToArray());
+        Assert.Equal([2], found!.ResultBytes);
         Assert.Equal(5, found.EntitySequence);
         Assert.Equal(AppliedCallMarks.CrossCallMatch.None, Find(4, "1", 11, out _));
         Assert.Equal(AppliedCallMarks.CrossCallMatch.Diverged, Find(4, "0", 12, out _));
@@ -158,52 +129,6 @@ public class AppliedCallMarksTests
     }
 
     [Fact]
-    public void FormatV4_WrittenOnlyWithCrossCalls_RoundTrips_AndDamageNeverThrows()
-    {
-        var marks = new AppliedCallMarks();
-        var now = DateTime.UtcNow.Ticks;
-        var first = Guid.NewGuid();
-        var second = Guid.NewGuid();
-        marks.Record("p1", first, 10, now, null, 256, clientTimeTicks: now - 5);
-        marks.Record("p1", second, 4, now, null, 256);
-        Assert.Equal((byte)3, marks.Pack()![0]);
-
-        var nested = new List<CrossEntityOperationInfo>
-        {
-            new() { EntityId = "ledger", StateTypeId = 3, MethodId = 9, EntitySequenceNumber = 12, ResultBytes = new byte[] { 7, 8 } },
-            new() { EntityId = "read", StateTypeId = 4, MethodId = 10 },
-        };
-        marks.RecordCrossCall("p1", second, 5, Answer("0", 1) with { Nested = nested, MissingTargetSequences = MissingSequences.AnswerLost }, now, null, 256);
-        marks.RecordCrossCall("p1", second, 5, new AppliedCallMarks.CrossCallRecord("1", 8, 0, 0, default), now, null, 256);
-        var bytes = marks.Pack()!;
-        Assert.Equal((byte)4, bytes[0]);
-
-        var restored = AppliedCallMarks.Unpack(bytes);
-        Assert.Equal(10, restored.AppliedCounter("p1", first, now, null));
-        Assert.Equal(4, restored.AppliedCounter("p1", second, now, null));
-        Assert.Equal(now - 5, restored.LastClientTimeTicks("p1"));
-        Assert.Equal(AppliedCallMarks.CrossCallMatch.Repeat, restored.FindCrossCall("p1", second, 5, "0", 7, 11, now, null, out var found));
-        Assert.Equal(new byte[] { 1 }, found.ResultBytes.ToArray());
-        Assert.Equal(new[] { ("ledger", (ushort)3, (ushort)9, 12L), ("read", (ushort)4, (ushort)10, 0L) },
-            found.Nested!.Select(n => (n.EntityId, n.StateTypeId, n.MethodId, n.EntitySequenceNumber)));
-        Assert.Equal(new byte[] { 7, 8 }, found.Nested![0].ResultBytes.ToArray());
-        Assert.Equal(MissingSequences.AnswerLost, found.MissingTargetSequences);
-        Assert.Equal(AppliedCallMarks.CrossCallMatch.Repeat, restored.FindCrossCall("p1", second, 5, "1", 8, 0, now, null, out found));
-        Assert.Null(found.Nested);
-        Assert.Equal(MissingSequences.None, found.MissingTargetSequences);
-        Assert.Equal(bytes, restored.Pack());
-
-        for (int length = 0; length < bytes.Length; length++)
-            Assert.Equal(0, AppliedCallMarks.Unpack(bytes.Take(length).ToArray()).Count);
-        for (int i = 1; i < bytes.Length; i++)
-        {
-            var damaged = bytes.ToArray();
-            damaged[i] ^= 0xFF;
-            AppliedCallMarks.Unpack(damaged);
-        }
-    }
-
-    [Fact]
     public void ExpiredMark_IsNotReported()
     {
         var marks = new AppliedCallMarks();
@@ -216,10 +141,6 @@ public class AppliedCallMarksTests
     }
 
     /// <summary>
-    /// The client was told there is no mark and counts from there. The next call it makes must not
-    /// bring the old number back, or the calls after it would pass for applied ones.
-    /// </summary>
-    /// <summary>
     /// Each client start has its own instance id, and its answers to cross-entity calls can be large.
     /// </summary>
     [Fact]
@@ -230,16 +151,19 @@ public class AppliedCallMarksTests
         var current = Guid.NewGuid();
         marks.RecordCrossCall("p1", Guid.NewGuid(), 1, Answer("0", 1), now, Retention, 256);
         marks.RecordCrossCall("p1", current, 1, Answer("0", 1), now + 1, Retention, 256);
-        var both = marks.Pack()!.Length;
 
         now += Retention.Ticks + 1;
         marks.Record("p1", current, 2, now, Retention, 256);
 
-        Assert.True(marks.Pack()!.Length < both);
+        Assert.Single(marks.Players["p1"].Instances);
         Assert.Equal(2, marks.AppliedCounter("p1", current, now, Retention));
         Assert.Equal(AppliedCallMarks.CrossCallMatch.Repeat, marks.FindCrossCall("p1", current, 1, "0", 7, 11, now, Retention, out _));
     }
 
+    /// <summary>
+    /// The client was told there is no mark and counts from there. The next call it makes must not
+    /// bring the old number back, or the calls after it would pass for applied ones.
+    /// </summary>
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -257,8 +181,6 @@ public class AppliedCallMarksTests
 
         Assert.Equal(newCallIsACrossCall ? 0 : 3, marks.AppliedCounter("p1", instance, now, Retention));
         Assert.Equal(AppliedCallMarks.CrossCallMatch.None, marks.FindCrossCall("p1", instance, 41, "0", 7, 11, now, Retention, out _));
-        // Nothing left that needs the newer format.
-        Assert.Equal((byte)(newCallIsACrossCall ? 4 : 1), marks.Pack()![0]);
         if (newCallIsACrossCall)
             Assert.Equal(AppliedCallMarks.CrossCallMatch.Repeat, marks.FindCrossCall("p1", instance, 3, "0", 7, 11, now, Retention, out _));
     }
@@ -274,59 +196,13 @@ public class AppliedCallMarksTests
         marks.Record("mid", instance, 1, t + 1, Retention, 2);
         marks.Record("new", instance, 1, t + 2, Retention, 2);
 
-        Assert.Equal(2, marks.Count);
+        Assert.Equal(2, marks.Players.Count);
         Assert.Equal(0, marks.AppliedCounter("old", instance, t + 2, Retention));
         Assert.Equal(1, marks.AppliedCounter("new", instance, t + 2, Retention));
     }
 
     [Fact]
-    public void PackUnpack_RoundTrips_AndBadBytesYieldNoMarks()
-    {
-        var marks = new AppliedCallMarks();
-        var instance = Guid.NewGuid();
-        var now = DateTime.UtcNow.Ticks;
-        marks.Record("p1", instance, 7, now, Retention, 256);
-        marks.Record("p2", instance, 9, now, Retention, 256);
-        Assert.True(marks.Dirty);
-
-        var bytes = marks.Pack();
-        Assert.False(marks.Dirty);
-        var restored = AppliedCallMarks.Unpack(bytes);
-
-        Assert.Equal(7, restored.AppliedCounter("p1", instance, now, Retention));
-        Assert.Equal(9, restored.AppliedCounter("p2", instance, now, Retention));
-        Assert.Null(new AppliedCallMarks().Pack());
-        Assert.Equal(0, AppliedCallMarks.Unpack(new byte[] { 99, 1, 2 }).Count);
-        Assert.Equal(0, AppliedCallMarks.Unpack(bytes!.Take(bytes!.Length - 3).ToArray()).Count);
-    }
-
-    [Fact]
-    public void DamagedBytes_NeverThrow()
-    {
-        var marks = new AppliedCallMarks();
-        marks.Record("p1", Guid.NewGuid(), 7, DateTime.UtcNow.Ticks, Retention, 256);
-        var bytes = marks.Pack()!;
-
-        // Every truncation, including one inside the 16-byte instance id.
-        for (int length = 0; length < bytes.Length; length++)
-            Assert.Equal(0, AppliedCallMarks.Unpack(bytes.Take(length).ToArray()).Count);
-
-        // A negative or impossible slot count.
-        var negative = (byte[])bytes.Clone();
-        BitConverter.GetBytes(-1).CopyTo(negative, 1);
-        Assert.Equal(0, AppliedCallMarks.Unpack(negative).Count);
-        var huge = (byte[])bytes.Clone();
-        BitConverter.GetBytes(int.MaxValue).CopyTo(huge, 1);
-        Assert.Equal(0, AppliedCallMarks.Unpack(huge).Count);
-
-        // A corrupted string length prefix.
-        var badString = (byte[])bytes.Clone();
-        badString[5] = 0xFF;
-        AppliedCallMarks.Unpack(badString);
-    }
-
-    [Fact]
-    public void FormatV2_RoundTripsLastClientTimeTicks_AndPreservesAcrossInstanceRestart()
+    public void LastClientTimeTicks_SurvivesAnInstanceRestart()
     {
         var marks = new AppliedCallMarks();
         var first = Guid.NewGuid();
@@ -347,62 +223,30 @@ public class AppliedCallMarksTests
         marks.RecordClientTime("p1", t2, now, Retention, 256);
         Assert.Equal(t2, marks.LastClientTimeTicks("p1"));
         Assert.Equal(1, marks.AppliedCounter("p1", second, now, Retention));
-
-        var bytes = marks.Pack();
-        var restored = AppliedCallMarks.Unpack(bytes);
-        Assert.Equal(t2, restored.LastClientTimeTicks("p1"));
-        Assert.Equal(1, restored.AppliedCounter("p1", second, now, Retention));
     }
 
     [Fact]
-    public void FormatV1_UnpacksBackwardCompatibly_WithZeroLastClientTimeTicks()
-    {
-        var instance = Guid.NewGuid();
-        var now = DateTime.UtcNow.Ticks;
-
-        // Synthesize a format v1 payload (no LastClientTimeTicks field).
-        using var ms = new MemoryStream();
-        using (var w = new BinaryWriter(ms, System.Text.Encoding.UTF8, leaveOpen: true))
-        {
-            w.Write((byte)1);
-            w.Write(1);
-            w.Write("p1");
-            w.Write(instance.ToByteArray());
-            w.Write(42L);
-            w.Write(now);
-        }
-
-        var restored = AppliedCallMarks.Unpack(ms.ToArray());
-        Assert.Equal(1, restored.Count);
-        Assert.Equal(42, restored.AppliedCounter("p1", instance, now, Retention));
-        Assert.Equal(0, restored.LastClientTimeTicks("p1"));
-    }
-
-    [Fact]
-    public void Pack_UsesV1Format_WhenNoSlotHasClientTimeTicks_AndV2WhenPresent()
+    public void ClientTimeOfAPlainCall_DoesNotSaveAPlayerFromEviction()
     {
         var marks = new AppliedCallMarks();
-        var instance = Guid.NewGuid();
-        var now = DateTime.UtcNow.Ticks;
+        var quiet = Guid.NewGuid();
+        var t = DateTime.UtcNow.Ticks;
+        marks.Record("visitor", Guid.NewGuid(), 1, t, Retention, 2, clientTimeTicks: t);
+        marks.Record("quiet", quiet, 1, t + 1, Retention, 2);
 
-        // Rolling-deploy compatibility: no LastClientTimeTicks recorded -> writes v1.
-        marks.Record("p1", instance, 5, now, Retention, 256);
-        var v1Bytes = marks.Pack()!;
-        Assert.Equal((byte)1, v1Bytes[0]);
+        marks.RecordClientTime("visitor", t + 2, t + 2, Retention, 2);
+        marks.Record("newcomer", Guid.NewGuid(), 1, t + 3, Retention, 2);
 
-        var restoredV1 = AppliedCallMarks.Unpack(v1Bytes);
-        Assert.Equal(5, restoredV1.AppliedCounter("p1", instance, now, Retention));
-        Assert.Equal(0, restoredV1.LastClientTimeTicks("p1"));
+        Assert.True(marks.IsApplied("quiet", quiet, 1, t + 3, Retention));
+        Assert.False(marks.Players.ContainsKey("visitor"));
+    }
 
-        // Once any slot records a non-zero clientTimeTicks -> writes v2.
-        var tClient = now - TimeSpan.FromMinutes(10).Ticks;
-        marks.Record("p1", instance, 6, now, Retention, 256, clientTimeTicks: tClient);
-        var v2Bytes = marks.Pack()!;
-        Assert.Equal((byte)2, v2Bytes[0]);
-
-        var restoredV2 = AppliedCallMarks.Unpack(v2Bytes);
-        Assert.Equal(6, restoredV2.AppliedCounter("p1", instance, now, Retention));
-        Assert.Equal(tClient, restoredV2.LastClientTimeTicks("p1"));
+    [Fact]
+    public void OfflineReplayWindow_WithoutALimit_DoesNotOverflow()
+    {
+        var window = new EntityGrainOptions { OfflineReplayWindow = TimeSpan.MaxValue }.OfflineReplayWindowTicks;
+        Assert.InRange(window, TimeSpan.FromDays(365).Ticks, DateTime.UtcNow.Ticks);
+        Assert.Equal(0, new EntityGrainOptions { OfflineReplayWindow = TimeSpan.FromHours(-1) }.OfflineReplayWindowTicks);
     }
 
     [Fact]

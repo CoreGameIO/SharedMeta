@@ -40,7 +40,7 @@ namespace SharedMeta.Server.Core.Transport
         /// <c>SessionConnect</c> with the saved <c>SessionId</c> + <c>LastAcknowledgedSequence</c>,
         /// and the answer tells whether the session goes on. A transport without a message of its own
         /// for this sends <see cref="SendSessionTerminated"/>, which the client answers the same way
-        /// unless the reason says that the session was superseded.
+        /// unless the reason starts with "Session superseded".
         /// </summary>
         void SendRequireSessionReconnect(string reason) => SendSessionTerminated(reason);
 

@@ -292,7 +292,6 @@ public class CrossOptimisticExactlyOnceTests
 
         var plain = Request(2, Ids.ISplitBagService_BuyPlain_v0, counter: 0, 10);
         plain.ServerTimeTicks = tenMinutesAgo;
-        plain.PreserveOfflineTime = true;
         await alice.Connection.RpcCallAsync(plain);
         Assert.True((await StateAsync(Bag)).LastBuyTicks > DateTime.UtcNow.AddMinutes(-1).Ticks);
     }

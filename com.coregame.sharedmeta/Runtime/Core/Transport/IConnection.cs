@@ -9,6 +9,11 @@ namespace SharedMeta.Core.Transport
     /// Uses direct return methods for operations and events for broadcasts.
     /// One connection per player/client.
     /// </summary>
+    /// <remarks>
+    /// Derive a transport from <see cref="MetaHubConnection"/>, or from <see cref="LongPollingConnection"/>
+    /// for HTTP polling: they make the calls and read the answers, new fields included, and leave the
+    /// transport its lifecycle.
+    /// </remarks>
     public interface IConnection : IDisposable
     {
         /// <summary>
@@ -164,7 +169,7 @@ namespace SharedMeta.Core.Transport
 
         /// <summary>
         /// Fired when the session is terminated by the server. The dispatcher tells a session taken
-        /// over by another device by the word "superseded" in the reason; any other reason is
+        /// over by another device by a reason that starts with "Session superseded"; any other is
         /// answered as <see cref="OnRequireSessionReconnect"/>.
         /// </summary>
         event Action<string>? OnSessionTerminated;
@@ -254,10 +259,7 @@ namespace SharedMeta.Core.Transport
         public SessionConnectFailureReason FailureReason { get; set; }
 
         /// <summary>
-        /// Whether the server switched deep desync analysis on for this session. Carried through
-        /// the transport untouched — every connection maps it from
-        /// <c>SessionConnectResponse.DeepDesyncActive</c>, and a transport that forgets to leaves
-        /// its clients paying for patch trees nobody asked for, or silently unverified.
+        /// Whether the server switched deep desync analysis on for this session.
         /// </summary>
         public bool DeepDesyncActive { get; set; }
 
@@ -270,8 +272,7 @@ namespace SharedMeta.Core.Transport
 
         /// <summary>
         /// Permissions the server reported for this player, or null when it reported none — the
-        /// client then treats its set as unknown and lets the server refuse. Carried through the
-        /// transport untouched, like <see cref="DeepDesyncActive"/>.
+        /// client then treats its set as unknown and lets the server refuse.
         /// </summary>
         public SharedMeta.Core.PlayerPermissions? Permissions { get; set; }
 
@@ -287,8 +288,8 @@ namespace SharedMeta.Core.Transport
         /// </summary>
         public long LastDispatchedRequestId { get; set; }
 
-        /// <summary>Mirror of <c>SessionConnectResponse.SupportsPersistentOfflineWal</c>.</summary>
-        public bool SupportsPersistentOfflineWal { get; set; }
+        /// <summary>Mirror of <c>SessionConnectResponse.OfflineReplayWindowTicks</c>; 0 when not mapped.</summary>
+        public long OfflineReplayWindowTicks { get; set; }
     }
 
     /// <summary>
@@ -335,9 +336,6 @@ namespace SharedMeta.Core.Transport
 
         /// <summary>Mirror of <c>SubscribeResponse.LastDispatchedRequestId</c>; 0 when not mapped.</summary>
         public long LastDispatchedRequestId { get; set; }
-
-        /// <summary>Mirror of <c>SubscribeResponse.OfflineTimeWindowTicks</c>; 0 when not mapped.</summary>
-        public long OfflineTimeWindowTicks { get; set; }
 
         /// <summary>Mirror of <c>SubscribeResponse.LastClientTimeTicks</c>; 0 when not mapped.</summary>
         public long LastClientTimeTicks { get; set; }

@@ -945,6 +945,75 @@ client's `OnStateRefreshed`.
 
 ---
 
+## Playing Offline (0.56.0+)
+
+Off by default. With `Offline` set, Optimistic and CrossOptimistic calls keep working without a network
+and are sent in order when it is back. With `Storage` they also survive closing the app:
+
+```csharp
+var client = new MetaClient(connection, serializer, new MetaClientOptions   // on the main thread
+{
+    PlayerId = playerId,
+    ClientAppVersion = Application.version,
+    Offline = new OfflineQueueOptions
+    {
+        Storage = new FileOfflineStorage(OfflineStoragePath.GetDefaultDirectory()),
+    }
+});
+
+// Starts at once from the data saved on the device and connects in the background.
+var boot = await client.StartOfflineFirstAsync();
+if (boot == OfflineConnectResult.NoOfflineCache ||
+    boot == OfflineConnectResult.RequiresOnlineDrainForUpgrade)
+    await client.ConnectAsync();   // first launch, or progress of the previous build to send first
+```
+
+`OfflineStoragePath` is in the `SharedMeta.Client.Config` assembly: add it to your asmdef references.
+
+1. **Allow it on the server.** Calls made offline then run at the time the player made them, up to this
+   long ago, so timers and energy come out as the player saw them. Set it on every silo of the cluster:
+
+```csharp
+services.Configure<EntityGrainOptions>(o => o.OfflineReplayWindow = TimeSpan.FromHours(24));
+```
+
+   Do not turn it off or forget it on a live game's server: a player who connects then loses the progress made offline and
+   not sent yet, and it cannot be restored. The game is told through
+   `IOfflineSyncListener.OnOfflineProgressRefused`.
+2. **Mark the methods `Idempotent = true`.** Only such calls are saved on the device, and the server
+   applies each of them once, however often it is sent.
+3. **Save when the app is paused**, online too:
+
+```csharp
+void OnApplicationPause(bool paused)
+{
+    if (paused) _ = client.SaveOfflineCheckpointsAsync();
+}
+
+void OnApplicationFocus(bool focused)
+{
+    if (focused && client.IsWaitingForNetwork) _ = client.TryReconnectNowAsync();
+}
+```
+
+4. **Show the state of the network.** `OnConnectionStatusChanged` reports `WaitingForNetwork` while the
+   client waits for it. Server calls (rewards, purchases) wait too, so show that instead of a frozen button.
+5. **Guard elapsed time** with `Math.Max(0, now - state.StartedAt)`. A call made offline can run after a
+   gift from the server or another player's move that has a later time.
+
+- Only `EntityScope.Private` states are saved by default. Rooms, clans and other shared entities stay in
+  memory.
+- After an app update the progress of the old build is sent first. If the server cannot take it,
+  `ConnectAsync` throws `OfflineWalDrainException` and the progress stays on the device. Let the player
+  decide whether to drop it with `DiscardOfflineProgressAsync()`.
+- `FileOfflineStorage` is not supported on WebGL.
+- The server has to be on 0.56 or newer; an older one counts as not allowing offline play.
+
+The Unity Expedition example plays offline: it saves on the device, starts without a network and
+disables the buttons that need the server.
+
+---
+
 ## Holding a Service Reference (`MetaRef<T>`, 0.40.0+)
 
 Do **not** cache an API client in a field or a DI singleton. Disconnecting an entity — and the

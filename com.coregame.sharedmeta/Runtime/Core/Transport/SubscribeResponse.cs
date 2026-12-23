@@ -70,24 +70,18 @@ namespace SharedMeta.Core.Transport
         [Id(14), Key(14)] public long LastDispatchedRequestId { get; set; }
 
         /// <summary>
-        /// Effective <c>[OfflineReplay]</c> historical time window in ticks for this entity.
-        /// 0 when historical offline replay is disabled (or server does not support it).
-        /// </summary>
-        [Id(15), Key(15)] public long OfflineTimeWindowTicks { get; set; }
-
-        /// <summary>
         /// True when <see cref="Success"/> is false due to a permanent server-side rejection
         /// (access denied, unknown entity/state type, or incompatible feature/schema) rather than a
         /// transient failure (re-handshake required, Orleans timeout, silo restart, storage error).
         /// Clients must only drop persisted offline WAL entries when this flag (or
         /// <see cref="FeatureRequirement"/>) is set; transient failures keep the WAL intact for retry.
         /// </summary>
-        [Id(16), Key(16)] public bool IsPermanentFailure { get; set; }
+        [Id(15), Key(15)] public bool IsPermanentFailure { get; set; }
 
         /// <summary>See <see cref="SubscriptionResult.LastClientTimeTicks"/>.</summary>
-        [Id(17), Key(17)] public long LastClientTimeTicks { get; set; }
+        [Id(16), Key(16)] public long LastClientTimeTicks { get; set; }
 
         /// <summary>See <see cref="SubscriptionResult.AppliedCrossCalls"/>.</summary>
-        [Id(18), Key(18)] public AppliedCrossCalls? AppliedCrossCalls { get; set; }
+        [Id(17), Key(17)] public AppliedCrossCalls? AppliedCrossCalls { get; set; }
     }
 }

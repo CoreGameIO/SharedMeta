@@ -58,6 +58,36 @@ public class RpcErrorKindTests
         await superseded.Task.WaitAsync(TimeSpan.FromSeconds(5));
     }
 
+    [Theory(Timeout = 30_000)]
+    [InlineData("Session superseded by new connection", true)]
+    [InlineData("An answer from superseded_quests was lost", false)]
+    public async Task SessionTerminated_IsATakeoverOnlyWhenTheReasonStartsSo(string reason, bool takeover)
+    {
+        var (client, conn, _) = await ConnectAsync();
+        await using var __ = client;
+        string? superseded = null;
+        client.OnSessionSuperseded += r => superseded = r;
+
+        conn.Terminate(reason);
+
+        Assert.Equal(takeover ? reason : null, superseded);
+        await Task.Delay(300);
+        Assert.Equal(!takeover, client.IsSessionConnected);
+    }
+
+    // Nobody calls ProcessPendingBroadcasts here, so the health check that resends slow calls never runs.
+    [Fact(Timeout = 30_000)]
+    public async Task FirstSendFailedOverLiveConnection_IsSentAgain()
+    {
+        var (client, conn, api) = await ConnectAsync();
+        await using var _ = client;
+
+        conn.FailNextRpcWith(new HttpRequestException("request timed out"));
+        await api.BumpReplaceAsync(1).WaitAsync(TimeSpan.FromSeconds(15));
+
+        Assert.Equal(0, ((ClientDispatcher)client.Dispatcher).PendingRequestCount);
+    }
+
     private async Task<(MetaClient Client, ScriptedRpcConnection Conn, ForcePatchFixtureServiceApiClient Api)> ConnectAsync()
     {
         var server = new InProcessServer(_fixture.CreateHandlerFactory());
@@ -78,16 +108,19 @@ public class RpcErrorKindTests
     private sealed class ScriptedRpcConnection : IConnection
     {
         private readonly IConnection _inner;
-        private SessionResponse? _nextRpc;
+        private Task<SessionResponse>? _nextRpc;
+        private Action<string>? _onSessionTerminated;
 
         public ScriptedRpcConnection(IConnection inner) => _inner = inner;
 
-        public void RespondNextRpcWith(SessionResponse response) => _nextRpc = response;
+        public void RespondNextRpcWith(SessionResponse response) => _nextRpc = Task.FromResult(response);
+        public void FailNextRpcWith(Exception error) => _nextRpc = Task.FromException<SessionResponse>(error);
+        public void Terminate(string reason) => _onSessionTerminated?.Invoke(reason);
 
         public Task<SessionResponse> RpcCallAsync(RpcCallRequest request)
         {
             if (Interlocked.Exchange(ref _nextRpc, null) is { } scripted)
-                return Task.FromResult(scripted);
+                return scripted;
             return _inner.RpcCallAsync(request);
         }
 
@@ -131,8 +164,8 @@ public class RpcErrorKindTests
         }
         public event Action<string>? OnSessionTerminated
         {
-            add => _inner.OnSessionTerminated += value;
-            remove => _inner.OnSessionTerminated -= value;
+            add { _inner.OnSessionTerminated += value; _onSessionTerminated += value; }
+            remove { _inner.OnSessionTerminated -= value; _onSessionTerminated -= value; }
         }
         public event Action<string>? OnRequireSessionReconnect
         {

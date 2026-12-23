@@ -70,6 +70,9 @@ public class ExpeditionUIGenerator : MonoBehaviour
     private Text _debugLossLabel;
 #endif
 
+    // Their calls wait for the server, and a wait blocks the whole game.
+    private Button[] _serverButtons;
+
     // D-Pad buttons
     private Button _btnUp;
     private Button _btnDown;
@@ -80,6 +83,13 @@ public class ExpeditionUIGenerator : MonoBehaviour
     void Awake()
     {
         GenerateUI();
+    }
+
+    void Update()
+    {
+        // Polled: the session comes and goes without a state update.
+        foreach (var button in _serverButtons)
+            button.interactable = gameManager.IsOnline;
     }
 
     void OnEnable()
@@ -282,6 +292,12 @@ public class ExpeditionUIGenerator : MonoBehaviour
         brokenButton.onClick.AddListener(() => OnGenerationModeChosen(ExpeditionGameManager.GenerationMode.Broken));
 
         _generationChoicePanel.SetActive(false);
+
+        _serverButtons = new[]
+        {
+            _abandonButton, _sendGiftButton, _newExpeditionButton,
+            _serverReplaceButton, _optimisticButton, brokenButton, _desyncToggleBtn,
+        };
 
         // D-Pad for touch/click control (right side)
         CreateDPad(canvasGo.transform);

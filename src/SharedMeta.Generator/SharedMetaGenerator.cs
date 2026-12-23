@@ -102,19 +102,6 @@ namespace SharedMeta.Generator
                 }
             });
 
-            // [OfflineReplay] scope check on state classes: compile-time error on Shared/Global.
-            var offlineReplayPipeline = context.SyntaxProvider.ForAttributeWithMetadataName(
-                "SharedMeta.Core.OfflineReplayAttribute",
-                predicate: static (node, _) => node is Microsoft.CodeAnalysis.CSharp.Syntax.ClassDeclarationSyntax,
-                transform: static (ctx, _) => ctx.TargetSymbol as INamedTypeSymbol
-            ).Where(static symbol => symbol != null);
-
-            context.RegisterSourceOutput(offlineReplayPipeline, (spc, symbol) =>
-            {
-                foreach (var diagnostic in OfflineReplayScopeValidator.Validate(symbol!))
-                    spc.ReportDiagnostic(diagnostic);
-            });
-
             // [MetaServiceContract] → awaitable mirror, emitted into the contract's own assembly
             // so framework code that cannot reference the game still has a typed entry point.
             var contractPipeline = context.SyntaxProvider.ForAttributeWithMetadataName(
