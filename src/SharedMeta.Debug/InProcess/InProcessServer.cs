@@ -12,6 +12,7 @@ namespace SharedMeta.Debug.InProcess
     {
         private readonly IMetaConnectionHandlerFactory _handlerFactory;
         private readonly IConfigDownloadUrlResolver? _configUrlResolver;
+        private readonly IConfigVersionResolutionSource? _configVersionSource;
         private readonly Dictionary<string, InProcessConnectionState> _connections = new();
         private readonly object _lock = new();
 
@@ -20,10 +21,11 @@ namespace SharedMeta.Debug.InProcess
         /// </summary>
         public FailureSimulationSettings FailureSettings { get; } = new();
 
-        public InProcessServer(IMetaConnectionHandlerFactory handlerFactory, IConfigDownloadUrlResolver? configUrlResolver = null)
+        public InProcessServer(IMetaConnectionHandlerFactory handlerFactory, IConfigDownloadUrlResolver? configUrlResolver = null, IConfigVersionResolutionSource? configVersionSource = null)
         {
             _handlerFactory = handlerFactory ?? throw new ArgumentNullException(nameof(handlerFactory));
             _configUrlResolver = configUrlResolver;
+            _configVersionSource = configVersionSource;
         }
 
         /// <summary>
@@ -66,122 +68,15 @@ namespace SharedMeta.Debug.InProcess
                 _connections.Remove(connectionId);
             }
 
-            await state.Handler.OnDisconnectedAsync();
-            state.Handler.Dispose();
-        }
-
-        /// <summary>
-        /// Internal: Handle session connect request.
-        /// </summary>
-        internal Task<SessionConnectResponse> SessionConnectAsync(string connectionId, SessionConnectRequest request)
-        {
-            var handler = GetHandler(connectionId);
-            return handler.SessionConnectAsync(request);
-        }
-
-        /// <summary>
-        /// Internal: Phase-2 signature registration (0.22.0+).
-        /// </summary>
-        internal Task<RegisterClientSignatureResponse> RegisterClientSignatureAsync(string connectionId, RegisterClientSignatureRequest request)
-        {
-            var handler = GetHandler(connectionId);
-            return handler.RegisterClientSignatureAsync(request);
-        }
-
-        /// <summary>
-        /// Internal: Handle subscribe request.
-        /// </summary>
-        internal Task<SubscribeResponse> SubscribeAsync(string connectionId, SubscribeRequest request)
-        {
-            var handler = GetHandler(connectionId);
-            return handler.SubscribeAsync(request);
-        }
-
-        /// <summary>
-        /// Internal: Handle unsubscribe request.
-        /// </summary>
-        internal Task<UnsubscribeResponse> UnsubscribeAsync(string connectionId, UnsubscribeRequest request)
-        {
-            var handler = GetHandler(connectionId);
-            return handler.UnsubscribeAsync(request);
-        }
-
-        /// <summary>
-        /// Internal: Handle RPC call request.
-        /// Returns SessionResponse with result and session-level sequence number.
-        /// </summary>
-        internal Task<SessionResponse> RpcCallAsync(string connectionId, RpcCallRequest request)
-        {
-            var handler = GetHandler(connectionId);
-            return handler.RpcCallAsync(request);
-        }
-
-        /// <summary>
-        /// Internal: Handle query call request (no subscription required).
-        /// </summary>
-        internal Task<QueryCallResponse> QueryCallAsync(string connectionId, QueryCallRequest request)
-        {
-            var handler = GetHandler(connectionId);
-            return handler.QueryCallAsync(request);
-        }
-
-        /// <summary>
-        /// Internal: Handle signal call request (fire-and-forget, no response).
-        /// Completes as soon as the handler accepts the call; server execution is tracked
-        /// independently on the entity grain side.
-        /// </summary>
-        internal Task SignalCallAsync(string connectionId, SignalCallRequest request)
-        {
-            var handler = GetHandler(connectionId);
-            return handler.SignalCallAsync(request);
-        }
-
-        internal Task<DesyncReportResponse> SendDesyncReportAsync(string connectionId, DesyncReportRequest request)
-        {
-            var handler = GetHandler(connectionId);
-            return handler.SendDesyncReportAsync(request);
-        }
-
-        internal Task<DebugOptionsResponse> SetDebugOptionsAsync(string connectionId, DebugOptionsRequest request)
-        {
-            var handler = GetHandler(connectionId);
-            return handler.SetDebugOptionsAsync(request);
-        }
-
-        /// <summary>
-        /// Internal: Handle graceful disconnect request.
-        /// </summary>
-        internal async Task GracefulDisconnectAsync(string connectionId)
-        {
-            var handler = GetHandler(connectionId);
-            await handler.GracefulDisconnectAsync();
-        }
-
-        /// <summary>
-        /// Internal: Handle acknowledge sequence request.
-        /// </summary>
-        internal Task<AcknowledgeResponse> AcknowledgeSequenceAsync(string connectionId, AcknowledgeRequest request)
-        {
-            var handler = GetHandler(connectionId);
-            return handler.AcknowledgeSequenceAsync(request);
-        }
-
-        /// <summary>
-        /// Internal: Handle get config download URL request.
-        /// Resolved via IConfigDownloadUrlResolver (DI) — does not go through the grain chain.
-        /// </summary>
-        internal Task<ConfigDownloadUrlResponse> GetConfigDownloadUrlAsync(string connectionId, ConfigDownloadUrlRequest request)
-        {
-            try
+            // Away from the caller's thread: a client's UI thread may be gone before the server is done.
+            await Task.Run(async () =>
             {
-                var url = _configUrlResolver?.GetDownloadUrl(request.ConfigTypeName, new Core.MetaConfigVersion(request.ConfigMajorVersion, request.ConfigMinorVersion, request.ConfigPatchVersion));
-                return Task.FromResult(new ConfigDownloadUrlResponse { Success = true, DownloadUrl = url });
-            }
-            catch (Exception ex)
-            {
-                return Task.FromResult(new ConfigDownloadUrlResponse { Success = false, Error = ex.Message });
-            }
+                await state.Handler.OnDisconnectedAsync();
+                state.Handler.Dispose();
+            });
         }
+
+        internal IMetaHub HubFor(string connectionId) => new Hub(this, connectionId);
 
         private IMetaConnectionHandler GetHandler(string connectionId)
         {
@@ -218,6 +113,30 @@ namespace SharedMeta.Debug.InProcess
             {
                 return _connections.Keys.ToList();
             }
+        }
+
+        // Finds the handler for each call: a connection that connects again gets another one.
+        private sealed class Hub(InProcessServer server, string connectionId) : IMetaHub
+        {
+            private IMetaConnectionHandler Handler => server.GetHandler(connectionId);
+
+            public Task<SessionConnectResponse> SessionConnect(SessionConnectRequest request) => Handler.SessionConnectAsync(request);
+            public Task<RegisterClientSignatureResponse> RegisterClientSignature(RegisterClientSignatureRequest request) => Handler.RegisterClientSignatureAsync(request);
+            public Task<SubscribeResponse> Subscribe(SubscribeRequest request) => Handler.SubscribeAsync(request);
+            public Task<UnsubscribeResponse> Unsubscribe(UnsubscribeRequest request) => Handler.UnsubscribeAsync(request);
+            public Task<SessionResponse> RpcCall(RpcCallRequest request) => Handler.RpcCallAsync(request);
+            public Task<QueryCallResponse> QueryCall(QueryCallRequest request) => Handler.QueryCallAsync(request);
+            public Task SignalCall(SignalCallRequest request) => Handler.SignalCallAsync(request);
+            public Task<AcknowledgeResponse> AcknowledgeSequence(AcknowledgeRequest request) => Handler.AcknowledgeSequenceAsync(request);
+            public Task<DebugOptionsResponse> SetDebugOptions(DebugOptionsRequest request) => Handler.SetDebugOptionsAsync(request);
+            public Task<DesyncReportResponse> SendDesyncReport(DesyncReportRequest request) => Handler.SendDesyncReportAsync(request);
+            public Task GracefulDisconnect() => Handler.GracefulDisconnectAsync();
+
+            public Task<ConfigDownloadUrlResponse> GetConfigDownloadUrl(ConfigDownloadUrlRequest request)
+                => Task.FromResult(server._configUrlResolver.Answer(request));
+
+            public Task<ResolveStatelessConfigVersionResponse> ResolveStatelessConfigVersion(ResolveStatelessConfigVersionRequest request)
+                => Task.FromResult(server._configVersionSource.Answer(request));
         }
 
         private class InProcessConnectionState

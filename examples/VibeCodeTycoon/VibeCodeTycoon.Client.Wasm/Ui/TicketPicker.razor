@@ -1,0 +1,44 @@
+@inherits GameComponent
+
+<Dialog Title="@($"{L.Ui("panelTickets")}: {Place(Index)}")" OnClose="OnClose" Class="tickets">
+    @if (Desk is { Status: DeskStatus.Idle, AgentId: > 0 })
+    {
+        @foreach (var ticket in C.Tickets.Where(t => StudioRules.IsTicketUnlocked(State, t)).Reverse())
+        {
+            var q = StudioRules.Quote(State, C, Desk, ticket, Now);
+            <button class="ticket" data-ticket="@ticket.Id" disabled="@(Tokens < q.TokenCost)" @onclick="() => OnStart.InvokeAsync(ticket.Id)">
+                <span class="ticket-main">
+                    <b>#@ticket.Id @L[ticket.Name] <small>@L.Ui("labelTier") @ticket.Tier</small></b>
+                    <span>@L[ticket.Desc]</span>
+                    @if (ticket.Tier > C.Model(Desk.ModelId)!.MaxTier) { <span class="bad">@L.Ui("adviceTooHard")</span> }
+                    <span class="chips">
+                        @foreach (var id in ticket.ReqMcpIds)
+                        {
+                            var ok = State.Mcps[id - 1].Level > 0 && !StudioRules.IsStalled(State.Mcps[id - 1], Now);
+                            <i class="chip @(ok ? "ok" : "missing")">@L[C.Mcp(id)!.Name]</i>
+                        }
+                    </span>
+                </span>
+                <span class="ticket-numbers mono">
+                    <b>+@ticket.FeaturesValue @L.Pick("фич.", "feat")</b>
+                    <b>$@q.Pay</b>
+                    <span class="@(Tokens < q.TokenCost ? "bad" : "")">@q.TokenCost @L.Pick("ток.", "tok")</span>
+                    <span>@q.DurationSec@L.Pick("с", "s")</span>
+                    <span class="@(q.RiskPct >= 25 ? "bad" : "")">@L.Pick("риск", "risk") @q.RiskPct%</span>
+                </span>
+            </button>
+        }
+        @if (C.Tickets.FirstOrDefault(t => !StudioRules.IsTicketUnlocked(State, t)) is { } locked)
+        {
+            <p class="muted"><Icon Name="lock" /> @L[locked.Name]: @L.Pick("нужно фич —", "features needed:") @locked.UnlockFeatures</p>
+        }
+    }
+</Dialog>
+
+@code {
+    [Parameter] public int Index { get; set; }
+    [Parameter] public EventCallback OnClose { get; set; }
+    [Parameter] public EventCallback<int> OnStart { get; set; }
+
+    private DeskState Desk => State.Desks[Index];
+}

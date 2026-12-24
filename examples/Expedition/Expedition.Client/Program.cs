@@ -93,6 +93,8 @@ var client = new MetaClient(
         Diagnostics = new ConsoleDesyncDiagnostics(),
         ModeProvider = modeProvider,
         ClientSignature = GameServiceDiscoveryBase.ClientSignature,
+        // The player goes on without a network: moves are kept in memory and sent when it is back.
+        Offline = new OfflineQueueOptions(),
     }
 );
 Console.WriteLine($"Client app version: {clientAppVersion}");
@@ -115,6 +117,7 @@ client.Resolver.RegisterAllServices();
 string connectionStatusMessage = "";
 bool connectionFailed = false;
 bool sessionSuperseded = false;
+bool sessionRestarted = false;
 
 client.Dispatcher.OnConnectionStatusChanged += (status, detail) =>
 {
@@ -126,8 +129,13 @@ client.Dispatcher.OnConnectionStatusChanged += (status, detail) =>
         case ConnectionStatus.Reconnected:
             connectionStatusMessage = "Reconnected! Restoring session...";
             break;
+        case ConnectionStatus.WaitingForNetwork:
+            connectionStatusMessage = "No network. Go on playing, moves are sent when it is back.";
+            break;
         case ConnectionStatus.Connected:
             connectionStatusMessage = "";
+            // The server lost the session. The client has a new one with nothing open in it.
+            if (detail == "Session restarted") sessionRestarted = true;
             break;
         case ConnectionStatus.Failed:
             connectionStatusMessage = $"Connection failed: {detail}. Press Q to exit.";
@@ -163,10 +171,11 @@ Console.WriteLine("Connecting to server...");
 await client.ConnectAsync();
 Console.WriteLine($"Connected! PlayerId: {client.PlayerId}");
 
-// Outer loop: restart game session on supersede
+// Outer loop: opens the game again after a supersede or a lost session
 while (true)
 {
     sessionSuperseded = false;
+    sessionRestarted = false;
     connectionFailed = false;
     connectionStatusMessage = "";
 
@@ -179,9 +188,8 @@ while (true)
     {
         Console.WriteLine($"\nGame error: {ex.Message}");
         Console.Error.WriteLine(ex);
-        if (sessionSuperseded)
+        if (sessionSuperseded || sessionRestarted)
         {
-            // Session was superseded during gameplay — restart
             shouldRestart = true;
         }
         else
@@ -198,7 +206,8 @@ while (true)
         break;
     }
 
-    // Restart session
+    if (sessionRestarted) continue;
+
     Console.WriteLine("Restarting session...");
     try
     {
@@ -251,6 +260,8 @@ async Task<bool> RunGameAsync()
             reactiveNeedsRender = false;
         }
 
+        if (sessionRestarted) return true;
+
         // Session superseded — only accept R (restart) or Q (quit)
         if (sessionSuperseded)
         {
@@ -274,8 +285,14 @@ async Task<bool> RunGameAsync()
             continue;
         }
 
-        var expState = client.GetState<ExpeditionState>(expeditionEntityId);
-        var profileState = client.GetProfileState();
+        // Nothing is open while the client replaces a lost session
+        if (!client.TryGetState<ExpeditionState>(expeditionEntityId, out var expState)
+            || !client.TryGetState<ProfileState>(client.PlayerId, out var profileState))
+        {
+            if (Console.KeyAvailable && Console.ReadKey(true).Key == ConsoleKey.Q) return false;
+            await Task.Delay(33);
+            continue;
+        }
 
         // Render when state may have changed
         if (needsRender)

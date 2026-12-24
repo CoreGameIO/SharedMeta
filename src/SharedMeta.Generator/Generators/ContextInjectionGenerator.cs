@@ -257,7 +257,7 @@ namespace SharedMeta.Generator.Generators
             GenerateEntityCallerInterface(sb, depInterface, consumerNamespace, surface, compilation);
             GenerateEntityRecorderClass(sb, depInterface, consumerNamespace, serializer, compilation, surface);
             GenerateEntityReplayerClass(sb, depInterface, consumerNamespace, surface);
-            GenerateLocalEntityCallerClass(sb, depInterface, consumerNamespace, "", surface, compilation);
+            GenerateLocalEntityCallerClass(sb, depInterface, serializer, surface, compilation);
             GenerateSiblingCallerClass(sb, depInterface, surface);
             sb.AppendLine("}");
             return sb.ToString();
@@ -822,14 +822,14 @@ namespace SharedMeta.Generator.Generators
 
         private static bool IsNotificationMode(IMethodSymbol method) => Utilities.NotificationSync.IsNotification(method);
 
-        private static void EmitEmptyNotificationSync(StringBuilder sb, IMethodSymbol method, string interfaceFqn, string parameters,
-            IReadOnlyList<IMethodSymbol> surface)
+        private static void EmitNotificationSync(StringBuilder sb, IMethodSymbol method, string interfaceFqn, string parameters,
+            IReadOnlyList<IMethodSymbol> surface, string body)
         {
             var syncName = Utilities.NotificationSync.For(method, surface, out var collides);
             if (syncName == null || collides) return;
             sb.AppendLine();
             sb.AppendLine($"        [global::SharedMeta.Core.GeneratedFromMetaMethod(typeof(global::{interfaceFqn}), \"{method.Name}\")]");
-            sb.AppendLine($"        public void {syncName}({parameters}) {{ }}");
+            sb.AppendLine($"        public void {syncName}({parameters}) {body}");
         }
 
         // Canonical Mode = Query or the legacy Query = true flag.
@@ -1090,7 +1090,7 @@ namespace SharedMeta.Generator.Generators
                 sb.AppendLine("        {");
                 sb.AppendLine("            return System.Threading.Tasks.Task.CompletedTask;");
                 sb.AppendLine("        }");
-                EmitEmptyNotificationSync(sb, method, interfaceFqn, parameters, surface);
+                EmitNotificationSync(sb, method, interfaceFqn, parameters, surface, "{ }");
                 return;
             }
 
@@ -1139,7 +1139,7 @@ namespace SharedMeta.Generator.Generators
         /// Generate local entity caller class for CrossOptimistic mode.
         /// Executes methods locally on the target entity's state and records results.
         /// </summary>
-        private static void GenerateLocalEntityCallerClass(StringBuilder sb, INamedTypeSymbol interfaceSymbol, string containingNamespace, string callerStateTypeName, IReadOnlyList<IMethodSymbol> surface, Compilation? compilation)
+        private static void GenerateLocalEntityCallerClass(StringBuilder sb, INamedTypeSymbol interfaceSymbol, DetectedSerializer serializer, IReadOnlyList<IMethodSymbol> surface, Compilation? compilation)
         {
             var interfaceName = interfaceSymbol.Name;
             var interfaceFqn = interfaceSymbol.ToDisplayString();
@@ -1178,6 +1178,7 @@ namespace SharedMeta.Generator.Generators
             if (targetStateType == null) return;
 
             var implNamespace = interfaceSymbol.ContainingNamespace.ToDisplayString();
+            var triggersByMethod = ServerDispatcherGenerator.CollectTriggers(interfaceSymbol, ImplLocator.Find(interfaceSymbol, compilation));
 
             sb.AppendLine();
             sb.AppendLine($"    /// <summary>");
@@ -1201,7 +1202,8 @@ namespace SharedMeta.Generator.Generators
             {
                 if (member.MethodKind == MethodKind.Ordinary)
                 {
-                    GenerateLocalEntityCallerMethod(sb, member, interfaceName, interfaceFqn, baseName, targetStateType, implNamespace, ImplLocator.FullName(interfaceSymbol, compilation), compilation, surface);
+                    triggersByMethod.TryGetValue(member.Name, out var triggers);
+                    GenerateLocalEntityCallerMethod(sb, member, interfaceName, interfaceFqn, targetStateType, implNamespace, ImplLocator.FullName(interfaceSymbol, compilation), serializer, triggers, compilation, surface);
                 }
             }
 
@@ -1209,7 +1211,8 @@ namespace SharedMeta.Generator.Generators
         }
 
         private static void GenerateLocalEntityCallerMethod(StringBuilder sb, IMethodSymbol method,
-            string interfaceName, string interfaceFqn, string baseName, string targetStateType, string implNamespace, string implFullName,
+            string interfaceName, string interfaceFqn, string targetStateType, string implNamespace, string implFullName,
+            DetectedSerializer serializer, List<ServerDispatcherGenerator.TriggerInfo>? triggers,
             Compilation? compilation, IReadOnlyList<IMethodSymbol> surface)
         {
             var methodName = method.Name;
@@ -1221,7 +1224,8 @@ namespace SharedMeta.Generator.Generators
             var (isAsync, innerType, _) = ParseReturnType(method.ReturnType);
 
             // Not predicted locally: the caller observes nothing from a OneWay call, and the
-            // target's own subscribers get its broadcast from the server.
+            // target's own subscribers get its broadcast from the server. The server still counts it
+            // among the caller's cross-entity calls.
             if (IsNotificationMode(method))
             {
                 var notifyMethodName = AsyncMethodName(methodName);
@@ -1229,9 +1233,10 @@ namespace SharedMeta.Generator.Generators
                 sb.AppendLine($"        [global::SharedMeta.Core.GeneratedFromMetaMethod(typeof(global::{interfaceFqn}), \"{methodName}\")]");
                 sb.AppendLine($"        public System.Threading.Tasks.Task {notifyMethodName}({parameters})");
                 sb.AppendLine("        {");
+                sb.AppendLine("            MetaContextAccessor.Current?.NextCrossCallPath();");
                 sb.AppendLine("            return System.Threading.Tasks.Task.CompletedTask;");
                 sb.AppendLine("        }");
-                EmitEmptyNotificationSync(sb, method, interfaceFqn, parameters, surface);
+                EmitNotificationSync(sb, method, interfaceFqn, parameters, surface, $"=> _ = {notifyMethodName}({callArgs});");
                 return;
             }
 
@@ -1292,6 +1297,17 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine($"        public {asyncReturnType} {asyncMethodName}({parameters})");
             sb.AppendLine("        {");
 
+            sb.AppendLine("            var prevCtx = MetaContextAccessor.Current;");
+            sb.AppendLine("            var __path = prevCtx?.NextCrossCallPath();");
+            // As on the server: the caller boxes the argument in its own context, the target unboxes
+            // it in its own. Passing the object straight through ran the target on a value the
+            // server's target never saw.
+            GenerateArgumentPacking(sb, method.Parameters, paramNames, serializer, compilation, fromContext: false);
+            sb.AppendLine($"            if (prevCtx?.CrossCallReplay != null && prevCtx.CrossCallReplay.TryGetResult(__path!, _entityId, typeof({targetStateType}).FullName!, {methodIdConst}, argsBytes, out {(innerType != null ? "var __known" : "_")}))");
+            sb.AppendLine(innerType != null
+                ? $"                return Task.FromResult<{innerType}>(__known.IsEmpty ? default! : _resolver.Serializer.Unpack<{innerType}>(__known)!);"
+                : "                return Task.CompletedTask;");
+
             // Check subscription synchronously — no network calls allowed.
             // If not subscribed, silently return default. The CrossOptimistic method
             // continues execution — other cross-entity calls to subscribed entities still work.
@@ -1318,13 +1334,7 @@ namespace SharedMeta.Generator.Generators
             // The target's context mirrors what its grain uses on the server: its own entity id,
             // configs and randoms (advanced here as the grain advances them), the caller's identity
             // and time, siblings of the target's state.
-            sb.AppendLine("            var prevCtx = MetaContextAccessor.Current;");
-            // As on the server: the caller boxes the argument in its own context, the target unboxes
-            // it in its own. Passing the object straight through ran the target on a value the
-            // server's target never saw.
             var localTransforms = TransformerAnalysis.Analyze(method.Parameters, compilation);
-            foreach (var t in localTransforms.Where(t => t.Transformed))
-                sb.AppendLine($"            var {t.WireLocal} = {TransformerAnalysis.BoxExpr(t, Identifiers.Escape(t.Name), TransformScope.Ambient)};");
             sb.AppendLine($"            var ctx = new CrossOptimisticMetaContext<{targetStateType}>(state, _resolver.Serializer);");
             sb.AppendLine("            ctx.CrossEntityResolver = _resolver;");
             sb.AppendLine("            ctx.EntityId = _entityId;");
@@ -1333,6 +1343,8 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("            ctx.ServerTimeTicks = prevCtx?.ServerTimeTicks ?? 0;");
             sb.AppendLine("            ctx.Log = prevCtx?.Log ?? global::Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance;");
             sb.AppendLine("            ctx.CrossEntityResults = prevCtx?.CrossEntityResults;");
+            sb.AppendLine("            ctx.CrossCallPath = __path;");
+            sb.AppendLine("            ctx.CrossCallReplay = prevCtx?.CrossCallReplay;");
             sb.AppendLine($"            _resolver.PrepareTargetContext(_entityId, typeof({targetStateType}).FullName!, ctx);");
             sb.AppendLine("            MetaContextAccessor.Current = ctx;");
             sb.AppendLine("            try");
@@ -1355,7 +1367,7 @@ namespace SharedMeta.Generator.Generators
                 {
                     sb.AppendLine($"                var result = service.{methodName}({callArgs});");
                 }
-                sb.AppendLine($"                global::SharedMeta.Core.CrossEntityLocalResult.Record(prevCtx, _entityId, typeof({targetStateType}).FullName!, {methodIdConst}, \"{interfaceName}\", \"{methodAlias}\", {resultTypeOf}, result);");
+                EmitRecordAndTriggers("result");
                 sb.AppendLine($"                return Task.FromResult(result);");
             }
             else
@@ -1368,7 +1380,7 @@ namespace SharedMeta.Generator.Generators
                 {
                     sb.AppendLine($"                service.{methodName}({callArgs});");
                 }
-                sb.AppendLine($"                global::SharedMeta.Core.CrossEntityLocalResult.Record(prevCtx, _entityId, typeof({targetStateType}).FullName!, {methodIdConst}, \"{interfaceName}\", \"{methodAlias}\", null, null);");
+                EmitRecordAndTriggers("null");
                 sb.AppendLine("                return Task.CompletedTask;");
             }
 
@@ -1378,17 +1390,34 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("                MetaContextAccessor.Current = prevCtx;");
             sb.AppendLine("            }");
             sb.AppendLine("        }");
+
+            void EmitRecordAndTriggers(string resultExpr)
+            {
+                sb.AppendLine($"                var __record = global::SharedMeta.Core.CrossEntityLocalResult.Create(ctx, typeof({targetStateType}).FullName!, {methodIdConst}, argsBytes, \"{interfaceName}\", \"{methodAlias}\", {resultTypeOf}, {resultExpr});");
+                // The target's grain runs them as part of the call, and this client gets no broadcast of it.
+                // Conditions are all evaluated before any trigger runs, as the server dispatcher does.
+                for (int i = 0; i < (triggers?.Count ?? 0); i++)
+                    sb.AppendLine($"                var __trigger{i} = {(string.IsNullOrEmpty(triggers![i].Condition) ? "true" : $"service.{triggers[i].Condition}()")};");
+                for (int i = 0; i < (triggers?.Count ?? 0); i++)
+                    sb.AppendLine($"                if (__trigger{i}) service.{triggers![i].TriggerMethodName}(){(triggers[i].IsAwaitable ? ".GetAwaiter().GetResult()" : "")};");
+                sb.AppendLine("                ctx.CrossEntityResults?.Add(__record);");
+            }
         }
 
         /// <summary>
         /// Generate argument packing code based on serializer type.
         /// </summary>
+        /// <param name="fromContext">
+        /// Take pooled writers from the server's record context, which keep the bytes until the call
+        /// returns. False: the bytes are kept longer, and there is only a resolver to ask.
+        /// </param>
         private static void GenerateArgumentPacking(
             StringBuilder sb,
             System.Collections.Immutable.ImmutableArray<IParameterSymbol> parameters,
             List<string> paramNames,
             DetectedSerializer serializer,
-            Compilation? compilation)
+            Compilation? compilation,
+            bool fromContext = true)
         {
             // The target grain's dispatcher unboxes whatever the compilation says is transformed —
             // it has no way to know a cross-entity hop wrote the argument instead of a client.
@@ -1415,7 +1444,9 @@ namespace SharedMeta.Generator.Generators
                     // Multiple parameters: serialize sequentially into the context's reusable
                     // buffer writer (cleared on each Acquire — no per-call allocation). The
                     // terminal ToArray copies for Orleans CallEntityAsync's byte[] signature.
-                    sb.AppendLine("            var buffer = (System.Buffers.ArrayBufferWriter<byte>)_context.AcquireArgsBufferWriter();");
+                    sb.AppendLine(fromContext
+                        ? "            var buffer = (System.Buffers.ArrayBufferWriter<byte>)_context.AcquireArgsBufferWriter();"
+                        : "            var buffer = new System.Buffers.ArrayBufferWriter<byte>();");
                     foreach (var paramName in paramNames)
                     {
                         sb.AppendLine($"            MemoryPackSerializer.Serialize(buffer, {paramName});");
@@ -1430,12 +1461,16 @@ namespace SharedMeta.Generator.Generators
                 // Pool-cached writer from the context — no `using`, no allocation per call.
                 // Complete() ROM stays valid until the next AcquireWriter on this context
                 // (long enough for the awaited cross-entity call).
-                sb.AppendLine("            var writer = _context.AcquireWriter();");
+                sb.AppendLine(fromContext
+                    ? "            var writer = _context.AcquireWriter();"
+                    : "            using var writer = _resolver.Serializer.CreateWriter();");
                 foreach (var paramName in paramNames)
                 {
                     sb.AppendLine($"            writer.Write({paramName});");
                 }
-                sb.AppendLine("            System.ReadOnlyMemory<byte> argsBytes = writer.Complete();");
+                sb.AppendLine(fromContext
+                    ? "            System.ReadOnlyMemory<byte> argsBytes = writer.Complete();"
+                    : "            var argsBytes = writer.Complete().ToArray();");
             }
         }
 

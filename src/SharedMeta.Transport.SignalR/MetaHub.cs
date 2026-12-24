@@ -189,51 +189,14 @@ namespace SharedMeta.Transport.SignalR
         /// Resolved via IConfigDownloadUrlResolver (DI) — does not go through the grain chain.
         /// </summary>
         public Task<ConfigDownloadUrlResponse> GetConfigDownloadUrl(ConfigDownloadUrlRequest request)
-        {
-            try
-            {
-                // 0.26.4 bug-fix: include request.ConfigPatchVersion. Pre-fix the patch was
-                // dropped, so a client asking for v0.1.870 ended up calling
-                // resolver.GetDownloadUrl(..., 0.1.0) — yielding /meta/config/{state}/0.1.0
-                // and downloading stale bytes. Same fix landed in HttpPollingEndpoints + MuxHub.
-                var url = _configUrlResolver?.GetDownloadUrl(
-                    request.ConfigTypeName,
-                    new Core.MetaConfigVersion(request.ConfigMajorVersion, request.ConfigMinorVersion, request.ConfigPatchVersion));
-                return Task.FromResult(new ConfigDownloadUrlResponse { Success = true, DownloadUrl = url });
-            }
-            catch (Exception ex)
-            {
-                return Task.FromResult(new ConfigDownloadUrlResponse { Success = false, Error = ex.Message });
-            }
-        }
+            => Task.FromResult(_configUrlResolver.Answer(request));
 
         /// <summary>
         /// Resolve the config version a [StatelessMetaService] should use for this client.
         /// Resolved via IConfigVersionResolutionSource (DI) — no entity, no grain chain.
         /// </summary>
         public Task<ResolveStatelessConfigVersionResponse> ResolveStatelessConfigVersion(ResolveStatelessConfigVersionRequest request)
-        {
-            try
-            {
-                var version = _configVersionSource?.ResolveVersion(request.ConfigTypeName, request.ClientAppVersion);
-                if (version == null)
-                {
-                    return Task.FromResult(new ResolveStatelessConfigVersionResponse { Success = true, Found = false });
-                }
-                return Task.FromResult(new ResolveStatelessConfigVersionResponse
-                {
-                    Success = true,
-                    Found = true,
-                    Major = version.Value.Major,
-                    Minor = version.Value.Minor,
-                    Patch = version.Value.Patch,
-                });
-            }
-            catch (Exception ex)
-            {
-                return Task.FromResult(new ResolveStatelessConfigVersionResponse { Success = false, Error = ex.Message });
-            }
-        }
+            => Task.FromResult(_configVersionSource.Answer(request));
 
         public Task<DebugOptionsResponse> SetDebugOptions(DebugOptionsRequest request)
         {

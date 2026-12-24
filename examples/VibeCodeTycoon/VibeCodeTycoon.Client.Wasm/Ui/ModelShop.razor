@@ -1,0 +1,21 @@
+@inherits GameComponent
+
+<section>
+    <h3>@L.Ui("panelModels")</h3>
+    @foreach (var model in C.Models)
+    {
+        var owned = State.UnlockedModels.Contains(model.Id);
+        var cost = StudioRules.ModelCost(State, C, model);
+        <div class="item @(owned ? "chosen" : "")" data-model="@model.Id">
+            <img src="@ModelArt(model)" alt="" />
+            <div>
+                <b>@L[model.Name]</b>
+                <span>@L[model.Desc]</span>
+                <ModelStats Model="model" />
+            </div>
+            @if (owned) { <Icon Name="check" /> }
+            else { <button class="btn" disabled="@(!CanPay(cost))" @onclick="() => S.DoAsync(api => api.UnlockModelAsync(model.Id))">$@L.Num(cost)</button> }
+        </div>
+    }
+    <p class="muted">@L.Pick("Новая модель сама встаёт туда, где стояла лучшая из прежних.", "A new model moves in by itself wherever the best one so far was used.")</p>
+</section>

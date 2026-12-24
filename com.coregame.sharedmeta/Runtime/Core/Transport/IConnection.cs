@@ -9,6 +9,11 @@ namespace SharedMeta.Core.Transport
     /// Uses direct return methods for operations and events for broadcasts.
     /// One connection per player/client.
     /// </summary>
+    /// <remarks>
+    /// Derive a transport from <see cref="MetaHubConnection"/>, or from <see cref="LongPollingConnection"/>
+    /// for HTTP polling: they make the calls and read the answers, new fields included, and leave the
+    /// transport its lifecycle.
+    /// </remarks>
     public interface IConnection : IDisposable
     {
         /// <summary>
@@ -163,18 +168,19 @@ namespace SharedMeta.Core.Transport
         event Action<SessionNotice>? OnNotice;
 
         /// <summary>
-        /// Fired when the session is terminated by the server.
+        /// Fired when the session is terminated by the server. The dispatcher tells a session taken
+        /// over by another device by a reason that starts with "Session superseded"; any other is
+        /// answered as <see cref="OnRequireSessionReconnect"/>.
         /// </summary>
         event Action<string>? OnSessionTerminated;
 
         /// <summary>
-        /// 0.24.0+ Fired when the server reports its handler is unbound for this connection
-        /// (typically: SignalR auto-reconnected with a new ConnectionId after a server restart
-        /// that wiped session state). The dispatcher responds by running <c>SessionConnect</c>
-        /// with the cached <c>SessionId</c> + <c>LastAcknowledgedSequence</c>, which both
-        /// re-binds the handler AND re-fetches the signature annotation if the server hash
-        /// changed. Required on every transport — implementers without server-side support
-        /// declare the event but never raise it.
+        /// Fired when no session is bound to this connection on the server any more: the server
+        /// ended or lost it, or the transport reconnected to a server that never had it. The
+        /// dispatcher responds by running <c>SessionConnect</c> with the cached <c>SessionId</c> +
+        /// <c>LastAcknowledgedSequence</c>; the answer tells whether the session goes on.
+        /// Required on every transport — one without a message for it declares the event, never
+        /// raises it, and gets <see cref="OnSessionTerminated"/> instead.
         /// </summary>
         event Action<string>? OnRequireSessionReconnect;
 
@@ -253,10 +259,7 @@ namespace SharedMeta.Core.Transport
         public SessionConnectFailureReason FailureReason { get; set; }
 
         /// <summary>
-        /// Whether the server switched deep desync analysis on for this session. Carried through
-        /// the transport untouched — every connection maps it from
-        /// <c>SessionConnectResponse.DeepDesyncActive</c>, and a transport that forgets to leaves
-        /// its clients paying for patch trees nobody asked for, or silently unverified.
+        /// Whether the server switched deep desync analysis on for this session.
         /// </summary>
         public bool DeepDesyncActive { get; set; }
 
@@ -269,8 +272,7 @@ namespace SharedMeta.Core.Transport
 
         /// <summary>
         /// Permissions the server reported for this player, or null when it reported none — the
-        /// client then treats its set as unknown and lets the server refuse. Carried through the
-        /// transport untouched, like <see cref="DeepDesyncActive"/>.
+        /// client then treats its set as unknown and lets the server refuse.
         /// </summary>
         public SharedMeta.Core.PlayerPermissions? Permissions { get; set; }
 
@@ -285,6 +287,9 @@ namespace SharedMeta.Core.Transport
         /// client does not re-predict pending calls on a Refreshed snapshot — today's behaviour.
         /// </summary>
         public long LastDispatchedRequestId { get; set; }
+
+        /// <summary>Mirror of <c>SessionConnectResponse.OfflineReplayWindowTicks</c>; 0 when not mapped.</summary>
+        public long OfflineReplayWindowTicks { get; set; }
     }
 
     /// <summary>
@@ -331,5 +336,14 @@ namespace SharedMeta.Core.Transport
 
         /// <summary>Mirror of <c>SubscribeResponse.LastDispatchedRequestId</c>; 0 when not mapped.</summary>
         public long LastDispatchedRequestId { get; set; }
+
+        /// <summary>Mirror of <c>SubscribeResponse.LastClientTimeTicks</c>; 0 when not mapped.</summary>
+        public long LastClientTimeTicks { get; set; }
+
+        /// <summary>Mirror of <c>SubscribeResponse.AppliedCrossCalls</c>; null when not mapped.</summary>
+        public AppliedCrossCalls? AppliedCrossCalls { get; set; }
+
+        /// <summary>Mirror of <c>SubscribeResponse.IsPermanentFailure</c>; false (transient) when not mapped.</summary>
+        public bool IsPermanentFailure { get; set; }
     }
 }

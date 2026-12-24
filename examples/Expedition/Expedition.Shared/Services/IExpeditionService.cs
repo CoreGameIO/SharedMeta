@@ -24,14 +24,14 @@ namespace Expedition.Shared
         /// CrossOptimistic: executed locally with cross-entity SpendEnergy/AddMoney,
         /// then validated against server result.
         /// </summary>
-        [MetaMethod(Alias = "Move", Mode = ExecutionMode.CrossOptimistic)]
+        [MetaMethod(Alias = "Move", Mode = ExecutionMode.CrossOptimistic, Idempotent = true)]
         Task<MoveResult> Move(int dx, int dy);
 
         /// <summary>
         /// Remove an obstacle at position (playerX+dx, playerY+dy).
         /// Costs more energy than regular movement.
         /// </summary>
-        [MetaMethod(Alias = "RemoveObstacle", Mode = ExecutionMode.CrossOptimistic)]
+        [MetaMethod(Alias = "RemoveObstacle", Mode = ExecutionMode.CrossOptimistic, Idempotent = true)]
         Task<bool> RemoveObstacle(int dx, int dy);
 
         /// <summary>

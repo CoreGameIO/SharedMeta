@@ -1,0 +1,16 @@
+<div class="scrim" @onclick="OnClose">
+    <section class="dialog card @Class" role="dialog" aria-modal="true" aria-label="@Title" @onclick:stopPropagation>
+        <header>
+            <h2>@Title</h2>
+            <button class="btn small" @onclick="OnClose" aria-label="Close" data-action="close"><Icon Name="close" /></button>
+        </header>
+        <div class="dialog-body">@ChildContent</div>
+    </section>
+</div>
+
+@code {
+    [Parameter, EditorRequired] public string Title { get; set; } = "";
+    [Parameter] public string Class { get; set; } = "";
+    [Parameter] public EventCallback OnClose { get; set; }
+    [Parameter] public RenderFragment? ChildContent { get; set; }
+}

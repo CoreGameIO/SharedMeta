@@ -41,6 +41,7 @@ public class MetaGameClient : IDisposable
     private readonly IDesyncDiagnostics _diagnostics;
     private readonly IConnectionHealthListener _connectionHealth;
     private readonly IMetaClientCallObserver _callObserver;
+    private IOfflineStorage _offlineStorage;
     private StreamWriter _diagLogWriter;
 
     public MetaGameClient(
@@ -139,7 +140,13 @@ public class MetaGameClient : IDisposable
             Diagnostics = _diagnostics,
             ConnectionHealth = _connectionHealth,
             ClientSignature = GameServiceDiscoveryBase.ClientSignature,
+            // The demo versions share the signature but not the config, so progress saved by one of
+            // them must not be replayed by another.
+            ClientAppVersion = effectiveClientVersion,
             AccessTokenSource = tokens,
+            // The player goes on without a network, also after a restart of the app: moves are kept
+            // on disk and sent when it is back.
+            Offline = new OfflineQueueOptions { Storage = OpenOfflineStorage(deviceId) },
             Telemetry = { CallObserver = _callObserver }
         });
 
@@ -156,7 +163,22 @@ public class MetaGameClient : IDisposable
         Client.Resolver.RegisterAllServices();
 
         onStatus?.Invoke("Connecting...");
-        await Client.ConnectAsync();
+        var start = await Client.ConnectOrStartOfflineAsync();
+        // Nothing is saved to play with, or an earlier version saved it and the server has to get it first.
+        if (start == OfflineConnectResult.NoOfflineCache || start == OfflineConnectResult.RequiresOnlineDrainForUpgrade)
+            await Client.ConnectAsync();
+    }
+
+    private IOfflineStorage OpenOfflineStorage(string deviceId)
+    {
+#if UNITY_WEBGL && !UNITY_EDITOR
+        return null; // files do not survive a page reload there
+#else
+        // A folder per device id, like the token cache: one folder serves one running client only.
+        var folder = Path.Combine("offline-wal", Hash128.Compute(deviceId).ToString());
+        _offlineStorage = new FileOfflineStorage(OfflineStoragePath.GetDefaultDirectory(subFolder: folder));
+        return _offlineStorage;
+#endif
     }
 
 #if SHAREDMETA_BACKEND_LOCAL
@@ -216,6 +238,8 @@ public class MetaGameClient : IDisposable
     public void Dispose()
     {
         Client?.Dispose();
+        // The client does not own it, and the next one cannot open the folder until it is closed.
+        _offlineStorage?.Dispose();
         if (_diagLogWriter != null)
         {
             try { _diagLogWriter.Dispose(); } catch { }

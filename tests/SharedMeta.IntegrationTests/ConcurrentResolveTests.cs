@@ -1,5 +1,6 @@
 using SharedMeta.Client;
 using SharedMeta.Core;
+using SharedMeta.Core.Transport;
 using SharedMeta.Debug.InProcess;
 using SharedMeta.IntegrationTests.Infrastructure;
 using SharedMeta.Test.Meta1;
@@ -130,6 +131,43 @@ public class ConcurrentResolveTests
         var api = await resolver.GetServiceAsync<CounterServiceApiClient>(entityId);
         await api.AddValueAsync(7, 1);
         Assert.Equal(7, resolver.GetState<CounterState>(entityId).Sum);
+    }
+
+    /// <summary>
+    /// The entity is reloaded while its first snapshot still waits for its config. The newer one must
+    /// not be passed over: the older would stay, and the broadcasts in between are not sent again.
+    /// </summary>
+    [Fact(Timeout = 60_000)]
+    public async Task NewerSnapshotDuringSubscribe_ReplacesTheFirst()
+    {
+        var server = new InProcessServer(_fixture.CreateHandlerFactory());
+        await using var client = new TestClientSetup(server, "race-reload-" + Guid.NewGuid().ToString("N")[..8]);
+        await client.ConnectAsync();
+        var resolver = client.CreateResolver();
+        var entityId = $"counter_{Guid.NewGuid():N}";
+
+        var gate = new GatedConfigProvider<CounterConfig>();
+        resolver.RegisterConfigProvider(gate);
+
+        var opening = resolver.GetServiceAsync<CounterServiceApiClient>(entityId);
+        await gate.WaitUntilRequestedAsync();
+        var reloading = resolver.ApplySubscriptionVerdictsAsync(new List<SubscriptionResult>
+        {
+            new()
+            {
+                EntityId = entityId,
+                StateTypeName = typeof(CounterState).FullName!,
+                Status = SubscriptionStatus.Refreshed,
+                EntitySequenceNumber = 5,
+                StateBytes = client.Serializer.Pack(new CounterState { Sum = 77 }).ToArray(),
+            },
+        });
+        await Task.Delay(50);
+        gate.Release(new CounterConfig());
+        await opening;
+        await reloading;
+
+        Assert.Equal(77, resolver.GetState<CounterState>(entityId).Sum);
     }
 
     [Fact(Timeout = 60_000)]

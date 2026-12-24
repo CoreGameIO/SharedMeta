@@ -1,0 +1,218 @@
+@inherits GameComponent
+
+@if (Desk.Status == DeskStatus.Locked)
+{
+    var cost = StudioRules.DeskCost(State, C, Index) ?? 0;
+    <article class="desk locked" data-desk="@Index" data-state="locked">
+        <Icon Name="lock" />
+        <b>@(IsSolo ? $"{L.Ui("placeComputer")} {Index + 1}" : Place(Index))</b>
+        @if (IsSolo) { <small>@L.Ui("newPlaceHint")</small> }
+        <small>+@C.Balance.DeskTokenCapBonus @L.Pick("к лимиту токенов", "token cap")</small>
+        <button class="btn" disabled="@(!CanPay(cost))" @onclick="() => S.DoAsync(api => api.UnlockDeskAsync(Index))">@L.Ui(IsSolo ? "btnPlaceComputer" : "btnUnlockDesk") · @Price(cost)</button>
+    </article>
+}
+else
+{
+    <article class="desk @View @(HeroIsHere ? "attended" : "") @(InFlow ? "flow" : "")" data-desk="@Index" data-state="@View" data-attended="@(HeroIsHere ? "true" : "false")">
+        <header>
+            <b>@Place(Index)</b>
+            <span class="badge">@Badge</span>
+            @if (InFlow) { <span class="badge flow-badge">@L.Ui("flowName")</span> }
+            <span class="ctx">
+                <small>@L.Ui("resContext")</small>
+                <span class="meter ctx@(CtxTier)"><i style="width:@(Math.Min(100, Desk.ContextPct))%"></i></span>
+                <small>@Desk.ContextPct% <span>@L.Ui("ctxTier" + CtxTier)</span></small>
+                @if (Agent != null && !IsSolo)
+                {
+                    <small>@L.Ui("labelFatigue")</small>
+                    <span class="meter ctx@(FatigueTier(Desk.Fatigue))" data-fatigue="@Desk.Fatigue"><i style="width:@(Desk.Fatigue)%"></i></span>
+                    <small>@Desk.Fatigue% <span>@L.Ui("fatigueTier" + FatigueTier(Desk.Fatigue))</span></small>
+                }
+            </span>
+        </header>
+
+        <div class="scene">
+            @if (Agent is { } agent)
+            {
+                <button class="who @(IsSolo ? "pc" : "")" @onclick="OnSetup" data-action="setup" title="@(IsSolo ? L.Pick("Сменить или прокачать комп, сменить модель", "Swap or upgrade the PC, change the model") : L.Pick("Сменить или прокачать агента, сменить модель", "Change or train the agent, change the model"))">
+                    <img class="agent" src="@AgentArt(agent)" alt="@L[agent.Name]" />
+                    <img class="model" src="@ModelArt(Model)" alt="@L[Model.Name]" />
+                    @if (HeroIsHere)
+                    {
+                        <img class="hero @HeroPose(State)" src="@HeroArt(HeroPose(State))" alt="@L.Ui("heroHere")" />
+                    }
+                </button>
+            }
+            <div class="info">
+                @if (Agent == null)
+                {
+                    <b>@L.Ui("labelEmptySeat")</b>
+                    <span>@L.Pick("Стулу одиноко. Найми кого-нибудь.", "The chair is lonely. Hire someone.")</span>
+                }
+                else if (Ticket is { } ticket)
+                {
+                    <b>#@ticket.Id @L[ticket.Name]</b>
+                    @if (View == "working")
+                    {
+                        <span class="meter work"><i style="width:@(Progress)%"></i></span>
+                        <span class="mono"><Icon Name="clock" /> @StudioRules.RemainingSec(Desk, Now)@L.Pick("с", "s") · @L.Ui("labelHalChance") @Desk.RiskPct%</span>
+                    }
+                    else if (View == "done")
+                    {
+                        <span class="stamp mint slap">@L.Pick("Готово к мёржу", "Ready to merge")</span>
+                    }
+                    else
+                    {
+                        <span class="stamp vermilion slap">@L.Ui("stateHallucinated")</span>
+                    }
+                }
+                else if (View is "resting" or "burnout")
+                {
+                    <b>@L.Ui(View == "burnout" ? "stateBurnout" : "stateResting")</b>
+                    <span class="meter rest"><i style="width:@(RestProgress)%"></i></span>
+                    <span class="mono"><Icon Name="clock" /> @(Desk.RestUntil - Now)@L.Pick("с", "s")</span>
+                }
+                else
+                {
+                    <b>@L[Agent.Name] <small>@L.Ui("labelLevel")@(Desk.AgentLevel)</small></b>
+                    <span>@L[Model.Name]</span>
+                    @if (Next is { } next && Quote is { } q)
+                    {
+                        <span class="mono quote">#@next.Id @L[next.Name]: +@next.FeaturesValue @L.Pick("фич.", "feat") · @q.TokenCost @L.Pick("ток.", "tok") · @q.DurationSec@L.Pick("с", "s") · $@q.Pay · @L.Pick("риск", "risk") @q.RiskPct%</span>
+                        @if (next.Tier > Model.MaxTier)
+                        {
+                            <span class="bad">@L.Ui("adviceTooHard")</span>
+                        }
+                        @if (BurnoutAfter(q) is var burnout and > 0)
+                        {
+                            <span class="bad">@L.Pick($"После тикета выгорит с шансом {burnout}%", $"{burnout}% chance to burn out after it")</span>
+                        }
+                    }
+                }
+            </div>
+        </div>
+
+        <footer>
+            @switch (View)
+            {
+                case "idle" when Agent == null:
+                    <button class="btn primary wide" @onclick="OnSetup" data-action="hire">@L.Ui("btnHireAgent")</button>
+                    break;
+                case "idle":
+                    @if (Next is { } next && Quote is { } quote)
+                    {
+                        var wait = quote.TokenCost - Tokens;
+                        <button class="btn primary wide" disabled="@(wait > 0 || HeroRests)" data-action="repeat" @onclick="() => OnStart.InvokeAsync(next.Id)">
+                            @(wait > 0 ? $"{L.Ui("labelRateLimitWait")} {(wait * 60 + StudioRules.TokensPerMin(State, C) - 1) / StudioRules.TokensPerMin(State, C)}{L.Pick("с", "s")}" : L.Pick("Ещё раз", "Again"))
+                        </button>
+                    }
+                    <button class="btn @(Next == null ? "primary wide" : "")" @onclick="OnPick" disabled="@HeroRests" data-action="pick">@L.Pick("Выбрать тикет", "Pick ticket")</button>
+                    @Compact
+                    @if (!IsSolo)
+                    {
+                        <button class="btn @(FatigueTier(Desk.Fatigue) >= 2 ? "cobalt" : "")" disabled="@(Desk.Fatigue == 0)" title="@L.Ui("breakHint")"
+                                data-action="break" @onclick="() => S.DoAsync(api => api.TakeBreakAsync(Index))">@L.Ui("btnBreak") <small>@C.Balance.BreakSec@L.Pick("с", "s")</small></button>
+                    }
+                    break;
+                case "resting" or "burnout":
+                    <span class="typing">@(View == "burnout" ? L.Phrase(C.BurnoutPhrases, Desk.RestUntil + Index) : L.Ui("breakHint"))</span>
+                    @Compact
+                    break;
+                case "working":
+                    @if (Blocked is { } blocked)
+                    {
+                        <span class="hazard"><Icon Name="plug" /> @blocked</span>
+                    }
+                    else if (IsSolo && Desk.Unwatched)
+                    {
+                        <span class="typing bad">@L.Ui("flowLost")</span>
+                    }
+                    else if (InFlow)
+                    {
+                        var (seconds, risk) = StudioRules.CostOfLeaving(State, C, Desk, Now);
+                        var approach = StudioRules.Approach(State, C);
+                        <span class="typing" data-leave="@seconds">@string.Format(L.Ui("flowHint"), approach.FlowSpeedPct, approach.FlowRiskCut, seconds, risk)</span>
+                    }
+                    else
+                    {
+                        <span class="typing">@L.Phrase(C.WorkPhrases, Desk.StartedAt + Index)</span>
+                    }
+                    break;
+                case "done":
+                    <button class="btn mint wide pulse" data-action="collect" disabled="@HeroRests" @onclick="() => S.FinishTicketAsync(Index, api => api.CollectTicketAsync(Index))">@L.Ui("btnCollect")</button>
+                    break;
+                default:
+                    <button class="btn cobalt" data-action="rewrite" disabled="@HeroRests" @onclick="() => Fix(HallucinationFix.Rewrite)">
+                        @L.Ui("btnFixIt") <small>@Signed(StudioRules.RewritePay(C, Ticket!) - StudioRules.RewriteCost(C, Ticket!)), @L.Pick("без фич", "no features")</small>
+                    </button>
+                    <button class="btn red" data-action="yolo" disabled="@HeroRests" @onclick="() => Fix(HallucinationFix.ShipAnyway)">
+                        @L.Ui("btnShipYolo") <small>+@Ticket!.FeaturesValue @L.Pick("фич.", "feat"), +$@StudioRules.CleanPay(State, C, Desk, Ticket!), +@StudioRules.YoloDebt(C, Ticket!) @L.Pick("долга", "debt")</small>
+                    </button>
+                    break;
+            }
+        </footer>
+    </article>
+}
+
+@code {
+    [Parameter] public int Index { get; set; }
+    [Parameter] public int LastTicket { get; set; }
+    [Parameter] public EventCallback OnPick { get; set; }
+    [Parameter] public EventCallback OnSetup { get; set; }
+    [Parameter] public EventCallback<int> OnStart { get; set; }
+
+    private DeskState Desk => State.Desks[Index];
+    private AgentDef? Agent => C.Agent(Desk.AgentId);
+    private ModelDef Model => C.Model(Desk.ModelId)!;
+    private TicketDef? Ticket => C.Ticket(Desk.TicketId);
+    private TicketDef? Next => C.Ticket(LastTicket);
+    private TicketQuote? Quote => Next is { } next && Agent != null ? StudioRules.Quote(State, C, Desk, next, Now) : null;
+    private int CtxTier => StudioRules.TierIndex(C.Balance.CtxTiers, Desk.ContextPct);
+    private bool HeroIsHere => IsSolo && State.Hero.Desk == Index;
+    private bool HeroRests => IsSolo && StudioRules.IsResting(State.Hero, Now);
+    private bool InFlow => IsSolo && StudioRules.IsInFlow(Desk, Now);
+    private int RestProgress => (int)(100 - 100 * (Desk.RestUntil - Now) / (Desk.BurntOut ? C.Balance.BurnoutSec : C.Balance.BreakSec));
+    private int Progress => 100 - 100 * StudioRules.RemainingSec(Desk, Now) / Math.Max(1, Desk.DurationSec);
+
+    private string View => Desk.Status switch
+    {
+        DeskStatus.Idle when StudioRules.IsResting(Desk, Now) => Desk.BurntOut ? "burnout" : "resting",
+        DeskStatus.Idle => "idle",
+        DeskStatus.Hallucinated => "hallucinated",
+        _ => StudioRules.IsReady(Desk, Now) ? "done" : "working",
+    };
+
+    private string Badge => View switch
+    {
+        "idle" => L.Ui("stateIdle"),
+        "working" => L.Ui("stateWorking"),
+        "done" => L.Ui("stateDone"),
+        "resting" => L.Ui("stateResting"),
+        "burnout" => L.Ui("stateBurnout"),
+        _ => L.Ui("stateHallucinated"),
+    };
+
+    private string? Blocked
+    {
+        get
+        {
+            foreach (var id in Ticket!.ReqMcpIds)
+            {
+                var mcp = State.Mcps[id - 1];
+                if (mcp.Level == 0) return $"{L.Ui("flagBlockedMcp")}: {L[C.Mcp(id)!.Name]}";
+                if (StudioRules.IsStalled(mcp, Now)) return $"{L[C.Mcp(id)!.Name]}: {L.Ui("labelStalled")} {mcp.StalledUntil - Now}{L.Pick("с", "s")}";
+            }
+            return null;
+        }
+    }
+
+    private int BurnoutAfter(TicketQuote quote)
+        => StudioRules.BurnoutPct(C, Math.Min(100, StudioRules.Worker(State, C, Desk).Fatigue + StudioRules.FatigueGain(State, C, new DeskState { DurationSec = quote.DurationSec })));
+
+    private RenderFragment Compact => @<button class="btn @(CtxTier >= 2 ? "cobalt" : "")" disabled="@(HeroRests || Desk.ContextPct == 0 || Tokens < StudioRules.CompactCost(C, Desk))"
+        data-action="compact" @onclick="() => S.DoAtDeskAsync(Index, api => api.CompactContextAsync(Index))">@L.Ui("btnCompact") <small>@StudioRules.CompactCost(C, Desk) @L.Pick("ток.", "tok")</small></button>;
+
+    private static string Signed(int value) => value < 0 ? $"-${-value}" : $"+${value}";
+
+    private Task Fix(HallucinationFix fix) => S.FinishTicketAsync(Index, api => api.ResolveHallucinationAsync(Index, fix));
+}

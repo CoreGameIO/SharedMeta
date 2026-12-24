@@ -167,6 +167,29 @@ namespace SharedMeta.Client
 
         private static string StateKey(Type stateType) => stateType.FullName ?? stateType.Name;
 
+        private readonly Dictionary<string, EntityScope> _stateScopeCache = new();
+
+        /// <summary>
+        /// Returns the declared <see cref="EntityScope"/> of <paramref name="stateTypeName"/>
+        /// (absent <see cref="EntityScopeAttribute"/> = <see cref="EntityScope.Private"/>), or
+        /// <c>null</c> if the state type is not registered with this resolver.
+        /// </summary>
+        internal EntityScope? GetStateScope(string stateTypeName)
+        {
+            if (string.IsNullOrEmpty(stateTypeName)) return null;
+            lock (_lock)
+            {
+                if (_stateScopeCache.TryGetValue(stateTypeName, out var cached))
+                    return cached;
+                if (!_byStateTypeName.TryGetValue(stateTypeName, out var entry))
+                    return null;
+                var attrs = entry.Config.StateType.GetCustomAttributes(typeof(EntityScopeAttribute), inherit: false);
+                var scope = attrs.Length > 0 ? ((EntityScopeAttribute)attrs[0]).Scope : EntityScope.Private;
+                _stateScopeCache[stateTypeName] = scope;
+                return scope;
+            }
+        }
+
         // Grows the flat id table on demand. Registration is startup-only and ids are dense, so
         // the copy runs a handful of times and the table ends up the size of the method count.
         private void SetConfigForMethodId(ushort methodId, MetaServiceConfig config)
@@ -353,6 +376,16 @@ namespace SharedMeta.Client
 
             var (connection, _) = await GetOrSubscribeConnectionAsync(entityId, config);
 
+            // Fast path: cold offline WAL hydration or a concurrent resolve may have already
+            // materialized this API client on the connection.
+            lock (_lock)
+            {
+                if (TryGetConnection(entityId, config.StateType, out var current)
+                    && ReferenceEquals(current, connection)
+                    && connection.ApiClients.TryGetValue(typeof(TApiClient), out var existingAfterSubscribe))
+                    return (TApiClient)existingAfterSubscribe;
+            }
+
             // The pool may skip a type no provider is registered for when the subscribing service
             // does not declare it; a service that does declare it cannot run without it.
             if (config.ServiceConfigTypes is { Count: > 0 } declared)
@@ -363,42 +396,8 @@ namespace SharedMeta.Client
             // Always built over the connection's own network, container, randoms and configs: every
             // API client on an entity must observe the same state, even after a wholesale
             // ServerReplace.
-            var apiClient = (TApiClient)config.ApiClientFactory(
-                connection.Network,
-                _serializer,
-                connection.StateContainer,
-                _modeProvider,
-                _diagnostics,
-                this,
-                connection.OptimisticRandom,
-                connection.NamedRandoms,
-                connection.Configs);
-
-            lock (_lock)
-            {
-                // Disconnected while the client was being built — its network is already torn down.
-                if (!TryGetConnection(entityId, config.StateType, out var current) || !ReferenceEquals(current, connection))
-                {
-                    (apiClient as IDisposable)?.Dispose();
-                    throw SubscribeCancelled(entityId, config.StateType);
-                }
-
-                // Two concurrent resolves of the same client type: the first one cached wins, so
-                // every caller ends up holding the one instance the cache hands out.
-                if (connection.ApiClients.TryGetValue(typeof(TApiClient), out var winner))
-                {
-                    (apiClient as IDisposable)?.Dispose();
-                    return (TApiClient)winner;
-                }
-
-                connection.ApiClients[typeof(TApiClient)] = apiClient;
-                if (!string.IsNullOrEmpty(config.ServiceName))
-                    connection.LocalServiceNames.Add(config.ServiceName);
-                foreach (var methodId in config.MethodIds)
-                    connection.LocalMethodIds.Add(methodId);
-            }
-
-            return apiClient;
+            return (TApiClient)(GetOrCreateApiClient(connection, typeof(TApiClient), config)
+                ?? throw SubscribeCancelled(entityId, config.StateType));
         }
 
         /// <summary>
@@ -444,7 +443,7 @@ namespace SharedMeta.Client
             EntityConnection connection;
             try
             {
-                connection = await CreateConnectionAsync(entityId, config);
+                connection = await CreateConnectionAsync(entityId, config, pending);
             }
             catch (Exception ex)
             {
@@ -513,10 +512,24 @@ namespace SharedMeta.Client
             new OperationCanceledException(
                 $"Entity '{entityId}' ({stateType.Name}) was disconnected while it was being subscribed.");
 
-        private async Task<EntityConnection> CreateConnectionAsync(string entityId, MetaServiceConfig config)
+        private async Task<EntityConnection> CreateConnectionAsync(string entityId, MetaServiceConfig config, PendingSubscribe? pending = null)
         {
             var subResult = await _networkFactory(entityId, StateKey(config.StateType));
+            if (pending != null) pending.HasState = true;
+            try
+            {
+                return await CreateConnectionAsync(entityId, config, subResult);
+            }
+            catch
+            {
+                // Nobody will listen to it.
+                (subResult.Network as IDisposable)?.Dispose();
+                throw;
+            }
+        }
 
+        private async Task<EntityConnection> CreateConnectionAsync(string entityId, MetaServiceConfig config, NetworkSubscribeResult subResult)
+        {
             object initialState;
             if (subResult.StateBytes != null && subResult.StateBytes.Length > 0)
             {
@@ -564,7 +577,154 @@ namespace SharedMeta.Client
             // lets a client that subscribed to only one of several services on the entity still
             // receive every state update.
             connection.SubscribeBroadcasts(_serializer, ResolvePatchApplier(config), LookupConfigByMethodId, this, InstallStateResync, SharesEntityId);
+            subResult.StartDelivery?.Invoke();
+
+            if (subResult.Rebuild is { HasWork: true } rebuild)
+                RebuildPredictions(connection, rebuild);
+
             return connection;
+        }
+
+        // Materializes every registered API client for connection.StateType so a multi-service
+        // entity can Repredict all of its queued calls in the order they were made before the
+        // connection is exposed to game code.
+        private void RebuildPredictions(EntityConnection connection, PredictionRebuild rebuild)
+        {
+            List<(Type ApiClientType, MetaServiceConfig Config)> stateServices;
+            lock (_lock)
+            {
+                stateServices = new List<(Type, MetaServiceConfig)>();
+                foreach (var kv in _serviceConfigs)
+                {
+                    if (kv.Value.StateType == connection.StateType)
+                        stateServices.Add((kv.Key, kv.Value));
+                }
+            }
+
+            var repredictors = new List<Core.Network.IRepredictingApiClient>(stateServices.Count);
+            foreach (var (apiClientType, serviceConfig) in stateServices)
+            {
+                if (!HasConfigsOf(connection, serviceConfig)) continue;
+
+                var apiClient = serviceConfig.ApiClientFactory(
+                    connection.Network,
+                    _serializer,
+                    connection.StateContainer,
+                    _modeProvider,
+                    _diagnostics,
+                    this,
+                    connection.OptimisticRandom,
+                    connection.NamedRandoms,
+                    connection.Configs);
+
+                connection.ApiClients[apiClientType] = apiClient;
+                if (!string.IsNullOrEmpty(serviceConfig.ServiceName))
+                    connection.LocalServiceNames.Add(serviceConfig.ServiceName);
+                foreach (var methodId in serviceConfig.MethodIds)
+                    connection.LocalMethodIds.Add(methodId);
+                if (apiClient is Core.Network.IRepredictingApiClient repredicting)
+                    repredictors.Add(repredicting);
+            }
+
+            Core.Logging.MetaLog.Info(
+                $"[MetaServiceResolver] Replaying queued calls on the initial state of {connection.EntityId} ({connection.StateType.Name})");
+            var stateTypeName = StateKey(connection.StateType);
+            rebuild.Run((entityId, targetStateType, methodId, argsBytes, serverTimeTicks, crossCalls)
+                // Not listed among the connections yet, so its clients are asked directly.
+                => entityId == connection.EntityId && targetStateType == stateTypeName
+                    ? Repredict(repredictors, methodId, argsBytes, serverTimeTicks, crossCalls)
+                    : Repredict(entityId, targetStateType, methodId, argsBytes, serverTimeTicks, crossCalls));
+        }
+
+        private bool Repredict(List<Core.Network.IRepredictingApiClient> clients, ushort methodId,
+            ReadOnlyMemory<byte> argsBytes, long serverTimeTicks, ICrossCallReplay? crossCalls)
+        {
+            // The records already there belong to calls that did not run now.
+            int known = crossCalls?.Results.Count ?? 0;
+            foreach (var client in clients)
+            {
+                if (!client.Repredict(methodId, argsBytes, serverTimeTicks, crossCalls)) continue;
+                if (crossCalls != null && crossCalls.Results.Count > known)
+                    ((ICrossEntityResolver)this).NotifyEntitiesMutated(crossCalls.Results.GetRange(known, crossCalls.Results.Count - known));
+                return true;
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// Captures local state checkpoints for all currently subscribed entities eligible under
+        /// <paramref name="eligibilityCheck"/>. Used by <see cref="MetaClient.SaveOfflineCheckpointsAsync"/>.
+        /// </summary>
+        internal List<OfflineEntityCheckpoint> CaptureLocalCheckpoints(
+            Func<string, string, (bool Eligible, long AppliedCallCounter, long EntitySeq)> eligibilityCheck,
+            ulong clientSignatureHash,
+            string? clientAppVersion,
+            long serverClockOffset)
+        {
+            List<EntityConnection> snapshot;
+            lock (_lock)
+            {
+                snapshot = new List<EntityConnection>(_connections.Count);
+                foreach (var byType in _connections.Values)
+                {
+                    foreach (var connection in byType.Values)
+                        snapshot.Add(connection);
+                }
+            }
+
+            var result = new List<OfflineEntityCheckpoint>(snapshot.Count);
+            var utcNowTicks = DateTime.UtcNow.Ticks;
+            foreach (var connection in snapshot)
+            {
+                var stateTypeName = StateKey(connection.StateType);
+                var info = eligibilityCheck(connection.EntityId, stateTypeName);
+                if (!info.Eligible) continue;
+
+                try
+                {
+                    var stateObj = connection.StateContainer.State;
+                    var stateBytes = _serializer.Pack(connection.StateType, stateObj).ToArray();
+                    byte[]? optimisticRandomBytes = connection.OptimisticRandom != null
+                        ? _serializer.Pack(connection.OptimisticRandom).ToArray()
+                        : null;
+                    byte[]? namedRandomsBytes = connection.NamedRandoms != null
+                        ? _serializer.Pack(connection.NamedRandoms).ToArray()
+                        : null;
+
+                    List<ConfigVersionEntry>? configVersions = null;
+                    if (connection.Configs is { Entries: { Count: > 0 } } cfg)
+                    {
+                        var entries = cfg.Entries;
+                        configVersions = new List<ConfigVersionEntry>(entries.Count);
+                        for (int i = 0; i < entries.Count; i++)
+                            configVersions.Add(ConfigVersionEntry.For(entries[i].Type, entries[i].Version));
+                    }
+
+                    result.Add(new OfflineEntityCheckpoint
+                    {
+                        EntityId = connection.EntityId,
+                        StateTypeName = stateTypeName,
+                        EntitySequenceNumber = info.EntitySeq,
+                        StateBytes = stateBytes,
+                        OptimisticRandomBytes = optimisticRandomBytes,
+                        NamedRandomsBytes = namedRandomsBytes,
+                        ConfigVersions = configVersions,
+                        AppliedCallCounter = info.AppliedCallCounter,
+                        ClientSignatureHash = clientSignatureHash,
+                        ClientAppVersion = clientAppVersion,
+                        CapturedAtUtcTicks = utcNowTicks,
+                        LastServerTimeTicks = utcNowTicks + serverClockOffset,
+                        SavedUtcTicks = utcNowTicks,
+                    });
+                }
+                catch (Exception ex)
+                {
+                    Core.Logging.MetaLog.Error(
+                        $"[MetaServiceResolver] Failed to capture offline checkpoint for '{connection.EntityId}' ({stateTypeName}): {ex.Message}", ex);
+                }
+            }
+
+            return result;
         }
 
         // Whether another state type is connected under the same entityId.
@@ -1007,7 +1167,7 @@ namespace SharedMeta.Client
         public void ApplySubscriptionVerdicts(List<Core.Transport.SubscriptionResult> verdicts)
         {
             var (refreshed, _) = CollectVerdicts(verdicts);
-            InstallRefreshed(refreshed);
+            InstallRefreshed(refreshed, installing: null);
         }
 
         /// <summary>
@@ -1016,12 +1176,49 @@ namespace SharedMeta.Client
         /// and the game code its events reach all see the configs the server ran under.
         /// </summary>
         public async Task ApplySubscriptionVerdictsAsync(List<Core.Transport.SubscriptionResult> verdicts)
+            => (await PrepareSubscriptionVerdictsAsync(verdicts))(null);
+
+        /// <summary>
+        /// Loads what the verdicts' snapshots need. The returned action installs them at once, without
+        /// waiting for anything; it asks its argument right before each one, and leaves the entity as
+        /// it is when the answer is false — the game may have closed it meanwhile.
+        /// </summary>
+        internal async Task<Action<Func<Core.Transport.SubscriptionResult, bool>?>> PrepareSubscriptionVerdictsAsync(
+            List<Core.Transport.SubscriptionResult> verdicts)
         {
+            // An entity being opened may have its first snapshot already and wait for its configs. That
+            // one is older than the verdict's, so it has to land first. A subscribe without an answer
+            // is not waited for: it can take a dead connection's whole timeout.
+            List<Task>? opening = null;
+            lock (_lock)
+            {
+                if (_pendingSubscribes.Count > 0)
+                {
+                    foreach (var v in verdicts)
+                    {
+                        if (v.Status == Core.Transport.SubscriptionStatus.Failed
+                            || string.IsNullOrEmpty(v.StateTypeName)
+                            || !_byStateTypeName.TryGetValue(v.StateTypeName, out var stateEntry))
+                            continue;
+                        if (_pendingSubscribes.TryGetValue((v.EntityId, stateEntry.Config.StateType), out var pendingSub)
+                            && pendingSub.HasState)
+                        {
+                            (opening ??= new List<Task>()).Add(pendingSub.Completion.Task);
+                        }
+                    }
+                }
+            }
+            if (opening != null)
+            {
+                try { await Task.WhenAll(opening); }
+                catch { /* its own GetServiceAsync caller observes the failure */ }
+            }
+
             var (refreshed, configRefreshes) = CollectVerdicts(verdicts);
             // No ConfigureAwait(false): the install raises game events, which belong on the
             // caller's context.
             if (configRefreshes.Count > 0) await Task.WhenAll(configRefreshes);
-            InstallRefreshed(refreshed);
+            return installing => InstallRefreshed(refreshed, installing);
         }
 
         /// <summary>
@@ -1119,10 +1316,13 @@ namespace SharedMeta.Client
         }
 
         // Caller does not hold _lock: installing raises OnStateMutated / OnStateRefreshed in game code.
-        private void InstallRefreshed(List<(EntityConnection Connection, Core.Transport.SubscriptionResult Verdict)> refreshed)
+        private void InstallRefreshed(
+            List<(EntityConnection Connection, Core.Transport.SubscriptionResult Verdict)> refreshed,
+            Func<Core.Transport.SubscriptionResult, bool>? installing)
         {
             foreach (var (connection, v) in refreshed)
             {
+                if (installing != null && !installing(v)) continue;
                 // Diagnostic: Refreshed verdict ships fresh server-side state that overwrites
                 // ANY local optimistic mutations. Logs the moment of state replacement so a
                 // visible "state rollback on reconnect" can be traced to the exact verdict.
@@ -1174,13 +1374,16 @@ namespace SharedMeta.Client
         /// that owns the method. False when no client of the entity knows it (the client that made
         /// the call was released).
         /// </summary>
-        public bool Repredict(string entityId, string stateTypeName, ushort methodId, ReadOnlyMemory<byte> argsBytes, long serverTimeTicks)
+        /// <param name="crossCalls">See <see cref="Core.Network.IRepredictingApiClient.Repredict"/>; null for a call to one entity.</param>
+        public bool Repredict(string entityId, string stateTypeName, ushort methodId, ReadOnlyMemory<byte> argsBytes, long serverTimeTicks,
+            ICrossCallReplay? crossCalls = null)
         {
+            EntityConnection? connection;
             List<Core.Network.IRepredictingApiClient> clients;
             lock (_lock)
             {
                 if (!_byStateTypeName.TryGetValue(stateTypeName, out var entry)
-                    || !TryGetConnection(entityId, entry.Config.StateType, out var connection))
+                    || !TryGetConnection(entityId, entry.Config.StateType, out connection))
                     return false;
                 clients = new List<Core.Network.IRepredictingApiClient>(connection.ApiClients.Count);
                 foreach (var apiClient in connection.ApiClients.Values)
@@ -1188,10 +1391,74 @@ namespace SharedMeta.Client
                         clients.Add(repredicting);
             }
             // Outside the lock: the body raises state events into game code.
-            foreach (var client in clients)
-                if (client.Repredict(methodId, argsBytes, serverTimeTicks))
+            if (Repredict(clients, methodId, argsBytes, serverTimeTicks, crossCalls))
+                return true;
+
+            // The method may belong to a service nobody has asked for yet: the entity was opened through
+            // another one, or only as a target of cross-entity calls. A Query is not in the table of
+            // method owners, so then every such service is tried.
+            var missing = new List<(Type ApiClientType, MetaServiceConfig Config)>();
+            lock (_lock)
+            {
+                var owner = LookupConfigByMethodId(methodId);
+                foreach (var kv in _serviceConfigs)
+                {
+                    if (kv.Value.StateType != connection.StateType || connection.ApiClients.ContainsKey(kv.Key)) continue;
+                    if (owner != null && !ReferenceEquals(kv.Value, owner)) continue;
+                    if (HasConfigsOf(connection, kv.Value)) missing.Add((kv.Key, kv.Value));
+                }
+            }
+            foreach (var (apiClientType, service) in missing)
+            {
+                if (GetOrCreateApiClient(connection, apiClientType, service) is Core.Network.IRepredictingApiClient created
+                    && Repredict(new List<Core.Network.IRepredictingApiClient> { created }, methodId, argsBytes, serverTimeTicks, crossCalls))
                     return true;
+            }
             return false;
+        }
+
+        private static bool HasConfigsOf(EntityConnection connection, MetaServiceConfig service)
+        {
+            if (service.ServiceConfigTypes is not { Count: > 0 } declared) return true;
+            foreach (var type in declared)
+                if (connection.Configs == null || !connection.Configs.Contains(type)) return false;
+            return true;
+        }
+
+        // Null when the entity was closed meanwhile.
+        private object? GetOrCreateApiClient(EntityConnection connection, Type apiClientType, MetaServiceConfig service)
+        {
+            var created = service.ApiClientFactory(
+                connection.Network,
+                _serializer,
+                connection.StateContainer,
+                _modeProvider,
+                _diagnostics,
+                this,
+                connection.OptimisticRandom,
+                connection.NamedRandoms,
+                connection.Configs);
+
+            lock (_lock)
+            {
+                if (!TryGetConnection(connection.EntityId, connection.StateType, out var current) || !ReferenceEquals(current, connection))
+                {
+                    (created as IDisposable)?.Dispose();
+                    return null;
+                }
+                // Two at once: the first one cached wins, so every caller holds the same instance.
+                if (connection.ApiClients.TryGetValue(apiClientType, out var winner))
+                {
+                    (created as IDisposable)?.Dispose();
+                    return winner;
+                }
+                connection.ApiClients[apiClientType] = created;
+                if (!string.IsNullOrEmpty(service.ServiceName))
+                    connection.LocalServiceNames.Add(service.ServiceName);
+                foreach (var methodId in service.MethodIds)
+                    connection.LocalMethodIds.Add(methodId);
+                return created;
+            }
         }
 
         /// <summary>
@@ -1234,14 +1501,17 @@ namespace SharedMeta.Client
             foreach (var client in clients)
                 client.AdoptSnapshotRandoms(random, namedRandoms);
             connection.StateContainer.ReplaceObject(newState);
-            foreach (var client in clients)
+            Core.Reactive.StateEvents.Raise(null, () =>
             {
-                try { client.RaiseStateRefreshed(); }
-                catch (Exception ex)
+                foreach (var client in clients)
                 {
-                    Core.Logging.MetaLog.Error($"[MetaServiceResolver] OnStateRefreshed handler threw: {ex.Message}", ex);
+                    try { client.RaiseStateRefreshed(); }
+                    catch (Exception ex)
+                    {
+                        Core.Logging.MetaLog.Error($"[MetaServiceResolver] OnStateRefreshed handler threw: {ex.Message}", ex);
+                    }
                 }
-            }
+            });
         }
 
         /// <summary>
@@ -1411,6 +1681,8 @@ namespace SharedMeta.Client
                 new TaskCompletionSource<EntityConnection>(TaskCreationOptions.RunContinuationsAsynchronously);
             // DisconnectAsync ends the server-side subscription too; a session restart has none left to end.
             public bool UnsubscribeOnCancel;
+            // The network part is over: the snapshot is here, and its configs are being loaded.
+            public volatile bool HasState;
         }
 
         private class EntityConnection : IDisposable

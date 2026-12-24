@@ -94,7 +94,7 @@ public class IdempotentCallTests
         Assert.False(next.AlreadyApplied);
         Assert.Equal(first.EntitySequenceNumber + 1, next.EntitySequenceNumber);
 
-        // A restarted client process starts its keys over; its slot is replaced, not checked.
+        // A restarted client process starts its keys over, apart from the previous instance's mark.
         var restarted = await grain.HandleCallAsync(Call(AddId, 3, "p1", Guid.NewGuid(), 1));
         Assert.False(restarted.AlreadyApplied);
 
@@ -103,7 +103,7 @@ public class IdempotentCallTests
         Assert.False(other.AlreadyApplied);
 
         Assert.Equal(new[] { 5, 2, 3, 4 }, (await ReadServerStateAsync(entityId)).Log);
-        Assert.False(await grain.IsCallAppliedAsync("p1", instance, AddId, 1));
+        Assert.True(await grain.IsCallAppliedAsync("p1", instance, AddId, 2));
         Assert.True(await grain.IsCallAppliedAsync("p2", instance, AddId, 1));
         // A key on a method that is not idempotent never counts as applied.
         Assert.False(await grain.IsCallAppliedAsync("p2", instance, AddPlainId, 1));
@@ -136,6 +136,7 @@ public class IdempotentCallTests
         var gate = new GateConnection(server.CreateConnection());
         await using var alice = new TestClientSetup(gate, $"alice-{Guid.NewGuid():N}");
         await alice.ConnectAsync();
+        Dispatcher(alice).SessionRecoveryHandler = new FixedRecovery(SessionRecoveryAction.Reconnect);
         Dispatcher(alice).PendingOnSessionLost = PendingOnSessionLost.ResendIdempotent;
         Assert.True(Dispatcher(alice).SupportsIdempotentCalls);
 
@@ -181,6 +182,7 @@ public class IdempotentCallTests
         var gate = new GateConnection(server.CreateConnection());
         await using var alice = new TestClientSetup(gate, $"alice-{Guid.NewGuid():N}");
         await alice.ConnectAsync();
+        Dispatcher(alice).SessionRecoveryHandler = new FixedRecovery(SessionRecoveryAction.Reconnect);
         Dispatcher(alice).PendingOnSessionLost = PendingOnSessionLost.ResendIdempotent;
 
         var api = await alice.CreateResolver().GetServiceAsync<IdempotentServiceApiClient>(entityId);
@@ -217,6 +219,7 @@ public class IdempotentCallTests
         var gate = new GateConnection(server.CreateConnection());
         await using var alice = new TestClientSetup(gate, $"alice-{Guid.NewGuid():N}");
         await alice.ConnectAsync();
+        Dispatcher(alice).SessionRecoveryHandler = new FixedRecovery(SessionRecoveryAction.Reconnect);
 
         var api = await alice.CreateResolver().GetServiceAsync<IdempotentServiceApiClient>(entityId);
         await api.AddOnServerAsync(100);

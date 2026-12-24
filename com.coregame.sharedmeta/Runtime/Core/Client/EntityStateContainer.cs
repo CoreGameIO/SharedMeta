@@ -1,4 +1,5 @@
 using System;
+using SharedMeta.Core.Reactive;
 
 namespace SharedMeta.Client
 {
@@ -45,8 +46,7 @@ namespace SharedMeta.Client
         {
             if (newState == null) throw new ArgumentNullException(nameof(newState));
             _state = newState;
-            MutationCount++;
-            OnMutated?.Invoke();
+            NotifyMutated();
         }
 
         /// <summary>Signals that the state object was mutated in place (ServerPatch applier,
@@ -54,7 +54,8 @@ namespace SharedMeta.Client
         public void NotifyMutated()
         {
             MutationCount++;
-            OnMutated?.Invoke();
+            if (StateEvents.AreHeld) StateEvents.Raise(this, () => OnMutated?.Invoke());
+            else OnMutated?.Invoke();
         }
 
         // Non-generic surface — see IEntityStateContainer.

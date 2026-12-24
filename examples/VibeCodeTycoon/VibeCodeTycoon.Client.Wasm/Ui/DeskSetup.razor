@@ -1,0 +1,57 @@
+@inherits GameComponent
+
+<Dialog Title="@Place(Index)" OnClose="OnClose">
+    <h3>@L.Ui(IsSolo ? "computer" : "panelAgents")</h3>
+    @foreach (var agent in Offered)
+    {
+        var here = Desk.AgentId == agent.Id;
+        var price = StudioRules.HireCost(State, C, agent);
+        <div class="item @(here ? "chosen" : "")" data-agent="@agent.Id">
+            <img src="@AgentArt(agent)" alt="" />
+            <div>
+                <b>@L[agent.Name]@if (here) { <small>&nbsp;@L.Ui("labelLevel")@(Desk.AgentLevel)</small> }</b>
+                <span>@L[agent.Desc]</span>
+            </div>
+            @if (!here)
+            {
+                <button class="btn" disabled="@(!Free || !CanPay(price))" @onclick="() => S.DoAtDeskAsync(Index, api => api.HireAgentAsync(Index, agent.Id))">@L.Ui(IsSolo ? "btnReplaceComputer" : "btnHireAgent")<br />@Price(price)</button>
+            }
+            else if (StudioRules.AgentUpgradeCost(State, C, Desk) is { } cost)
+            {
+                <button class="btn cobalt" disabled="@(!CanPay(cost))" data-action="upgrade" @onclick="() => S.DoAtDeskAsync(Index, api => api.UpgradeAgentAsync(Index))">@L.Ui(IsSolo ? "btnUpgradeComputer" : "btnUpgradeAgent")<br />@Price(cost)</button>
+            }
+            else
+            {
+                <span class="stamp mint">MAX</span>
+            }
+        </div>
+    }
+    @if (Desk.AgentId > 0)
+    {
+        <p class="muted">@(IsSolo ? L.Pick("Новый комп встанет вместо старого, уровень старого пропадёт.", "A new PC replaces the old one, whose level is lost.") : L.Pick("Новый агент заменит нынешнего, его уровень пропадёт.", "A new agent replaces the current one, whose level is lost."))
+        @if (!Free) { @L.Pick(" Менять можно, когда тикет закончен; прокачивать — в любой момент.", " Swap when the ticket is done; upgrade at any time.") }</p>
+    }
+
+    <h3>@L.Ui("panelModels")</h3>
+    @foreach (var model in C.Models.Where(m => State.UnlockedModels.Contains(m.Id)))
+    {
+        var here = Desk.ModelId == model.Id;
+        <div class="item @(here ? "chosen" : "")" data-model="@model.Id">
+            <img src="@ModelArt(model)" alt="" />
+            <div><b>@L[model.Name]</b><ModelStats Model="model" /></div>
+            @if (here) { <Icon Name="check" /> }
+            else { <button class="btn" disabled="@(!Free)" @onclick="() => S.DoAtDeskAsync(Index, api => api.EquipModelAsync(Index, model.Id))">@L.Ui("btnEquipModel")</button> }
+        </div>
+    }
+</Dialog>
+
+@code {
+    [Parameter] public int Index { get; set; }
+    [Parameter] public EventCallback OnClose { get; set; }
+
+    private DeskState Desk => State.Desks[Index];
+    // The computer that comes with a place is not sold again.
+    private IEnumerable<AgentDef> Offered => StudioRules.Approach(State, C).AgentIds.Select(id => C.Agent(id)!)
+        .Where(a => a.Id == Desk.AgentId || a.HireCash > 0).Concat(Desk.AgentId > 0 && !StudioRules.Approach(State, C).AgentIds.Contains(Desk.AgentId) ? [C.Agent(Desk.AgentId)!] : []);
+    private bool Free => Desk.Status == DeskStatus.Idle;
+}

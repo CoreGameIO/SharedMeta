@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#F5EFE2" />
+    <title>VibeCode Tycoon</title>
+    <base href="/" />
+    <link rel="icon" href="img/icon-192.png" type="image/png" />
+    <link rel="manifest" href="manifest.webmanifest" />
+    <link rel="stylesheet" href="css/app.css" />
+</head>
+<body>
+    <div id="app"><main class="gate"><p class="booting">VibeCode Tycoon…</p></main></div>
+    <div id="blazor-error-ui">Something broke. <a href="." class="reload">Reload</a></div>
+    <script src="js/tycoon.js"></script>
+    <script src="_framework/blazor.webassembly.js"></script>
+    <script>navigator.serviceWorker?.register('service-worker.js', { updateViaCache: 'none' });</script>
+</body>
+</html>

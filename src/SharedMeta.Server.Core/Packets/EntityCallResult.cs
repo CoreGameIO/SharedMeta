@@ -43,6 +43,12 @@ namespace SharedMeta.Server.Core.Grains
         /// </summary>
         [Id(5)] public bool AlreadyApplied { get; set; }
 
+        /// <summary>
+        /// Sequence numbers missing from <see cref="CrossEntityCalls"/>: an entity this call reached,
+        /// or one reached from there, took them and could not tell.
+        /// </summary>
+        [Id(6)] public MissingSequences MissingTargetSequences { get; set; }
+
         /// <summary>True if a top-level error was reported.</summary>
         public bool HasError => Error != null;
 

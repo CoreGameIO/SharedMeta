@@ -19,5 +19,17 @@ namespace SharedMeta.Client
         /// Resolved config versions, one keyed entry per config type of the entity's state.
         /// </summary>
         public List<ConfigVersionEntry>? ConfigVersions { get; init; }
+
+        /// <summary>
+        /// Pending calls to run before the game sees the entity: made while it was closed, before the
+        /// process restarted, or answered while the snapshot was on its way.
+        /// </summary>
+        internal PredictionRebuild? Rebuild { get; init; }
+
+        /// <summary>
+        /// Called once the state is in place and <see cref="Network"/> has its handlers: delivers what
+        /// the server sent since it took the snapshot.
+        /// </summary>
+        internal System.Action? StartDelivery { get; init; }
     }
 }

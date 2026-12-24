@@ -35,18 +35,21 @@ namespace SharedMeta.Debug.Mux
         private readonly IMetaConnectionHandlerFactory _handlerFactory;
         private readonly IConfigDownloadUrlResolver? _configUrlResolver;
         private readonly MetaTransportOptions? _transportOptions;
+        private readonly IConfigVersionResolutionSource? _configVersionSource;
         private readonly ILogger<MuxHub> _logger;
 
         public MuxHub(
             IMetaConnectionHandlerFactory handlerFactory,
             ILogger<MuxHub> logger,
             IConfigDownloadUrlResolver? configUrlResolver = null,
-            MetaTransportOptions? transportOptions = null)
+            MetaTransportOptions? transportOptions = null,
+            IConfigVersionResolutionSource? configVersionSource = null)
         {
             _handlerFactory = handlerFactory ?? throw new ArgumentNullException(nameof(handlerFactory));
             _logger = logger ?? throw new ArgumentNullException(nameof(logger));
             _configUrlResolver = configUrlResolver;
             _transportOptions = transportOptions;
+            _configVersionSource = configVersionSource;
         }
 
         private ConcurrentDictionary<int, IMetaConnectionHandler> GetSessions()
@@ -140,20 +143,10 @@ namespace SharedMeta.Debug.Mux
             => GetOrCreateHandler(sessionTag).AcknowledgeSequenceAsync(request);
 
         public Task<ConfigDownloadUrlResponse> GetConfigDownloadUrl(int sessionTag, ConfigDownloadUrlRequest request)
-        {
-            try
-            {
-                // 0.26.4 bug-fix: include request.ConfigPatchVersion (was dropped — see MetaHub).
-                var url = _configUrlResolver?.GetDownloadUrl(
-                    request.ConfigTypeName,
-                    new MetaConfigVersion(request.ConfigMajorVersion, request.ConfigMinorVersion, request.ConfigPatchVersion));
-                return Task.FromResult(new ConfigDownloadUrlResponse { Success = true, DownloadUrl = url });
-            }
-            catch (Exception ex)
-            {
-                return Task.FromResult(new ConfigDownloadUrlResponse { Success = false, Error = ex.Message });
-            }
-        }
+            => Task.FromResult(_configUrlResolver.Answer(request));
+
+        public Task<ResolveStatelessConfigVersionResponse> ResolveStatelessConfigVersion(int sessionTag, ResolveStatelessConfigVersionRequest request)
+            => Task.FromResult(_configVersionSource.Answer(request));
 
         public async Task GracefulDisconnect(int sessionTag)
         {

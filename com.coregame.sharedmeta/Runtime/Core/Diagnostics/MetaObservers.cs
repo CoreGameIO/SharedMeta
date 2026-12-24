@@ -12,6 +12,8 @@ namespace SharedMeta.Core.Diagnostics
         InactivityTimeout,
         ServerClose,
         VersionRejected,
+        /// <summary>The session, or what it had to tell the client, was lost with a silo.</summary>
+        Lost,
     }
 
     /// <summary>Values of <see cref="MetaCallInfo.Result"/>.</summary>

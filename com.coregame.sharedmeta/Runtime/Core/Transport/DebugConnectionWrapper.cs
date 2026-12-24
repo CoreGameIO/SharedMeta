@@ -138,35 +138,35 @@ namespace SharedMeta.Core.Transport
         // drops the connection (ConnectionDrop).
         private async Task SimulateRequestAsync(string what)
         {
-            if (Settings.PacketLossPercent > 0)
+            if (RollLoss())
             {
-                float roll;
-                lock (_rng) { roll = (float)(_rng.NextDouble() * 100.0); }
-                if (roll < Settings.PacketLossPercent)
+                if (Settings.LossMode == PacketLossMode.RequestHang)
                 {
-                    if (Settings.LossMode == PacketLossMode.RequestHang)
-                    {
-                        MetaLog.Debug($"[DebugConnection] Simulating a hung {what}");
-                        await Task.Delay(Timeout.Infinite, _disposed.Token);
-                    }
-                    MetaLog.Debug($"[DebugConnection] Simulating connection drop ({what})");
-                    SimulateDisconnect();
-                    throw new InvalidOperationException("Simulated connection drop");
+                    MetaLog.Debug($"[DebugConnection] Simulating a hung {what}");
+                    await Task.Delay(Timeout.Infinite, _disposed.Token);
                 }
+                MetaLog.Debug($"[DebugConnection] Simulating connection drop ({what})");
+                SimulateDisconnect();
+                throw new InvalidOperationException("Simulated connection drop");
             }
+            await AddLatencyAsync(what);
+        }
 
+        private bool RollLoss()
+        {
+            if (Settings.PacketLossPercent <= 0) return false;
+            lock (_rng) return _rng.NextDouble() * 100.0 < Settings.PacketLossPercent;
+        }
+
+        private async Task AddLatencyAsync(string what)
+        {
             var min = Settings.MinLatencyMs;
             var max = Settings.MaxLatencyMs;
-            if (min > 0 || max > 0)
-            {
-                int delay;
-                lock (_rng) { delay = max > min ? _rng.Next(min, max + 1) : min; }
-                if (delay > 0)
-                {
-                    MetaLog.Debug($"[DebugConnection] Adding {delay}ms latency to {what}");
-                    await Task.Delay(delay);
-                }
-            }
+            int delay;
+            lock (_rng) delay = max > min ? _rng.Next(min, max + 1) : min;
+            if (delay <= 0) return;
+            MetaLog.Debug($"[DebugConnection] Adding {delay}ms latency to {what}");
+            await Task.Delay(delay);
         }
 
         public async Task<SessionResponse> RpcCallAsync(RpcCallRequest request)
@@ -192,36 +192,16 @@ namespace SharedMeta.Core.Transport
 
         public async Task SignalCallAsync(SignalCallRequest request)
         {
-            if (!Settings.Enabled)
+            if (Settings.Enabled)
             {
-                await _inner.SignalCallAsync(request);
-                return;
-            }
-
-            // Signals are fire-and-forget; simulated packet loss is the realistic failure mode
-            // (they vanish into the network with no retry). Latency is still simulated so tests
-            // can observe ordering behavior with other traffic.
-            if (Settings.PacketLossPercent > 0)
-            {
-                float roll;
-                lock (_rng) { roll = (float)(_rng.NextDouble() * 100.0); }
-                if (roll < Settings.PacketLossPercent)
+                // A lost signal vanishes: there is no answer to miss and no retry.
+                if (RollLoss())
                 {
                     MetaLog.Debug("[DebugConnection] Simulating lost signal");
-                    return;  // drop silently — that is the real-world failure mode for signals
+                    return;
                 }
+                await AddLatencyAsync("signal");
             }
-
-            var min = Settings.MinLatencyMs;
-            var max = Settings.MaxLatencyMs;
-            if (min > 0 || max > 0)
-            {
-                int delay;
-                lock (_rng) { delay = max > min ? _rng.Next(min, max + 1) : min; }
-                if (delay > 0)
-                    await Task.Delay(delay);
-            }
-
             await _inner.SignalCallAsync(request);
         }
 

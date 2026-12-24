@@ -42,19 +42,19 @@ namespace Expedition.Shared
                 return State.Energy;
             }
 
+            // A move made offline runs at its own time, which can be before the last update made on
+            // another device. Going back would give the energy of that time twice.
+            var now = Context.ServerTimeTicks;
+            if (now <= State.LastEnergyUpdateTicks)
+                return State.Energy;
+
             if (State.Energy >= Config.MaxEnergy)
             {
-                State.LastEnergyUpdateTicks = Context.ServerTimeTicks;
+                State.LastEnergyUpdateTicks = now;
                 return State.Energy;
             }
 
-            var now = Context.ServerTimeTicks;
-            var elapsed = now - State.LastEnergyUpdateTicks;
-            var secondsElapsed = elapsed / TimeSpan.TicksPerSecond;
-
-            if (secondsElapsed <= 0)
-                return State.Energy;
-
+            var secondsElapsed = (now - State.LastEnergyUpdateTicks) / TimeSpan.TicksPerSecond;
             var regenAmount = (int)(secondsElapsed / Config.EnergyRegenSeconds);
             if (regenAmount > 0)
             {

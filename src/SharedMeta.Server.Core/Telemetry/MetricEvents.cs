@@ -39,8 +39,12 @@ namespace SharedMeta.Server.Core.Telemetry
 
         public static class Subscriber
         {
-            public static void Removed(string stateType)
-                => SharedMetaMeters.SubscribersActive.Add(-1,
+            public static void Added(string stateType)
+                => SharedMetaMeters.SubscribersActive.Add(1,
+                    new KeyValuePair<string, object?>("state_type", stateType));
+
+            public static void Removed(string stateType, int count = 1)
+                => SharedMetaMeters.SubscribersActive.Add(-count,
                     new KeyValuePair<string, object?>("state_type", stateType));
         }
 
@@ -71,6 +75,7 @@ namespace SharedMeta.Server.Core.Telemetry
                 MetaSessionEndReason.InactivityTimeout => "inactivity_timeout",
                 MetaSessionEndReason.ServerClose => "server_close",
                 MetaSessionEndReason.VersionRejected => "version_rejected",
+                MetaSessionEndReason.Lost => "lost",
                 _ => "other",
             };
         }

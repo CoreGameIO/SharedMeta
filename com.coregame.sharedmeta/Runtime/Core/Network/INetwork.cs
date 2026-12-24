@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Threading;
 using System.Threading.Tasks;
 using SharedMeta.Core.Packets;
 
@@ -96,6 +97,9 @@ namespace SharedMeta.Core.Network
         /// </summary>
         Task<CallResponse<T>> CallAsync<T>(ushort methodId, ReadOnlyMemory<byte> args, bool isCrossOptimistic = false, long serverTimeTicks = 0, PayloadDebug? debug = null, RpcCallFlags flags = RpcCallFlags.None);
 
+        Task<CallResponse<T>> CallAsync<T>(ushort methodId, ReadOnlyMemory<byte> args, bool isCrossOptimistic, long serverTimeTicks, PayloadDebug? debug, RpcCallFlags flags, CancellationToken cancellationToken)
+            => CallAsync<T>(methodId, args, isCrossOptimistic, serverTimeTicks, debug, flags);
+
         /// <summary>
         /// Call a void method. See <see cref="CallAsync{T}"/> for the parameter contract.
         /// <paramref name="debug"/>: optional <see cref="PayloadDebug"/> stamped onto
@@ -105,11 +109,29 @@ namespace SharedMeta.Core.Network
         /// </summary>
         Task<VoidCallResponse> CallVoidAsync(ushort methodId, ReadOnlyMemory<byte> args, bool isCrossOptimistic = false, long serverTimeTicks = 0, PayloadDebug? debug = null, RpcCallFlags flags = RpcCallFlags.None);
 
+        Task<VoidCallResponse> CallVoidAsync(ushort methodId, ReadOnlyMemory<byte> args, bool isCrossOptimistic, long serverTimeTicks, PayloadDebug? debug, RpcCallFlags flags, CancellationToken cancellationToken)
+            => CallVoidAsync(methodId, args, isCrossOptimistic, serverTimeTicks, debug, flags);
+
         /// <summary>
         /// Call a method and get raw bytes result (for serializer-specific deserialization).
         /// See <see cref="CallAsync{T}"/> for the parameter contract.
         /// </summary>
         Task<ByteCallResponse> CallBytesAsync(ushort methodId, ReadOnlyMemory<byte> args, bool isCrossOptimistic = false, long serverTimeTicks = 0, PayloadDebug? debug = null, RpcCallFlags flags = RpcCallFlags.None);
+
+        Task<ByteCallResponse> CallBytesAsync(ushort methodId, ReadOnlyMemory<byte> args, bool isCrossOptimistic, long serverTimeTicks, PayloadDebug? debug, RpcCallFlags flags, CancellationToken cancellationToken)
+            => CallBytesAsync(methodId, args, isCrossOptimistic, serverTimeTicks, debug, flags);
+
+        /// <summary>
+        /// Sends a call that already ran locally on several entities. <paramref name="crossCalls"/>:
+        /// the cross-entity calls it made, kept with the pending call to predict it again when one of
+        /// those entities gets a new copy.
+        /// </summary>
+        Task<VoidCallResponse> CallCrossOptimisticVoidAsync(ushort methodId, ReadOnlyMemory<byte> args, IReadOnlyList<CrossEntityLocalResult> crossCalls, long serverTimeTicks, RpcCallFlags flags)
+            => CallVoidAsync(methodId, args, isCrossOptimistic: true, serverTimeTicks, flags: flags);
+
+        /// <inheritdoc cref="CallCrossOptimisticVoidAsync"/>
+        Task<ByteCallResponse> CallCrossOptimisticBytesAsync(ushort methodId, ReadOnlyMemory<byte> args, IReadOnlyList<CrossEntityLocalResult> crossCalls, long serverTimeTicks, RpcCallFlags flags)
+            => CallBytesAsync(methodId, args, isCrossOptimistic: true, serverTimeTicks, flags: flags);
 
         /// <summary>
         /// Send a desync follow-up report (deep desync detection).

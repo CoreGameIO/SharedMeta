@@ -68,5 +68,20 @@ namespace SharedMeta.Core.Transport
         /// above it are not in <see cref="StateBytes"/>. 0 when unknown.
         /// </summary>
         [Id(14), Key(14)] public long LastDispatchedRequestId { get; set; }
+
+        /// <summary>
+        /// True when <see cref="Success"/> is false due to a permanent server-side rejection
+        /// (access denied, unknown entity/state type, or incompatible feature/schema) rather than a
+        /// transient failure (re-handshake required, Orleans timeout, silo restart, storage error).
+        /// Clients must only drop persisted offline WAL entries when this flag (or
+        /// <see cref="FeatureRequirement"/>) is set; transient failures keep the WAL intact for retry.
+        /// </summary>
+        [Id(15), Key(15)] public bool IsPermanentFailure { get; set; }
+
+        /// <summary>See <see cref="SubscriptionResult.LastClientTimeTicks"/>.</summary>
+        [Id(16), Key(16)] public long LastClientTimeTicks { get; set; }
+
+        /// <summary>See <see cref="SubscriptionResult.AppliedCrossCalls"/>.</summary>
+        [Id(17), Key(17)] public AppliedCrossCalls? AppliedCrossCalls { get; set; }
     }
 }

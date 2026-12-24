@@ -63,8 +63,13 @@ internal sealed class ScriptedConnection : IConnection
     /// <summary>Answers for the next SessionConnect calls, in order; NextConnect once empty.</summary>
     public ConcurrentQueue<ConnectionSessionConnectResult> ConnectQueue { get; } = new();
 
+    /// <summary>Answers subscribes instead of <see cref="NextSubscribe"/>.</summary>
+    public Func<string, Task<ConnectionSubscribeResult>>? AnswerSubscribe { get; set; }
+
+    public void Notify(SessionNotice notice) => OnNotice?.Invoke(notice);
+
     public Task<ConnectionSubscribeResult> SubscribeAsync(string entityId, ushort stateTypeId)
-        => Task.FromResult(NextSubscribe ?? throw new InvalidOperationException("no scripted subscribe"));
+        => AnswerSubscribe != null ? AnswerSubscribe(entityId) : Task.FromResult(NextSubscribe ?? throw new InvalidOperationException("no scripted subscribe"));
 
     public Task AcknowledgeSequenceAsync(long sequenceNumber)
     {
@@ -79,9 +84,15 @@ internal sealed class ScriptedConnection : IConnection
         ? Task.FromException(new InvalidOperationException("scripted connect failure"))
         : Task.CompletedTask;
     public int Disconnects { get; private set; }
-    public Task DisconnectAsync() { Disconnects++; return Task.CompletedTask; }
+    public bool FailDisconnect { get; set; }
+    public Task DisconnectAsync()
+    {
+        Disconnects++;
+        return FailDisconnect ? Task.FromException(new IOException("scripted disconnect failure")) : Task.CompletedTask;
+    }
     public Task GracefulDisconnectAsync() => Task.CompletedTask;
-    public void Dispose() { }
+    public bool Disposed { get; private set; }
+    public void Dispose() => Disposed = true;
     public Task<bool> UnsubscribeAsync(string entityId, ushort stateTypeId) => Task.FromResult(true);
     public Task<QueryCallResponse> QueryCallAsync(QueryCallRequest request) => throw new NotSupportedException();
     public Task<bool> SetDebugOptionsAsync(DebugOptionsRequest request) => Task.FromResult(false);
@@ -90,7 +101,7 @@ internal sealed class ScriptedConnection : IConnection
 
     private Action<string>? _requireReconnect;
     public event Action<SessionResponse>? OnBatch;
-    public event Action<SessionNotice>? OnNotice { add { } remove { } }
+    public event Action<SessionNotice>? OnNotice;
     public event Action<string>? OnSessionTerminated { add { } remove { } }
     public event Action<string>? OnRequireSessionReconnect
     {

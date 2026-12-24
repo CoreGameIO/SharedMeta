@@ -1,0 +1,16 @@
+@{
+    var change = Team.ChangePct(Entry);
+}
+@* A desk on a break stops for its own good: not a loss to show in red. *@
+@if (change != 0 && Entry.Kind != LogKind.Break)
+{
+    <span class="speed @(change > 0 ? "up" : "down")" title="@L.Ui("raceSpeedHint")">
+        <b>@(change > 0 ? "▲ +" : "▼ −")@Math.Abs(change)%</b> <small>@Format(Entry.PaceBefore) → @Format(Entry.PaceAfter)</small>
+    </span>
+}
+
+@code {
+    [Parameter, EditorRequired] public LogEntry Entry { get; set; } = null!;
+    [Parameter, EditorRequired] public Loc L { get; set; } = null!;
+    [Parameter, EditorRequired] public Func<int, string> Format { get; set; } = null!;
+}

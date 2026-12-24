@@ -74,10 +74,8 @@ namespace SharedMeta.Server.Core.Session
         }
 
         /// <summary>
-        /// Park an out-of-order call. The caller is expected to have already classified
-        /// <paramref name="requestId"/> as <see cref="RequestPosition.OutOfOrder"/>; passing
-        /// other positions either no-ops (Stale) or returns <see cref="StashResult.Stashed"/>
-        /// without actually parking (NextExpected — but the caller should not stash those).
+        /// Park a call: one that arrived ahead of its predecessors, or the next expected one when it
+        /// ran without an answer and has to run again before anything else.
         /// </summary>
         public StashResult TryStash(long requestId, T payload)
         {
@@ -97,6 +95,15 @@ namespace SharedMeta.Server.Core.Session
             slot.Payload = payload;
             _count++;
             return StashResult.Stashed;
+        }
+
+        /// <summary>The parked call that is next in order, left in place. False when that id is missing.</summary>
+        public bool TryPeekNext(out T payload)
+        {
+            ref var slot = ref _slots[_head];
+            var ready = _count > 0 && slot.HasValue && slot.RequestId == _lastDispatchedRequestId + 1;
+            payload = ready ? slot.Payload : default!;
+            return ready;
         }
 
         /// <summary>
@@ -160,6 +167,9 @@ namespace SharedMeta.Server.Core.Session
             ClearSlots();
             _lastDispatchedRequestId = 0;
         }
+
+        /// <summary>Drop all parked calls; the next expected id stays the same.</summary>
+        public void DropParked() => ClearSlots();
 
         /// <summary>
         /// 0.24.0+ Restore the dispatch baseline after persistent-state rehydration. Used by

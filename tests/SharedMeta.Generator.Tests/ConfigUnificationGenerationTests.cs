@@ -139,6 +139,30 @@ public class ConfigUnificationGenerationTests
         Assert.Contains(result.Errors, e => e.GetMessage().Contains("names no config type"));
     }
 
+    [Fact]
+    public void GlobalStateWithoutConfig_CompilesOnTheServer()
+    {
+        var result = RunServer(GenericHeader + """
+            namespace GenTest
+            {
+                [MessagePack.MessagePackObject]
+                [EntityScope(EntityScope.Global)]
+                public partial class BoardState : ISharedState { [MessagePack.Key(0)] public int V { get; set; } }
+
+                [MetaService(StateType = typeof(BoardState))]
+                public interface IBoard : IMetaService
+                {
+                    [MetaMethod(Mode = ExecutionMode.Server)] int Get();
+                }
+
+                [MetaServiceImpl(typeof(IBoard), typeof(BoardState))]
+                public partial class Board : IBoard { public int Get() => State.V; }
+            }
+            """);
+
+        Assert.True(result.Errors.Count == 0, result.ErrorText);
+    }
+
     private static string GatedService(string init) => GenericHeader + $$"""
         namespace GenTest
         {

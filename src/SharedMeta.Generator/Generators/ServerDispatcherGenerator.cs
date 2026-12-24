@@ -380,6 +380,17 @@ namespace SharedMeta.Generator.Generators
         }
 
         /// <summary>
+        /// Triggers of one known implementation, which may come from a referenced assembly.
+        /// </summary>
+        internal static Dictionary<string, List<TriggerInfo>> CollectTriggers(INamedTypeSymbol interfaceSymbol, INamedTypeSymbol? implSymbol)
+        {
+            var result = new Dictionary<string, List<TriggerInfo>>();
+            CollectTriggersFromType(interfaceSymbol, result, null);
+            if (implSymbol != null) CollectTriggersFromType(implSymbol, result, interfaceSymbol);
+            return result;
+        }
+
+        /// <summary>
         /// Collects triggers from a type's methods.
         /// </summary>
         private static void CollectTriggersFromType(INamedTypeSymbol typeSymbol, Dictionary<string, List<TriggerInfo>> result,

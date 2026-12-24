@@ -32,6 +32,8 @@ namespace SharedMeta.Client
         private bool _requestedFull;
         private long _deliveryStarted;
         private long _stuckWarnedFor;
+        // Set while somebody waits for the running delivery to end.
+        private TaskCompletionSource<bool>? _ended;
 
         private readonly Action<SessionResponse> _deliver;
 
@@ -131,6 +133,41 @@ namespace SharedMeta.Client
         /// another thread was delivering and took the work over).
         /// </summary>
         public int Drain(bool repliesOnly, Func<bool> isHeld)
+        {
+            try
+            {
+                return DrainCore(repliesOnly, isHeld);
+            }
+            finally
+            {
+                TaskCompletionSource<bool>? ended = null;
+                lock (_lock)
+                {
+                    if (!_draining)
+                    {
+                        ended = _ended;
+                        _ended = null;
+                    }
+                }
+                ended?.TrySetResult(true);
+            }
+        }
+
+        /// <summary>
+        /// Completes when no response is being delivered. Hold delivery first: then none starts after
+        /// that either.
+        /// </summary>
+        public Task WhenDeliveryEnds()
+        {
+            lock (_lock)
+            {
+                if (!_draining) return Task.CompletedTask;
+                _ended ??= new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                return _ended.Task;
+            }
+        }
+
+        private int DrainCore(bool repliesOnly, Func<bool> isHeld)
         {
             lock (_lock)
             {

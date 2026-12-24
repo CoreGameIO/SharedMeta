@@ -124,6 +124,30 @@ namespace SharedMeta.Core
         public List<CrossEntityLocalResult>? CrossEntityResults { get; set; }
 
         /// <summary>
+        /// Client, CrossOptimistic: position of the cross-entity call this context runs, see
+        /// <see cref="CrossEntityLocalResult.Path"/>. Null for the outer call itself.
+        /// </summary>
+        public string? CrossCallPath { get; set; }
+
+        /// <summary>
+        /// Client: the outer call is predicted again on newer copies of some of its entities; tells
+        /// which cross-entity calls to run and which to answer from the record. Null otherwise.
+        /// </summary>
+        public ICrossCallReplay? CrossCallReplay { get; set; }
+
+        private int _nextCrossCall;
+
+        /// <summary>
+        /// Client, CrossOptimistic: position of the next cross-entity call made from this context.
+        /// Every call takes one, also those not run locally: the server counts them all.
+        /// </summary>
+        public string NextCrossCallPath()
+        {
+            var ordinal = (_nextCrossCall++).ToString(System.Globalization.CultureInfo.InvariantCulture);
+            return CrossCallPath == null ? ordinal : CrossCallPath + "." + ordinal;
+        }
+
+        /// <summary>
         /// Optimistic deterministic random. Runs identically on client and server.
         /// Access via Context.Random.Next(100) in service implementations.
         /// </summary>

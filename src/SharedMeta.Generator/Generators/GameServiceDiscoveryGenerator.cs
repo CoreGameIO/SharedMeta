@@ -91,7 +91,7 @@ namespace SharedMeta.Generator.Generators
         /// </summary>
         public int Metrics { get; set; }
 
-        /// <summary>Resolved <c>Idempotent</c> (method, else service; Optimistic only). Not hashed.</summary>
+        /// <summary>Resolved <c>Idempotent</c> (method, else service; Optimistic and CrossOptimistic only). Not hashed.</summary>
         public bool Idempotent { get; set; }
     }
 
@@ -680,8 +680,10 @@ namespace SharedMeta.Generator.Generators
                     sb.AppendLine($"                        ConfigTypeFullNames = new string[] {{ {string.Join(", ", s.ConfigTypeFullNames.Select(t => "\"" + t + "\""))} }},");
                 sb.AppendLine($"                        PatchTrackingAvailable = {(s.PatchTrackingAvailable ? "true" : "false")},");
                 sb.AppendLine($"                        DeepStateCheck = (global::SharedMeta.Core.SnapshotTiming){s.DeepStateCheck},");
-                // Mode and Metrics are telemetry-only: deliberately absent from serverCanonicalSb.
+                // Mode, Metrics and Idempotent are server-side policy/telemetry: deliberately absent from serverCanonicalSb.
                 sb.AppendLine($"                        Mode = global::SharedMeta.Core.ExecutionMode.{s.DeclaredMode ?? "Optimistic"},");
+                if (s.Idempotent)
+                    sb.AppendLine("                        Idempotent = true,");
                 if (s.Metrics != 0)
                     sb.AppendLine($"                        Metrics = (global::SharedMeta.Core.MetaMetrics){s.Metrics},");
                 if (s.RequiredPermissions.Length > 0)

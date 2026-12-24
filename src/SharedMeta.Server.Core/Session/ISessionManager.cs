@@ -95,7 +95,10 @@ namespace SharedMeta.Server.Core.Session
         /// unless <paramref name="sessionId"/> is the current session — a superseded connection
         /// closing late must not tear down the session that replaced it.
         /// </summary>
-        Task OnTransportDisconnectedAsync(Guid sessionId);
+        /// <param name="sessionId">Caller's session.</param>
+        /// <param name="observer">The observer the closed connection passed to <see cref="ConnectAsync"/>.
+        /// When the session has been resumed with another one since, only this observer is removed.</param>
+        Task OnTransportDisconnectedAsync(Guid sessionId, ISessionObserver? observer = null);
 
         /// <summary>
         /// Subscribe to an entity.

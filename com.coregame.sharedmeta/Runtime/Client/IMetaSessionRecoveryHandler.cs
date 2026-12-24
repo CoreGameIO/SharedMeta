@@ -4,30 +4,26 @@ using System.Threading.Tasks;
 namespace SharedMeta.Client
 {
     /// <summary>
-    /// 0.24.0+ Game-level callback invoked when the server reports the session is lost
-    /// (<see cref="SharedMeta.Core.Transport.SessionConnectFailureReason.SessionUnknown"/>
-    /// on a Resume attempt). Game code decides the recovery action — there is no implicit
-    /// behaviour past dispatcher-default "reconnect with new sessionId and re-subscribe".
+    /// Game-level callback invoked when the server refuses to resume the session. Game code
+    /// decides how the new session begins.
     /// <para>
-    /// Typical causes for session loss: server restart without persistent session state,
-    /// idle-timeout grain deactivation outside the persistence window, sessionId pruned
-    /// from the server's known set. Pending in-flight RPCs at the moment of loss are
-    /// automatically failed with <see cref="SessionLostException"/> before this handler
-    /// is called — game logic decides whether to retry, replay, or drop them.
+    /// Typical causes: the server that held the session went down, or an answer or a change the
+    /// session had to deliver was lost with a server; the session was ended because its calls
+    /// stopped arriving in order. Pending calls that cannot be sent again safely have failed with
+    /// <see cref="SessionLostException"/> before this handler is called, see
+    /// <see cref="PendingOnSessionLost"/>.
     /// </para>
     /// <para>
     /// Register via <c>MetaClientOptions.SessionRecoveryHandler</c>. If left null,
-    /// <see cref="DefaultSessionRecoveryHandler"/> is used (returns
-    /// <see cref="SessionRecoveryAction.Reconnect"/> — the safe default).
+    /// <see cref="DefaultSessionRecoveryHandler"/> is used.
     /// </para>
     /// </summary>
     public interface IMetaSessionRecoveryHandler
     {
         /// <summary>
-        /// Called when the server signaled that the previous session is gone. Returns the
-        /// action the dispatcher should take next. Implementations may inspect
-        /// <see cref="SessionLostInfo.KnownEntityIds"/> to decide whether a partial
-        /// reconnect is feasible or a full restart is cleaner for the game.
+        /// Called when the previous session cannot go on. Returns the action the dispatcher should
+        /// take next. <see cref="SessionLostInfo.FailureReason"/> tells whether the server still has
+        /// the session.
         /// </summary>
         Task<SessionRecoveryAction> OnSessionLostAsync(SessionLostInfo info);
     }
@@ -38,20 +34,25 @@ namespace SharedMeta.Client
     public enum SessionRecoveryAction
     {
         /// <summary>
-        /// Default: dispatcher issues a fresh <c>StartNew</c> SessionConnect, then walks
-        /// the in-memory <c>_subscribedEntities</c> map and re-subscribes to each entity
-        /// on the new session. Game continues with fresh per-entity state delivered by
-        /// the re-subscribe responses; local optimistic mutations that didn't reach the
-        /// server are dropped (pending RPCs already failed with <see cref="SessionLostException"/>).
+        /// A new session, in which every open entity is subscribed again and its state replaced.
+        /// API clients stay. What changed meanwhile is seen only in the new states: change tracking
+        /// and method callbacks do not fire for it, so the game has to redraw everything on
+        /// <c>OnStateRefreshed</c>.
         /// </summary>
         Reconnect = 0,
 
         /// <summary>
-        /// Full restart, the same as <c>MetaClient.RestartSessionAsync()</c> after a transport
-        /// re-dial: the transport is disconnected and connected again, every subscription and
-        /// API client is dropped, and a fresh session starts. Nothing is re-subscribed — the game
-        /// re-acquires its services (a <c>MetaRef&lt;T&gt;</c> re-resolves on its next use);
+        /// The game starts over: the transport is disconnected and connected again, every
+        /// subscription and API client is dropped (<c>MetaClient.ConnectionInvalidated</c> per
+        /// entity), and a new session starts, which first sends the calls kept by
+        /// <see cref="PendingOnSessionLost"/>. Nothing is re-subscribed — the game re-acquires its
+        /// services (a <c>MetaRef&lt;T&gt;</c> re-resolves on its next use);
         /// <c>OnConnectionStatusChanged(Connected, "Session restarted")</c> is the signal.
+        /// <para>
+        /// Without a network the client ends in <c>WaitingForNetwork</c> when
+        /// <see cref="MetaClientOptions.Offline"/> says so, and the same signal comes once it is back.
+        /// Until then entities can be opened from their saved checkpoints.
+        /// </para>
         /// </summary>
         Restart = 1,
 
@@ -72,12 +73,13 @@ namespace SharedMeta.Client
         Fail = 0,
 
         /// <summary>
-        /// Pending <c>[MetaMethod(Idempotent = true)]</c> calls survive a <see cref="SessionRecoveryAction.Reconnect"/>:
-        /// once their entity is subscribed again they are re-predicted on its snapshot — except those
-        /// the snapshot already contains — and resent in the new session, in the order they were made.
-        /// The entity applies each at most once. Other calls fail as with <see cref="Fail"/>, and so
-        /// does everything on <see cref="SessionRecoveryAction.Restart"/> / <see cref="SessionRecoveryAction.Disconnect"/>
-        /// or against a server that does not support idempotent calls.
+        /// Pending <c>[MetaMethod(Idempotent = true)]</c> calls are resent in the new session, in the
+        /// order they were made; the entity applies each at most once. They are also predicted again on
+        /// the state the new session brings, except those it already contains. Other calls fail as with
+        /// <see cref="Fail"/>, unless <see cref="OfflineQueueOptions.HoldUnsentCallsAcrossSessionLoss"/>
+        /// keeps those that were never sent. Everything fails on
+        /// <see cref="SessionRecoveryAction.Disconnect"/> or against a server that does not support
+        /// idempotent calls.
         /// </summary>
         ResendIdempotent = 1,
     }
@@ -91,26 +93,35 @@ namespace SharedMeta.Client
         public System.Guid OldSessionId { get; init; }
 
         /// <summary>
-        /// EntityIds the dispatcher had subscribed to before the loss (snapshot of
-        /// <c>_subscribedEntities.Keys</c>). The Reconnect action will iterate and
-        /// re-subscribe to each one; Restart hands the list to the game for full
-        /// re-init; Disconnect ignores it.
+        /// Ids of the entities open before the loss.
         /// </summary>
         public IReadOnlyList<string> KnownEntityIds { get; init; } = System.Array.Empty<string>();
+
+        /// <summary>
+        /// <see cref="Core.Transport.SessionConnectFailureReason.SessionUnknown"/>: the session is gone.
+        /// <see cref="Core.Transport.SessionConnectFailureReason.SubscriptionReclaimFailed"/>: the server
+        /// has the session but could not reach an entity of it.
+        /// </summary>
+        public Core.Transport.SessionConnectFailureReason FailureReason { get; init; }
 
         /// <summary>Server-supplied reason string (typically diagnostic, may be null).</summary>
         public string? Reason { get; init; }
     }
 
     /// <summary>
-    /// 0.24.0+ Default handler — returns <see cref="SessionRecoveryAction.Reconnect"/>.
-    /// Suits games where any lost session is recoverable by re-subscribing to entities
-    /// the player was looking at; no game-specific UI needed.
+    /// Starts over (<see cref="SessionRecoveryAction.Restart"/>) when the session is gone: nobody knows
+    /// what the game missed with it. A session the server still has continues with
+    /// <see cref="SessionRecoveryAction.Reconnect"/>.
     /// </summary>
     public sealed class DefaultSessionRecoveryHandler : IMetaSessionRecoveryHandler
     {
         public Task<SessionRecoveryAction> OnSessionLostAsync(SessionLostInfo info)
-            => Task.FromResult(SessionRecoveryAction.Reconnect);
+            => Task.FromResult(ActionFor(info));
+
+        internal static SessionRecoveryAction ActionFor(SessionLostInfo info)
+            => info.FailureReason == Core.Transport.SessionConnectFailureReason.SubscriptionReclaimFailed
+                ? SessionRecoveryAction.Reconnect
+                : SessionRecoveryAction.Restart;
     }
 
     /// <summary>

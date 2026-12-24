@@ -1,0 +1,127 @@
+@inherits GameComponent
+
+<section class="team-chips" role="group">
+    <button class="chip-btn" aria-pressed="@(Board ? "false" : "true")" @onclick="() => BoardChanged.InvokeAsync(false)"><Icon Name="flag" /> @L.Pick("Эта гонка", "This race")</button>
+    <button class="chip-btn" data-action="leaderboard" aria-pressed="@(Board ? "true" : "false")" @onclick="() => BoardChanged.InvokeAsync(true)"><Icon Name="cup" /> @L.Ui("boardTitle")</button>
+</section>
+
+@if (Board)
+{
+    <Leaderboard S="S" />
+}
+else if (S.Race is { } race)
+{
+    var shown = race.Teams.FirstOrDefault(t => t.Key == Shown);
+    <section>
+        <div class="team-chips" role="group" aria-label="@L.Ui("raceRivals")">
+            <button class="chip-btn" aria-pressed="@(shown == null ? "true" : "false")" @onclick="() => ShownChanged.InvokeAsync(null)">@L.Pick("Все", "All")</button>
+            @foreach (var team in race.Teams)
+            {
+                <button class="chip-btn" data-team-chip="@team.Key" aria-pressed="@(shown == team ? "true" : "false")" @onclick="() => ShownChanged.InvokeAsync(team.Key)"><i class="key" style="background:@team.Color"></i>@TeamName(team)</button>
+            }
+        </div>
+    </section>
+
+    <section>
+        <h3>@L.Pick("Фичи по ходу гонки", "Features over the race")</h3>
+        <RaceChart S="S" Race="race" Shown="@Shown" />
+    </section>
+
+    @if (shown?.Rival is { } rival)
+    {
+        <section class="rival">
+            <img src="@TeamArt(shown)" alt="" />
+            <div>
+                <b>@L[rival.Name]</b>
+                <ApproachTag L="L" Def="ApproachOf(shown.Studio)" />
+                <span>@L[rival.Desc]</span>
+                <span><b>+</b> @L[rival.Strength]. <b>−</b> @L[rival.Weakness].</span>
+            </div>
+        </section>
+    }
+    @if (shown != null)
+    {
+        <section class="team-studio">
+            <div class="row wrap">
+                <span class="pill"><Icon Name="cash" /> $@L.Num(shown.Studio.Cash)</span>
+                <span class="pill"><Icon Name="tokens" /> +@StudioRules.TokensPerMin(shown.Studio, C) @L.Ui("labelTokensPerMin")</span>
+                <span class="pill"><Icon Name="debt" /> @shown.Studio.TechDebt%</span>
+                <span class="pill" title="@L.Ui("labelTokensSpent")"><Icon Name="tokens" /> −@L.Num(shown.Studio.Race.TokensSpent)</span>
+            </div>
+            <div class="mini-desks">
+                @foreach (var desk in shown.Studio.Desks.Take(StudioRules.Approach(shown.Studio, C).MaxDesks))
+                {
+                    <div class="mini-desk">
+                        @if (C.Agent(desk.AgentId) is { } agent)
+                        {
+                            <img src="@AgentArt(agent)" alt="@L[agent.Name]" />
+                            <small>@L.Ui("labelLevel")@desk.AgentLevel · @L[C.Model(desk.ModelId)!.Name]</small>
+                            var worker = StudioRules.Worker(shown.Studio, C, desk);
+                            var rests = StudioRules.IsResting(worker, Now);
+                            // One hero is shown once, where they are.
+                            @if (worker == desk || shown.Studio.Desks[shown.Studio.Hero.Desk] == desk)
+                            {
+                                <small class="@(worker.BurntOut && rests ? "bad" : "")">@(rests ? L.Ui(worker.BurntOut ? "stateBurnout" : "stateResting") : $"{L.Ui("labelFatigue")} {worker.Fatigue}%")</small>
+                            }
+                        }
+                        else
+                        {
+                            <Icon Name="@(desk.Status == DeskStatus.Locked ? "lock" : "desk")" />
+                            <small>@L.Ui(desk.Status == DeskStatus.Locked ? "stateLocked" : "labelEmptySeat")</small>
+                        }
+                    </div>
+                }
+            </div>
+            <div class="chips">
+                @foreach (var mcp in C.Mcps.Where(m => shown.Studio.Mcps[m.Id - 1].Level > 0))
+                {
+                    <span class="chip">@L[mcp.Name] @shown.Studio.Mcps[mcp.Id - 1].Level</span>
+                }
+            </div>
+        </section>
+    }
+
+    <section>
+        <h3>@L.Ui("raceDecisions")</h3>
+        <p class="muted">@L.Pick("Справа: скорость студии до и после решения,", "On the right: the studio's speed before and after,") @L.Ui("raceSpeedUnit").</p>
+        <ol class="feed" data-feed>
+            @foreach (var (team, entry) in Feed(race, shown))
+            {
+                <li class="@(entry.Kind is LogKind.Milestone or LogKind.Release ? "key-moment" : null)">
+                    <span class="mono">@Clock(entry.At)</span>
+                    <i class="key" style="background:@team.Color"></i>
+                    <span class="what">@if (shown == null) { <small>@TeamName(team)</small> }@RaceText.Of(entry, L, C, team.Studio)</span>
+                    <SpeedChange L="L" Entry="entry" Format="Speed" />
+                </li>
+            }
+        </ol>
+        @if (_size < Count(race, shown))
+        {
+            <button class="btn wide" @onclick="() => _size += 40">@L.Pick("Показать раньше", "Show earlier")</button>
+        }
+    </section>
+}
+else
+{
+    <p class="muted">@L.Ui("raceIntro")</p>
+}
+
+@code {
+    private int _size = 40;
+
+    /// <summary>Key of the team shown, null for all of them.</summary>
+    [Parameter] public string? Shown { get; set; }
+    [Parameter] public EventCallback<string?> ShownChanged { get; set; }
+    /// <summary>The leaderboard instead of the race.</summary>
+    [Parameter] public bool Board { get; set; }
+    [Parameter] public EventCallback<bool> BoardChanged { get; set; }
+
+    private static IEnumerable<(Team Team, LogEntry Entry)> Entries(RaceView race, Team? shown)
+        => (shown == null ? race.Teams : [shown]).SelectMany(t => t.Log.Where(e => e.Kind is not (LogKind.Merge or LogKind.Objective)).Select(e => (t, e)));
+
+    private static int Count(RaceView race, Team? shown) => Entries(race, shown).Count();
+
+    // Reversed first: of two entries of one second the later one is on top.
+    private IEnumerable<(Team Team, LogEntry Entry)> Feed(RaceView race, Team? shown)
+        => Entries(race, shown).Reverse().OrderByDescending(x => x.Entry.At).Take(_size);
+}

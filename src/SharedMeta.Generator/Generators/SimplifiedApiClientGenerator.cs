@@ -864,7 +864,7 @@ namespace SharedMeta.Generator.Generators
             {
                 GenerateServerMethod(sb, method, methodAlias, innerReturnType, isVoidReturn, isAsync, paramCount, callArgs, transforms, serializer, interfaceName, namespaceName, stateTypeName, hasDeepDesync, resultComparer);
                 GenerateOptimisticMethod(sb, method, methodAlias, innerReturnType, isVoidReturn, isAsync, paramCount, callArgs, transforms, serializer, interfaceName, namespaceName, stateTypeName, hasDeepDesync, skipServerOnFalse, resultComparer, deepStateCheck, localTriggers, idempotent);
-                GenerateCrossOptimisticMethod(sb, method, methodAlias, innerReturnType, isVoidReturn, isAsync, paramCount, callArgs, transforms, serializer, interfaceName, namespaceName, stateTypeName, hasDeepDesync, resultComparer, localTriggers);
+                GenerateCrossOptimisticMethod(sb, method, methodAlias, innerReturnType, isVoidReturn, isAsync, paramCount, callArgs, transforms, serializer, interfaceName, namespaceName, stateTypeName, hasDeepDesync, resultComparer, localTriggers, idempotent);
                 GenerateServerPatchMethod(sb, method, methodAlias, innerReturnType, isVoidReturn, isAsync, paramCount, callArgs, transforms, serializer, interfaceName, namespaceName, stateTypeName);
                 GenerateServerReplaceMethod(sb, method, methodAlias, innerReturnType, isVoidReturn, isAsync, paramCount, callArgs, transforms, serializer, stateTypeName, interfaceName, namespaceName);
             }
@@ -908,12 +908,17 @@ namespace SharedMeta.Generator.Generators
                 sb.AppendLine("            }");
         }
 
+        /// <param name="inRepredict">The block ends a <c>Repredict</c>, which can run inside another
+        /// entity's call: then a failure is the caller's to handle, and its context is put back.</param>
         private static string? BuildLocalTriggerBlock(List<ServerDispatcherGenerator.TriggerInfo>? triggers,
-            string methodAlias, int methodVersion, string interfaceName, string namespaceName, bool hasDeepDesync)
+            string methodAlias, int methodVersion, string interfaceName, string namespaceName, bool hasDeepDesync,
+            bool inRepredict = false)
         {
             if (triggers == null || triggers.Count == 0) return null;
 
             var idConst = $"global::{namespaceName}.Generated.GameMethodIds.{SignatureHashGenerator.MakeMethodIdConstName(interfaceName, methodAlias, methodVersion)}";
+            var contextAfter = inRepredict ? "_outerCtx" : "null";
+            var ownFailure = inRepredict ? "if (ctx.CrossCallPath == null) " : "";
             var b = new StringBuilder();
             b.AppendLine("            MetaContextAccessor.Current = ctx;");
             if (hasDeepDesync)
@@ -936,8 +941,8 @@ namespace SharedMeta.Generator.Generators
                 b.AppendLine($"                if (_tr{i}) {call}");
             }
             b.AppendLine("            }");
-            b.AppendLine($"            catch (Exception ex) {{ MetaContextAccessor.Current = null; _trTracker.Discard(); SetError(ex, {idConst}, \"{methodAlias}\"); throw; }}");
-            b.AppendLine("            MetaContextAccessor.Current = null;");
+            b.AppendLine($"            catch (Exception ex) {{ MetaContextAccessor.Current = {contextAfter}; _trTracker.Discard(); {ownFailure}SetError(ex, {idConst}, \"{methodAlias}\"); throw; }}");
+            b.AppendLine($"            MetaContextAccessor.Current = {contextAfter};");
             b.AppendLine("            _trTracker.FlushAndNotify();");
             b.AppendLine("            _stateContainer.NotifyMutated();");
             return b.ToString();
@@ -1002,6 +1007,15 @@ namespace SharedMeta.Generator.Generators
 
             if (type.SpecialType == SpecialType.System_Void) return null;
             return type.ToDisplayString();
+        }
+
+        // typeof() rejects a nullable reference annotation, which the fully qualified format drops.
+        private static string ResultTypeForTypeof(MethodDeclarationSyntax method, Compilation? compilation)
+        {
+            var type = compilation?.GetSemanticModel(method.SyntaxTree).GetTypeInfo(method.ReturnType).Type;
+            if (type == null || type.TypeKind == TypeKind.Error) return ExtractInnerType(method.ReturnType.ToString());
+            if (Utilities.Awaitables.TryUnwrap(type, out var result, out _) && result != null) type = result;
+            return type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
         }
 
         /// <summary>
@@ -1686,13 +1700,14 @@ namespace SharedMeta.Generator.Generators
         private static void GenerateCrossOptimisticMethod(StringBuilder sb, MethodDeclarationSyntax method,
             string methodAlias, string returnType, bool isVoidReturn, bool isAsyncServiceMethod, int paramCount, string callArgs, List<ParameterTransform> transforms,
             DetectedSerializer serializer, string interfaceName, string namespaceName, string? stateTypeName, bool hasDeepDesync = false, ResultComparerInfo? resultComparer = null,
-            string? localTriggers = null)
+            string? localTriggers = null, bool idempotent = false)
         {
             var methodName = method.Identifier.Text;
             var methodVersion = GetMethodVersion(method);
             var parameters = string.Join(", ", method.ParameterList.Parameters);
             string asyncReturnType = isVoidReturn ? "Task" : $"Task<{returnType}>";
             string awaitPrefix = isAsyncServiceMethod ? "await " : "";
+            var callFlags = OptimisticCallFlags(idempotent);
 
             sb.AppendLine($"        private async {asyncReturnType} {ContextInjectionGenerator.AsyncMethodName(methodName)}_CrossOptimistic({parameters})");
             sb.AppendLine("        {");
@@ -1745,8 +1760,6 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("            MetaContextAccessor.Current = null;");
             sb.AppendLine("            _tracker.FlushAndNotify();");
             sb.AppendLine("            _stateContainer.NotifyMutated();");
-            // The targets changed too, and the server leaves this client out of their broadcasts.
-            sb.AppendLine("            _crossEntityResolver?.NotifyEntitiesMutated(localCrossResults);");
             // Capture local deltas synchronously — MUST happen before the fire-and-forget ContinueWith
             // or subsequent Optimistic calls on the same ApiClient will race and advance the random
             // state further by the time this continuation runs, producing a phantom desync.
@@ -1773,17 +1786,19 @@ namespace SharedMeta.Generator.Generators
             GenerateArgumentSerialization(sb, method, transforms, paramCount, serializer, wireLocalsDeclared: true);
             sb.AppendLine();
             EmitLocalTriggers(sb, localTriggers, false, returnType);
+            // The targets changed too, and the server leaves this client out of their broadcasts.
+            sb.AppendLine("            _crossEntityResolver?.NotifyEntitiesMutated(localCrossResults);");
 
             // Fire-and-forget to server with IsCrossOptimistic flag + validation
             if (isVoidReturn)
             {
-                sb.AppendLine($"            _ = _network.CallVoidAsync(global::{namespaceName}.Generated.GameMethodIds.{SignatureHashGenerator.MakeMethodIdConstName(interfaceName, methodAlias, methodVersion)}, argsBytes, isCrossOptimistic: true, serverTimeTicks: serverTimeTicks)");
+                sb.AppendLine($"            _ = _network.CallCrossOptimisticVoidAsync(global::{namespaceName}.Generated.GameMethodIds.{SignatureHashGenerator.MakeMethodIdConstName(interfaceName, methodAlias, methodVersion)}, argsBytes, localCrossResults, serverTimeTicks, {callFlags})");
                 sb.AppendLine("                .ContinueWith(t =>");
                 sb.AppendLine("                {");
                 sb.AppendLine("                    try");
                 sb.AppendLine("                    {");
                 sb.AppendLine($"                    global::SharedMeta.Client.Network.OptimisticSend.ReportIfFailed(t, ServiceName, \"{methodAlias}\");");
-                sb.AppendLine("                    if (t.IsCompletedSuccessfully)");
+                sb.AppendLine("                    if (t.IsCompletedSuccessfully && !t.Result.SkipDesyncChecks)");
                 sb.AppendLine("                    {");
                 sb.AppendLine("                        if (t.Result.RandomScrollDelta != localScrollDelta)");
                 sb.AppendLine("                        {");
@@ -1800,13 +1815,13 @@ namespace SharedMeta.Generator.Generators
             }
             else
             {
-                sb.AppendLine($"            _ = _network.CallBytesAsync(global::{namespaceName}.Generated.GameMethodIds.{SignatureHashGenerator.MakeMethodIdConstName(interfaceName, methodAlias, methodVersion)}, argsBytes, isCrossOptimistic: true, serverTimeTicks: serverTimeTicks)");
+                sb.AppendLine($"            _ = _network.CallCrossOptimisticBytesAsync(global::{namespaceName}.Generated.GameMethodIds.{SignatureHashGenerator.MakeMethodIdConstName(interfaceName, methodAlias, methodVersion)}, argsBytes, localCrossResults, serverTimeTicks, {callFlags})");
                 sb.AppendLine("                .ContinueWith(t =>");
                 sb.AppendLine("                {");
                 sb.AppendLine("                    try");
                 sb.AppendLine("                    {");
                 sb.AppendLine($"                    global::SharedMeta.Client.Network.OptimisticSend.ReportIfFailed(t, ServiceName, \"{methodAlias}\");");
-                sb.AppendLine("                    if (t.IsCompletedSuccessfully)");
+                sb.AppendLine("                    if (t.IsCompletedSuccessfully && !t.Result.SkipDesyncChecks)");
                 sb.AppendLine("                    {");
                 // Compare main result
                 GenerateOptimisticResultDeserialization(sb, returnType, methodAlias, serializer, resultComparer);
@@ -2130,6 +2145,7 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("            var prev = MetaContextAccessor.Current;");
             sb.AppendLine($"            var ctx = new ClientMetaContext<{stateTypeName}>(_state, _serializer);");
             sb.AppendLine("            ctx.EntityId = _network.EntityId ?? string.Empty;");
+            sb.AppendLine("            ctx.ServerTimeTicks = _network.ServerTimeTicks;");
             sb.AppendLine("            ctx.Configs = CurrentConfigs;");
             sb.AppendLine("            ctx.NamedRandoms = _namedRandoms;");
             sb.AppendLine("            ctx.SiblingServiceResolver = type => _crossEntityResolver?.ResolveSibling(type, ctx);");
@@ -2414,27 +2430,34 @@ namespace SharedMeta.Generator.Generators
         /// come from the call's wire payload and are unboxed against the new state, like a replay; the
         /// body and its local triggers run as on the first prediction, without replay events — it is
         /// this client's own call, not a broadcast.
+        /// <para>
+        /// With <c>crossCalls</c> the body may reach other entities. It runs either as the outer call or,
+        /// at a <c>Path</c>, as one cross-entity call made inside another entity's prediction, so the
+        /// surrounding context is put back at the end. Such a call may be any method a caller can reach,
+        /// also a Query and one without a client API.
+        /// </para>
         /// </summary>
         private static void GenerateRepredict(StringBuilder sb, List<MethodDeclarationSyntax> methods,
             string interfaceName, string namespaceName, string? stateTypeName, DetectedSerializer serializer,
             Compilation? compilation, bool hasDeepDesync,
             Dictionary<string, List<ServerDispatcherGenerator.TriggerInfo>> triggersByMethod)
         {
-            sb.AppendLine("        bool global::SharedMeta.Core.Network.IRepredictingApiClient.Repredict(ushort methodId, ReadOnlyMemory<byte> argsBytes, long serverTimeTicks)");
+            sb.AppendLine("        bool global::SharedMeta.Core.Network.IRepredictingApiClient.Repredict(ushort methodId, ReadOnlyMemory<byte> argsBytes, long serverTimeTicks, ICrossCallReplay? crossCalls)");
             sb.AppendLine("        {");
             // Every method that has an _Optimistic path, not only the ones declared Optimistic: an
             // IExecutionModeProvider can switch a declared Server method to Optimistic at runtime,
             // and its pending call then carries the Optimistic flag.
             var optimistic = methods
-                .Where(m => !IsGenerateClientApiFalse(m, compilation)
-                            && !IsQueryMethod(m, compilation) && !IsLocalQueryMethod(m, compilation) && !IsSignalMethod(m, compilation))
+                .Where(m => !IsLocalQueryMethod(m, compilation) && !IsSignalMethod(m, compilation))
                 .ToList();
             if (optimistic.Count > 0)
             {
+                sb.AppendLine("            var _outerCtx = MetaContextAccessor.Current;");
                 sb.AppendLine("            switch (methodId)");
                 sb.AppendLine("            {");
                 foreach (var method in optimistic)
                 {
+                    var onlyInsideAnotherCall = IsGenerateClientApiFalse(method, compilation) || IsQueryMethod(method, compilation);
                     var methodName = method.Identifier.Text;
                     var alias = GetMethodAlias(method, methodName);
                     var version = GetMethodVersion(method);
@@ -2445,9 +2468,11 @@ namespace SharedMeta.Generator.Generators
                         : new List<ParameterTransform>();
                     var callArgs = string.Join(", ", method.ParameterList.Parameters.Select(p => p.Identifier.Text));
                     triggersByMethod.TryGetValue(methodName, out var methodTriggers);
-                    var localTriggers = BuildLocalTriggerBlock(methodTriggers, alias, version, interfaceName, namespaceName, hasDeepDesync);
+                    var localTriggers = BuildLocalTriggerBlock(methodTriggers, alias, version, interfaceName, namespaceName, hasDeepDesync, inRepredict: true);
 
-                    sb.AppendLine($"                case {idConst}:");
+                    var hasResult = ExtractInnerType(method.ReturnType.ToString()) != "void";
+
+                    sb.AppendLine($"                case {idConst}{(onlyInsideAnotherCall ? " when crossCalls?.Path != null" : "")}:");
                     sb.AppendLine("                {");
                     if (paramCount > 0)
                     {
@@ -2463,25 +2488,37 @@ namespace SharedMeta.Generator.Generators
                     sb.AppendLine("                    ctx.Configs = CurrentConfigs;");
                     sb.AppendLine("                    ctx.NamedRandoms = _namedRandoms;");
                     sb.AppendLine("                    ctx.SiblingServiceResolver = type => _crossEntityResolver?.ResolveSibling(type, ctx);");
+                    sb.AppendLine("                    if (crossCalls != null)");
+                    sb.AppendLine("                    {");
+                    sb.AppendLine("                        ctx.CrossEntityResolver = _crossEntityResolver;");
+                    sb.AppendLine("                        ctx.IsCrossOptimistic = true;");
+                    sb.AppendLine("                        ctx.CrossEntityResults = crossCalls.Results;");
+                    sb.AppendLine("                        ctx.CrossCallPath = crossCalls.Path;");
+                    sb.AppendLine("                        ctx.CrossCallReplay = crossCalls;");
+                    sb.AppendLine("                    }");
                     sb.AppendLine("                    _service.Context = ctx;");
                     if (hasDeepDesync)
                         sb.AppendLine("                    _patchTrackedService.Context = ctx;");
                     sb.AppendLine("                    MetaContextAccessor.Current = ctx;");
+                    sb.AppendLine("                    CrossEntityLocalResult? _record = null;");
                     sb.AppendLine("                    var _tracker = SharedMeta.Core.Reactive.ChangeTracker.Activate();");
                     sb.AppendLine("                    try");
                     sb.AppendLine("                    {");
                     EmitUnboxFromWire(sb, transforms, TransformScope.Context("ctx"), "                        ");
+                    var call = $"_service.{methodName}({callArgs})";
                     if (IsAwaitable(method.ReturnType.ToString()))
-                        sb.AppendLine($"                        BroadcastValidator.EnsureSyncCompletion(_service.{methodName}({callArgs}), ServiceName, \"{alias}\");");
-                    else
-                        sb.AppendLine($"                        _service.{methodName}({callArgs});");
+                        call = $"BroadcastValidator.{(hasResult ? "CompletedResult" : "EnsureSyncCompletion")}({call}, ServiceName, \"{alias}\")";
+                    sb.AppendLine($"                        {(hasResult ? "var _result = " : "")}{call};");
+                    sb.AppendLine("                        if (ctx.CrossCallPath != null)");
+                    sb.AppendLine($"                            _record = CrossEntityLocalResult.Create(ctx, typeof({stateTypeName}).FullName!, methodId, argsBytes.ToArray(), \"{interfaceName}\", \"{alias}\", {(hasResult ? $"typeof({ResultTypeForTypeof(method, compilation)}), _result" : "null, null")});");
                     sb.AppendLine("                    }");
-                    sb.AppendLine($"                    catch (Exception ex) {{ MetaContextAccessor.Current = null; _tracker.Discard(); SetError(ex, {idConst}, \"{alias}\"); throw; }}");
-                    sb.AppendLine("                    MetaContextAccessor.Current = null;");
+                    // A failed cross-entity call is the caller's to handle, as on the server.
+                    sb.AppendLine($"                    catch (Exception ex) {{ MetaContextAccessor.Current = _outerCtx; _tracker.Discard(); if (ctx.CrossCallPath == null) SetError(ex, {idConst}, \"{alias}\"); throw; }}");
+                    sb.AppendLine("                    MetaContextAccessor.Current = _outerCtx;");
                     sb.AppendLine("                    _tracker.FlushAndNotify();");
                     sb.AppendLine("                    _stateContainer.NotifyMutated();");
-                    if (localTriggers != null)
-                        sb.Append(localTriggers);
+                    if (localTriggers != null) sb.Append(localTriggers);
+                    sb.AppendLine("                    if (_record != null) ctx.CrossEntityResults!.Add(_record);");
                     sb.AppendLine("                    return true;");
                     sb.AppendLine("                }");
                 }

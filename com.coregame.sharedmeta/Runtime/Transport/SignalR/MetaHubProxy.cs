@@ -2,11 +2,14 @@ using System.Threading.Tasks;
 using Microsoft.AspNetCore.SignalR.Client;
 using SharedMeta.Core.Transport;
 
+#if UNITY_5_3_OR_NEWER
 namespace SharedMeta.Client.Network
+#else
+namespace SharedMeta.Transport.SignalR
+#endif
 {
     /// <summary>
     /// Typed proxy that implements <see cref="IMetaHub"/> by forwarding calls to <see cref="HubConnection"/>.
-    /// Uses nameof() for method names to ensure compile-time safety.
     /// </summary>
     public class MetaHubProxy : IMetaHub
     {
@@ -20,10 +23,6 @@ namespace SharedMeta.Client.Network
         public Task<SessionConnectResponse> SessionConnect(SessionConnectRequest request)
             => _connection.InvokeAsync<SessionConnectResponse>(nameof(SessionConnect), request);
 
-        // 0.22.0+ phase-2 compatibility handshake. Without this override the IMetaHub DIM
-        // returns a synthetic "success + empty caps" result that NEVER reaches the server —
-        // the registry stays empty and every subsequent RPC fails server-side with
-        // "method id N is out of range for client signature."
         public Task<RegisterClientSignatureResponse> RegisterClientSignature(RegisterClientSignatureRequest request)
             => _connection.InvokeAsync<RegisterClientSignatureResponse>(nameof(RegisterClientSignature), request);
 
@@ -39,10 +38,7 @@ namespace SharedMeta.Client.Network
         public Task<QueryCallResponse> QueryCall(QueryCallRequest request)
             => _connection.InvokeAsync<QueryCallResponse>(nameof(QueryCall), request);
 
-        /// <summary>
-        /// Fire-and-forget signal. Uses <c>SendAsync</c> instead of <c>InvokeAsync</c> so the
-        /// client's SignalR pipeline does not await a server response.
-        /// </summary>
+        /// <summary>Returns as soon as the message is sent: no answer is awaited.</summary>
         public Task SignalCall(SignalCallRequest request)
             => _connection.SendAsync(nameof(SignalCall), request);
 
@@ -57,6 +53,9 @@ namespace SharedMeta.Client.Network
 
         public Task<ConfigDownloadUrlResponse> GetConfigDownloadUrl(ConfigDownloadUrlRequest request)
             => _connection.InvokeAsync<ConfigDownloadUrlResponse>(nameof(GetConfigDownloadUrl), request);
+
+        public Task<ResolveStatelessConfigVersionResponse> ResolveStatelessConfigVersion(ResolveStatelessConfigVersionRequest request)
+            => _connection.InvokeAsync<ResolveStatelessConfigVersionResponse>(nameof(ResolveStatelessConfigVersion), request);
 
         public Task GracefulDisconnect()
             => _connection.InvokeAsync(nameof(GracefulDisconnect));

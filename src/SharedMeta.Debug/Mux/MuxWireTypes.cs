@@ -38,6 +38,7 @@ namespace SharedMeta.Debug.Mux
         Task SignalCall(int sessionTag, SignalCallRequest request);
         Task<AcknowledgeResponse> AcknowledgeSequence(int sessionTag, AcknowledgeRequest request);
         Task<ConfigDownloadUrlResponse> GetConfigDownloadUrl(int sessionTag, ConfigDownloadUrlRequest request);
+        Task<ResolveStatelessConfigVersionResponse> ResolveStatelessConfigVersion(int sessionTag, ResolveStatelessConfigVersionRequest request);
         Task GracefulDisconnect(int sessionTag);
     }
 

@@ -67,6 +67,8 @@ namespace ClanWars.Client.Common
                     ClientSignature = ClanWars.Shared.GameServiceDiscoveryBase.ClientSignature,
                     // A bot has no frame loop: apply clan broadcasts as they arrive.
                     ImmediateMode = true,
+                    // A bot has no UI to start over: it goes on with the same API clients.
+                    SessionRecoveryHandler = new KeepPlaying(),
                 });
             // Register a static ClanConfig that matches the simulator's app version. v1 clients
             // never touch MaxFriendships / MaxOfficers in their method paths so the defaults
@@ -116,6 +118,12 @@ namespace ClanWars.Client.Common
                 try { await client.DisposeAsync(); }
                 catch { /* swallow on shutdown */ }
             }
+        }
+
+        private sealed class KeepPlaying : IMetaSessionRecoveryHandler
+        {
+            public Task<SessionRecoveryAction> OnSessionLostAsync(SessionLostInfo info)
+                => Task.FromResult(SessionRecoveryAction.Reconnect);
         }
 
         private async Task StepAsync(MetaClient client, ProfileServiceApiClient profileApi, ProfileServiceEntityQueryApi profileQuery, ClanServiceQueryApi clanQuery, CancellationToken ct)

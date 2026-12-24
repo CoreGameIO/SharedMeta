@@ -1,4 +1,5 @@
 using Orleans;
+using SharedMeta.Client;
 using SharedMeta.Debug.InProcess;
 using SharedMeta.IntegrationTests.Infrastructure;
 using SharedMeta.Server.Core.Session;
@@ -8,10 +9,9 @@ using Xunit;
 namespace SharedMeta.IntegrationTests;
 
 /// <summary>
-/// The default session-loss recovery (<c>SessionRecoveryAction.Reconnect</c>) starts a new session
-/// and re-subscribes every known entity. It used to discard the snapshot each re-subscribe
-/// returned, so the client kept running on whatever it had locally — including anything written
-/// on the server while it was away.
+/// <see cref="SessionRecoveryAction.Reconnect"/> after a lost session starts a new one and
+/// re-subscribes every known entity, installing the snapshot each re-subscribe returns: anything
+/// may have been written on the server while the client was away.
 /// </summary>
 [Collection(TestClusterCollection.Name)]
 public class SessionLossRecoveryTests
@@ -24,7 +24,7 @@ public class SessionLossRecoveryTests
     }
 
     [Fact(Timeout = 30_000)]
-    public async Task DefaultReconnect_InstallsServerStateFromResubscribe()
+    public async Task Reconnect_InstallsServerStateFromResubscribe()
     {
         var entityId = $"session_loss_{Guid.NewGuid():N}";
         var aliceId = $"alice-{Guid.NewGuid():N}";
@@ -32,6 +32,7 @@ public class SessionLossRecoveryTests
 
         await using var alice = new TestClientSetup(server, aliceId);
         await alice.ConnectAsync();
+        Dispatcher(alice).SessionRecoveryHandler = new FixedRecovery(SessionRecoveryAction.Reconnect);
         var aliceApi = await alice.CreateResolver().GetServiceAsync<CounterServiceApiClient>(entityId);
         await aliceApi.AddValueAsync(4, 1);
         Assert.Equal(4, aliceApi.State.Sum);
@@ -46,7 +47,7 @@ public class SessionLossRecoveryTests
         await bobApi.AddValueAsync(10, 1);
         Assert.Equal(14, bobApi.State.Sum);
 
-        // Resume → SessionUnknown → default handler → StartNew + re-subscribe.
+        // Resume → SessionUnknown → StartNew + re-subscribe.
         await alice.MetaClient.ResumeSessionAsync();
 
         Assert.True(alice.MetaClient.Dispatcher.IsSessionConnected);
@@ -54,8 +55,8 @@ public class SessionLossRecoveryTests
         Assert.Equal(14, aliceApi.State.Sum);
     }
 
-    private static SharedMeta.Client.ClientDispatcher Dispatcher(TestClientSetup client)
-        => (SharedMeta.Client.ClientDispatcher)client.MetaClient.Dispatcher;
+    private static ClientDispatcher Dispatcher(TestClientSetup client)
+        => (ClientDispatcher)client.MetaClient.Dispatcher;
 
     /// <summary>
     /// The server drops the client's session: the grain forgets it and unsubscribes the player,
@@ -73,7 +74,7 @@ public class SessionLossRecoveryTests
     // The new session's ordering buffer waits for RequestId 1. A client that kept numbering from
     // the lost session had every later call stashed as out-of-order and resent forever.
     [Fact(Timeout = 30_000)]
-    public async Task DefaultReconnect_NextCallCompletes()
+    public async Task Reconnect_NextCallCompletes()
     {
         var entityId = $"session_loss_{Guid.NewGuid():N}";
         var aliceId = $"alice-{Guid.NewGuid():N}";
@@ -81,6 +82,7 @@ public class SessionLossRecoveryTests
 
         await using var alice = new TestClientSetup(server, aliceId);
         await alice.ConnectAsync();
+        Dispatcher(alice).SessionRecoveryHandler = new FixedRecovery(SessionRecoveryAction.Reconnect);
         var aliceApi = await alice.CreateResolver().GetServiceAsync<CounterServiceApiClient>(entityId);
         await aliceApi.AddValueAsync(1, 1);
         await aliceApi.AddValueAsync(2, 2);
@@ -151,24 +153,24 @@ public class SessionLossRecoveryTests
         Assert.NotEqual(lostSessionId, Dispatcher(alice).SessionId);
 
         Assert.NotNull(handler.Issued);
-        await Assert.ThrowsAsync<SharedMeta.Client.SessionLostException>(
+        await Assert.ThrowsAsync<SessionLostException>(
             () => handler.Issued!.WaitAsync(TimeSpan.FromSeconds(10)));
 
         await aliceApi.AddValueAsync(4, 4).WaitAsync(TimeSpan.FromSeconds(10));
         Assert.Equal(7, aliceApi.State.Sum);
     }
 
-    private sealed class CallDuringRecoveryHandler : SharedMeta.Client.IMetaSessionRecoveryHandler
+    private sealed class CallDuringRecoveryHandler : IMetaSessionRecoveryHandler
     {
         private readonly Func<Task> _call;
         public Task? Issued { get; private set; }
 
         public CallDuringRecoveryHandler(Func<Task> call) => _call = call;
 
-        public Task<SharedMeta.Client.SessionRecoveryAction> OnSessionLostAsync(SharedMeta.Client.SessionLostInfo info)
+        public Task<SessionRecoveryAction> OnSessionLostAsync(SessionLostInfo info)
         {
             Issued = _call();
-            return Task.FromResult(SharedMeta.Client.SessionRecoveryAction.Reconnect);
+            return Task.FromResult(SessionRecoveryAction.Reconnect);
         }
     }
 }

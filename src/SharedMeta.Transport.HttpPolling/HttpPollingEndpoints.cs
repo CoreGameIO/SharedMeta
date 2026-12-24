@@ -80,9 +80,9 @@ namespace SharedMeta.Transport.HttpPolling
 
         private static async Task<IResult> HandleSessionConnect(
             HttpContext ctx,
-            HttpPollingConnectionManager mgr,
-            MetaTransportOptions? transportOptions = null)
+            HttpPollingConnectionManager mgr)
         {
+            var transportOptions = ctx.RequestServices.GetService<MetaTransportOptions>();
             var connectionId = GetConnectionId(ctx);
             if (connectionId == null)
                 return Results.BadRequest("Missing X-Connection-Id header");
@@ -114,8 +114,18 @@ namespace SharedMeta.Transport.HttpPolling
             if (state == null) return ConnectionOwnedByAnotherSubject();
             mgr.Touch(connectionId);
 
-            var response = await state.Handler.SessionConnectAsync(request);
-            return Results.Json(response, MetaJsonContext.Default.SessionConnectResponse);
+            Guid? opened = null;
+            var begun = state.BroadcastSender.BeginHandshake();
+            try
+            {
+                var response = await state.Handler.SessionConnectAsync(request);
+                if (response.Success) opened = response.SessionId;
+                return Results.Json(response, MetaJsonContext.Default.SessionConnectResponse);
+            }
+            finally
+            {
+                state.BroadcastSender.EndHandshake(begun, opened);
+            }
         }
 
         // 401 is kept — it's the honest HTTP answer and proxies/monitoring read it — but the body
@@ -222,9 +232,9 @@ namespace SharedMeta.Transport.HttpPolling
 
         private static async Task<IResult> HandleSetDebugOptions(
             HttpContext ctx,
-            HttpPollingConnectionManager mgr,
-            MetaTransportOptions? transportOptions = null)
+            HttpPollingConnectionManager mgr)
         {
+            var transportOptions = ctx.RequestServices.GetService<MetaTransportOptions>();
             if (transportOptions?.AllowDebugApi != true)
                 return Results.Json(
                     new DebugOptionsResponse { Success = false, Error = "Debug API disabled" },
@@ -242,9 +252,9 @@ namespace SharedMeta.Transport.HttpPolling
 
         private static async Task<IResult> HandleSendDesyncReport(
             HttpContext ctx,
-            HttpPollingConnectionManager mgr,
-            MetaTransportOptions? transportOptions = null)
+            HttpPollingConnectionManager mgr)
         {
+            var transportOptions = ctx.RequestServices.GetService<MetaTransportOptions>();
             if (transportOptions?.DesyncReportingEnabled != true)
                 return Results.Json(
                     new DesyncReportResponse { Status = "disabled" },
@@ -298,7 +308,9 @@ namespace SharedMeta.Transport.HttpPolling
             }
 
             // Long poll: wait for messages or timeout
+            Guid? session = Guid.TryParse(ctx.Request.Query["session"], out var named) ? named : null;
             var response = await state.BroadcastSender.WaitForMessagesAsync(
+                session,
                 DefaultPollTimeout,
                 ctx.RequestAborted);
 
@@ -307,29 +319,16 @@ namespace SharedMeta.Transport.HttpPolling
 
         private static async Task<IResult> HandleConfigDownloadUrl(
             HttpContext ctx,
-            HttpPollingConnectionManager mgr,
-            IConfigDownloadUrlResolver? configUrlResolver = null)
+            HttpPollingConnectionManager mgr)
         {
+            var configUrlResolver = ctx.RequestServices.GetService<IConfigDownloadUrlResolver>();
             var (state, error) = GetExistingConnection(ctx, mgr);
             if (state == null) return error!;
 
             var request = await ctx.Request.ReadFromJsonAsync(MetaJsonContext.Default.ConfigDownloadUrlRequest);
             if (request == null) return Results.BadRequest("Invalid request body");
 
-            try
-            {
-                // 0.26.4 bug-fix: include request.ConfigPatchVersion (was dropped — see MetaHub).
-                var url = configUrlResolver?.GetDownloadUrl(
-                    request.ConfigTypeName,
-                    new SharedMeta.Core.MetaConfigVersion(request.ConfigMajorVersion, request.ConfigMinorVersion, request.ConfigPatchVersion));
-                var response = new ConfigDownloadUrlResponse { Success = true, DownloadUrl = url };
-                return Results.Json(response, MetaJsonContext.Default.ConfigDownloadUrlResponse);
-            }
-            catch (Exception ex)
-            {
-                var response = new ConfigDownloadUrlResponse { Success = false, Error = ex.Message };
-                return Results.Json(response, MetaJsonContext.Default.ConfigDownloadUrlResponse);
-            }
+            return Results.Json(configUrlResolver.Answer(request), MetaJsonContext.Default.ConfigDownloadUrlResponse);
         }
 
         /// <summary>
@@ -338,35 +337,16 @@ namespace SharedMeta.Transport.HttpPolling
         /// </summary>
         private static async Task<IResult> HandleResolveStatelessConfigVersion(
             HttpContext ctx,
-            HttpPollingConnectionManager mgr,
-            IConfigVersionResolutionSource? configVersionSource = null)
+            HttpPollingConnectionManager mgr)
         {
+            var configVersionSource = ctx.RequestServices.GetService<IConfigVersionResolutionSource>();
             var (state, error) = GetExistingConnection(ctx, mgr);
             if (state == null) return error!;
 
             var request = await ctx.Request.ReadFromJsonAsync(MetaJsonContext.Default.ResolveStatelessConfigVersionRequest);
             if (request == null) return Results.BadRequest("Invalid request body");
 
-            try
-            {
-                var version = configVersionSource?.ResolveVersion(request.ConfigTypeName, request.ClientAppVersion);
-                var response = version == null
-                    ? new ResolveStatelessConfigVersionResponse { Success = true, Found = false }
-                    : new ResolveStatelessConfigVersionResponse
-                    {
-                        Success = true,
-                        Found = true,
-                        Major = version.Value.Major,
-                        Minor = version.Value.Minor,
-                        Patch = version.Value.Patch,
-                    };
-                return Results.Json(response, MetaJsonContext.Default.ResolveStatelessConfigVersionResponse);
-            }
-            catch (Exception ex)
-            {
-                var response = new ResolveStatelessConfigVersionResponse { Success = false, Error = ex.Message };
-                return Results.Json(response, MetaJsonContext.Default.ResolveStatelessConfigVersionResponse);
-            }
+            return Results.Json(configVersionSource.Answer(request), MetaJsonContext.Default.ResolveStatelessConfigVersionResponse);
         }
 
         private static async Task<IResult> HandleGracefulDisconnect(

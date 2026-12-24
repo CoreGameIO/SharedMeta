@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Threading;
 using System.Threading.Tasks;
 using Orleans;
 using MemoryPack;
@@ -68,7 +69,12 @@ namespace SharedMeta.Core.Transport
         /// <summary>Connection lost (not reconnecting).</summary>
         Disconnected,
         /// <summary>Reconnection failed after all retries.</summary>
-        Failed
+        Failed,
+        /// <summary>
+        /// Transport reconnect retries were exhausted while offline queue mode is enabled;
+        /// the client is sleeping and periodically probing for network recovery.
+        /// </summary>
+        WaitingForNetwork
     }
 
     /// <summary>
@@ -125,6 +131,25 @@ namespace SharedMeta.Core.Transport
         /// <param name="flags">How the generated client issued the call: locally predicted, idempotent.</param>
         /// <returns>The RPC result operation</returns>
         Task<SessionOp> SendAsync(string entityId, RpcCall call, string? stateTypeName = null, SharedMeta.Core.Network.RpcCallFlags flags = SharedMeta.Core.Network.RpcCallFlags.None);
+
+        /// <summary>
+        /// Send a non-Optimistic RPC call with a cancellation token. If neither this call nor any
+        /// subsequent call in the session's RequestId stream has begun transmission when
+        /// <paramref name="cancellationToken"/> fires (the normal case while offline), the call is
+        /// removed from the queue without sending to the server and the returned task is cancelled.
+        /// Once this call or a later call has started transmission, cancellation is ignored so no
+        /// RequestId gap is left in the server's ordering buffer. Ignored for Optimistic calls,
+        /// whose bodies already executed locally.
+        /// </summary>
+        Task<SessionOp> SendAsync(string entityId, RpcCall call, string? stateTypeName, SharedMeta.Core.Network.RpcCallFlags flags, CancellationToken cancellationToken)
+            => SendAsync(entityId, call, stateTypeName, flags);
+
+        /// <summary>
+        /// Send a call that already ran locally on several entities. <paramref name="crossCalls"/>:
+        /// the cross-entity calls it made, see <see cref="SharedMeta.Core.Network.INetwork.CallCrossOptimisticVoidAsync"/>.
+        /// </summary>
+        Task<SessionOp> SendAsync(string entityId, RpcCall call, string? stateTypeName, SharedMeta.Core.Network.RpcCallFlags flags, IReadOnlyList<CrossEntityLocalResult> crossCalls)
+            => SendAsync(entityId, call, stateTypeName, flags);
 
         /// <summary>
         /// The connected server reads <c>TraceParent</c> on call requests (announced at

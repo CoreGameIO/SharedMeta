@@ -28,4 +28,18 @@ namespace SharedMeta.Client
             ServerError = serverError;
         }
     }
+
+    internal static class SessionConnectFailure
+    {
+        /// <summary>
+        /// The reported reason, with a version refusal recognised on servers before 0.56, which send
+        /// none for it: they still fill the version limits, and only when they refuse a version.
+        /// </summary>
+        public static SessionConnectFailureReason ReasonOf(ConnectionSessionConnectResult result)
+            => !result.Success
+               && result.FailureReason == SessionConnectFailureReason.None
+               && (result.MinClientVersion != null || result.MaxClientVersion != null)
+                ? SessionConnectFailureReason.ClientRejected
+                : result.FailureReason;
+    }
 }

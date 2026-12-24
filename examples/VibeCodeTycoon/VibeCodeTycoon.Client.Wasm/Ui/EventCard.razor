@@ -1,0 +1,19 @@
+@inherits GameComponent
+
+<section class="event card" data-event="@E.Id">
+    <span class="stamp vermilion">@L.Ui("labelEventTitle")</span>
+    <div class="goal-text">
+        <b>@L[E.Name]</b>
+        <span>@L[E.Desc]</span>
+    </div>
+    <div class="row wrap">
+        <button class="btn cobalt" disabled="@(State.Cash < E.ChoiceA.CostCash || Tokens < E.ChoiceA.CostTokens)" @onclick="() => Choose(true)">@L[E.ChoiceA.Label]</button>
+        <button class="btn" @onclick="() => Choose(false)">@L[E.ChoiceB.Label]</button>
+    </div>
+</section>
+
+@code {
+    [Parameter, EditorRequired] public EventDef E { get; set; } = null!;
+
+    private Task Choose(bool payForIt) => S.DoAsync(api => api.ResolveEventAsync(E.Id, payForIt));
+}

@@ -39,5 +39,11 @@ namespace SharedMeta.Server.Core.Grains
         /// contains, read in the same turn as <see cref="StateBytes"/>. 0 when none.
         /// </summary>
         [Id(8)] public long AppliedCallCounter { get; set; }
+
+        /// <summary>See <see cref="SubscriptionResult.LastClientTimeTicks"/>.</summary>
+        [Id(9)] public long LastClientTimeTicks { get; set; }
+
+        /// <summary>See <see cref="SubscriptionResult.AppliedCrossCalls"/>.</summary>
+        [Id(10)] public AppliedCrossCalls? AppliedCrossCalls { get; set; }
     }
 }

@@ -12,7 +12,8 @@ namespace SharedMeta.IntegrationTests;
 /// <summary>
 /// Subscribers live in their own record (<see cref="EntitySubscriptionStorage"/>). An entity that
 /// deactivates while players are subscribed restores them from it; when the record itself is lost,
-/// the next call from each affected player is detected and its subscription repaired.
+/// the next call from each affected player is detected: its subscription is repaired, or, when the
+/// player missed something, the game starts over.
 /// </summary>
 [Collection(TestClusterCollection.Name)]
 public class SubscriberStoreTests
@@ -74,7 +75,7 @@ public class SubscriberStoreTests
     }
 
     [Fact(Timeout = 30_000)]
-    public async Task LostRecord_CallerMissedOps_CallFailsAndStateReloads()
+    public async Task LostRecord_CallerMissedOps_CallFailsAndTheGameStartsOver()
     {
         var entityId = $"sub_store_reload_{Guid.NewGuid():N}";
         var server = new InProcessServer(_fixture.CreateHandlerFactory());
@@ -93,11 +94,15 @@ public class SubscriberStoreTests
         Assert.Equal(0, aliceApi.State.Sum);
 
         // Alice's call lands after an op she never received. Replaying it on her view would be
-        // wrong, so it fails — but the server applied it, and her client reloads the entity.
+        // wrong, so it fails — but the server applied it, and the new session shows it.
+        var startedOver = false;
+        alice.MetaClient.OnConnectionStatusChanged += (_, detail) => startedOver |= detail == "Session restarted";
         await Assert.ThrowsAnyAsync<Exception>(() => aliceApi.AddValueAsync(2, 1));
-        await WaitUntilAsync(() => aliceApi.State.Sum == 7);
+        await WaitUntilAsync(() => startedOver);
+        aliceApi = await alice.CreateResolver().GetServiceAsync<CounterServiceApiClient>(entityId);
+        Assert.Equal(7, aliceApi.State.Sum);
 
-        // Re-subscribed: later writes reach her again.
+        // Subscribed again: later writes reach her.
         await bobApi.AddValueAsync(1, 1);
         await aliceApi.PingAsync();
         Assert.Equal(8, aliceApi.State.Sum);

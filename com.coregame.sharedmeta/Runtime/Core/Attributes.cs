@@ -262,7 +262,8 @@ namespace SharedMeta.Core
         public MetaMetrics Metrics { get; set; } = MetaMetrics.Default;
 
         /// <summary>
-        /// Makes every <see cref="ExecutionMode.Optimistic"/> method of the service idempotent; see
+        /// Makes every <see cref="ExecutionMode.Optimistic"/> and
+        /// <see cref="ExecutionMode.CrossOptimistic"/> method of the service idempotent; see
         /// <see cref="MetaMethodAttribute.Idempotent"/>. Methods in other modes are not affected,
         /// and a method's own explicit value wins.
         /// </summary>
@@ -719,8 +720,13 @@ namespace SharedMeta.Core
         /// calls when the session is lost and resend them in the new one
         /// (<c>MetaClientOptions.PendingOnSessionLost = ResendIdempotent</c>).
         /// <para>
-        /// <see cref="ExecutionMode.Optimistic"/> only; any other mode fails the build. An explicit
-        /// value overrides <see cref="MetaServiceAttribute.Idempotent"/>.
+        /// <see cref="ExecutionMode.Optimistic"/> and <see cref="ExecutionMode.CrossOptimistic"/> only;
+        /// any other mode fails the build. An explicit value overrides
+        /// <see cref="MetaServiceAttribute.Idempotent"/>.
+        /// </para>
+        /// <para>
+        /// A call that changes other entities is applied once on each of them. For that the entity and
+        /// every entity it changes are written to storage at once, whatever their persistence policy.
         /// </para>
         /// </summary>
         public bool Idempotent { get; set; }

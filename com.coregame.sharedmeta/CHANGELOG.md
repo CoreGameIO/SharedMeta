@@ -1,5 +1,72 @@
 # Changelog
 
+## [0.56.0] - 2026-12-23
+
+Opt-in offline play: Optimistic and CrossOptimistic calls keep working without a network and survive session loss and app restarts. A lost session now starts the game over by default (see Changed). Rebuild Shared and Server projects; new wire fields are optional in both directions.
+
+### Added
+
+- `MetaClientOptions.Offline` (`OfflineQueueOptions`): calls are queued without a network and sent in order later, Server calls included; only blocking calls count for connection health; `MaxQueuedCalls`, `IOfflineSyncListener`. Turns on `PendingOnSessionLost.ResendIdempotent`.
+- `ConnectionStatus.WaitingForNetwork`: the client keeps probing after reconnect attempts run out; `MetaClient.TryReconnectNowAsync()` reconnects on demand.
+- Base classes for custom transports: `MetaHubConnection`, and `LongPollingConnection` for HTTP polling.
+- Offline storage and cold start (`OfflineQueueOptions.Storage`, `FileOfflineStorage`, `OfflineStoragePath`): a journal of idempotent calls and entity checkpoints on disk; `StartOfflineFirstAsync()`, `ConnectOrStartOfflineAsync()`, `SaveOfflineCheckpointsAsync()`, `FlushOfflineStorageAsync()`.
+- App upgrade with unsent progress: it is sent under the old build's signature first (`WalVersionMismatchPolicy`, `DrainAttempts`). If the server fails, `ConnectAsync()` throws `OfflineWalDrainException` and the progress is kept; `DiscardOfflineProgressAsync()` drops it.
+- `EntityGrainOptions.OfflineReplayWindow` (off by default) allows offline play: idempotent Optimistic and CrossOptimistic calls sent late run at the time the player made them. Clients get the setting with every session. When it is off, a client drops its unsent offline progress and starts from the server's state (`IOfflineSyncListener.OnOfflineProgressRefused`).
+- `Idempotent = true` on `CrossOptimistic` methods: every entity of the call is changed exactly once, and the client predicts all of them again together after a snapshot. Such calls are always written, whatever the persistence policy.
+- The server repeats an idempotent call that got no answer (lost silo, failed write) instead of failing it: `SessionManagerOptions.UnansweredCallTimeout` (1 min), `EntityGrainOptions.UnansweredCrossCallTimeout` (12 s).
+- Idempotency marks cover a player's 8 most recent client instances and do not expire on Private entities (`EntityGrainOptions.PrivateIdempotencyMarkRetention`).
+- Cancelling unsent non-Optimistic calls: `MetaClient.WithCallCancellation(ct)`, `CancellationToken` overloads of `SendAsync` / `Call*Async`.
+- `SessionLostInfo.FailureReason`, `MetaSessionEndReason.Lost`, `SessionConnectFailureReason.ClientRejected`.
+- `MetaClient.ServerTimeTicks`: the server time for client UI (countdowns, progress bars).
+
+### Changed
+
+- **Breaking:** the default action after a lost session is `SessionRecoveryAction.Restart`, was `Reconnect`: API clients are dropped, kept calls are sent first, and `Connected` "Session restarted" tells the game to open its entities again. `Reconnect` stays the default when only an entity refused the subscription. To keep the old behaviour return `Reconnect` from `SessionRecoveryHandler`.
+- **Breaking:** `ClientDispatcher.RestartHandler` is replaced by `DropConnectionsHandler`.
+- `[MetaService(Idempotent = true)]` covers CrossOptimistic methods too. Opt out with `[MetaMethod(Idempotent = false)]`.
+- The server ends the session when it lost something the client cannot get back (an entity's answer, a subscription with missed operations, the session itself). A stall and a full stash start the game over instead of leaving the client disconnected.
+- State events of a snapshot are raised after all entities it touches are in place, on the thread the client was created on.
+- `ConnectAsync`, `ResumeSessionAsync` and `RestartSessionAsync` wait for a connect or a recovery under way instead of opening a second session.
+- Unity and BestHTTP polling connections throw `IOException` for failed requests, was a plain `Exception`.
+- Custom transports: `IConnection.OnSessionTerminated` means a takeover only when the reason starts with "Session superseded"; the word anywhere in it used to be enough.
+
+### Fixed
+
+- After a failed call the client reloads the entities whose updates the session may have missed; they used to stop getting answers.
+- A connection that drops while a session opens or recovers is dialled again; a session that ends during the first `ConnectAsync` fails the connect.
+- Changes made while a new session starts are no longer missed, and an entity refused at that moment is subscribed again.
+- A late disconnect, answer or "superseded" notice of an old connection no longer affects the current session; SignalR transports close the hub that `ConnectAsync` replaces.
+- A device that was taken over no longer takes the player back when its network blinks, and `RestartSessionAsync` no longer hides the next takeover.
+- A `Notification` sent from a CrossOptimistic call reaches the caller, and triggers of a called entity run on the client.
+- HTTP polling: messages under way when a session starts on the same connection are no longer lost, nor taken by a poll of the session before (server and client).
+- HTTP polling: a poll that times out is reported as `Reconnecting`, a handler that throws no longer loses the other messages of the poll, and a late 410 does not close the next session.
+- `[StatelessMetaService]` configs resolve over every transport; only .NET HTTP polling supported it.
+- An `[EntityScope(Global)]` state without a config no longer breaks the build of the server project (`CS0103: _configVersionResolver`).
+- SignalR: `Dispose` closes the connection in the background and no longer throws in a browser (Blazor WebAssembly), where nothing can wait for a socket. A connect under way is dropped, and a later one throws `ObjectDisposedException`.
+- SignalR: of two overlapping `ConnectAsync` calls only one connection stays open.
+- Restarting the session twice in a row after a lost answer is no longer taken for another device.
+- `InProcessConnection.Dispose` no longer deadlocks on a UI thread.
+- `MetaClient.DisposeAsync` no longer throws when the connection cannot be closed cleanly.
+- The client's server time read while the first answer arrives is no longer thousands of years off.
+- After a resume the client's server time no longer falls back to that of the updates missed while away.
+- An offline start after the device's clock was set back freezes game time until the clock catches up; the time used to run on, and jumped ahead once the clock was right.
+- `LocalQuery` methods see `Context.ServerTimeTicks`; it was 0.
+- SignalR: `ConnectAsync` during a `DisconnectAsync` keeps the new connection. BestHTTP: disconnecting a closed connection no longer waits 5 s.
+- Resending more than 256 pending calls after a reconnect no longer overflows the server's stash.
+- An access token that expired before a lost session is replaced is renewed through `AuthRecoveryHandler`; it ended in `Failed`.
+- Reconnects no longer wait for calls sent into a dropped connection, nor for an entity on a lost silo.
+- A call whose answer waited for earlier updates of its entity no longer hangs when the player leaves the entity or the server drops the subscription.
+- A server storage error on the way to the session no longer fails a call for good; the client sends it again.
+- Entities closed while the connection was down no longer send updates after a resume.
+- The `sharedmeta.entity.subscribers.active` metric counts each subscriber once.
+- `EntityAccessDeniedException` gets an Orleans codec: on a multi-silo cluster a denied subscribe was not reported as access denied.
+
+### Compatibility
+
+- Idempotency marks are a typed field of the entity record (`EntityGrainState.AppliedCallMarks`, was `AppliedCallMarksBytes`). Upgrading from 0.55.x or rolling back to it forgets the marks: a call that was applied but not answered at that moment can run once more. States are not affected.
+- While 0.55 and 0.56 silos run together, a disconnect reported across versions fails, and the session's subscriptions stay until its next connect (`ISessionManager.OnTransportDisconnectedAsync` has a new parameter).
+- Offline play needs a 0.56+ server with `OfflineReplayWindow` set. Rolling the server back below 0.56 or turning the setting off makes clients drop the offline progress they have not sent; it cannot be restored.
+
 ## [0.55.2] - 2026-12-11
 
 0.55.1 was published to NuGet by mistake and is skipped; use 0.55.2.

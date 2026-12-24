@@ -1,0 +1,98 @@
+@inherits GameComponent
+
+@* What it took to build the product: the best release of every team with every strategy. *@
+<section data-board="@(_view != null ? "server" : "local")">
+    <div class="team-chips" role="group" aria-label="@L.Ui("boardTitle")">
+        <button class="chip-btn" data-order="hours" aria-pressed="@(_order == LeaderboardOrder.Hours ? "true" : "false")" @onclick="() => _order = LeaderboardOrder.Hours"><Icon Name="clock" /> @L.Ui("boardByHours")</button>
+        <button class="chip-btn" data-order="tokens" aria-pressed="@(_order == LeaderboardOrder.Tokens ? "true" : "false")" @onclick="() => _order = LeaderboardOrder.Tokens"><Icon Name="tokens" /> @L.Ui("boardByTokens")</button>
+    </div>
+    <div class="team-chips" role="group" aria-label="@L.Ui("strategyFor")">
+        <button class="chip-btn" data-filter="0" aria-pressed="@(_approachId == 0 ? "true" : "false")" @onclick="() => _approachId = 0">@L.Ui("boardAll")</button>
+        @foreach (var a in C.Approaches)
+        {
+            <button class="chip-btn" data-filter="@a.Id" aria-pressed="@(_approachId == a.Id ? "true" : "false")" title="@L[a.Name]" aria-label="@L[a.Name]" @onclick="() => _approachId = a.Id"><Icon Name="@a.Key" /></button>
+        }
+    </div>
+
+    @if (!S.IsOnline)
+    {
+        <p class="notice problem"><Icon Name="plane" /> @L.Ui("boardOffline")</p>
+    }
+    @if (Rows is { Count: > 0 } rows)
+    {
+        <table class="standings board">
+            <thead><tr><th></th><th>@L.Pick("Студия", "Studio")</th><th>@L.Ui("labelHours")</th><th>@L.Ui("resTokens")</th></tr></thead>
+            <tbody>
+                @foreach (var row in rows)
+                {
+                    var r = row.Result;
+                    <tr class="@(IsMine(r) ? "mine" : "")" data-rank="@row.Rank">
+                        <td class="mono">@row.Rank</td>
+                        <td>
+                            <span class="board-team">
+                                @if (C.Rival(r.RivalId) is { } rival) { <img src="@TeamArt(new Team(rival, State, rival.Color))" alt="" /> }
+                                <b>@(C.Rival(r.RivalId) is { } team ? L[team.Name] : IsMine(r) ? $"{L.Ui("boardYou")} ({r.PlayerId})" : r.PlayerId)</b>
+                            </span>
+                            <ApproachTag L="L" Def="C.Approach(r.ApproachId)" />
+                        </td>
+                        <td class="mono @(_order == LeaderboardOrder.Hours ? "sorted" : "")">@Hours(r.Seconds)</td>
+                        <td class="mono @(_order == LeaderboardOrder.Tokens ? "sorted" : "")">@L.Num(r.TokensSpent)</td>
+                    </tr>
+                }
+            </tbody>
+        </table>
+    }
+    else if (!_loading || !S.IsOnline)
+    {
+        <p class="muted">@L.Ui("boardEmpty")</p>
+    }
+    <p class="muted">@L.Ui("boardHint")</p>
+</section>
+
+@code {
+    private static readonly TimeSpan Refresh = TimeSpan.FromSeconds(5);
+
+    private LeaderboardOrder _order;
+    private int _approachId;
+    private LeaderboardView? _view;
+    private (LeaderboardOrder, int) _viewOf;
+    private DateTime _askedAt;
+    private bool _loading;
+
+    private bool IsMine(RaceResult r) => r.RivalId == 0 && r.PlayerId == S.PlayerId;
+
+    // Without the server: the releases this studio remembers.
+    private List<LeaderboardRow> Rows
+        => _view is { } view
+            ? view.Mine == null ? view.Top : [.. view.Top, view.Mine]
+            : State.Results.Where(r => _approachId == 0 || r.ApproachId == _approachId)
+                .OrderBy(r => _order == LeaderboardOrder.Tokens ? r.TokensSpent : r.Seconds)
+                .Select((r, i) => new LeaderboardRow { Rank = i + 1, Result = r }).ToList();
+
+    protected override void OnParametersSet() => _ = LoadAsync();
+
+    protected override bool ShouldRender()
+    {
+        _ = LoadAsync();
+        return true;
+    }
+
+    // The page is drawn twice a second. The board is asked for when it shows something else, and now and then.
+    private async Task LoadAsync()
+    {
+        var wanted = (_order, _approachId);
+        if (!S.IsOnline)
+        {
+            _view = null;
+            return;
+        }
+        if (_loading || (_view != null && _viewOf == wanted && DateTime.UtcNow - _askedAt < Refresh)) return;
+        if (_view == null && DateTime.UtcNow - _askedAt < TimeSpan.FromSeconds(1)) return;
+        _loading = true;
+        _askedAt = DateTime.UtcNow;
+        var view = await S.GetLeaderboardAsync(wanted._order, wanted._approachId);
+        _loading = false;
+        (_view, _viewOf) = (view, wanted);
+        StateHasChanged();
+    }
+}

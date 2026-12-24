@@ -64,6 +64,24 @@ namespace SharedMeta.Core
             task.GetAwaiter().GetResult();
         }
 
+        /// <summary>
+        /// The result of a body re-run locally, under the same rule. Default when it did not complete.
+        /// </summary>
+        public static T CompletedResult<T>(Task<T> task, string serviceName, string methodName)
+        {
+            if (task.IsCompleted) return task.GetAwaiter().GetResult();
+            ReportIncomplete(serviceName, methodName);
+            return default!;
+        }
+
+        /// <inheritdoc cref="CompletedResult{T}(Task{T}, string, string)"/>
+        public static T CompletedResult<T>(ValueTask<T> task, string serviceName, string methodName)
+        {
+            if (task.IsCompleted) return task.GetAwaiter().GetResult();
+            ReportIncomplete(serviceName, methodName);
+            return default!;
+        }
+
         private static void ReportIncomplete(string serviceName, string methodName)
         {
             MetaLog.Error(

@@ -1,0 +1,57 @@
+@inherits GameComponent
+
+@if (Current is { } goal)
+{
+    var met = StudioRules.IsObjectiveMet(State, goal);
+    <section class="goal card @(met ? "met" : "")">
+        <Icon Name="flag" />
+        <div class="goal-text">
+            <b>@goal.Id/@C.Objectives.Count · @L[goal.Name]</b>
+            <span>@L[goal.Desc]</span>
+        </div>
+        <ul class="checks">
+            @foreach (var (label, done) in Checks(goal))
+            {
+                <li class="@(done ? "done" : "")">@label</li>
+            }
+        </ul>
+        @if (goal.IsEndGoal)
+        {
+            <button class="btn @(met ? "mint pulse" : "")" disabled="@(!met)" data-action="claim" @onclick="() => S.DoAsync(api => api.ClaimObjectiveAsync(goal.Id))">@L.Ui("btnClaimRelease")</button>
+        }
+        else
+        {
+            <span class="pill">@Reward(goal)</span>
+        }
+    </section>
+}
+
+@code {
+    private ObjectiveDef? Current => StudioRules.Goal(State, C);
+
+    private string Reward(ObjectiveDef o)
+        => (o.RewardCash > 0 ? $"+${o.RewardCash}" : "") + (o.RewardTokens > 0 ? $" +{o.RewardTokens} {L.Pick("ток.", "tok")}" : "");
+
+    private IEnumerable<(string, bool)> Checks(ObjectiveDef o)
+    {
+        if (o.FeaturesReq > 0)
+            yield return ($"{L.Ui("resFeatures")} {Math.Min(State.Features, o.FeaturesReq)}/{o.FeaturesReq}", State.Features >= o.FeaturesReq);
+        if (o.CashReq > 0)
+            yield return ($"${L.Num(Math.Min(State.Cash, o.CashReq))}/{L.Num(o.CashReq)}", State.Cash >= o.CashReq);
+        if (o.UnlockedDesksReq > 0)
+            yield return ($"{(IsSolo ? L.Pick("Компы", "PCs") : L.Pick("Столы", "Desks"))} {StudioRules.UnlockedDesks(State)}/{o.UnlockedDesksReq}", StudioRules.UnlockedDesks(State) >= o.UnlockedDesksReq);
+        if (o.MinUnlockedModelId > 0)
+            yield return ($"{L[C.Model(o.MinUnlockedModelId)!.Name]}+", State.UnlockedModels.Any(id => id >= o.MinUnlockedModelId));
+        foreach (var (id, level) in new[] { (o.ReqMcpId, o.ReqMcpLevel), (o.ReqMcpId2, o.ReqMcpLevel2) })
+            if (id > 0)
+                yield return ($"{L[C.Mcp(id)!.Name]} {State.Mcps[id - 1].Level}/{level}", State.Mcps[id - 1].Level >= level);
+        if (o.ReqAnyAgentIds.Length > 0)
+            yield return (string.Join(" / ", o.ReqAnyAgentIds.Select(id => L[C.Agent(id)!.Name])), State.Desks.Any(d => o.ReqAnyAgentIds.Contains(d.AgentId)));
+        if (o.TotalCompactsReq > 0)
+            yield return ($"{L.Ui("btnCompact")} {Math.Min(State.TotalCompacts, o.TotalCompactsReq)}/{o.TotalCompactsReq}", State.TotalCompacts >= o.TotalCompactsReq);
+        if (o.TotalDebtFixesReq > 0)
+            yield return ($"{L.Ui("btnFixDebt")} {Math.Min(State.TotalDebtFixes, o.TotalDebtFixesReq)}/{o.TotalDebtFixesReq}", State.TotalDebtFixes >= o.TotalDebtFixesReq);
+        if (o.MaxTechDebt < C.Balance.TechDebtMax)
+            yield return ($"{L.Ui("resTechDebt")} ≤ {o.MaxTechDebt}%", State.TechDebt <= o.MaxTechDebt);
+    }
+}

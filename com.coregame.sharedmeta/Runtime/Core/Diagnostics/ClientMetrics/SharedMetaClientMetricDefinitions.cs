@@ -109,7 +109,7 @@ namespace SharedMeta.Core.Diagnostics
         };
 
         private static string[] ConnectionStates()
-            => new[] { "disconnected", "connecting", "connected", "reconnecting", "reconnected", "failed" };
+            => new[] { "disconnected", "connecting", "connected", "reconnecting", "reconnected", "waiting_for_network", "failed" };
     }
 
     /// <summary>Normalization of the client-identifying labels, shared by client and server.</summary>

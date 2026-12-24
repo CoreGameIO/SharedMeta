@@ -1,0 +1,69 @@
+@inherits GameComponent
+
+<section class="rack">
+    <h3>@L.Ui("panelMcps")</h3>
+    @foreach (var mcp in C.Mcps)
+    {
+        var state = State.Mcps[mcp.Id - 1];
+        var stalled = StudioRules.IsStalled(state, Now);
+        <div class="unit @(state.Level == 0 ? "off" : stalled ? "stalled" : "")" data-mcp="@mcp.Id" title="@L[mcp.Desc]">
+            <img src="@McpArt(mcp)" alt="" />
+            <span class="led"></span>
+            <div>
+                <b>@L[mcp.Name]</b>
+                <small>@(stalled ? $"{L.Ui("labelStalled")} {state.StalledUntil - Now}{L.Pick("с", "s")}" : state.Level == 0 ? L.Pick("не подключён", "not connected") : Effects(mcp, state.Level))</small>
+            </div>
+            <span class="level">@L.Ui("labelLevel")@state.Level</span>
+            @if (StudioRules.McpUpgradeCost(State, C, mcp.Id) is { } cost)
+            {
+                <button class="btn small" disabled="@(!CanPay(cost))" @onclick="() => S.DoAsync(api => api.UpgradeMcpAsync(mcp.Id))"
+                        aria-label="@($"{L.Ui(state.Level == 0 ? "btnConnectMcp" : "btnUpgradeMcp")} {L[mcp.Name]}")">$@cost</button>
+            }
+            else
+            {
+                <span class="stamp mint">MAX</span>
+            }
+        </div>
+    }
+</section>
+
+<section>
+    <h3>@L.Ui("resTechDebt")</h3>
+    <button class="btn wide" data-action="fix-debt" disabled="@(State.TechDebt == 0 || !CanPay(StudioRules.FixDebtCost(State, C)))" @onclick="() => S.DoAsync(api => api.FixTechDebtAsync())">
+        @L.Ui("btnFixDebt") -@C.Balance.FixDebtReduction% · $@StudioRules.FixDebtCost(State, C)
+    </button>
+</section>
+
+<section>
+    <h3>@L.Ui("panelBoosts")</h3>
+    <div class="boosts">
+        @foreach (var boost in C.Boosts)
+        {
+            var wait = State.BoostReadyAt[boost.Id - 1] - Now;
+            <button class="boost" data-boost="@boost.Id" disabled="@(wait > 0 || !CanPay(boost.CostCash))" title="@L[boost.Desc]" @onclick="() => S.DoAsync(api => api.UseBoostAsync(boost.Id))">
+                <img src="@BoostArt(boost)" alt="" />
+                <b>@L[boost.Name]</b>
+                <span class="mono">@(wait > 0 ? $"{wait}{L.Pick("с", "s")}" : $"${boost.CostCash}")</span>
+            </button>
+        }
+    </div>
+</section>
+
+@code {
+    private string Effects(McpDef mcp, int level)
+    {
+        var parts = new List<string>();
+        void Add(int[] values, string prefix, string ru, string en)
+        {
+            if (level < values.Length && values[level] > 0) parts.Add($"{prefix}{values[level]}{L.Pick(ru, en)}");
+        }
+        Add(mcp.HalCutPct, "-", "% риска", "% risk");
+        Add(mcp.DebtCut, "-", " долга", " debt");
+        Add(mcp.CtxCutPct, "-", "% контекста", "% context");
+        Add(mcp.TokenCapBonus, "+", " лимит", " cap");
+        Add(mcp.TokensPerMinBonus, "+", " ток./мин", " tok/min");
+        Add(mcp.PayBonusPct, "+", "% выплат", "% pay");
+        Add(mcp.SpeedBonusPct, "+", "% скорости", "% speed");
+        return string.Join(", ", parts);
+    }
+}

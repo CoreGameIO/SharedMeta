@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Threading.Tasks;
 using UnityEngine;
 using SharedMeta.Client;
@@ -17,6 +18,9 @@ using Expedition.Shared.Client;
 /// Demonstrates Query calls (check expedition without subscribing) and generation mode choice
 /// (ServerReplace vs Optimistic).
 /// UI updates are driven by [Tracked] field subscriptions.
+/// Moves and energy work without a network, also when the app is started without one. When the server
+/// loses the session, the client starts a new one and the game opens its entities again, the same way
+/// as after the first connect.
 /// </summary>
 public class ExpeditionGameManager : MonoBehaviour
 {
@@ -37,8 +41,9 @@ public class ExpeditionGameManager : MonoBehaviour
     [SerializeField] private ExpeditionMapView mapView;
 
     public MetaClient Client => _metaClient?.Client;
-    public ProfileState ProfileState => Client?.GetProfileState();
-    public ExpeditionState ExpeditionState => _expeditionEntityId != null ? Client?.GetState<ExpeditionState>(_expeditionEntityId) : null;
+    // Null while the entity is not open: GetState would throw between a lost session and OpenGameAsync.
+    public ProfileState ProfileState => StateOrNull<ProfileState>(Client?.PlayerId);
+    public ExpeditionState ExpeditionState => StateOrNull<ExpeditionState>(_expeditionEntityId);
     public ExpeditionConfig Config => Client?.GetEntityConfig<ExpeditionConfig>(Client.PlayerId) ?? _defaultConfig;
     private static readonly ExpeditionConfig _defaultConfig = new();
 
@@ -55,6 +60,11 @@ public class ExpeditionGameManager : MonoBehaviour
     private ExpeditionConnectionHealth _connectionHealth;
     private bool _trackedRegistered;
 
+    // The client reports these from its own threads; Update takes them on the main one.
+    private readonly ConcurrentQueue<(ConnectionStatus Status, string Detail)> _connectionEvents = new();
+    private bool _openRequested;
+    private bool _opening;
+
     // Debug network simulation (editor/dev builds only) — forwarded from _metaClient
 #if UNITY_EDITOR || DEVELOPMENT_BUILD
     public DebugConnectionSettings DebugNetworkSettings => _metaClient?.DebugNetworkSettings;
@@ -63,6 +73,8 @@ public class ExpeditionGameManager : MonoBehaviour
 
     public ExpeditionProfileServiceApiClient ProfileApi => _profileApi;
     public ExpeditionServiceApiClient ExpeditionApi => _expApi;
+    /// <summary>Whether the server can answer now. Moves and energy do not need it.</summary>
+    public bool IsOnline => Client?.IsSessionConnected == true;
     public bool IsConnected => Client != null && _expeditionEntityId != null && !(_connectionHealth?.IsBlocked == true);
 
     private bool _useHttpPolling;
@@ -102,6 +114,11 @@ public class ExpeditionGameManager : MonoBehaviour
     {
         if (Client == null) return;
 
+        while (_connectionEvents.TryDequeue(out var e))
+            OnConnectionStatusChanged(e.Status, e.Detail);
+        if (_openRequested && !_opening)
+            _ = OpenGameAsync();
+
         // Process pending server broadcasts
         if (_metaClient.ProcessPendingBroadcasts() > 0)
             _pendingRender = true;
@@ -127,40 +144,41 @@ public class ExpeditionGameManager : MonoBehaviour
             ui?.UpdateRequestTracking(cd.CurrentRequestId, cd.LastCompletedRequestId, cd.PendingRequestCount);
 
         _pingTimer -= Time.deltaTime;
-        if (_pingTimer <= 0 && ProfileApi != null)
+        // A signal is not queued: without a connection it throws.
+        if (_pingTimer <= 0 && ProfileApi != null && IsOnline)
         {
             _pingTimer = 5f;
             ProfileApi.PingSignal($"Current time: {Time.time}");
         }
     }
 
-#if SHAREDMETA_BACKEND_LOCAL
     // OnDestroy is not a reliable save point on its own: a force quit, a mobile task-switch
     // kill, or an editor crash never reaches it. Pause/focus fire while the process is still
     // alive, so they are the last moment a save is guaranteed to land.
     void OnApplicationPause(bool paused)
     {
-        if (paused) SaveLocalProgress();
+        if (paused) SaveProgress();
     }
 
     void OnApplicationFocus(bool focused)
     {
-        if (!focused) SaveLocalProgress();
+        if (!focused) SaveProgress();
     }
 
-    private void SaveLocalProgress()
+    // Blocking rather than awaiting: during teardown Unity has stopped pumping the synchronization
+    // context, so an await continuation would never run. The offline storage and every built-in
+    // ILocalBackend complete synchronously, so this does not actually block.
+    private void SaveProgress()
     {
-        if (_metaClient?.LocalServer == null) return;
         try
         {
-            // Blocking rather than awaiting: during teardown Unity has stopped pumping the
-            // synchronization context, so an await continuation would never run. Every
-            // built-in ILocalBackend completes synchronously, so this does not actually block.
-            _metaClient.LocalServer.SaveAllAsync().GetAwaiter().GetResult();
+            Client?.SaveOfflineCheckpointsAsync().GetAwaiter().GetResult();
+#if SHAREDMETA_BACKEND_LOCAL
+            _metaClient?.LocalServer?.SaveAllAsync().GetAwaiter().GetResult();
+#endif
         }
         catch (Exception ex) { Debug.LogException(ex); }
     }
-#endif
 
     void OnDestroy()
     {
@@ -169,9 +187,7 @@ public class ExpeditionGameManager : MonoBehaviour
             TrackedProfileState.Unregister();
             TrackedExpeditionState.Unregister();
         }
-#if SHAREDMETA_BACKEND_LOCAL
-        SaveLocalProgress();
-#endif
+        SaveProgress();
         _metaClient?.Dispose();
     }
 
@@ -209,6 +225,7 @@ public class ExpeditionGameManager : MonoBehaviour
                 // Try resume — same sessionId, server returns missed packets
                 await Client.ResumeSessionAsync();
                 ui.SetStatus("Session resumed!");
+                if (_profileApi == null) _openRequested = true;
                 _pendingRender = true;
                 return;
             }
@@ -220,26 +237,7 @@ public class ExpeditionGameManager : MonoBehaviour
             // Fallback: full restart (new session, re-subscribe from scratch)
             ui.SetStatus("Restarting session...");
             await Client.RestartSessionAsync();
-            ui.SetStatus("Reconnected! Reloading...");
-
-            _profileApi = await Client.GetExpeditionProfileServiceAsync();
-            await _profileApi.UpdateEnergyAsync();
-
-            var currentExpId = ProfileState?.CurrentExpeditionEntityId;
-            if (!string.IsNullOrEmpty(currentExpId))
-            {
-                // Subscribe before publishing the id — see ConnectAsync note (avoids the
-                // per-frame RefreshUI "Not connected to entity" during the subscribe await).
-                _expApi = await Client.GetServiceAsync<ExpeditionServiceApiClient>(currentExpId);
-                _expeditionEntityId = currentExpId;
-                ui.SetStatus("Reconnected!");
-            }
-            else
-            {
-                ui.ShowGenerationModeChoice();
-            }
-
-            _pendingRender = true;
+            _openRequested = true;
         }
         catch (Exception ex)
         {
@@ -254,6 +252,7 @@ public class ExpeditionGameManager : MonoBehaviour
         {
             // Dispose any previous client before creating a new one (e.g. retry after failure)
             _metaClient?.Dispose();
+            CloseGame();
 
             _diagnostics = new ExpeditionDesyncDiagnostics(ui);
             _connectionHealth = new ExpeditionConnectionHealth(ui);
@@ -278,45 +277,13 @@ public class ExpeditionGameManager : MonoBehaviour
                 _trackedRegistered = true;
             }
 
-            Client.Dispatcher.OnConnectionStatusChanged += OnConnectionStatusChanged;
+            Client.Dispatcher.OnConnectionStatusChanged += (status, detail) => _connectionEvents.Enqueue((status, detail));
+            Client.ConnectionInvalidated += (entityId, stateType) => CloseGame();
 
             // Create query API using the established connection and serializer
             _expeditionQuery = new ExpeditionServiceQueryApi(_metaClient.Connection, _metaClient.Serializer);
 
-            ui.SetStatus("Connected! Loading profile...");
-            _profileApi = await Client.GetExpeditionProfileServiceAsync();
-            await _profileApi.UpdateEnergyAsync();
-
-            // Check if there's an existing expedition via Query (no subscription)
-            var currentExpId = ProfileState?.CurrentExpeditionEntityId;
-            if (!string.IsNullOrEmpty(currentExpId))
-            {
-                ui.SetStatus("Checking expedition status...");
-                var active = await _expeditionQuery
-                    .EntityApi(currentExpId)
-                    .IsActiveAsync();
-
-                if (active)
-                {
-                    // Resume — subscribe to existing expedition. Assign _expeditionEntityId only
-                    // AFTER the subscribe await completes: the per-frame Update()→RefreshUI() reads
-                    // the ExpeditionState getter, which calls GetState(_expeditionEntityId) and
-                    // throws "Not connected to entity" if the id is set before the subscription
-                    // lands. Subscribe first, publish the id second.
-                    _expApi = await Client.GetServiceAsync<ExpeditionServiceApiClient>(currentExpId);
-                    _expeditionEntityId = currentExpId;
-                    ui.SetStatus("Expedition resumed!");
-                    _pendingRender = true;
-                    return;
-                }
-
-                // Expedition is complete — prompt for new one
-                ui.ShowGenerationModeChoice();
-                return;
-            }
-
-            // No expedition yet — prompt for generation mode
-            ui.ShowGenerationModeChoice();
+            _openRequested = true;
         }
         catch (Exception ex)
         {
@@ -348,6 +315,83 @@ public class ExpeditionGameManager : MonoBehaviour
             ui.SetConnectionHealth(friendly, modal: true);
         }
     }
+
+    /// <summary>
+    /// Opens the profile and the current expedition, or asks for a new one. Update calls it after the
+    /// first connect and after every new session, because nothing is open then.
+    /// </summary>
+    private async Task OpenGameAsync()
+    {
+        _openRequested = false;
+        _opening = true;
+        try
+        {
+            ui.SetConnectionHealth("");
+            ui.SetStatus("Loading profile...");
+            var profileApi = await Client.GetExpeditionProfileServiceAsync();
+            // A replaced state raises no [Tracked] events.
+            profileApi.OnStateRefreshed += _ => _pendingRender = true;
+            await profileApi.UpdateEnergyAsync();
+            _pendingRender = true;
+
+            // Check if there's an existing expedition via Query (no subscription). Without the server
+            // the saved one is opened as it is, complete or not.
+            var currentExpId = ProfileState?.CurrentExpeditionEntityId;
+            if (!string.IsNullOrEmpty(currentExpId))
+            {
+                ui.SetStatus("Checking expedition status...");
+                if (!IsOnline || await _expeditionQuery.EntityApi(currentExpId).IsActiveAsync())
+                {
+                    await OpenExpeditionAsync(currentExpId);
+                    _profileApi = profileApi;
+                    ui.SetStatus(IsOnline ? "Expedition resumed!" : NoNetworkStatus);
+                    return;
+                }
+            }
+
+            // No expedition yet, or it is complete — prompt for generation mode
+            _profileApi = profileApi;
+            ui.SetStatus(IsOnline ? "" : "No network. A new expedition needs the server.");
+            ui.ShowGenerationModeChoice();
+        }
+        catch (InvalidOperationException) when (!IsOnline)
+        {
+            // It was never opened on this device. _profileApi stays null, so the game is opened again
+            // as soon as the network is back.
+            ui.SetStatus("No network, and the expedition is not saved on this device.");
+        }
+        catch (Exception ex)
+        {
+            // The session can be lost again meanwhile; the next one asks to open the game anew.
+            if (_openRequested) return;
+            Debug.LogException(ex);
+            ui.SetStatus("");
+            ui.SetConnectionHealth($"Could not open the game: {ex.Message}", modal: true);
+        }
+        finally
+        {
+            _opening = false;
+        }
+    }
+
+    private async Task OpenExpeditionAsync(string entityId)
+    {
+        var expApi = await Client.GetServiceAsync<ExpeditionServiceApiClient>(entityId);
+        expApi.OnStateRefreshed += _ => _pendingRender = true;
+        _expApi = expApi;
+        _expeditionEntityId = entityId;
+        _pendingRender = true;
+    }
+
+    private void CloseGame()
+    {
+        _expeditionEntityId = null;
+        _expApi = null;
+        _profileApi = null;
+    }
+
+    private TState StateOrNull<TState>(string entityId) where TState : class, ISharedState
+        => entityId != null && Client != null && Client.TryGetState<TState>(entityId, out var state) ? state : null;
 
     private static bool IsConnectionError(Exception ex)
     {
@@ -420,6 +464,8 @@ public class ExpeditionGameManager : MonoBehaviour
         }
     }
 
+    private const string NoNetworkStatus = "No network. Go on playing, moves are sent when it is back.";
+
     private void OnConnectionStatusChanged(ConnectionStatus status, string detail)
     {
         switch (status)
@@ -431,8 +477,19 @@ public class ExpeditionGameManager : MonoBehaviour
                 ui.SetStatus("Reconnected!");
                 _pendingRender = true;
                 break;
+            case ConnectionStatus.WaitingForNetwork:
+                ui.SetStatus(NoNetworkStatus);
+                // The network can go away right after the server lost the session and with it all open
+                // entities. The saved ones are opened then.
+                if (_profileApi == null)
+                    _openRequested = true;
+                break;
             case ConnectionStatus.Connected:
                 ui.SetStatus("");
+                _pendingRender = true;
+                // The server lost the session. The client has a new one with nothing open in it.
+                if (detail == "Session restarted" || _profileApi == null)
+                    _openRequested = true;
                 break;
             case ConnectionStatus.Failed:
                 ui.SetStatus($"Connection failed: {detail}");
@@ -447,14 +504,14 @@ public class ExpeditionGameManager : MonoBehaviour
     /// </summary>
     public async Task StartNewExpedition(GenerationMode mode)
     {
+        if (_profileApi == null) return;
+
         try
         {
             ui.SetStatus("Creating expedition...");
 
             var entityId = await _profileApi.StartNewExpeditionAsync();
-            // Subscribe before publishing the id — see ConnectAsync note.
-            _expApi = await Client.GetServiceAsync<ExpeditionServiceApiClient>(entityId);
-            _expeditionEntityId = entityId;
+            await OpenExpeditionAsync(entityId);
 
             switch (mode)
             {
@@ -545,6 +602,8 @@ public class ExpeditionGameManager : MonoBehaviour
 
     public async Task BuyEnergy()
     {
+        if (_profileApi == null) return;
+
         try
         {
             bool bought = await _profileApi.BuyEnergyAsync();
@@ -559,6 +618,8 @@ public class ExpeditionGameManager : MonoBehaviour
 
     public async Task UpdateEnergy()
     {
+        if (_profileApi == null) return;
+
         try
         {
             await _profileApi.UpdateEnergyAsync();
@@ -580,6 +641,8 @@ public class ExpeditionGameManager : MonoBehaviour
     /// </summary>
     public async Task SendGift(string targetPlayerId, int amount)
     {
+        if (_profileApi == null) return;
+
         try
         {
             if (string.IsNullOrWhiteSpace(targetPlayerId))

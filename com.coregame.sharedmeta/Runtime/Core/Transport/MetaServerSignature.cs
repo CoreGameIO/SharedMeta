@@ -331,5 +331,11 @@ namespace SharedMeta.Core.Transport
         /// Read by the server's method telemetry table; not folded into the signature hash.
         /// </summary>
         public SharedMeta.Core.MetaMetrics Metrics { get; init; }
+
+        /// <summary>
+        /// Resolved <c>[MetaMethod(Idempotent = true)]</c> (or inherited from <c>[MetaService]</c>).
+        /// Server-side dispatch policy metadata (which calls may run at an earlier time); not folded into the signature hash.
+        /// </summary>
+        public bool Idempotent { get; init; }
     }
 }

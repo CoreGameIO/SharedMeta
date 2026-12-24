@@ -44,10 +44,21 @@ public class CrossEntityResultComparisonTests
     };
 
     private static CrossEntityLocalResult Local(string entityId, object? result, ushort methodId = 1)
-        => new() { EntityId = entityId, MethodId = methodId, ServiceName = "IWallet", MethodName = "TrySpend", ResultType = result?.GetType(), Result = result };
+        => Local(entityId, result?.GetType(), result, methodId);
 
     private static CrossEntityLocalResult LocalTyped<T>(string entityId, T? result, ushort methodId = 1) where T : class
-        => new() { EntityId = entityId, MethodId = methodId, ServiceName = "IWallet", MethodName = "Find", ResultType = typeof(T), Result = result };
+        => Local(entityId, typeof(T), result, methodId);
+
+    private static CrossEntityLocalResult Local(string entityId, Type? resultType, object? result, ushort methodId) => new()
+    {
+        EntityId = entityId,
+        MethodId = methodId,
+        ServiceName = "IWallet",
+        MethodName = "TrySpend",
+        ResultType = resultType,
+        Result = result,
+        ResultBytes = resultType == null ? Array.Empty<byte>() : Serializer.Pack(resultType, result!).ToArray(),
+    };
 
     [Fact]
     public void MatchingResults_ReportNoMismatch()

@@ -1,0 +1,34 @@
+@inherits GameComponent
+
+@* The one person of a solo studio: where they are and how tired. *@
+<section class="hero-bar card" data-hero="@Pose" data-hero-desk="@Hero.Desk">
+    <img src="@HeroArt(Pose)" alt="" />
+    <b>@Status</b>
+    @if (Rests)
+    {
+        <span class="meter rest"><i style="width:@(RestProgress)%"></i></span>
+        <span class="mono">@(Hero.RestUntil - Now)@L.Pick("с", "s")</span>
+    }
+    else
+    {
+        <small>@L.Ui("labelFatigue")</small>
+        <span class="meter ctx@(FatigueTier(Hero.Fatigue))" data-fatigue="@Hero.Fatigue"><i style="width:@(Hero.Fatigue)%"></i></span>
+        <small class="mono">@Hero.Fatigue% <span>@L.Ui("fatigueTier" + FatigueTier(Hero.Fatigue))</span></small>
+    }
+    <button class="btn small @(FatigueTier(Hero.Fatigue) >= 2 ? "cobalt" : "")" disabled="@(Hero.Fatigue == 0 || Rests)" title="@L.Ui("breakHint")" data-action="break"
+            @onclick="() => S.DoAsync(api => api.TakeBreakAsync(Hero.Desk))">@L.Ui("btnBreak") @C.Balance.BreakSec@L.Pick("с", "s")</button>
+</section>
+
+@code {
+    private HeroState Hero => State.Hero;
+    private bool Rests => StudioRules.IsResting(Hero, Now);
+    private int RestProgress => (int)(100 - 100 * (Hero.RestUntil - Now) / (Hero.BurntOut ? C.Balance.BurnoutSec : C.Balance.BreakSec));
+    private string Pose => HeroPose(State);
+
+    private string Status => Pose switch
+    {
+        "resting" => L.Ui(Hero.BurntOut ? "heroBurnout" : "heroResting"),
+        "running" => $"{L.Pick("Бежит к компу", "Running to PC")} {Hero.Desk + 1}",
+        _ => $"{L.Pick("У компа", "At PC")} {Hero.Desk + 1}{(StudioRules.IsInFlow(State.Desks[Hero.Desk], Now) ? $" · {L.Ui("flowName")}" : "")}",
+    };
+}

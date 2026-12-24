@@ -41,7 +41,7 @@ namespace SharedMeta.Debug.InProcess
             }
 
             // Deliver the broadcast
-            _connection.DeliverBroadcast(message);
+            _connection.DeliverBroadcast(this, message);
         }
 
         // Not subject to the packet-loss simulation: that models the sequenced stream, which the
@@ -49,12 +49,12 @@ namespace SharedMeta.Debug.InProcess
         // a loss real transports do not produce on a live connection.
         public void SendNotice(SessionNotice notice)
         {
-            _connection.DeliverNotice(notice);
+            _connection.DeliverNotice(this, notice);
         }
 
         public void SendSessionTerminated(string reason)
         {
-            _connection.DeliverSessionTerminated(reason);
+            _connection.DeliverSessionTerminated(this, reason);
         }
 
         public void SendEntityDeactivating(string entityId)

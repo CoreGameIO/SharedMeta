@@ -55,6 +55,30 @@ public class RpcOrderingBufferTests
         Assert.Equal(0, buf.LastDispatchedRequestId);
     }
 
+    /// <summary>The next expected call itself is parked when it ran without an answer.</summary>
+    [Fact]
+    public void NextExpectedCall_CanBeParkedAndPeeked()
+    {
+        var buf = NewBuffer(2);
+        buf.MarkDispatchedInOrder(1);
+        Assert.False(buf.TryPeekNext(out _));
+        buf.TryStash(3, new Item { Tag = "3" });
+        Assert.False(buf.TryPeekNext(out _));
+
+        Assert.Equal(StashResult.Stashed, buf.TryStash(2, new Item { Tag = "2" }));
+        Assert.True(buf.TryPeekNext(out var next));
+        Assert.Equal("2", next.Tag);
+        Assert.Equal(1, buf.LastDispatchedRequestId);
+        Assert.Equal(StashResult.Duplicate, buf.TryStash(2, new Item { Tag = "again" }));
+
+        Assert.True(buf.TryDequeueNext(out _, out _));
+        Assert.True(buf.TryPeekNext(out next));
+        Assert.Equal("3", next.Tag);
+        Assert.True(buf.TryDequeueNext(out _, out _));
+        Assert.True(buf.IsEmpty);
+        Assert.False(buf.TryPeekNext(out _));
+    }
+
     [Fact]
     public void TryStash_OutOfOrder_StoresAndDequeues()
     {

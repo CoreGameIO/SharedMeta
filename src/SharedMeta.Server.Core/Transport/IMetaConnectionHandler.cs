@@ -35,17 +35,14 @@ namespace SharedMeta.Server.Core.Transport
         void SendEntityDeactivating(string entityId);
 
         /// <summary>
-        /// 0.24.0+ Notify client that the server-side connection handler has no bound session
-        /// (typically after a server restart that wiped session state, while the underlying
-        /// transport reconnected transparently). The client should treat this as a prompt to
-        /// re-run <c>SessionConnect</c> with the saved <c>SessionId</c> + <c>LastAcknowledgedSequence</c>
-        /// to recover. Distinct from <see cref="SendSessionTerminated"/> — that one is "session
-        /// gone forever, start fresh"; this is "session state lost on the server, please
-        /// re-handshake to recover and resume". Default no-op for transports that haven't
-        /// adopted the protocol yet (HTTP polling default goes through SendSessionTerminated
-        /// as a fallback path).
+        /// Notify client that no session is bound to its connection any more: the server lost it,
+        /// ended it, or the connection reached a server that never had it. The client runs
+        /// <c>SessionConnect</c> with the saved <c>SessionId</c> + <c>LastAcknowledgedSequence</c>,
+        /// and the answer tells whether the session goes on. A transport without a message of its own
+        /// for this sends <see cref="SendSessionTerminated"/>, which the client answers the same way
+        /// unless the reason starts with "Session superseded".
         /// </summary>
-        void SendRequireSessionReconnect(string reason) { }
+        void SendRequireSessionReconnect(string reason) => SendSessionTerminated(reason);
 
         /// <summary>
         /// Clear all queued data (broadcasts, termination, deactivations).

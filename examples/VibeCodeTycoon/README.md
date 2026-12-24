@@ -1,0 +1,118 @@
+# VibeCode Tycoon
+
+A small browser game that shows **offline play** in SharedMeta 0.56: run a studio of AI agents and race three
+rival studios to Release 1.0. Turn the network off, keep playing, reload the tab, turn the network on, and every
+action arrives on the server exactly once.
+
+```bash
+dotnet run --project examples/VibeCodeTycoon/VibeCodeTycoon.Server
+```
+
+Open <http://localhost:5200/?player=alice>. For a friend, open `?player=bob` in another window. A player is
+just a name: the demo has no authentication. Needs the .NET 10 SDK. Studios are saved in
+`VibeCodeTycoon.Server/data`.
+
+## Try it
+
+1. Choose a strategy: one person who works in flow or runs between computers, a team, something in between, or a
+   fast start with two desks.
+   Start a ticket, then press **Go offline**. Collect, buy, start more. The lamp counts the actions that wait.
+2. Reload the tab. The studio opens from the data saved in the browser, with the queue intact.
+3. As Bob, visit Alice (**Friends**) and help her while she is offline.
+4. As Alice, press **Go online**. The queue is sent in order, and Bob's help is there.
+5. Open Alice in a second tab. Only one tab may write her offline data, so the second asks first.
+6. Stop the server, keep playing, start it again. It has forgotten Alice's session: the client begins a new one,
+   sends the queue, and the page opens the studio again.
+7. Open the **Race** tab: what each rival decided, and what it did to the speed of their studio. It works offline
+   too.
+8. Finish a race offline, then go online: the release appears in the **Leaderboard**, by hours and by tokens spent.
+
+The bug button shows the queue, the journal, desyncs and the log.
+
+`dotnet run` needs the server to load the page itself. To open the page with no server at all, publish: the
+published build has a service worker that caches the whole client.
+
+```bash
+dotnet publish examples/VibeCodeTycoon/VibeCodeTycoon.Server -c Release -o .tmp/tycoon-publish
+cd .tmp/tycoon-publish && dotnet VibeCodeTycoon.Server.dll
+```
+
+## Where to look
+
+| What | Where |
+|---|---|
+| Which methods work offline and which do not | `VibeCodeTycoon.Shared/IStudioService.cs` |
+| Game logic that survives a late replay | `VibeCodeTycoon.Shared/StudioService.cs` |
+| `OfflineReplayWindow`: calls run at the time they were made | `VibeCodeTycoon.Server/Program.cs` |
+| Rivals that need no network and no storage | `VibeCodeTycoon.Shared/RaceTrack.cs` |
+| The leaderboard: one `Global` entity for all players | `VibeCodeTycoon.Shared/LeaderboardService.cs` |
+| Client setup, start from saved data, sync state | `VibeCodeTycoon.Client.Wasm/Game/GameSession.cs` |
+| Opening the game again after a lost session | `ReopenStudioAsync` in the same file |
+| `IOfflineStorage` over `localStorage`, one tab at a time | `VibeCodeTycoon.Client.Wasm/Offline/BrowserOfflineStorage.cs` |
+| Airplane mode for any transport | `VibeCodeTycoon.Client.Wasm/Offline/SwitchableConnection.cs` |
+| Solo: one person, several computers (`GoTo`), flow (`BreakFlow`) | `VibeCodeTycoon.Shared/StudioService.cs`, `ApproachDef` in `TycoonConfig.cs` |
+| The adviser: what to do or buy next | `VibeCodeTycoon.Shared/Adviser.cs` |
+| Balance and texts | `VibeCodeTycoon.Shared/Content/content.json` |
+| The math of the four strategies | [BALANCE.md](BALANCE.md) |
+
+## How the methods are split
+
+| Methods | Mode | Offline |
+|---|---|---|
+| The race and its strategy, running to a computer, tickets, desks, breaks, agents, models, MCP, boosts, events, goals | `Optimistic`, `Idempotent` | Applied at once, saved in the journal, sent later |
+| Visiting a friend | `Query`, `OpenAccess` | Needs the server |
+| Helping a friend, the benchmark | `Server` | Needs the server: it involves another player or a secret random |
+| Receiving help | `Notification` | Sent by the helper's studio; the friend need not be online |
+| Reading the leaderboard | `Query`, `OpenAccess` | Needs the server; offline the page shows your own results |
+| A release for the leaderboard | `Notification` | Sent by the studio on the server, when the offline queue gets there |
+
+## Rivals without a server
+
+The rivals are not players, and nothing of them is stored or sent. Each one is a second `StudioState` played by the
+same `StudioService` as yours, with a strategy from `content.json` making the decisions. What they do follows from
+the seed of the race, the config, and the moments you reached the milestones, so:
+
+- the client shows them live without a network;
+- the server gets the same rivals, and so the same place for you, when your calls arrive hours later;
+- a rule changed in `StudioService` changes for everyone.
+
+`StartRace` draws the seed from `Context.Random`, which gives both sides the same number. The first team at a
+milestone gets the bigger prize. You can take it from a rival, and their race then goes differently from there on.
+
+`StudioRules.Pace` is the speed of a studio: clean features per minute with its desks, models, context and debt.
+The service logs every decision with the pace before and after it, for you and the rivals alike. The **Race** tab
+and the result screen read that log.
+
+The adviser asks the same `Pace` what each purchase would add, so it works offline and never disagrees with the
+rules.
+
+`VibeCodeTycoon.Tests` races simulated players of six skills with every strategy in every league, which shows at
+once what a change of the balance does to the odds. [BALANCE.md](BALANCE.md) has the tables.
+
+## A leaderboard for offline races
+
+The client never sends a result. The call that merges the last ticket runs again on the server, and there the studio
+itself notifies the leaderboard, so a result is what the server computed, not what a client claims. A race finished
+offline gets there with the rest of the queue, exactly once. The leaderboard keeps the best release of every team
+with every strategy, so a repeated notification changes nothing either.
+
+## Writing logic for a late replay
+
+Alice acts offline at 10:05. Bob helps her at 10:15. Her action reaches the server at 11:00 and runs there on
+the studio Bob has already changed, with the clock back at 10:05. What keeps this working:
+
+- **Help does not move the owner's clocks.** If it settled token regeneration at 10:15, the 10:05 action would
+  find no tokens for the time before it. Elapsed time is also never negative.
+- **Help only improves things**, so what Alice could afford stays affordable.
+- **Every method draws a fixed number of randoms**, whatever its outcome. Otherwise one different result would
+  change the luck of all later tickets.
+- **The page disables buttons that would fail.** A call refused on the client is still sent, and could succeed
+  on the server and spend money the player never saw spent.
+
+Help can still turn a hallucinated ticket into a clean one. The server's state is what counts, and the client
+takes it over after the sync. `VibeCodeTycoon.Tests` plays 600 random offline sessions with help in between and
+checks that the studio stays sound and players lose next to nothing.
+
+```bash
+dotnet test examples/VibeCodeTycoon/VibeCodeTycoon.Tests
+```

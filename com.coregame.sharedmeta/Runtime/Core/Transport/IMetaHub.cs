@@ -105,13 +105,12 @@ namespace SharedMeta.Core.Transport
         Task EntityDeactivating(string entityId);
 
         /// <summary>
-        /// 0.24.0+ Server-initiated push: "your session state is lost on the server, please
-        /// re-run SessionConnect to recover". Sent when an unbound MetaConnectionHandler
-        /// (typically: SignalR auto-reconnected with a new ConnectionId after server restart)
-        /// receives RPC/Signal/Subscribe without prior SessionConnect. Distinct from
-        /// <see cref="SessionTerminated"/> — that ends the session permanently; this is a
-        /// recoverable "please re-handshake" prompt. Default no-op for transports that don't
-        /// implement the protocol yet.
+        /// Server-initiated push: "no session is bound to this connection, please run
+        /// SessionConnect again". Sent when the server ended or lost the session, and when an unbound
+        /// MetaConnectionHandler (typically: SignalR auto-reconnected with a new ConnectionId after
+        /// server restart) receives RPC/Signal/Subscribe without prior SessionConnect. The answer to
+        /// that SessionConnect tells whether the session goes on. <see cref="SessionTerminated"/> is
+        /// for a session taken over by another device.
         /// </summary>
         Task RequireSessionReconnect(string reason) => Task.CompletedTask;
     }

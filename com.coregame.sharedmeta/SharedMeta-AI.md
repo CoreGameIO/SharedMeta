@@ -854,7 +854,7 @@ public partial class Clan : ISharedState { … }
 |---|---|---|---|---|
 | `Private` | Owner only (others may cross-entity-call without subscribing) | Established on owner's first connect; dropped when the last subscriber leaves or on deactivation | From pin | Safe |
 | `Shared` | First subscriber pins; joiners run under the pin (a joiner below a `[MetaConfigStructureBoundary]` the pin is past is force-patched) | First subscriber's resolved versions | From pin | Safe |
-| `Global` | Open subscribe gated on `IsClientConfigCompatible` | **Never pinned** — resolved fresh from `IConfigVersionResolver.CurrentClientVersion` on every call (throws if not configured) | Always under `CurrentClientVersion`-resolved version | **Not safe** for config-reading bodies — use `Server` / `ServerPatch` / `ServerReplace` / `Query` / `Signal` / `LocalQuery`. Build error `SHMETA_OPT_GLOBAL` on `Optimistic`/`CrossOptimistic` (incl. default mode) when the service declares a config; opt out per method with `[MetaMethod(AllowOptimisticOnGlobal = true)]` |
+| `Global` | Open subscribe gated on `IsClientConfigCompatible` | **Never pinned** — resolved fresh from `IConfigVersionResolver.CurrentClientVersion` on every call (with configs, throws if not configured) | Always under `CurrentClientVersion`-resolved version | **Not safe** for config-reading bodies — use `Server` / `ServerPatch` / `ServerReplace` / `Query` / `Signal` / `LocalQuery`. Build error `SHMETA_OPT_GLOBAL` on `Optimistic`/`CrossOptimistic` (incl. default mode) when the service declares a config; opt out per method with `[MetaMethod(AllowOptimisticOnGlobal = true)]` |
 
 The pin is *runtime grain state*, not persisted. The last subscriber leaving (or deactivation) drops it; the next first-subscriber re-establishes from scratch (Shared session "next day" naturally picks up newer configs and migrates state forward via `[MetaStateVersion]`).
 
@@ -864,7 +864,7 @@ The pin is *runtime grain state*, not persisted. The last subscriber leaving (or
 
 ### `IConfigVersionResolver` (0.21.0+)
 
-Required in DI when any `IMetaConfigProvider<>` is registered or any state declares `[EntityScope(EntityScope.Global)]`:
+Required in DI by a state with configs that is `[EntityScope(EntityScope.Global)]`, or that the server itself calls when no client version is known (no pin, no known owner); a state without configs, its own or of a `[StatelessMetaService]` it uses, needs none:
 
 ```csharp
 public class MyResolver : IConfigVersionResolver
@@ -892,7 +892,7 @@ protected GameConfig Config { get; }
 Available via Context:
 - `Context.Random` — optimistic deterministic random (xoshiro128**)
 - `Context.ServerRandom` — server-only random (null on client in Optimistic mode)
-- `Context.ServerTimeTicks` — synchronized UTC ticks
+- `Context.ServerTimeTicks` — synchronized UTC ticks; in client UI code (countdowns) read `MetaClient.ServerTimeTicks`
 - `Context.IsServer` / `Context.IsClient` — execution side
 - `Context.ExecutionMode` — current execution mode
 - `Context.EntityId` — current entity ID
@@ -1124,7 +1124,7 @@ No entity to pin a `MetaConfigVersion` from, so this path resolves the version v
 builder.Services.AddGeneratedStatelessConfigVersionSource();
 ```
 
-Only implemented for SignalR and HttpPolling transports (client + server). Unity BestHttp variants and the Debug Mux/InProcess transports fall back to `IConnection`'s default, which throws `NotSupportedException` rather than silently no-op'ing.
+All bundled transports implement it (0.56.0+; before, only .NET HTTP polling did). `InProcessServer` takes the source as its `configVersionSource` constructor argument. Custom transports: derive from `MetaHubConnection` (offer the server's methods as an `IMetaHub`) or, for HTTP polling, from `LongPollingConnection` (implement `SendAsync`); one that implements `IConnection` directly throws `NotSupportedException` until it adds the method.
 
 ### Checklist for `[StatelessMetaService]`
 
@@ -1687,7 +1687,7 @@ bool PlayCardV2(Card card, bool autoDefend);
 | `GenerateClientApi` | bool | true | Generate API client method. When `false`: client API not generated **and** the server gates direct client RPCs (forged packet → "not callable from clients"). Cross-entity and sibling calls still work because they don't traverse the client-RPC boundary. |
 | `SkipServerOnFalse` | bool | false | Skip server call if local returns false/default |
 | `ForcePersist` | bool | false | Always persist state after execution |
-| `Idempotent` | bool | service's | (0.51.0+) Entity applies each call at most once, even when resent after a lost session. Optimistic only (`SHMETA_IDEMPOTENT_MODE`) |
+| `Idempotent` | bool | service's | (0.51.0+) Entity applies each call at most once, even when resent after a lost session. Optimistic / CrossOptimistic only (`SHMETA_IDEMPOTENT_MODE`) |
 
 ### MetaService Properties
 
@@ -1697,7 +1697,7 @@ bool PlayCardV2(Card card, bool autoDefend);
 | `AccessPolicy` | EntityAccessPolicy | Open | Subscribe access control |
 | `PatchTracking` | bool | true | (0.24.2+) Allow the auto-generated `{Impl}_PatchTracked` copy for force-patch. `false` = opt out: no copy, force-patch clients rejected at negotiation/subscribe instead of served an empty patch. Set false only when the body can't be copy-compatible. See *ServerPatch → Patch-tracking copy* |
 | `Metrics` | MetaMetrics | Default | (0.47.0+) Default per-method metric series for the service's methods; `[MetaMethod(Metrics)]` wins |
-| `Idempotent` | bool | false | (0.51.0+) Service-wide default for `[MetaMethod(Idempotent)]`; applies to Optimistic methods only |
+| `Idempotent` | bool | false | (0.51.0+) Service-wide default for `[MetaMethod(Idempotent)]`; applies to Optimistic and CrossOptimistic methods |
 
 ---
 
@@ -1829,7 +1829,7 @@ while (true)
 
 **Delivery rules:** frame mode (default) applies other clients' broadcasts only in `ProcessPendingBroadcasts()` (returns the count applied); a reply to the client's own call is applied on arrival together with the broadcasts sequenced before it, so `await` never needs the loop. Bots / console tools without a loop: `MetaClientOptions.ImmediateMode = true`. After a Server / ServerPatch / ServerReplace reply nothing later is applied until the caller has replayed it. Broadcast handlers are synchronous events and must not block on RPCs (`.Wait()` / `.Result` hangs) — continue with `await`.
 
-**Session loss:** pending RPCs fail with `SessionLostException` (an `InvalidOperationException`), including calls issued while `IMetaSessionRecoveryHandler` runs — issue new calls after `Connected`; a new session numbers RPCs from 1, a Resume continues; `SessionRecoveryAction.Restart` = full restart like `MetaClient.RestartSessionAsync()` (transport re-dialled, nothing re-subscribed — re-acquire services on `Connected "Session restarted"`). Listen-only clients acknowledge received packets on their own (every 64 packets / 5 s).
+**Session loss:** pending RPCs fail with `SessionLostException` (an `InvalidOperationException`), including calls issued while `IMetaSessionRecoveryHandler` runs — issue new calls after `Connected`; a new session numbers RPCs from 1, a Resume continues; default action (0.56.0+): `Restart` when the session is gone (transport re-dialled, API clients dropped, kept calls sent first, nothing re-subscribed — open entities again on `Connected "Session restarted"`), `Reconnect` when only an entity refused (`SessionLostInfo.FailureReason`). A replaced state (`Reconnect`, `Refreshed`, failed call) raises no `Tracked` / `On{Method}_Replayed` events — redraw everything on `OnStateRefreshed`. Listen-only clients acknowledge received packets on their own (every 64 packets / 5 s).
 
 ### Testing Pattern
 
@@ -2226,7 +2226,7 @@ Stages:
 2. **`StallStage.TimeoutPending`** — second notification (after `HardStallNotifyTimeout`). UI may prompt the user.
 3. **`StallStage.Recovered`** — gap closed; hide UI.
 
-After `MaxStallDuration` the server **terminates the session** (`ISessionObserver.OnSessionTerminated`) and the client must reconnect — the assumption is that the missing predecessor was lost permanently and continuing risks desync. Stash overflow (more than `StashCapacity` simultaneously parked requests) also terminates immediately.
+After `MaxStallDuration` the server **ends the session** and the client starts over by itself — the missing predecessor was lost for good, and going on risks a desync. Stash overflow (more than `StashCapacity` simultaneously parked requests) also terminates immediately.
 
 > **Note (0.10.0+):** Server-side stall notifications are now **lazy** — pushed on the next incoming request, not via periodic grain timers. Client-side auto-retry handles recovery.
 
@@ -2249,10 +2249,10 @@ new MetaClient(connection, serializer, new MetaClientOptions
 
 ### Idempotent Calls Across a Lost Session (0.51.0+)
 
-A session is lost when the server forgets it (meta process killed without graceful shutdown). By default calls pending at that moment fail with `SessionLostException`. Opt in to keep them:
+A session is lost when its silo goes down or the server lost an answer the client waits for. By default calls pending at that moment fail with `SessionLostException`. Opt in to keep them:
 
 ```csharp
-[MetaService(StateType = typeof(RoomState), Idempotent = true)]   // every Optimistic method
+[MetaService(StateType = typeof(RoomState), Idempotent = true)]   // every Optimistic and CrossOptimistic method
 public interface IRoomService : IMetaService
 {
     [MetaMethod(Mode = ExecutionMode.Optimistic)] void ApplyPlayerActions(PlayerActions actions);
@@ -2266,10 +2266,40 @@ new MetaClient(connection, serializer, new MetaClientOptions
 ```
 
 - Each idempotent call carries a key (client process id + counter). The entity stores the highest applied key per player **in its own state record**, so a repeat is answered as already applied without running it, even after a hard kill.
-- On a `Reconnect` recovery the kept calls are re-predicted on the resubscribe snapshot and sent in order in the new session. Non-idempotent calls still fail.
-- Optimistic only: a repeat returns no result. Marks live `EntityGrainOptions.IdempotencyMarkRetention` (2 h), at most `IdempotencyMaxCallers` (256) players per entity.
+- The kept calls are sent in order in the new session before new calls, after `Reconnect` (re-predicted on the new states) and after `Restart`. Non-idempotent calls still fail.
+- `CrossOptimistic` (0.56.0+): exactly once on every entity the call changes; such calls are always written, whatever the persistence policy. The server repeats an idempotent call that got no answer (`SessionManagerOptions.UnansweredCallTimeout`, `EntityGrainOptions.UnansweredCrossCallTimeout`).
+- Optimistic and CrossOptimistic only: a repeat returns no result. Marks live `EntityGrainOptions.IdempotencyMarkRetention` (2 h), at most `IdempotencyMaxCallers` (256) players per entity.
 - Independently of idempotency, pending Optimistic calls are re-predicted on any `Refreshed` snapshot (Resume after a gap, subscription reload) instead of being erased; re-predicted calls skip desync checks.
 - All wire fields are optional: with an old server or a transport without the `clientInstanceId` overload the feature is simply off.
+
+### Offline Play (0.56.0+, opt-in)
+
+```csharp
+var client = new MetaClient(connection, serializer, new MetaClientOptions   // create on the main thread
+{
+    PlayerId = playerId,
+    ClientAppVersion = "1.2.0",
+    Offline = new OfflineQueueOptions                       // null = online only
+    {
+        Storage = new FileOfflineStorage(OfflineStoragePath.GetDefaultDirectory()), // omit = in memory only
+        SyncListener = myOfflineUi,                         // IOfflineSyncListener
+    }
+});
+
+var boot = await client.StartOfflineFirstAsync();           // or ConnectOrStartOfflineAsync(timeout)
+if (boot == OfflineConnectResult.NoOfflineCache || boot == OfflineConnectResult.RequiresOnlineDrainForUpgrade)
+    await client.ConnectAsync();                            // nothing to play offline yet
+```
+
+- **What works offline:** `Optimistic` and `CrossOptimistic` calls run locally and are queued. `Server` calls wait for the network; cancel unsent ones with `using (client.WithCallCancellation(ct))`. Everything is sent in the original order.
+- **Mark offline methods `Idempotent = true`.** Only idempotent calls go to the journal on disk and survive an app restart, a lost session after they were sent, or a repeat.
+- **Status:** `ConnectionStatus.WaitingForNetwork` once reconnect attempts run out; the client probes every `NetworkWaitProbeIntervalMs`. Call `TryReconnectNowAsync()` on app focus. `ConnectAsync()` can return in this status: check `IsSessionConnected`.
+- **Save on pause / quit:** `await client.SaveOfflineCheckpointsAsync()`, online too.
+- **Saved by default:** `EntityScope.Private` states only. A `Shared` / `Global` type needs `CheckpointStateTypes` and `MaxWalAge` below the server's `IdempotencyMarkRetention`. A `CrossOptimistic` call is saved only if every entity it changes may be.
+- **The server must allow it:** `services.Configure<EntityGrainOptions>(o => o.OfflineReplayWindow = TimeSpan.FromHours(24))` on every silo. Zero (the default) = off: nothing is saved, and a client that starts a session drops its unsent offline progress for good (`IOfflineSyncListener.OnOfflineProgressRefused`). Never turn it off in a live game without asking.
+- **Time:** with the window set, idempotent `Optimistic` / `CrossOptimistic` calls run at the time the player made them, on every scope. Other calls sent more than 30 s late run at the current time. Guard elapsed time with `Math.Max(0, ...)`: server events and other players may have written a later time.
+- **After an app upgrade** `ConnectAsync()` first sends the old build's journal. On `OfflineWalDrainException` with `ServerResponded` ask the player, then `DiscardOfflineProgressAsync()` and connect again; never discard silently.
+- `OfflineStoragePath` is Unity only (asmdef `SharedMeta.Client.Config`); elsewhere pass any directory of your own. `FileOfflineStorage` is not supported on WebGL.
 
 ---
 

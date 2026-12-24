@@ -1,141 +1,244 @@
-using System.Text;
+using MemoryPack;
+using MessagePack;
+using Orleans;
+using SharedMeta.Core.Transport;
 
 namespace SharedMeta.Server.Core.Grains;
 
 /// <summary>
-/// Per player, the highest idempotent call an entity applied: one slot keyed by the server-set
-/// caller id, holding the client process it came from and that process's call counter.
+/// Per player, the highest idempotent call an entity applied from each of the player's recent
+/// client instances: one slot keyed by the server-set caller id, holding a call counter per instance.
 /// </summary>
 /// <remarks>
-/// One number per player is enough because a client's calls to one entity are applied in counter
+/// One number per instance is enough because a client's calls to one entity are applied in counter
 /// order — the session's ordering buffer serialises them, and a resend after a lost session replays
-/// the queue in counter order. Keying by player rather than by the client-supplied instance id keeps
-/// a player to one slot however often its app restarts, and lets no client evict another's mark.
+/// the queue in counter order. Several instances are kept because a client with a persisted offline
+/// queue resends under its old instance id after a restart, possibly after the player has played on
+/// another device. The instance id is client-supplied, so their number is bounded per player and a
+/// client can evict only its own player's marks.
+/// <para>
+/// An idempotent call that reaches other entities changes each of them in a separate write, so a
+/// crash can leave a target changed and the called entity not. The target therefore also keeps what
+/// the instance's latest such call got from it, and a repeat gets the same answers without running
+/// anything. The latest call is enough: a session finishes one call on every entity before it starts
+/// the next.
+/// </para>
 /// </remarks>
-public sealed class AppliedCallMarks
+[MemoryPackable(GenerateType.VersionTolerant), MessagePackObject, GenerateSerializer]
+public sealed partial class AppliedCallMarks
 {
-    private const byte FormatVersion = 1;
+    /// <summary>Client instances remembered per player; the least recently active is dropped past it.</summary>
+    public const int MaxInstancesPerPlayer = 8;
 
-    private struct Slot
+    /// <summary>By the server-set caller id.</summary>
+    [Id(0), Key(0), MemoryPackOrder(0)] public Dictionary<string, PlayerCallMarks> Players { get; set; } = new();
+
+    public enum CrossCallMatch
     {
-        public Guid ClientInstanceId;
-        public long HighestCounter;
-        public long LastAppliedTicks;
+        /// <summary>Not answered yet: run it.</summary>
+        None,
+        /// <summary>Answered before: return the recorded result.</summary>
+        Repeat,
+        /// <summary>The same place in the call tree asked something else the first time.</summary>
+        Diverged,
     }
-
-    private readonly Dictionary<string, Slot> _slots = new(StringComparer.Ordinal);
-
-    /// <summary>The marks changed since the last <see cref="Pack"/>.</summary>
-    public bool Dirty { get; private set; }
-
-    public int Count => _slots.Count;
 
     /// <summary>The call was applied here and its mark is still kept.</summary>
-    public bool IsApplied(string playerId, Guid clientInstanceId, long counter, long nowTicks, TimeSpan retention)
+    public bool IsApplied(string playerId, Guid clientInstanceId, long counter, long nowTicks, TimeSpan? retention)
         => counter > 0 && AppliedCounter(playerId, clientInstanceId, nowTicks, retention) >= counter;
 
-    /// <summary>Highest applied counter of this client instance, or 0 (none, expired, another instance).</summary>
-    public long AppliedCounter(string playerId, Guid clientInstanceId, long nowTicks, TimeSpan retention)
-    {
-        if (clientInstanceId == Guid.Empty || !_slots.TryGetValue(playerId, out var slot)) return 0;
-        if (slot.ClientInstanceId != clientInstanceId) return 0;
-        if (nowTicks - slot.LastAppliedTicks > retention.Ticks) return 0;
-        return slot.HighestCounter;
-    }
+    /// <summary>
+    /// Highest applied counter of this client instance, or 0 (none, expired, unknown instance).
+    /// When <paramref name="retention"/> is <c>null</c>, marks do not expire by age (used for
+    /// single-owner <c>EntityScope.Private</c> entities).
+    /// </summary>
+    public long AppliedCounter(string playerId, Guid clientInstanceId, long nowTicks, TimeSpan? retention)
+        => clientInstanceId == Guid.Empty ? 0 : FindLive(playerId, clientInstanceId, nowTicks, retention)?.HighestCounter ?? 0;
 
     /// <summary>
-    /// Records an applied call. A different instance id means the player's client restarted: its
-    /// old queue died with the process, so the slot starts over for the new one.
+    /// Highest effective <c>ServerTimeTicks</c> of client-originated calls by this player, or 0
+    /// when none has been recorded. Shared by all the player's instances so a new instance id cannot
+    /// rewind time backwards.
     /// </summary>
-    public void Record(string playerId, Guid clientInstanceId, long counter, long nowTicks, TimeSpan retention, int maxCallers)
+    public long LastClientTimeTicks(string playerId)
+        => Players.TryGetValue(playerId, out var player) ? player.LastClientTimeTicks : 0;
+
+    /// <summary>
+    /// Records an applied call. A new instance id (restarted client, another device) counts from
+    /// its own zero and leaves the marks of the player's other recent instances in place.
+    /// </summary>
+    public void Record(
+        string playerId,
+        Guid clientInstanceId,
+        long counter,
+        long nowTicks,
+        TimeSpan? retention,
+        int maxCallers,
+        long clientTimeTicks = 0)
+        => RecordInstance(playerId, clientInstanceId, counter, nowTicks, retention, maxCallers, clientTimeTicks);
+
+    private ClientInstanceMark RecordInstance(
+        string playerId, Guid clientInstanceId, long counter, long nowTicks, TimeSpan? retention, int maxCallers,
+        long clientTimeTicks)
     {
-        maxCallers = Math.Max(1, maxCallers);
-        if (_slots.TryGetValue(playerId, out var slot) && slot.ClientInstanceId == clientInstanceId)
+        if (!Players.TryGetValue(playerId, out var player))
+            Players[playerId] = player = new PlayerCallMarks();
+
+        var instance = Find(player, clientInstanceId);
+        if (instance != null)
         {
-            if (counter > slot.HighestCounter) slot.HighestCounter = counter;
-            slot.LastAppliedTicks = nowTicks;
+            // An expired mark is reported to the client as none, so the client may count from there
+            // again: brought back to life, it would pass new calls for applied ones.
+            if (IsExpired(instance.LastAppliedTicks, nowTicks, retention))
+            {
+                instance.HighestCounter = 0;
+                instance.CrossCalls = null;
+            }
+            if (counter > instance.HighestCounter) instance.HighestCounter = counter;
+            instance.LastAppliedTicks = nowTicks;
+            RemoveExpired(player.Instances, nowTicks, retention);
         }
         else
         {
-            slot = new Slot { ClientInstanceId = clientInstanceId, HighestCounter = counter, LastAppliedTicks = nowTicks };
-        }
-        _slots[playerId] = slot;
-        Dirty = true;
-
-        if (_slots.Count > maxCallers) Evict(nowTicks, retention, maxCallers);
-    }
-
-    // Runs only past the cap, so a hot shared entity does not scan its slots on every call.
-    private void Evict(long nowTicks, TimeSpan retention, int maxCallers)
-    {
-        List<string>? drop = null;
-        foreach (var (playerId, slot) in _slots)
-        {
-            if (nowTicks - slot.LastAppliedTicks > retention.Ticks)
-                (drop ??= new List<string>()).Add(playerId);
-        }
-        if (drop != null)
-            foreach (var playerId in drop) _slots.Remove(playerId);
-
-        var excess = _slots.Count - maxCallers;
-        if (excess <= 0) return;
-        foreach (var playerId in _slots.OrderBy(kv => kv.Value.LastAppliedTicks).Take(excess).Select(kv => kv.Key).ToList())
-            _slots.Remove(playerId);
-    }
-
-    public byte[]? Pack()
-    {
-        Dirty = false;
-        if (_slots.Count == 0) return null;
-
-        using var stream = new MemoryStream(1 + 4 + _slots.Count * 48);
-        using (var writer = new BinaryWriter(stream, Encoding.UTF8, leaveOpen: true))
-        {
-            writer.Write(FormatVersion);
-            writer.Write(_slots.Count);
-            Span<byte> guid = stackalloc byte[16];
-            foreach (var (playerId, slot) in _slots)
+            RemoveExpired(player.Instances, nowTicks, retention);
+            if (player.Instances.Count >= MaxInstancesPerPlayer)
+                player.Instances.RemoveAt(LeastRecentlyActive(player.Instances));
+            instance = new ClientInstanceMark
             {
-                writer.Write(playerId);
-                slot.ClientInstanceId.TryWriteBytes(guid);
-                writer.Write(guid);
-                writer.Write(slot.HighestCounter);
-                writer.Write(slot.LastAppliedTicks);
-            }
+                Id = clientInstanceId,
+                HighestCounter = counter,
+                LastAppliedTicks = nowTicks,
+            };
+            player.Instances.Add(instance);
         }
-        return stream.ToArray();
+
+        player.LastAppliedTicks = nowTicks;
+        if (clientTimeTicks > player.LastClientTimeTicks) player.LastClientTimeTicks = clientTimeTicks;
+        EvictPastTheCap(nowTicks, retention, maxCallers);
+        return instance;
     }
 
     /// <summary>
-    /// Reads packed marks. An unknown format or a damaged record yields no marks: losing them costs
-    /// only the protection against a duplicate resend, never the entity.
+    /// Looks up the answer this entity already gave at <paramref name="path"/> inside the player's
+    /// idempotent call <paramref name="outerCounter"/>.
     /// </summary>
-    public static AppliedCallMarks Unpack(byte[]? bytes)
+    public CrossCallMatch FindCrossCall(
+        string playerId, Guid clientInstanceId, long outerCounter, string path, ushort methodId, uint argsCrc,
+        long nowTicks, TimeSpan? retention, out CrossCallAnswer? answer)
     {
-        var marks = new AppliedCallMarks();
-        if (bytes == null || bytes.Length == 0 || bytes[0] != FormatVersion) return marks;
-        try
+        answer = FindLive(playerId, clientInstanceId, nowTicks, retention)?.CrossCalls is { } kept && kept.OuterCounter == outerCounter
+            ? kept.Answers.Find(a => a.Path == path)
+            : null;
+        if (answer == null) return CrossCallMatch.None;
+        return answer.MethodId == methodId && answer.ArgsCrc == argsCrc ? CrossCallMatch.Repeat : CrossCallMatch.Diverged;
+    }
+
+    /// <summary>
+    /// The answers this entity gave inside the client instance's latest idempotent call that reached
+    /// it from another entity, or null (none, expired, unknown instance).
+    /// </summary>
+    public AppliedCrossCalls? LatestCrossCalls(string playerId, Guid clientInstanceId, long nowTicks, TimeSpan? retention)
+    {
+        if (FindLive(playerId, clientInstanceId, nowTicks, retention)?.CrossCalls is not { } kept) return null;
+        return new AppliedCrossCalls
         {
-            using var reader = new BinaryReader(new MemoryStream(bytes, 1, bytes.Length - 1), Encoding.UTF8);
-            var count = reader.ReadInt32();
-            // Each slot takes at least 33 bytes (empty id + guid + two longs).
-            if (count < 0 || count > (bytes.Length - 5) / 33) return marks;
-            for (int i = 0; i < count; i++)
+            CallCounter = kept.OuterCounter,
+            Calls = kept.Answers.ConvertAll(a => new AppliedCrossCall
             {
-                var playerId = reader.ReadString();
-                var guidBytes = reader.ReadBytes(16);
-                if (guidBytes.Length != 16) throw new EndOfStreamException();
-                var counter = reader.ReadInt64();
-                var ticks = reader.ReadInt64();
-                marks._slots[playerId] = new Slot { ClientInstanceId = new Guid(guidBytes), HighestCounter = counter, LastAppliedTicks = ticks };
-            }
-        }
-        catch (Exception ex) when (ex is IOException or FormatException or ArgumentException or OverflowException)
+                Path = a.Path,
+                MethodId = a.MethodId,
+                ArgsCrc = a.ArgsCrc,
+                // A copy: inside one silo Orleans hands an [Immutable] answer over as it is.
+                ResultBytes = a.ResultBytes.ToArray(),
+            }),
+        };
+    }
+
+    /// <summary>
+    /// Keeps the answer given inside the player's idempotent call <paramref name="outerCounter"/>,
+    /// dropping those of the instance's earlier calls. An answer to an older call than the kept one
+    /// (a one-way call that arrived late) is not kept.
+    /// </summary>
+    public void RecordCrossCall(
+        string playerId, Guid clientInstanceId, long outerCounter, CrossCallAnswer answer,
+        long nowTicks, TimeSpan? retention, int maxCallers)
+    {
+        if (FindLive(playerId, clientInstanceId, nowTicks, retention)?.CrossCalls is { } kept && kept.OuterCounter > outerCounter) return;
+
+        // Counter 0 adds the instance without claiming that a direct call was applied.
+        var instance = RecordInstance(playerId, clientInstanceId, 0, nowTicks, retention, maxCallers, clientTimeTicks: 0);
+        if (instance.CrossCalls == null || instance.CrossCalls.OuterCounter != outerCounter)
+            instance.CrossCalls = new CrossCallAnswers { OuterCounter = outerCounter };
+        instance.CrossCalls.Answers.RemoveAll(a => a.Path == answer.Path);
+        instance.CrossCalls.Answers.Add(answer);
+    }
+
+    /// <summary>
+    /// Advances the player's latest client time for a call that is not idempotent, without altering
+    /// their idempotency counters.
+    /// </summary>
+    public void RecordClientTime(string playerId, long clientTimeTicks, long nowTicks, TimeSpan? retention, int maxCallers)
+    {
+        if (clientTimeTicks <= 0) return;
+        if (Players.TryGetValue(playerId, out var player))
         {
-            // EndOfStreamException is an IOException; a damaged length prefix surfaces as the others.
-            marks._slots.Clear();
+            // LastAppliedTicks stays: past the cap, players with older idempotent calls go first, and this
+            // one must not push out a player whose call can still be repeated.
+            if (clientTimeTicks > player.LastClientTimeTicks) player.LastClientTimeTicks = clientTimeTicks;
+            return;
         }
-        marks.Dirty = false;
-        return marks;
+
+        Players[playerId] = new PlayerCallMarks { LastClientTimeTicks = clientTimeTicks, LastAppliedTicks = nowTicks };
+        EvictPastTheCap(nowTicks, retention, maxCallers);
+    }
+
+    private ClientInstanceMark? FindLive(string playerId, Guid clientInstanceId, long nowTicks, TimeSpan? retention)
+        => Players.TryGetValue(playerId, out var player) && Find(player, clientInstanceId) is { } instance
+           && !IsExpired(instance.LastAppliedTicks, nowTicks, retention)
+            ? instance
+            : null;
+
+    private static ClientInstanceMark? Find(PlayerCallMarks player, Guid clientInstanceId)
+    {
+        foreach (var instance in player.Instances)
+            if (instance.Id == clientInstanceId) return instance;
+        return null;
+    }
+
+    // A loop, not RemoveAll: its lambda would allocate on every idempotent call.
+    private static void RemoveExpired(List<ClientInstanceMark> instances, long nowTicks, TimeSpan? retention)
+    {
+        for (int i = instances.Count - 1; i >= 0; i--)
+            if (IsExpired(instances[i].LastAppliedTicks, nowTicks, retention)) instances.RemoveAt(i);
+    }
+
+    private static int LeastRecentlyActive(List<ClientInstanceMark> instances)
+    {
+        var oldest = 0;
+        for (int i = 1; i < instances.Count; i++)
+            if (instances[i].LastAppliedTicks < instances[oldest].LastAppliedTicks) oldest = i;
+        return oldest;
+    }
+
+    private static bool IsExpired(long lastAppliedTicks, long nowTicks, TimeSpan? retention)
+        => retention.HasValue && nowTicks - lastAppliedTicks > retention.Value.Ticks;
+
+    // Scans only past the cap: a hot shared entity is called often.
+    private void EvictPastTheCap(long nowTicks, TimeSpan? retention, int maxCallers)
+    {
+        maxCallers = Math.Max(1, maxCallers);
+        if (Players.Count <= maxCallers) return;
+        if (retention.HasValue)
+        {
+            foreach (var playerId in Players
+                         .Where(kv => IsExpired(kv.Value.LastAppliedTicks, nowTicks, retention))
+                         .Select(kv => kv.Key).ToList())
+                Players.Remove(playerId);
+        }
+
+        var excess = Players.Count - maxCallers;
+        if (excess <= 0) return;
+        foreach (var playerId in Players.OrderBy(kv => kv.Value.LastAppliedTicks).Take(excess).Select(kv => kv.Key).ToList())
+            Players.Remove(playerId);
     }
 }

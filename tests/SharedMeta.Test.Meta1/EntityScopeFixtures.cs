@@ -197,4 +197,49 @@ namespace SharedMeta.Test.Meta1
         public ConfigSnapshot GetInitConfig()
             => new ConfigSnapshot { Major = S.InitConfigMajor, Minor = S.InitConfigMinor, Patch = 0 };
     }
+
+    // ── Global scope without a config ───────────────────────────────────────────
+
+    [SharedState]
+    [EntityScope(EntityScope.Global)]
+    [MemoryPackable]
+    public partial class PlainGlobalState : ISharedState
+    {
+        [MemoryPackOrder(0)] public int Value { get; set; }
+        [MemoryPackOrder(1)] public int Version { get; set; }
+    }
+
+    [MetaService(StateType = typeof(PlainGlobalState))]
+    public interface IPlainGlobalService : IMetaService
+    {
+        [MetaMethod(Mode = ExecutionMode.Server)]
+        Task Add(int value);
+
+        [MetaMethod(Mode = ExecutionMode.Query)]
+        int GetVersion();
+
+        [MetaMethod(Mode = ExecutionMode.LocalQuery)]
+        long TimeSeenLocally();
+    }
+
+    [MetaServiceImpl(typeof(IPlainGlobalService), typeof(PlainGlobalState))]
+    public partial class PlainGlobalService : IPlainGlobalService
+    {
+        [MetaInit]
+        public Task<int> Init(int version)
+        {
+            State.Version = 1;
+            return Task.FromResult(1);
+        }
+
+        public Task Add(int value)
+        {
+            State.Value += value;
+            return Task.CompletedTask;
+        }
+
+        public int GetVersion() => State.Version;
+
+        public long TimeSeenLocally() => Context.ServerTimeTicks;
+    }
 }

@@ -1,13 +1,7 @@
 using Microsoft.AspNetCore.Builder;
-using Microsoft.AspNetCore.Hosting;
-using Microsoft.AspNetCore.Hosting.Server;
-using Microsoft.AspNetCore.Hosting.Server.Features;
-using Microsoft.Extensions.DependencyInjection;
-using Microsoft.Extensions.Logging;
 using SharedMeta.Core;
 using SharedMeta.IntegrationTests.Infrastructure;
 using SharedMeta.Server.Core.Grains;
-using SharedMeta.Server.Core.Transport;
 using SharedMeta.Test.Meta1;
 using SharedMeta.Test.Meta1.Client;
 using SharedMeta.Transport.HttpPolling;
@@ -35,7 +29,7 @@ public class SessionNoticeWireTests
     [Fact(Timeout = 60_000)]
     public async Task GrantWhileConnected_ReachesClientOverHttpPolling()
     {
-        await using var host = await StartHttpPollingHostAsync();
+        await using var host = await WireHost.StartAsync(_fixture);
 
         var playerId = "notice_http_" + Guid.NewGuid().ToString("N");
         var connection = new HttpPollingConnection(new HttpPollingConnectionOptions
@@ -66,41 +60,49 @@ public class SessionNoticeWireTests
         Assert.Equal(55, resolver.GetState<CounterState>(entityId).Sum);
     }
 
-    private async Task<HostHandle> StartHttpPollingHostAsync()
+    /// <summary>
+    /// The server tells a restarted client that its last session is over, and the client gets it with the
+    /// first poll of the new one. That poll is not the last.
+    /// </summary>
+    [Fact(Timeout = 60_000)]
+    public async Task RestartOverHttpPolling_NewSessionKeepsPolling()
     {
-        var builder = WebApplication.CreateSlimBuilder();
-        builder.WebHost.UseUrls("http://127.0.0.1:0");
-        builder.Logging.ClearProviders();
-        builder.Services.AddSingleton(new HttpPollingConnectionManager(
-            _fixture.CreateHandlerFactory(), _fixture.LoggerFactory));
-        // Resolved by the endpoints as an optional service; left unregistered, minimal APIs would
-        // bind it from the request body instead.
-        builder.Services.AddSingleton(new MetaTransportOptions());
-
-        var app = builder.Build();
-        app.MapMetaHttpPolling("/meta");
-        await app.StartAsync();
-
-        var address = app.Services.GetRequiredService<IServer>()
-            .Features.Get<IServerAddressesFeature>()!.Addresses.First();
-        return new HostHandle(app, address.TrimEnd('/'));
-    }
-
-    private sealed class HostHandle : IAsyncDisposable
-    {
-        private readonly WebApplication _app;
-        public string BaseUrl { get; }
-
-        public HostHandle(WebApplication app, string baseUrl)
+        int connects = 0;
+        await using var host = await WireHost.StartAsync(_fixture, app => app.Use(async (http, next) =>
         {
-            _app = app;
-            BaseUrl = baseUrl;
-        }
-
-        public async ValueTask DisposeAsync()
+            var path = http.Request.Path.Value ?? "";
+            if (path.EndsWith("/session-connect")) Interlocked.Increment(ref connects);
+            if (path.EndsWith("/poll") && Volatile.Read(ref connects) < 2)
+            {
+                try { await Task.Delay(Timeout.Infinite, http.RequestAborted); }
+                catch (OperationCanceledException) { }
+                return;
+            }
+            await next();
+        }));
+        var playerId = "restart_http_" + Guid.NewGuid().ToString("N");
+        await using var setup = new TestClientSetup(new HttpPollingConnection(new HttpPollingConnectionOptions
         {
-            await _app.StopAsync();
-            await _app.DisposeAsync();
-        }
+            ServerUrl = host.BaseUrl + "/meta",
+            ClientVersion = "1.0.0",
+        }), playerId);
+        await setup.ConnectAsync();
+        var superseded = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        setup.MetaClient.OnSessionSuperseded += _ => superseded.TrySetResult();
+
+        await setup.MetaClient.RestartSessionAsync();
+
+        // Both are pushed by the server, one after the other.
+        var pushed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        setup.MetaClient.Dispatcher.PermissionsChanged += _ => pushed.TrySetResult();
+        await Task.Delay(500);
+        Assert.False(superseded.Task.IsCompleted);
+        await new SharedMeta.Server.Core.Permissions.GrainPlayerEntitlements(_fixture.GrainFactory)
+            .GrantAsync(playerId, new[] { "Cheat" });
+        await pushed.Task.WaitAsync(TimeSpan.FromSeconds(15));
+
+        await using var tablet = new TestClientSetup(new SharedMeta.Debug.InProcess.InProcessServer(_fixture.CreateHandlerFactory()), playerId);
+        await tablet.ConnectAsync();
+        await superseded.Task.WaitAsync(TimeSpan.FromSeconds(15));
     }
 }

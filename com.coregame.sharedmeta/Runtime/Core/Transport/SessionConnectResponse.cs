@@ -149,6 +149,13 @@ namespace SharedMeta.Core.Transport
         [Id(21), Key(21)] public long LastDispatchedRequestId { get; set; }
 
         /// <summary>
+        /// How old a call made offline may be to run at the time it was made. 0 = the server does not
+        /// allow offline play, as every server before 0.56: a client that starts a new session then
+        /// drops the calls and saved files it has from offline play.
+        /// </summary>
+        [Id(22), Key(22)] public long OfflineReplayWindowTicks { get; set; }
+
+        /// <summary>
         /// The canonical shape of an authentication rejection. Both server transports answer with
         /// this, and clients synthesize it when a 401 arrives with no body (an ASP.NET
         /// authorization-middleware rejection carries none) — so the dispatcher sees one shape
@@ -168,16 +175,19 @@ namespace SharedMeta.Core.Transport
     [GenerateSerializer]
     public enum SessionConnectFailureReason : byte
     {
-        /// <summary>Connect succeeded; the response carries SessionId / Annotated / etc.</summary>
+        /// <summary>
+        /// Connect succeeded; the response carries SessionId / Annotated / etc. On a failed
+        /// response: the server could not complete the connect (an internal error), and the same
+        /// request may succeed later.
+        /// </summary>
         None = 0,
         /// <summary>
         /// <see cref="SessionConnectRequest.Mode"/> was <see cref="SessionConnectMode.Resume"/>
         /// but the server doesn't recognize <see cref="SessionConnectRequest.SessionId"/>
-        /// (typical causes: server restarted without persistent session state, grain
-        /// idle-deactivated, sessionId was forged). Client should fire its
-        /// <c>IMetaSessionRecoveryHandler</c> to let the game decide the next step
-        /// (typically <c>SessionRecoveryAction.Reconnect</c> — issue a fresh
-        /// <see cref="SessionConnectMode.StartNew"/> and re-subscribe known entities).
+        /// (typical causes: the server that held the session went down, the session was ended,
+        /// sessionId was forged). Client should fire its <c>IMetaSessionRecoveryHandler</c> to let
+        /// the game decide the next step (by default <c>SessionRecoveryAction.Restart</c>: the game
+        /// starts over in a new session).
         /// </summary>
         SessionUnknown = 1,
 
@@ -214,6 +224,13 @@ namespace SharedMeta.Core.Transport
         /// </para>
         /// </summary>
         AuthenticationRequired = 4,
+
+        /// <summary>
+        /// The server refuses this client build: its version is outside the accepted range or below
+        /// the one the player last used, or it sent no signature where one is required. Retrying
+        /// with the same build cannot succeed. Servers before 0.56 answer <see cref="None"/> here.
+        /// </summary>
+        ClientRejected = 5,
     }
 
     /// <summary>
@@ -314,5 +331,27 @@ namespace SharedMeta.Core.Transport
         /// snapshot. 0 when none, or the entity's mark belongs to another client instance.
         /// </summary>
         [Id(15), Key(15)] public long AppliedCallCounter { get; set; }
+
+        /// <summary>
+        /// Latest client time the server accepted from this player on this entity, from any device.
+        /// Calls sent with an earlier time run at this one. 0 when none, or when the server does not
+        /// allow offline play.
+        /// </summary>
+        [Id(16), Key(16)] public long LastClientTimeTicks { get; set; }
+
+        /// <summary>
+        /// Part of a call made to another entity that this snapshot contains. Null when none, or when
+        /// the server does not report it.
+        /// </summary>
+        [Id(17), Key(17)] public AppliedCrossCalls? AppliedCrossCalls { get; set; }
+
+        /// <summary>A copy that names the state type by id, as clients know it, instead of by name.</summary>
+        public SubscriptionResult ForClient(ushort stateTypeId)
+        {
+            var copy = (SubscriptionResult)MemberwiseClone();
+            copy.StateTypeId = stateTypeId;
+            copy.StateTypeName = "";
+            return copy;
+        }
     }
 }

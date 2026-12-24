@@ -136,6 +136,7 @@ namespace SharedMeta.Client.Telemetry
                 ConnectionStatus.Reconnecting => "reconnecting",
                 ConnectionStatus.Reconnected => "reconnected",
                 ConnectionStatus.Disconnected => "disconnected",
+                ConnectionStatus.WaitingForNetwork => "waiting_for_network",
                 _ => "failed",
             };
             lock (_connectionLock)

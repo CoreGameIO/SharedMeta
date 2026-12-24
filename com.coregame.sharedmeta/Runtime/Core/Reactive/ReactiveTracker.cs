@@ -213,6 +213,16 @@ namespace SharedMeta.Core.Reactive
             var nodes = _nodes;
             var roots = _rootIndices.ToArray();
             Detach();
+            ReturnToPool();
+            if (roots.Length > 0 && StateEvents.AreHeld) NotifyLater(nodes, roots);
+            else Notify(nodes, roots);
+        }
+
+        private static void NotifyLater(List<ChangeNode> nodes, int[] roots)
+            => StateEvents.Raise(null, () => Notify(nodes, roots));
+
+        private static void Notify(List<ChangeNode> nodes, int[] roots)
+        {
             try
             {
                 foreach (var rootIndex in roots)
@@ -244,7 +254,6 @@ namespace SharedMeta.Core.Reactive
             finally
             {
                 ListPool<ChangeNode>.Return(nodes);
-                ReturnToPool();
             }
         }
 

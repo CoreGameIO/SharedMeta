@@ -13,6 +13,7 @@ Framework for shared game meta-logic between Client and Server with deterministi
 - **Cross-entity calls** — call methods on other entities from server-side logic
 - **State patching** — ServerPatch mode ships only what changed: list ops, dictionary entries, set items, array elements
 - **Resilient sync** — subscriptions survive entity deactivation, reconnect and session loss re-install server state, and a method failing on the server resyncs every client instead of stalling them; idempotent calls are applied at most once and survive a lost session
+- **Offline play** *(opt-in)* — Optimistic and CrossOptimistic calls keep working without a network; those marked `Idempotent` survive an app restart and are applied exactly once after a reconnect, at the time the player made them; cold start from local checkpoints. The server allows it with one setting
 - **Pluggable transport** — SignalR, HTTP polling, in-process (testing)
 - **Pluggable serialization** — MemoryPack, MessagePack
 - **Observability** — call id shared by client and server logs, OpenTelemetry metrics and traces, opt-in per-method metrics, call observers for analytics, client metrics reporting (device-side latency percentiles aggregated on the server)
