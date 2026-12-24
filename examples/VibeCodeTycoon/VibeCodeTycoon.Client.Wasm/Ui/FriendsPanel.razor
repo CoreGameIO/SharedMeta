@@ -1,0 +1,148 @@
+@inherits GameComponent
+
+@if (!S.IsOnline)
+{
+    <p class="notice problem" data-notice="needs-internet"><Icon Name="plane" /> <b>@L.Ui("labelNeedsInternet").</b> @L.Phrase(C.SyncPhrases["barrier"], S.LampPhrase)</p>
+}
+
+@if (_view is { } view)
+{
+    <section data-visit="@view.PlayerId">
+        <h3>@view.PlayerId · @L.Ui("labelFriendReadOnly")</h3>
+        <div class="row wrap">
+            <span class="pill"><Icon Name="cash" /> $@L.Num(view.Cash)</span>
+            <span class="pill"><Icon Name="tokens" /> @view.Tokens/@view.TokenCap</span>
+            <span class="pill"><Icon Name="debt" /> @view.TechDebt%</span>
+            <span class="pill"><Icon Name="features" /> @view.Features</span>
+            @if (view.Released) { <span class="stamp mint">1.0</span> }
+        </div>
+        <div class="mini-desks">
+            @foreach (var desk in view.Desks)
+            {
+                <div class="mini-desk">
+                    @if (C.Agent(desk.AgentId) is { } agent) { <img src="@AgentArt(agent)" alt="@L[agent.Name]" /> }
+                    else { <Icon Name="@(desk.Status == DeskStatus.Locked ? "lock" : "desk")" /> }
+                    <small>@DeskLine(desk)</small>
+                </div>
+            }
+        </div>
+        <h3>@L.Ui("btnHelpFriend")</h3>
+        @foreach (var help in C.Helps)
+        {
+            var left = StudioRules.HelpsLeft(State, help, view.PlayerId, Now);
+            <div class="item" data-help="@help.Id">
+                <div>
+                    <b>@L[help.Name]</b>
+                    <span>@L[help.Desc]</span>
+                    <span class="mono">@L.Pick("тебе", "you get") +@help.HelperKarma @L.Pick("кармы", "karma"), +@help.HelperTokens @L.Pick("ток.", "tok") · @L.Ui("labelDailyLimit") @left/@help.DailyLimit</span>
+                </div>
+                <button class="btn primary" disabled="@(_busy || !S.IsOnline || left <= 0)" title="@(S.IsOnline ? null : L.Ui("labelNeedsInternet"))" @onclick="() => HelpAsync(help)">@L.Ui("btnHelpFriend")</button>
+            </div>
+        }
+        <button class="btn wide" @onclick="() => _view = null">@L.Ui("btnBackToStudio")</button>
+    </section>
+}
+else
+{
+    <section>
+        <h3>@L.Ui("panelFriends")</h3>
+        @foreach (var friend in _friends)
+        {
+            <div class="item" data-friend="@friend">
+                <div><b>@friend</b></div>
+                <button class="btn" disabled="@(_busy || !S.IsOnline)" title="@(S.IsOnline ? null : L.Ui("labelNeedsInternet"))" @onclick="() => VisitAsync(friend)">
+                    @(S.IsOnline ? L.Ui("btnVisitFriend") : L.Ui("labelNeedsInternet"))
+                </button>
+            </div>
+        }
+        <form class="row" @onsubmit="AddFriend" @onsubmit:preventDefault>
+            <input aria-label="@L.Pick("Имя друга", "Friend's name")" placeholder="@L.Pick("имя друга", "friend's name")" maxlength="24" @bind="_newFriend" @bind:event="oninput" />
+            <button class="btn" disabled="@(!CanAdd)">+</button>
+        </form>
+    </section>
+
+    <section class="benchmark">
+        <h3>@L.Ui("panelBenchmark")</h3>
+        @if (_prize is { } prize)
+        {
+            var def = C.BenchmarkPrizes[prize.PrizeIndex];
+            <div class="prize @def.Rarity" data-prize="@prize.PrizeIndex">
+                @if (prize.ModelUnlocked) { <img src="@ModelArt(C.Model(def.ModelId)!)" alt="" /> }
+                <b>@L.Ui(def.Rarity)</b>
+                <span>@PrizeText(def, prize.ModelUnlocked)</span>
+            </div>
+        }
+        else
+        {
+            <p class="muted">@L.Pick("Карму дают за помощь друзьям. Приз выбирает сервер, поэтому только онлайн.", "Karma comes from helping friends. The server picks the prize, so this is online only.")</p>
+        }
+        <button class="btn wide cobalt" data-action="benchmark" disabled="@(_busy || !S.IsOnline || State.Karma < C.Balance.BenchmarkKarmaCost)" @onclick="BenchmarkAsync">
+            @(S.IsOnline ? L.Ui("btnRollBenchmark") : L.Ui("labelNeedsInternet")) · <Icon Name="karma" /> @C.Balance.BenchmarkKarmaCost
+        </button>
+    </section>
+}
+
+@code {
+    private List<string> _friends = new();
+    private StudioView? _view;
+    private BenchmarkOutcome? _prize;
+    private string _newFriend = "";
+    private bool _busy;
+
+    private string NewFriend => _newFriend.Trim().ToLowerInvariant();
+    private bool CanAdd => StudioRules.IsValidPlayerId(NewFriend) && NewFriend != S.PlayerId && !_friends.Contains(NewFriend);
+
+    protected override void OnInitialized() => _friends = S.Friends();
+
+    private void AddFriend()
+    {
+        if (!CanAdd) return;
+        _friends.Add(NewFriend);
+        S.SaveFriends(_friends);
+        _newFriend = "";
+    }
+
+    private async Task BusyAsync(Func<Task> work)
+    {
+        _busy = true;
+        try { await work(); }
+        finally { _busy = false; }
+    }
+
+    private Task VisitAsync(string friend) => BusyAsync(async () => _view = await S.VisitAsync(friend));
+
+    private Task HelpAsync(HelpDef help) => BusyAsync(async () =>
+    {
+        var friend = _view!.PlayerId;
+        if (!await S.HelpAsync(friend, help.Id)) return;
+        S.Say($"{L[help.Name]} → {friend}");
+        _view = await S.VisitAsync(friend) ?? _view;
+    });
+
+    private Task BenchmarkAsync() => BusyAsync(async () =>
+    {
+        if (await S.RunBenchmarkAsync() is { } outcome && await S.DoAsync(_ => Task.FromResult(outcome.Result))) _prize = outcome;
+    });
+
+    private string DeskLine(DeskState desk) => desk.Status switch
+    {
+        DeskStatus.Locked => L.Ui("stateLocked"),
+        DeskStatus.Hallucinated => L.Ui("stateHallucinated"),
+        DeskStatus.Working when StudioRules.IsReady(desk, Now) => L.Ui("stateDone"),
+        DeskStatus.Working => $"#{desk.TicketId} {StudioRules.RemainingSec(desk, Now)}{L.Pick("с", "s")}, {desk.RiskPct}%",
+        _ when StudioRules.IsResting(desk, Now) => L.Ui(desk.BurntOut ? "stateBurnout" : "stateResting"),
+        _ => $"{L.Ui("stateIdle")}, {desk.ContextPct}%",
+    };
+
+    private string PrizeText(BenchmarkPrize p, bool modelUnlocked)
+    {
+        var parts = new List<string>();
+        if (modelUnlocked) parts.Add(L[C.Model(p.ModelId)!.Name]);
+        var cash = p.Cash + (modelUnlocked ? 0 : p.DuplicateCash);
+        if (cash > 0) parts.Add($"+${cash}");
+        if (p.Tokens > 0) parts.Add($"+{p.Tokens} {L.Pick("ток.", "tok")}");
+        if (p.DebtReduce > 0) parts.Add($"-{p.DebtReduce}% {L.Ui("resTechDebt")}");
+        if (p.SkillBuffSec > 0) parts.Add($"SKILL.md {p.SkillBuffSec}{L.Pick("с", "s")}");
+        return string.Join(", ", parts);
+    }
+}

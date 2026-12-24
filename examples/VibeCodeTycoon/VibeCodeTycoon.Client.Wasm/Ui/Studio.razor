@@ -1,0 +1,205 @@
+@inherits GameComponent
+
+<div class="shell" data-tab="@_tab">
+    <TopBar S="S" OnDebug="() => _debug = !_debug" />
+
+    @if (!S.SavesOffline || S.StorageFull)
+    {
+        <div class="notice problem">
+            <Icon Name="warning" />
+            @(S.SavesOffline
+                ? L.Pick("Хранилище браузера переполнено: последние действия пока только в памяти.", "The browser's storage is full: your latest actions are only in memory for now.")
+                : L.Pick("Эта вкладка не сохраняет прогресс офлайн: он дойдёт до сервера, только пока вкладка открыта.", "This tab does not save offline progress: it reaches the server only while the tab stays open."))
+        </div>
+    }
+    @if (S.NewHelps.Count > 0)
+    {
+        <div class="notice gift" data-notice="helps">
+            <Icon Name="gift" />
+            <span>
+                @foreach (var help in S.NewHelps.TakeLast(3))
+                {
+                    <b>@help.FromId</b> @(": " + L[C.Help(help.HelpId)!.Name] + ". ")
+                }
+            </span>
+            <button class="btn small" @onclick="S.MarkHelpsSeen">@L.Pick("Спасибо!", "Thanks!")</button>
+        </div>
+    }
+    <RaceStrip S="S" OnStart="() => _dialog = RaceDialogKind.Start" OnOpen="OpenTeam" />
+    <GoalStrip S="S" />
+    <AdviserStrip S="S" OnPick="desk => _pickingFor = desk" />
+    @if (C.Event(State.PendingEventId) is { } e)
+    {
+        <EventCard S="S" E="e" />
+    }
+
+    <div class="columns">
+        <main class="floor">
+            @if (IsSolo) { <HeroBar S="S" /> }
+            <div class="desks @(DeskCount == 1 ? "single" : "")">
+                @for (var i = 0; i < DeskCount; i++)
+                {
+                    var index = i;
+                    <DeskCard @key="index" S="S" Index="index" LastTicket="_lastTicket[index]"
+                              OnPick="() => _pickingFor = index" OnSetup="() => _settingUp = index" OnStart="id => StartAsync(index, id)" />
+                }
+            </div>
+        </main>
+
+        <aside class="side">
+            <nav class="tabs" role="tablist">
+                @foreach (var (key, icon, label) in Tabs)
+                {
+                    <button role="tab" class="tab @(key == "desks" ? "tab-desks" : "")" data-key="@key" aria-selected="@((_tab == key ? "true" : "false"))" @onclick="() => _tab = key">
+                        <Icon Name="@icon" /> @label
+                    </button>
+                }
+            </nav>
+            <div class="side-body">
+                @switch (_tab)
+                {
+                    case "race": <RacePanel S="S" @bind-Shown="_shownTeam" @bind-Board="_board" /> break;
+                    case "shop": <ModelShop S="S" /> break;
+                    case "friends": <FriendsPanel S="S" /> break;
+                    default: <Workshop S="S" /> break;
+                }
+            </div>
+        </aside>
+    </div>
+
+    <p class="ticker" aria-hidden="true">@Ticker<span class="cursor">▍</span></p>
+</div>
+
+@if (_pickingFor >= 0)
+{
+    <TicketPicker S="S" Index="_pickingFor" OnClose="() => _pickingFor = -1" OnStart="id => StartAsync(_pickingFor, id)" />
+}
+@if (_settingUp >= 0)
+{
+    <DeskSetup S="S" Index="_settingUp" OnClose="() => _settingUp = -1" />
+}
+@if (_dialog is { } dialog)
+{
+    <RaceDialog S="S" Kind="dialog" OnClose="() => _dialog = null" OnNext="() => _dialog = RaceDialogKind.Start" OnCompare="() => OpenTeam(null)" OnBoard="OpenBoard" OnStarted="BackToDesks" />
+}
+@if (_debug)
+{
+    <DebugPanel S="S" OnClose="() => _debug = false" />
+}
+
+<div class="toasts" role="status">
+    @foreach (var toast in S.Toasts)
+    {
+        <div @key="toast.Id" class="toast @(toast.IsProblem ? "problem" : "")">@toast.Text</div>
+    }
+</div>
+
+@code {
+    private string _tab = "desks";
+    private int _pickingFor = -1;
+    private int _settingUp = -1;
+    private bool _debug;
+    private readonly int[] _lastTicket = new int[16];
+
+    private RaceDialogKind? _dialog;
+    private string? _shownTeam;
+    private bool _board;
+    private bool _wasRunning;
+    private int _news = -1;
+    private int _goalsPaid;
+
+    protected override void OnInitialized()
+    {
+        if (State.Race.Number == 0) _dialog = RaceDialogKind.Start;
+        _goalsPaid = State.ObjectivesClaimed;
+        _wasRunning = State.Race.IsRunning;
+    }
+
+    protected override void OnParametersSet()
+    {
+        if (_wasRunning && !State.Race.IsRunning) _dialog = RaceDialogKind.Result;
+        _wasRunning = State.Race.IsRunning;
+        TellNews();
+        TellPaidGoals();
+    }
+
+    // What the other teams reached since the last look, and the player's own milestones.
+    private void TellNews()
+    {
+        if (S.Race is not { } race || !State.Race.IsRunning)
+        {
+            _news = -1;
+            return;
+        }
+        var all = race.Teams.SelectMany(t => t.Log.Where(e => e.Kind is LogKind.Milestone or LogKind.Release).Select(e => (Team: t, Entry: e))).ToList();
+        if (_news >= 0 && all.Count > _news)
+        {
+            foreach (var (team, e) in all.OrderBy(n => n.Entry.At).Skip(_news))
+            {
+                var what = e.Kind == LogKind.Release ? L.Ui("raceReleased")
+                    : $"{L[C.Milestones[e.Arg].Name]}{(e.Arg2 == 0 ? L.Pick(", первые", ", first") : "")}, +${(e.Arg2 == 0 ? C.Milestones[e.Arg].FirstCash : C.Milestones[e.Arg].LaterCash)}";
+                S.Say($"{TeamName(team)}: {what}", isProblem: !team.IsPlayer);
+            }
+        }
+        _news = all.Count;
+    }
+
+    private void TellPaidGoals()
+    {
+        for (; _goalsPaid < State.ObjectivesClaimed; _goalsPaid++)
+            if (C.Objective(_goalsPaid + 1) is { IsEndGoal: false } goal)
+                S.Say(string.Format(L.Ui("goalPaid"), L[(goal.Variants.Find(v => v.ApproachId == State.Race.ApproachId) ?? goal).Name], goal.RewardCash));
+        _goalsPaid = State.ObjectivesClaimed; // a new race starts from none
+    }
+
+    private void BackToDesks()
+    {
+        _dialog = null;
+        _tab = "desks";
+    }
+
+    private void OpenTeam(string? key)
+    {
+        _dialog = null;
+        _shownTeam = key;
+        _board = false;
+        _tab = "race";
+    }
+
+    private void OpenBoard()
+    {
+        _dialog = null;
+        _board = true;
+        _tab = "race";
+    }
+
+    // Desks the strategy never opens are not shown.
+    private int DeskCount => Math.Min(State.Desks.Count, StudioRules.Approach(State, C).MaxDesks);
+
+    private IEnumerable<(string Key, string Icon, string Label)> Tabs =>
+    [
+        ("desks", "desk", IsSolo ? L.Pick("Компы", "PCs") : L.Pick("Столы", "Desks")),
+        ("mcp", "plug", "MCP"),
+        ("race", "flag", L.Pick("Гонка", "Race")),
+        ("shop", "shop", L.Ui("panelModels")),
+        ("friends", "friends", L.Pick("Друзья", "Friends")),
+    ];
+
+    private string Ticker
+    {
+        get
+        {
+            // Another line every six seconds.
+            var turn = Now / 6;
+            var broken = State.Desks.Any(d => d.Status == DeskStatus.Hallucinated);
+            var working = State.Desks.Any(d => d.Status == DeskStatus.Working && !StudioRules.IsReady(d, Now));
+            return L.Phrase(broken ? C.HallucinationPhrases : working ? C.WorkPhrases : C.IdlePhrases, turn);
+        }
+    }
+
+    private async Task StartAsync(int desk, int ticketId)
+    {
+        _pickingFor = -1;
+        if (await S.DoAtDeskAsync(desk, api => api.StartTicketAsync(desk, ticketId))) _lastTicket[desk] = ticketId;
+    }
+}

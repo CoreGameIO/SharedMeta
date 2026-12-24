@@ -1,0 +1,20 @@
+<Solution>
+  <Project Path="VibeCodeTycoon.Client.Wasm/VibeCodeTycoon.Client.Wasm.csproj" />
+  <Project Path="VibeCodeTycoon.Server/VibeCodeTycoon.Server.csproj" />
+  <Project Path="VibeCodeTycoon.Shared/VibeCodeTycoon.Shared.csproj" />
+  <Project Path="VibeCodeTycoon.Tests/VibeCodeTycoon.Tests.csproj" />
+  <Folder Name="/SharedMeta/">
+    <Project Path="../../src/Orleans.Stubs/Orleans.Stubs.csproj" />
+    <Project Path="../../src/SharedMeta.Client/SharedMeta.Client.csproj" />
+    <Project Path="../../src/SharedMeta.Core/SharedMeta.Core.csproj" />
+    <Project Path="../../src/SharedMeta.Generator/SharedMeta.Generator.csproj" />
+    <Project Path="../../src/SharedMeta.Orleans/SharedMeta.Orleans.csproj" />
+    <Project Path="../../src/SharedMeta.Serialization.MemoryPack/SharedMeta.Serialization.MemoryPack.csproj" />
+    <Project Path="../../src/SharedMeta.Serialization.MessagePack/SharedMeta.Serialization.MessagePack.csproj" />
+    <Project Path="../../src/SharedMeta.Server.Core/SharedMeta.Server.Core.csproj" />
+    <Project Path="../../src/SharedMeta.Server/SharedMeta.Server.csproj" />
+    <Project Path="../../src/SharedMeta.Transport.SignalR.Client/SharedMeta.Transport.SignalR.Client.csproj" />
+    <Project Path="../../src/SharedMeta.Transport.SignalR.MessagePack/SharedMeta.Transport.SignalR.MessagePack.csproj" />
+    <Project Path="../../src/SharedMeta.Transport.SignalR/SharedMeta.Transport.SignalR.csproj" />
+  </Folder>
+</Solution>

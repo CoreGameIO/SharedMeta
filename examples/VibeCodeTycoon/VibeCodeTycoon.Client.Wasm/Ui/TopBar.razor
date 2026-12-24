@@ -1,0 +1,64 @@
+@inherits GameComponent
+
+<header class="topbar card">
+    <div class="logo"><img src="img/icon-192.png" alt="" width="36" height="36" /><b>@L.Ui("gameTitle")</b></div>
+
+    <div class="res">
+        <span class="pill" title="@L.Ui("resCash")" data-res="cash"><Icon Name="cash" /> $@L.Num(State.Cash)</span>
+        <span class="pill @(StudioRules.SkillActive(State, Now) ? "buffed" : "")" data-res="tokens"
+              title="@($"{L.Ui("resTokens")}, +{StudioRules.TokensPerMin(State, C)} {L.Ui("labelTokensPerMin")}")">
+            <Icon Name="tokens" /> @Tokens/@StudioRules.TokenCap(State, C)
+        </span>
+        <span class="pill tier@(DebtTier)" title="@L.Ui("resTechDebt")" data-res="debt"><Icon Name="debt" /> @State.TechDebt% <small>@L.Ui("debtTier" + DebtTier)</small></span>
+        <span class="pill" title="@L.Ui("resFeatures")" data-res="features"><Icon Name="features" /> @State.Features</span>
+        <span class="pill" title="@L.Ui("resKarma")" data-res="karma"><Icon Name="karma" /> @State.Karma</span>
+        @if (StudioRules.SkillActive(State, Now))
+        {
+            <span class="pill skill">SKILL.md @(State.SkillBuffUntil - Now)@L.Pick("с", "s")</span>
+        }
+    </div>
+
+    <div class="net">
+        <div class="lamp @LampKey" role="status" data-lamp="@LampKey" title="@L.Phrase(C.SyncPhrases[LampKey], S.LampPhrase)">
+            <span class="bulb">
+                @if (S.Lamp == SyncLamp.Syncing) { <Icon Name="sync" /> }
+                else if (S.Lamp == SyncLamp.Barrier) { <Icon Name="shield" /> }
+                else if (S.Lamp == SyncLamp.Synced) { <Icon Name="check" /> }
+            </span>
+            <span class="lamp-text">@LampText</span>
+            @if (S.Sync.OptimisticPendingCount > 0 && S.Lamp != SyncLamp.Online)
+            {
+                <span class="queue" data-queue="@S.Sync.OptimisticPendingCount">@S.Sync.OptimisticPendingCount</span>
+            }
+        </div>
+        <button class="btn small airplane" role="switch" aria-checked="@(S.IsAirplane ? "true" : "false")" @onclick="() => S.SetAirplaneAsync(!S.IsAirplane)"
+                title="@L.Pick("Авиарежим: игра отключается от сервера", "Airplane mode: the game leaves the server")">
+            <Icon Name="plane" /><span>@(S.IsAirplane ? L.Pick("Вернуть сеть", "Go online") : L.Pick("Авиарежим", "Go offline"))</span>
+        </button>
+        <button class="btn small" @onclick="ToggleLanguage" aria-label="@(L.IsRu ? "English" : "Русский")">@(L.IsRu ? "EN" : "RU")</button>
+        <button class="btn small" @onclick="OnDebug" aria-label="@L.Pick("Отладка", "Debug")" data-action="debug"><Icon Name="bug" /></button>
+    </div>
+</header>
+
+@code {
+    [Parameter] public EventCallback OnDebug { get; set; }
+
+    private int DebtTier => StudioRules.TierIndex(C.Balance.DebtTiers, State.TechDebt);
+    private string LampKey => S.Lamp.ToString().ToLowerInvariant();
+
+    private string LampText => S.Lamp switch
+    {
+        SyncLamp.Online => L.Pick("В сети", "Online"),
+        SyncLamp.Offline => L.Pick("Офлайн", "Offline"),
+        SyncLamp.Reconnecting => L.Pick("Ищу сеть", "Reconnecting"),
+        SyncLamp.Syncing => L.Pick("Отправляю", "Syncing"),
+        SyncLamp.Synced => L.Pick("Всё отправлено", "All synced"),
+        _ => L.Pick("Жду сервер", "Waiting for server"),
+    };
+
+    private void ToggleLanguage()
+    {
+        L.Toggle();
+        S.Say(L.Pick("Говорим по-русски", "Speaking English"));
+    }
+}

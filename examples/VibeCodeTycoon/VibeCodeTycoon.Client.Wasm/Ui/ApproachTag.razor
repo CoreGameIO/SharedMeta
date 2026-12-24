@@ -1,0 +1,9 @@
+@if (Def is { } def)
+{
+    <span class="approach-tag" title="@L[def.Desc]"><Icon Name="@def.Key" /> @L[def.Name]</span>
+}
+
+@code {
+    [Parameter, EditorRequired] public ApproachDef? Def { get; set; }
+    [Parameter, EditorRequired] public Loc L { get; set; } = null!;
+}

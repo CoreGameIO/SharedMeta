@@ -1,0 +1,77 @@
+@inherits GameComponent
+
+@if (S.Race is { } race)
+{
+    var goal = C.Release.FeaturesReq;
+    var standings = race.Standings.ToList();
+    <section class="race card" data-race="@(State.Race.IsRunning ? "running" : "ended")" data-place="@State.Race.Place">
+        <header>
+            <b>@L[race.League.Name]</b>
+            <ApproachTag L="L" Def="ApproachOf(State)" />
+            <span class="pill" title="@($"{L.Ui("raceTime")}. {L.Ui("boardHint")}")"><Icon Name="clock" /> @Hours(race.Seconds)</span>
+            <span class="pill" title="@L.Ui("labelTokensSpent")" data-tokens-spent="@State.Race.TokensSpent"><Icon Name="tokens" /> @(State.Race.TokensSpent > 0 ? "−" : "")@L.Num(State.Race.TokensSpent)</span>
+            @if (State.Race.IsRunning)
+            {
+                <span class="muted race-hint">@(race.Teams.Any(t => t.ReleasedAfter != null) ? L.Ui("adviceKeepGoing") : L.Pick($"Релиз на {goal} фичах. Кто первый?", $"Release at {goal} features. Who is first?"))</span>
+                @if (_sure)
+                {
+                    <button class="btn small red" data-action="give-up-sure" @onclick="GiveUpAsync">@L.Pick("Точно, 4-е место", "Yes, take 4th")</button>
+                    <button class="btn small" @onclick="() => _sure = false">@L.Pick("Играем", "Play on")</button>
+                }
+                else
+                {
+                    <button class="btn small" data-action="give-up" @onclick="() => _sure = true">@L.Ui("raceGiveUp")</button>
+                }
+            }
+            else
+            {
+                <span class="stamp @(State.Race.Place == 1 ? "mint" : "vermilion")">@L.Ui("racePlace" + State.Race.Place)</span>
+                <button class="btn small" data-action="compare" @onclick="() => OnOpen.InvokeAsync(null)">@L.Ui("raceCompare")</button>
+                <button class="btn small primary" data-action="next-race" @onclick="OnStart">@L.Ui("raceNext")</button>
+            }
+        </header>
+        <div class="lanes">
+            @foreach (var team in race.Teams)
+            {
+                var place = standings.IndexOf(team) + 1;
+                var released = team.ReleasedAfter;
+                <button class="lane @(team.IsPlayer ? "mine" : "")" @key="team.Key" data-team="@team.Key" style="--team:@team.Color" @onclick="() => OnOpen.InvokeAsync(team.Key)">
+                    <span class="lane-place">@place</span>
+                    <img src="@TeamArt(team)" alt="" />
+                    <span class="lane-name" title="@(ApproachOf(team.Studio) is { } a ? L[a.Name] : null)">@TeamName(team)</span>
+                    <span class="lane-bar">
+                        <i style="width:@(Math.Min(100, team.Studio.Features * 100 / goal))%"></i>
+                        @foreach (var m in C.Milestones)
+                        {
+                            <s style="left:@(m.Features * 100 / goal)%" title="@L[m.Name]"></s>
+                        }
+                    </span>
+                    <span class="lane-count mono">@(released is { } at ? "1.0 · " + Clock(at) : $"{team.Studio.Features}/{goal}")</span>
+                    <span class="lane-speed mono" title="@L.Ui("raceSpeedHint")">@(released == null ? $"{Speed(StudioRules.Pace(team.Studio, C, Now))} {L.Ui("raceSpeedUnit")}" : "")</span>
+                </button>
+            }
+        </div>
+    </section>
+}
+else
+{
+    <section class="race card" data-race="none">
+        <header>
+            <b>@L.Ui("raceTitle")</b>
+            <button class="btn small primary" data-action="next-race" @onclick="OnStart">@L.Ui("raceStart")</button>
+        </header>
+    </section>
+}
+
+@code {
+    [Parameter] public EventCallback OnStart { get; set; }
+    [Parameter] public EventCallback<string?> OnOpen { get; set; }
+
+    private bool _sure;
+
+    private async Task GiveUpAsync()
+    {
+        _sure = false;
+        await S.DoAsync(api => api.GiveUpRaceAsync());
+    }
+}

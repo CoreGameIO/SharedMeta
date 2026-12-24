@@ -1,0 +1,7 @@
+@inject Loc L
+
+<span class="mono">@L.Pick("скорость", "speed") @Model.SpeedPct% · @L.Pick("токены", "tokens") @Model.TokenMultPct% · @L.Pick("риск", "risk") @Model.HalBase% · @L.Ui("labelTier") ≤@Model.MaxTier</span>
+
+@code {
+    [Parameter, EditorRequired] public ModelDef Model { get; set; } = null!;
+}

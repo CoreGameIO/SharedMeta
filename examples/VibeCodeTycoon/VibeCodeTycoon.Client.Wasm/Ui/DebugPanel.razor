@@ -1,0 +1,41 @@
+@inherits GameComponent
+
+<Dialog Title="@L.Pick("Что делает SharedMeta", "What SharedMeta is doing")" OnClose="OnClose" Class="debug">
+    <dl>
+        <dt>@L.Pick("Игрок", "Player")</dt>
+        <dd>@S.PlayerId <button class="link" @onclick="() => S.SwitchPlayer(null)">@L.Pick("сменить", "switch")</button></dd>
+        <dt>@L.Pick("Запуск", "Boot")</dt>
+        <dd data-debug="boot">@(S.Boot == SharedMeta.Client.OfflineConnectResult.Offline ? L.Pick("с сохранённых данных", "from saved data") : L.Pick("с сервера", "from the server"))</dd>
+        <dt>@L.Pick("Ждут отправки", "Waiting to be sent")</dt>
+        <dd data-debug="pending">@S.Sync.OptimisticPendingCount</dd>
+        <dt>@L.Pick("Ждут ответа сервера", "Waiting for a server answer")</dt>
+        <dd data-debug="blocking">@S.Sync.BlockingPendingCount</dd>
+        <dt>IsWaitingForNetwork</dt>
+        <dd>@S.Sync.IsWaitingForNetwork</dd>
+        <dt>@L.Pick("Записей в журнале (WAL)", "Entries in the journal (WAL)")</dt>
+        <dd data-debug="wal">@(S.SavesOffline ? S.SavedCalls : "—")</dd>
+        <dt>@L.Pick("Запусков без сети", "Starts without a network")</dt>
+        <dd data-debug="restarts">@S.OfflineRestarts</dd>
+        <dt>@L.Pick("Расхождений с сервером", "Desyncs")</dt>
+        <dd data-debug="desyncs" class="@(S.Desyncs > 0 ? "bad" : "")">@S.Desyncs</dd>
+        <dt>@L.Pick("Отброшено действий", "Dropped actions")</dt>
+        <dd data-debug="dropped" class="@(S.DroppedCalls > 0 ? "bad" : "")">@S.DroppedCalls</dd>
+    </dl>
+    <p class="muted">@L.Pick("Подтверждённые записи журнала убираются не сразу, поэтому их может быть больше, чем ждущих отправки.", "Confirmed journal entries are cleaned up later, so there can be more of them than actions waiting to be sent.")</p>
+    <pre class="log">@string.Join("\n", S.Log.Reverse())</pre>
+    @if (_sure)
+    {
+        <p><b>@L.Pick($"Несохранённых на сервере действий: {S.Sync.OptimisticPendingCount}. Они пропадут.", $"Actions the server has not seen: {S.Sync.OptimisticPendingCount}. They will be lost.")</b></p>
+        <button class="btn red" data-action="reset-sure" @onclick="S.ResetLocalDataAsync">@L.Pick("Да, стереть", "Yes, erase")</button>
+        <button class="btn" @onclick="() => _sure = false">@L.Pick("Оставить", "Keep")</button>
+    }
+    else
+    {
+        <button class="btn" data-action="reset" @onclick="() => _sure = true">@L.Pick("Сбросить локальный кэш", "Reset local cache")</button>
+    }
+</Dialog>
+
+@code {
+    [Parameter] public EventCallback OnClose { get; set; }
+    private bool _sure;
+}

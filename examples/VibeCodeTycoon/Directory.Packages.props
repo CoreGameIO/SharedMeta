@@ -1,0 +1,10 @@
+<Project>
+  <!-- The framework projects are built from source, so shared packages keep the framework's versions. -->
+  <Import Project="../../Directory.Packages.props" />
+
+  <ItemGroup>
+    <PackageVersion Include="Microsoft.AspNetCore.Components.WebAssembly" Version="10.0.16" />
+    <PackageVersion Include="Microsoft.AspNetCore.Components.WebAssembly.DevServer" Version="10.0.16" />
+    <PackageVersion Include="Microsoft.AspNetCore.Components.WebAssembly.Server" Version="10.0.16" />
+  </ItemGroup>
+</Project>

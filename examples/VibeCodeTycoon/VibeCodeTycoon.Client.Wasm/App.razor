@@ -1,0 +1,133 @@
+@implements IDisposable
+@inject GameSession S
+@inject Loc L
+@inject IJSRuntime Js
+@inject NavigationManager Navigation
+
+@switch (S.Phase)
+{
+    case SessionPhase.Playing:
+        <Studio S="S" />
+        break;
+
+    case SessionPhase.ChoosePlayer:
+        <main class="gate">
+            <section class="card gate-card">
+                <img src="img/icon-192.png" alt="" width="96" height="96" />
+                <h1>@L.Ui("gameTitle")</h1>
+                <p>@L.Pick("Кто сегодня вайбкодит? Пароля нет: это демо.", "Who is vibe coding today? No password: this is a demo.")</p>
+                <div class="row wrap center">
+                    @foreach (var name in new[] { "alice", "bob", "carol" })
+                    {
+                        <button class="btn" @onclick="() => S.SwitchPlayer(name)">@name</button>
+                    }
+                </div>
+                <form class="row" @onsubmit="ChooseTyped" @onsubmit:preventDefault>
+                    <input aria-label="@L.Pick("Имя игрока", "Player name")" placeholder="@L.Pick("или своё имя", "or your own name")" maxlength="24" @bind="_typed" @bind:event="oninput" />
+                    <button class="btn primary" disabled="@(!StudioRules.IsValidPlayerId(Typed))">@L.Pick("Играть", "Play")</button>
+                </form>
+                @if (_typed.Length > 0 && !StudioRules.IsValidPlayerId(Typed))
+                {
+                    <small>@L.Pick("2–24 символа: латиница, цифры, - и _", "2–24 characters: letters a–z, digits, - and _")</small>
+                }
+                <button class="link" @onclick="L.Toggle">@(L.IsRu ? "English" : "Русский")</button>
+            </section>
+        </main>
+        break;
+
+    case SessionPhase.NeedsNetwork:
+        <main class="gate">
+            <section class="card gate-card" data-screen="needs-network">
+                <img src="img/mcp-browser.webp" alt="" width="140" height="140" />
+                <h1>@L.Ui("labelNeedsInternet")</h1>
+                <p>@(S.Problem ?? L.Pick("На этом устройстве ещё нет сохранённой студии, поэтому первый запуск — через сервер. Дальше можно играть и без сети.",
+                        "There is no saved studio on this device yet, so the first start needs the server. After that you can play without a network."))</p>
+                @if (S.IsAirplane)
+                {
+                    <button class="btn primary" @onclick="() => S.SetAirplaneAsync(false)"><Icon Name="plane" /> @L.Pick("Выключить авиарежим", "Turn airplane mode off")</button>
+                }
+                else
+                {
+                    <button class="btn primary" @onclick="S.FindNetworkAsync">@L.Pick("Попробовать ещё раз", "Try again")</button>
+                }
+            </section>
+        </main>
+        break;
+
+    case SessionPhase.OtherTab:
+        <main class="gate">
+            <section class="card gate-card" data-screen="other-tab">
+                <img src="img/model-bollama-mini.webp" alt="" width="140" height="140" />
+                <h1>@L.Pick("Студия открыта в другой вкладке", "The studio is open in another tab")</h1>
+                <p>@L.Pick("Офлайн-данные игрока пишет только одна вкладка, иначе действия двух вкладок перемешались бы. Здесь можно играть без офлайн-сохранения; та вкладка тогда отключится от сервера.",
+                        "Only one tab may write a player's offline data, or the actions of the two would get mixed up. You can play here without offline saving; the other tab is then disconnected from the server.")</p>
+                <div class="row wrap center">
+                    <button class="btn primary" @onclick="S.Reload">@L.Pick("Проверить ещё раз", "Check again")</button>
+                    <button class="btn" @onclick="() => S.OpenAsync(S.PlayerId, withoutSaving: true)">@L.Pick("Играть без сохранения", "Play without saving")</button>
+                </div>
+            </section>
+        </main>
+        break;
+
+    case SessionPhase.Superseded:
+        <main class="gate">
+            <section class="card gate-card" data-screen="superseded">
+                <img src="img/agent-reviewer.webp" alt="" width="160" height="160" />
+                <h1>@L.Pick("Игра продолжилась в другом месте", "The game went on somewhere else")</h1>
+                <p>@L.Pick("Этот игрок подключился из другой вкладки или с другого устройства.", "This player connected from another tab or device.")</p>
+                <button class="btn primary" @onclick="S.Reload">@L.Pick("Продолжить здесь", "Continue here")</button>
+            </section>
+        </main>
+        break;
+
+    default:
+        <main class="gate"><p class="booting">@L.Pick("Включаем мониторы…", "Turning the monitors on…")</p></main>
+        break;
+}
+
+@code {
+    private DotNetObjectReference<App>? _self;
+    private string _typed = "";
+
+    private string Typed => _typed.Trim().ToLowerInvariant();
+
+    protected override async Task OnInitializedAsync()
+    {
+        S.Changed += Redraw;
+        _self = DotNetObjectReference.Create(this);
+        await Js.InvokeVoidAsync("tycoon.watchPage", _self);
+
+        var player = PlayerFromAddress();
+        if (player != null) await S.OpenAsync(player);
+    }
+
+    private string? PlayerFromAddress()
+    {
+        var query = new Uri(Navigation.Uri).Query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries);
+        if (query.Contains("choose")) return null;
+        var named = query.FirstOrDefault(p => p.StartsWith("player="))?["player=".Length..];
+        // Without a name in the address (an installed app), the last player of this device continues.
+        var js = (IJSInProcessRuntime)Js;
+        var player = Uri.UnescapeDataString(named ?? js.Invoke<string?>("localStorage.getItem", "vct:player") ?? "").ToLowerInvariant();
+        if (!StudioRules.IsValidPlayerId(player)) return null;
+        js.InvokeVoid("localStorage.setItem", "vct:player", player);
+        return player;
+    }
+
+    private void ChooseTyped()
+    {
+        if (StudioRules.IsValidPlayerId(Typed)) S.SwitchPlayer(Typed);
+    }
+
+    private void Redraw() => _ = InvokeAsync(StateHasChanged);
+
+    [JSInvokable] public void OnPageHidden() => S.Save();
+    [JSInvokable] public Task OnBrowserOnline() => S.FindNetworkAsync();
+    [JSInvokable] public void OnBrowserOffline() => S.Save();
+
+    public void Dispose()
+    {
+        S.Changed -= Redraw;
+        _self?.Dispose();
+    }
+}

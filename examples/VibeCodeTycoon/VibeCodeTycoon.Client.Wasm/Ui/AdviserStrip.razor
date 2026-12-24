@@ -1,0 +1,97 @@
+@inherits GameComponent
+
+@* One line: what helps most now, with a button that does it. *@
+@if (State.Race.IsRunning)
+{
+    var advice = Advice;
+    <section class="adviser card" data-advice="@advice.Kind">
+        <img src="img/adviser-duck.webp" alt="" onerror="this.hidden=true" />
+        <span><b>@L.Ui("adviserName"):</b> @Line(advice)</span>
+        @switch (advice.Kind)
+        {
+            case AdviceKind.Buy:
+                <button class="btn small primary" data-action="advice" disabled="@(IsBusy(advice.Offer))" @onclick="() => BuyAsync(advice.Offer)">
+                    @(IsBusy(advice.Offer) ? L.Pick("Стол занят", "Desk is busy") : advice.Offer.Cost == 0 ? L.Ui("btnEquipModel") : $"{L.Pick("Купить", "Buy")} ${L.Num(Price0(advice.Offer))}")
+                </button>
+                break;
+            case AdviceKind.Rest:
+                <button class="btn small cobalt" data-action="advice" @onclick="() => S.DoAsync(api => api.TakeBreakAsync(advice.Desk))">@L.Ui("btnBreak")</button>
+                break;
+            case AdviceKind.Compact:
+                <button class="btn small cobalt" data-action="advice" disabled="@(Tokens < StudioRules.CompactCost(C, State.Desks[advice.Desk]))" @onclick="() => S.DoAtDeskAsync(advice.Desk, api => api.CompactContextAsync(advice.Desk))">@L.Ui("btnCompact")</button>
+                break;
+            case AdviceKind.FixDebt:
+                <button class="btn small" data-action="advice" @onclick="() => S.DoAsync(api => api.FixTechDebtAsync())">@L.Ui("btnFixDebt")</button>
+                break;
+            case AdviceKind.Idle:
+                <button class="btn small" data-action="advice" @onclick="() => OnPick.InvokeAsync(advice.Desk)">@L.Pick("Выбрать тикет", "Pick ticket")</button>
+                break;
+            case AdviceKind.Run:
+                <button class="btn small" data-action="advice" disabled="@(StudioRules.IsResting(State.Hero, Now))" @onclick="() => S.RunToAsync(advice.Desk)">@L.Ui("btnRunHere")</button>
+                break;
+        }
+    </section>
+}
+
+@code {
+    [Parameter] public EventCallback<int> OnPick { get; set; }
+
+    private Advice _advice;
+    private (long, int) _seen = (-1, -1);
+
+    // The page is drawn several times a second; the advice changes with the clock and the studio only.
+    private Advice Advice
+    {
+        get
+        {
+            var seen = (Now, S.Api!.MutationCount);
+            if (seen != _seen) (_advice, _seen) = (Adviser.Next(State, C, Now), seen);
+            return _advice;
+        }
+    }
+
+    private string Line(Advice a) => a.Kind switch
+    {
+        AdviceKind.Buy when Gain(a.Offer) <= 0 => string.Format(L.Pick("Бери «{0}»: этого просит цель.", "Get {0}: the goal asks for it."), Name(a.Offer)),
+        AdviceKind.Buy when a.Offer.Cost == 0 => string.Format(L.Pick("Поставь «{0}»: +{1}% к скорости даром.", "Switch to {0}: +{1}% speed for free."), Name(a.Offer), Gain(a.Offer)),
+        AdviceKind.Buy => string.Format(L.Ui("adviceBuy"), Name(a.Offer), Gain(a.Offer)),
+        AdviceKind.SaveFor => string.Format(L.Ui("adviceSaveFor"), Name(a.Offer), L.Num(a.Offer.Cost - State.Cash)),
+        AdviceKind.Rest => string.Format(L.Ui("adviceRest"), C.Balance.BreakSec, C.Balance.BurnoutSec),
+        AdviceKind.Compact => $"{Place(a.Desk)}: {L.Ui("adviceCompact")}",
+        AdviceKind.FixDebt => L.Ui("adviceFixDebt"),
+        AdviceKind.Idle => $"{Place(a.Desk)}: {L.Ui("adviceIdle")}",
+        AdviceKind.StayInFlow => L.Ui("adviceStayInFlow"),
+        AdviceKind.Run => $"{Place(a.Desk)}: {L.Ui("adviceSoloRun")}",
+        _ => L.Ui("adviceAllGood"),
+    };
+
+    private int Gain(Offer o)
+    {
+        var pace = Adviser.Pace(State, C, Now);
+        return pace == 0 ? 0 : (o.Pace - pace) * 100 / pace;
+    }
+
+    private string Name(Offer o) => o.Kind switch
+    {
+        LogKind.Mcp => $"{L[C.Mcp(o.Arg)!.Name]} {L.Ui("labelLevel")}{o.Arg2}",
+        LogKind.Model => L[C.Model(o.Arg2)!.Name] + (o.Arg < 0 ? "" : $", {Place(o.Arg)}"),
+        LogKind.Desk => IsSolo ? $"{L.Ui("placeComputer")} {o.Arg + 1}" : Place(o.Arg),
+        LogKind.Hire => $"{L[C.Agent(o.Arg2)!.Name]}, {Place(o.Arg)}",
+        _ => $"{L[C.Agent(State.Desks[o.Arg].AgentId)!.Name]} {L.Ui("labelLevel")}{o.Arg2}, {Place(o.Arg)}",
+    };
+
+    // A desk is offered with the agent it needs, who is hired by the next click.
+    private int Price0(Offer o) => o.Kind == LogKind.Desk ? StudioRules.DeskCost(State, C, o.Arg) ?? o.Cost : o.Cost;
+
+    private bool IsBusy(Offer o) => o.Arg >= 0 && (o.Kind == LogKind.Hire || (o.Kind == LogKind.Model && o.Cost == 0)) && State.Desks[o.Arg].Status != DeskStatus.Idle;
+
+    private Task BuyAsync(Offer o) => o.Kind switch
+    {
+        LogKind.Mcp => S.DoAsync(api => api.UpgradeMcpAsync(o.Arg)),
+        LogKind.Model when o.Arg < 0 => S.DoAsync(api => api.UnlockModelAsync(o.Arg2)),
+        LogKind.Model => S.DoAtDeskAsync(o.Arg, api => api.EquipModelAsync(o.Arg, o.Arg2)),
+        LogKind.Desk => S.DoAsync(api => api.UnlockDeskAsync(o.Arg)),
+        LogKind.Hire => S.DoAtDeskAsync(o.Arg, api => api.HireAgentAsync(o.Arg, o.Arg2)),
+        _ => S.DoAtDeskAsync(o.Arg, api => api.UpgradeAgentAsync(o.Arg)),
+    };
+}
