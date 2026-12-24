@@ -250,4 +250,34 @@ public class EntityScopeTests
         }
         finally { TestServerConfiguration.ConfigVersionResolver.CurrentClientVersion = prevResolverVersion; }
     }
+
+    [Fact(Timeout = 60_000)]
+    public async Task GlobalWithoutConfig_ServesClientsOfEveryVersion()
+    {
+        var entityId = UniqueId("scope-global-plain-");
+        var server = CreateServer();
+        await using var older = new TestClientSetup(server, UniqueId("a-"), clientAppVersion: "1.0.0");
+        await using var newer = new TestClientSetup(server, UniqueId("b-"), clientAppVersion: "2.0.0");
+        await older.ConnectAsync();
+        await newer.ConnectAsync();
+
+        var olderApi = await older.CreateResolver().GetServiceAsync<PlainGlobalServiceApiClient>(entityId);
+        var newerApi = await newer.CreateResolver().GetServiceAsync<PlainGlobalServiceApiClient>(entityId);
+        await olderApi.AddAsync(2);
+        await newerApi.AddAsync(3);
+
+        Assert.Equal(5, newer.CreateResolver().GetState<PlainGlobalState>(entityId).Value);
+        Assert.Equal(1, await new PlainGlobalServiceQueryApi(older.Connection, older.Serializer).EntityApi(entityId).GetVersionAsync());
+    }
+
+    [Fact(Timeout = 60_000)]
+    public async Task LocalQuery_SeesTheServerTime()
+    {
+        await using var client = new TestClientSetup(CreateServer(), UniqueId("a-"));
+        await client.ConnectAsync();
+        var api = await client.CreateResolver().GetServiceAsync<PlainGlobalServiceApiClient>(UniqueId("local-time-"));
+
+        var before = client.MetaClient.ServerTimeTicks;
+        Assert.InRange(api.TimeSeenLocallySync(), before, before + TimeSpan.TicksPerMinute);
+    }
 }

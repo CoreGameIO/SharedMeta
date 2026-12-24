@@ -659,7 +659,7 @@ namespace SharedMeta.Client
             Func<string, string, (bool Eligible, long AppliedCallCounter, long EntitySeq)> eligibilityCheck,
             ulong clientSignatureHash,
             string? clientAppVersion,
-            long serverTimeTicks)
+            long serverClockOffset)
         {
             List<EntityConnection> snapshot;
             lock (_lock)
@@ -713,7 +713,7 @@ namespace SharedMeta.Client
                         ClientSignatureHash = clientSignatureHash,
                         ClientAppVersion = clientAppVersion,
                         CapturedAtUtcTicks = utcNowTicks,
-                        LastServerTimeTicks = serverTimeTicks,
+                        LastServerTimeTicks = utcNowTicks + serverClockOffset,
                         SavedUtcTicks = utcNowTicks,
                     });
                 }

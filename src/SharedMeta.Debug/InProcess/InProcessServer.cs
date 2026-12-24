@@ -68,8 +68,12 @@ namespace SharedMeta.Debug.InProcess
                 _connections.Remove(connectionId);
             }
 
-            await state.Handler.OnDisconnectedAsync();
-            state.Handler.Dispose();
+            // Away from the caller's thread: a client's UI thread may be gone before the server is done.
+            await Task.Run(async () =>
+            {
+                await state.Handler.OnDisconnectedAsync();
+                state.Handler.Dispose();
+            });
         }
 
         internal IMetaHub HubFor(string connectionId) => new Hub(this, connectionId);

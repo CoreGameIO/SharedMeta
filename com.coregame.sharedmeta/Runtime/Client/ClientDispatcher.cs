@@ -143,8 +143,8 @@ namespace SharedMeta.Client
         private bool _wasReconnecting;
 
         // Server time synchronization
-        private long _lastServerTimeTicks;
-        private long _localTimeAtLastSync;
+        // One number, not a pair: it is read by any thread while a transport thread updates it.
+        private long _serverClockOffset;
 
         public event Action<ConnectionStatus, string?>? OnConnectionStatusChanged;
         public event Action<string>? OnSessionSuperseded;
@@ -165,7 +165,7 @@ namespace SharedMeta.Client
 
         /// <summary>
         /// Approximate current server time (UTC ticks).
-        /// Computed from last received server time + local elapsed delta.
+        /// Local time plus the server's offset as of the last answer; plain local time before the first one.
         /// While offline, clamped to at least the highest persisted WAL timestamp so a device
         /// clock rewind freezes game time until the real clock catches up.
         /// </summary>
@@ -173,13 +173,14 @@ namespace SharedMeta.Client
         {
             get
             {
-                var computed = _lastServerTimeTicks == 0
-                    ? DateTime.UtcNow.Ticks
-                    : _lastServerTimeTicks + (DateTime.UtcNow.Ticks - _localTimeAtLastSync);
+                var computed = DateTime.UtcNow.Ticks + Volatile.Read(ref _serverClockOffset);
                 var floor = Volatile.Read(ref _minOfflineServerTimeTicks);
                 return computed < floor ? floor : computed;
             }
         }
+
+        // For saving: ServerTimeTicks minus the local time would be wrong while the floor holds it.
+        internal long ServerClockOffset => Volatile.Read(ref _serverClockOffset);
 
         /// <summary>
         /// When true, every response is applied as soon as it arrives in order, on the thread
@@ -1103,7 +1104,8 @@ namespace SharedMeta.Client
                 MetaLog.Info($"[ClientDispatcher] Processing {result.MissedPackets.Count} missed packets");
                 foreach (var packet in result.MissedPackets)
                 {
-                    ProcessServerResponse(packet);
+                    // Made while the client was away: its time is of then.
+                    ProcessServerResponse(packet, syncClock: false);
                 }
             }
 
@@ -1181,8 +1183,7 @@ namespace SharedMeta.Client
 
             if (result.ServerTimeTicks > 0)
             {
-                _lastServerTimeTicks = result.ServerTimeTicks;
-                _localTimeAtLastSync = DateTime.UtcNow.Ticks;
+                Volatile.Write(ref _serverClockOffset, result.ServerTimeTicks - DateTime.UtcNow.Ticks);
                 Volatile.Write(ref _minOfflineServerTimeTicks, 0);
             }
 
@@ -1727,7 +1728,7 @@ namespace SharedMeta.Client
         /// State mutations happen under _lock; callbacks (handlers, TCS) happen outside _lock.
         /// </summary>
         /// <param name="ofSession">The session a reply belongs to; null for what the transport pushed.</param>
-        private void ProcessServerResponse(SessionResponse response, Guid? ofSession = null)
+        private void ProcessServerResponse(SessionResponse response, Guid? ofSession = null, bool syncClock = true)
         {
             var ordered = response.SequenceNumber > 0;
             var ready = ordered ? PrefetchExecutedConfigs(response) : null;
@@ -1736,10 +1737,9 @@ namespace SharedMeta.Client
                 // One turn with the push: a new session starts its sequence from 1, and a reply of the
                 // previous one would take the place of a packet of the new.
                 if (ofSession is { } session && !IsCurrentSessionLocked(session)) return;
-                if (response.ServerTimeTicks > 0)
+                if (syncClock && response.ServerTimeTicks > 0)
                 {
-                    _lastServerTimeTicks = response.ServerTimeTicks;
-                    _localTimeAtLastSync = DateTime.UtcNow.Ticks;
+                    Volatile.Write(ref _serverClockOffset, response.ServerTimeTicks - DateTime.UtcNow.Ticks);
                     Volatile.Write(ref _minOfflineServerTimeTicks, 0);
                 }
                 if (ordered) _ordering.Push(response, AnswersPendingRequest(response), ready);
@@ -3939,9 +3939,7 @@ namespace SharedMeta.Client
                     _clientInstanceId = headerFits ? header!.ClientInstanceId : Guid.NewGuid();
 
                     var lastCallTime = calls.Select(e => e.ServerTimeTicks).DefaultIfEmpty().Max();
-                    var now = DateTime.UtcNow.Ticks;
-                    _lastServerTimeTicks = Math.Max(now + SavedClockOffset(header, checkpoints), lastCallTime);
-                    _localTimeAtLastSync = now;
+                    Volatile.Write(ref _serverClockOffset, SavedClockOffset(header, checkpoints));
                     Volatile.Write(ref _minOfflineServerTimeTicks, lastCallTime);
                 }
                 Journal.AdoptLocked(toQueue, headerFits, fileHasMore: expiredCount > 0);
@@ -3987,9 +3985,12 @@ namespace SharedMeta.Client
         // Server time minus the device's clock when the files were last written.
         private static long SavedClockOffset(OfflineWalHeader? header, List<OfflineEntityCheckpoint> checkpoints)
         {
-            if (header is { LastServerTimeTicks: > 0, SavedUtcTicks: > 0 }) return header.LastServerTimeTicks - header.SavedUtcTicks;
-            var latest = checkpoints.Where(c => c.LastServerTimeTicks > 0 && c.SavedUtcTicks > 0).OrderBy(c => c.SavedUtcTicks).LastOrDefault();
-            return latest == null ? 0 : latest.LastServerTimeTicks - latest.SavedUtcTicks;
+            var latest = checkpoints.Select(c => (Server: c.LastServerTimeTicks, Local: c.SavedUtcTicks))
+                .Append((Server: header?.LastServerTimeTicks ?? 0, Local: header?.SavedUtcTicks ?? 0))
+                .Where(t => t.Server > 0 && t.Local > 0)
+                .OrderBy(t => t.Local)
+                .LastOrDefault();
+            return latest.Server - latest.Local;
         }
 
         /// <summary>
@@ -4097,6 +4098,7 @@ namespace SharedMeta.Client
                 try { sigBytes = Serializer.Pack(sig).ToArray(); }
                 catch (Exception ex) { MetaLog.Warning($"[ClientDispatcher] Failed to serialize MetaClientSignature for WAL header: {ex.Message}"); }
             }
+            var utcNowTicks = DateTime.UtcNow.Ticks;
             return new OfflineWalHeader
             {
                 ClientInstanceId = _clientInstanceId,
@@ -4105,8 +4107,8 @@ namespace SharedMeta.Client
                 ClientAppVersion = _clientAppVersion,
                 ClientSignatureHash = sig?.SignatureHash ?? 0UL,
                 ClientSignatureBytes = sigBytes,
-                LastServerTimeTicks = ServerTimeTicks,
-                SavedUtcTicks = DateTime.UtcNow.Ticks,
+                LastServerTimeTicks = utcNowTicks + ServerClockOffset,
+                SavedUtcTicks = utcNowTicks,
             };
         }
 
@@ -4130,7 +4132,7 @@ namespace SharedMeta.Client
                 ClientSignatureHash = EffectiveSignature?.SignatureHash ?? 0UL,
                 ClientAppVersion = _clientAppVersion,
                 CapturedAtUtcTicks = utcNowTicks,
-                LastServerTimeTicks = ServerTimeTicks,
+                LastServerTimeTicks = utcNowTicks + ServerClockOffset,
                 SavedUtcTicks = utcNowTicks,
             });
         }

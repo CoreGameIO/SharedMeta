@@ -484,8 +484,8 @@ namespace SharedMeta.Client
                 PlayerId = playerId,
                 ClientAppVersion = latest != null ? latest.ClientAppVersion : build.AppVersion,
                 ClientSignatureHash = latest?.ClientSignatureHash ?? build.SignatureHash,
-                LastServerTimeTicks = latest is { LastServerTimeTicks: > 0 } ? latest.LastServerTimeTicks : entries.Max(e => e.ServerTimeTicks),
-                SavedUtcTicks = latest is { SavedUtcTicks: > 0 } ? latest.SavedUtcTicks : DateTime.UtcNow.Ticks,
+                LastServerTimeTicks = latest?.LastServerTimeTicks ?? 0,
+                SavedUtcTicks = latest?.SavedUtcTicks ?? 0,
             };
             if (!build.Made(recovered)) return recovered;
 

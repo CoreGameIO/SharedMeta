@@ -541,6 +541,43 @@ public class OfflineWalPersistenceTests : IDisposable
 
     private string NewStorageDir() => Path.Combine(_tempRoot, Guid.NewGuid().ToString("N"));
 
+    /// <summary>The device's clock was set back two hours since the last call: game time waits for it.</summary>
+    [Fact(Timeout = 30_000)]
+    public async Task ColdOfflineStart_AfterTheClockWasSetBack_FreezesGameTime_AndSavesTheRealOffset()
+    {
+        var dir = NewStorageDir();
+        var playerId = $"rewind-{Guid.NewGuid():N}";
+        var entityId = $"base-{Guid.NewGuid():N}";
+        var server = new InProcessServer(_fixture.CreateHandlerFactory());
+        using (var storage = new FileOfflineStorage(dir))
+        {
+            await using var client = CreateClient(new WalControllableConnection(server.CreateConnection()), playerId, storage);
+            await client.ConnectAsync();
+            await client.GetServiceAsync<OfflineBaseServiceApiClient>(entityId);
+            await client.SaveOfflineCheckpointsAsync();
+        }
+        using (var storage = new FileOfflineStorage(dir))
+        {
+            await using var client = CreateClient(new WalControllableConnection(server.CreateConnection()) { NetworkAvailable = false }, playerId, storage);
+            await client.StartOfflineFirstAsync();
+            await (await client.GetServiceAsync<OfflineBaseServiceApiClient>(entityId)).RecordProgressAsync(1);
+        }
+
+        using var rewound = new FileOfflineStorage(dir);
+        var call = Assert.Single(rewound.LoadWalEntries(playerId));
+        call.ServerTimeTicks += TimeSpan.FromHours(2).Ticks;
+        rewound.RewriteWalEntries(playerId, new[] { call });
+        await using var late = CreateClient(new WalControllableConnection(server.CreateConnection()) { NetworkAvailable = false }, playerId, rewound);
+        await late.StartOfflineFirstAsync();
+        await late.GetServiceAsync<OfflineBaseServiceApiClient>(entityId);
+        await Task.Delay(50);
+
+        Assert.Equal(call.ServerTimeTicks, late.ServerTimeTicks);
+        await late.SaveOfflineCheckpointsAsync();
+        var saved = Assert.Single(rewound.LoadAllCheckpoints(playerId));
+        Assert.InRange(saved.LastServerTimeTicks - saved.SavedUtcTicks, -TimeSpan.TicksPerMinute, TimeSpan.TicksPerMinute);
+    }
+
     // ── Suite 2: Multi-restart cold offline play & multi-service Repredict ──
 
     [Fact(Timeout = 30_000)]

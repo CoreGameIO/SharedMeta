@@ -192,6 +192,13 @@ namespace SharedMeta.Client
         /// <summary>The client dispatcher for entity multiplexing.</summary>
         public IClientDispatcher Dispatcher => _dispatcher;
 
+        /// <summary>
+        /// Current server time (UTC ticks) as the client knows it, for countdowns and progress bars: a
+        /// method this client runs now sees it as <c>Context.ServerTimeTicks</c>. Local time before the first
+        /// connect. Keeps running without a network, and can be read from any thread, also after Dispose.
+        /// </summary>
+        public long ServerTimeTicks => _dispatcher.ServerTimeTicks;
+
         /// <summary>The service resolver for getting typed API clients.</summary>
         public IMetaServiceResolver Resolver => _resolver;
 
@@ -860,7 +867,7 @@ namespace SharedMeta.Client
                     _dispatcher.EvaluateLocalCheckpointEligibility,
                     CurrentBuild.SignatureHash,
                     ClientAppVersion,
-                    _dispatcher.ServerTimeTicks);
+                    _dispatcher.ServerClockOffset);
 
             // The calls first: a checkpoint that shows one the disk does not have would pass it off as sent.
             _dispatcher.Journal.Flush(flushToDisk: true, deleteWhenEmpty: true);
@@ -1124,8 +1131,9 @@ namespace SharedMeta.Client
                 // Best-effort — connection may already be lost
             }
 
-            await Connection.DisconnectAsync();
-            Connection.Dispose();
+            try { await Connection.DisconnectAsync(); }
+            catch (Exception ex) { Core.Logging.MetaLog.Debug($"[MetaClient] Disconnect failed (ok): {ex.Message}"); }
+            finally { Connection.Dispose(); }
         }
 
         public void Dispose()

@@ -482,7 +482,7 @@ Methods that read `Config.X` but don't mutate state (queries, cosmetic reactions
 
 ### Config Version Resolver (A/B Tests, Gradual Rollouts)
 
-`IConfigVersionResolver` is the per-server policy point for config-version selection. It owns two decisions: (a) the default *client app version* used by server-internal callers and `[EntityScope(Global)]` entities, and (b) which version of each config an entity adopts. Required when the project uses any `IMetaConfigProvider<>` or declares any `[EntityScope(EntityScope.Global)]` state.
+`IConfigVersionResolver` is the per-server policy point for config-version selection. It owns two decisions: (a) the default *client app version* used by server-internal callers and `[EntityScope(Global)]` entities, and (b) which version of each config an entity adopts. Required by a state with configs that is `[EntityScope(EntityScope.Global)]`, or that the server itself calls when no client version is known (no pin, no known owner); a state without configs, its own or of a `[StatelessMetaService]` it uses, needs none.
 
 ```csharp
 public class AbTestConfigResolver : IConfigVersionResolver
@@ -743,7 +743,7 @@ public partial class Clan : ISharedState { … }
 |---|---|---|---|---|
 | `Private` | Owner only (others may cross-entity-call without subscribing — e.g. send a gift). | Established on owner's first connect; dropped when the last subscriber leaves or the grain deactivates. | From pin — every caller (owner, cross-entity gift, server-internal) sees the same config. | Safe. |
 | `Shared` | First subscriber establishes the pin; later joiners run under it whatever their own branch (a newer joiner does not migrate the live session). A joiner whose code is below a `[MetaConfigStructureBoundary]` the pin is past gets the bound services force-patched. | First subscriber's resolved versions. | From pin. | Safe with caveat: observers on other branches replay under the executed configs — see [Config-Dependent Mutations on Shared Entities](#config-dependent-mutations-on-shared-entities). |
-| `Global` | Open subscribe gated on `IsClientConfigCompatible`. | **Never pinned** — every call resolves freshly from `IConfigVersionResolver.CurrentClientVersion`. The provider throws if the resolver isn't configured. | Always under `CurrentClientVersion`-resolved version, regardless of the caller's own version. | **Unsafe for config-reading bodies** — build error `SHMETA_OPT_GLOBAL` when the service declares a config (see below). |
+| `Global` | Open subscribe gated on `IsClientConfigCompatible`. | **Never pinned** — every call resolves freshly from `IConfigVersionResolver.CurrentClientVersion`. The provider throws if the state has configs and the resolver isn't configured. | Always under `CurrentClientVersion`-resolved version, regardless of the caller's own version. | **Unsafe for config-reading bodies** — build error `SHMETA_OPT_GLOBAL` when the service declares a config (see below). |
 
 The pin is *runtime grain state*, not persisted on `EntityGrainState`. It is dropped when the last subscriber leaves (and with the activation) — the next first-subscriber re-establishes it from scratch, naturally picking up newer configs and migrating state forward via `[MetaStateVersion]` thresholds.
 
@@ -4860,6 +4860,8 @@ var elapsed = DateTime.UtcNow - state.LastActionTime;
 // GOOD — synchronized server time
 var elapsed = Context.ServerTimeTicks - state.LastActionTicks;
 ```
+
+Client UI (countdowns, progress bars) reads the same clock from `MetaClient.ServerTimeTicks`.
 
 **5. Forgetting `partial` on state and implementation classes**
 

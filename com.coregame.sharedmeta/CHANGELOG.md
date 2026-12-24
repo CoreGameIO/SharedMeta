@@ -17,6 +17,7 @@ Opt-in offline play: Optimistic and CrossOptimistic calls keep working without a
 - Idempotency marks cover a player's 8 most recent client instances and do not expire on Private entities (`EntityGrainOptions.PrivateIdempotencyMarkRetention`).
 - Cancelling unsent non-Optimistic calls: `MetaClient.WithCallCancellation(ct)`, `CancellationToken` overloads of `SendAsync` / `Call*Async`.
 - `SessionLostInfo.FailureReason`, `MetaSessionEndReason.Lost`, `SessionConnectFailureReason.ClientRejected`.
+- `MetaClient.ServerTimeTicks`: the server time for client UI (countdowns, progress bars).
 
 ### Changed
 
@@ -40,6 +41,16 @@ Opt-in offline play: Optimistic and CrossOptimistic calls keep working without a
 - HTTP polling: messages under way when a session starts on the same connection are no longer lost, nor taken by a poll of the session before (server and client).
 - HTTP polling: a poll that times out is reported as `Reconnecting`, a handler that throws no longer loses the other messages of the poll, and a late 410 does not close the next session.
 - `[StatelessMetaService]` configs resolve over every transport; only .NET HTTP polling supported it.
+- An `[EntityScope(Global)]` state without a config no longer breaks the build of the server project (`CS0103: _configVersionResolver`).
+- SignalR: `Dispose` closes the connection in the background and no longer throws in a browser (Blazor WebAssembly), where nothing can wait for a socket. A connect under way is dropped, and a later one throws `ObjectDisposedException`.
+- SignalR: of two overlapping `ConnectAsync` calls only one connection stays open.
+- Restarting the session twice in a row after a lost answer is no longer taken for another device.
+- `InProcessConnection.Dispose` no longer deadlocks on a UI thread.
+- `MetaClient.DisposeAsync` no longer throws when the connection cannot be closed cleanly.
+- The client's server time read while the first answer arrives is no longer thousands of years off.
+- After a resume the client's server time no longer falls back to that of the updates missed while away.
+- An offline start after the device's clock was set back freezes game time until the clock catches up; the time used to run on, and jumped ahead once the clock was right.
+- `LocalQuery` methods see `Context.ServerTimeTicks`; it was 0.
 - SignalR: `ConnectAsync` during a `DisconnectAsync` keeps the new connection. BestHTTP: disconnecting a closed connection no longer waits 5 s.
 - Resending more than 256 pending calls after a reconnect no longer overflows the server's stash.
 - An access token that expired before a lost session is replaced is renewed through `AuthRecoveryHandler`; it ended in `Failed`.

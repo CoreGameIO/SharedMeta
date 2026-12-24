@@ -2145,6 +2145,7 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("            var prev = MetaContextAccessor.Current;");
             sb.AppendLine($"            var ctx = new ClientMetaContext<{stateTypeName}>(_state, _serializer);");
             sb.AppendLine("            ctx.EntityId = _network.EntityId ?? string.Empty;");
+            sb.AppendLine("            ctx.ServerTimeTicks = _network.ServerTimeTicks;");
             sb.AppendLine("            ctx.Configs = CurrentConfigs;");
             sb.AppendLine("            ctx.NamedRandoms = _namedRandoms;");
             sb.AppendLine("            ctx.SiblingServiceResolver = type => _crossEntityResolver?.ResolveSibling(type, ctx);");

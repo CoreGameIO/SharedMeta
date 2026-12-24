@@ -749,16 +749,6 @@ namespace SharedMeta.Generator.Generators
                 var scopeName = stateScope == 1 ? "Shared" : stateScope == 2 ? "Global" : "Private";
                 sb.AppendLine($"        public override SharedMeta.Core.EntityScope Scope => SharedMeta.Core.EntityScope.{scopeName};");
                 sb.AppendLine();
-
-                // For Global: migration driver is server's IConfigVersionResolver.CurrentClientVersion,
-                // NOT the caller's version. Override only when the generated provider has access
-                // to _configVersionResolver (i.e., it has a primary config provider).
-                if (stateScope == 2)
-                {
-                    sb.AppendLine("        protected override string? ResolveMigrationDriverForGlobal(string? callerClientVersion)");
-                    sb.AppendLine("            => _configVersionResolver?.CurrentClientVersion ?? callerClientVersion;");
-                    sb.AppendLine();
-                }
             }
 
             // NamedRandomDescriptors override — union of [NamedRandom] attributes across services sharing this state.
@@ -890,6 +880,15 @@ namespace SharedMeta.Generator.Generators
                 sb.AppendLine(stateScope == 2
                     ? "            => !string.IsNullOrEmpty(_configVersionResolver?.CurrentClientVersion);"
                     : "            => !string.IsNullOrEmpty(EffectiveClientVersion(clientVersion));");
+
+                // A Global state migrates by the server's version, not the caller's. Without a config
+                // there is nothing to gate a schema step on, so the base default is enough.
+                if (stateScope == 2)
+                {
+                    sb.AppendLine();
+                    sb.AppendLine("        protected override string? ResolveMigrationDriverForGlobal(string? callerClientVersion)");
+                    sb.AppendLine("            => _configVersionResolver?.CurrentClientVersion ?? callerClientVersion;");
+                }
 
                 sb.AppendLine();
                 sb.AppendLine("        protected override void OnInitialize(Microsoft.Extensions.Logging.ILogger? logger)");

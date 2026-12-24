@@ -117,6 +117,24 @@ public class SessionLifecycleTests
         Assert.True(_session.TryTakeOver(out _));
     }
 
+    /// <summary>The answer to a restart was lost, and the next one began before the first notice came.</summary>
+    [Fact]
+    public void TwoOwnSessionsReplacedInARow_BothNoticesAreIgnored()
+    {
+        OpenNew();
+        _session.Reset();
+        _session.BeginOpening(Guid.Empty, isNew: true, Conn);
+        _session.Reset();
+        var opening = _session.BeginOpening(Guid.Empty, isNew: true, Conn);
+
+        Assert.False(_session.TryTakeOver(out var firstIsOwn));
+        Assert.False(_session.TryTakeOver(out var secondIsOwn));
+        Assert.True(firstIsOwn && secondIsOwn);
+        _session.EnsureUsable(opening, _session.EndsByServer, transportConnected: true);
+        _session.Opened(Guid.NewGuid(), isNew: true, _session.EndsByServer);
+        Assert.True(_session.TryTakeOver(out _));
+    }
+
     [Fact]
     public void NoOwnSessionToReplace_FirstNoticeIsATakeover()
     {

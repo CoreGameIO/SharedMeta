@@ -18,7 +18,7 @@ namespace SharedMeta.Debug.InProcess
         private readonly string _connectionId;
         private readonly IMetaHub _hub;
         private InProcessBroadcastSender? _broadcastSender;
-        private bool _isConnected;
+        private volatile bool _isConnected;
 
         public override string ConnectionId => _connectionId;
         public override bool IsConnected => _isConnected;
@@ -63,9 +63,13 @@ namespace SharedMeta.Debug.InProcess
             MetaLog.Debug($"[InProcess] Disconnected: {_connectionId}");
         }
 
-        public override void Dispose()
+        /// <summary>The server ends the session in the background: a UI thread waiting for it would wait for itself.</summary>
+        public override void Dispose() => _ = CloseInBackgroundAsync();
+
+        private async Task CloseInBackgroundAsync()
         {
-            if (_isConnected) DisconnectAsync().Wait();
+            try { await DisconnectAsync(); }
+            catch (Exception ex) { MetaLog.Debug($"[InProcess] Closing the connection failed (ok): {ex.Message}"); }
         }
 
         // The server may still be answering the connection this object was before it reconnected, and

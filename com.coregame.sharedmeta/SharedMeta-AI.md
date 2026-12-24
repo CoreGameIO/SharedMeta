@@ -854,7 +854,7 @@ public partial class Clan : ISharedState { … }
 |---|---|---|---|---|
 | `Private` | Owner only (others may cross-entity-call without subscribing) | Established on owner's first connect; dropped when the last subscriber leaves or on deactivation | From pin | Safe |
 | `Shared` | First subscriber pins; joiners run under the pin (a joiner below a `[MetaConfigStructureBoundary]` the pin is past is force-patched) | First subscriber's resolved versions | From pin | Safe |
-| `Global` | Open subscribe gated on `IsClientConfigCompatible` | **Never pinned** — resolved fresh from `IConfigVersionResolver.CurrentClientVersion` on every call (throws if not configured) | Always under `CurrentClientVersion`-resolved version | **Not safe** for config-reading bodies — use `Server` / `ServerPatch` / `ServerReplace` / `Query` / `Signal` / `LocalQuery`. Build error `SHMETA_OPT_GLOBAL` on `Optimistic`/`CrossOptimistic` (incl. default mode) when the service declares a config; opt out per method with `[MetaMethod(AllowOptimisticOnGlobal = true)]` |
+| `Global` | Open subscribe gated on `IsClientConfigCompatible` | **Never pinned** — resolved fresh from `IConfigVersionResolver.CurrentClientVersion` on every call (with configs, throws if not configured) | Always under `CurrentClientVersion`-resolved version | **Not safe** for config-reading bodies — use `Server` / `ServerPatch` / `ServerReplace` / `Query` / `Signal` / `LocalQuery`. Build error `SHMETA_OPT_GLOBAL` on `Optimistic`/`CrossOptimistic` (incl. default mode) when the service declares a config; opt out per method with `[MetaMethod(AllowOptimisticOnGlobal = true)]` |
 
 The pin is *runtime grain state*, not persisted. The last subscriber leaving (or deactivation) drops it; the next first-subscriber re-establishes from scratch (Shared session "next day" naturally picks up newer configs and migrates state forward via `[MetaStateVersion]`).
 
@@ -864,7 +864,7 @@ The pin is *runtime grain state*, not persisted. The last subscriber leaving (or
 
 ### `IConfigVersionResolver` (0.21.0+)
 
-Required in DI when any `IMetaConfigProvider<>` is registered or any state declares `[EntityScope(EntityScope.Global)]`:
+Required in DI by a state with configs that is `[EntityScope(EntityScope.Global)]`, or that the server itself calls when no client version is known (no pin, no known owner); a state without configs, its own or of a `[StatelessMetaService]` it uses, needs none:
 
 ```csharp
 public class MyResolver : IConfigVersionResolver
@@ -892,7 +892,7 @@ protected GameConfig Config { get; }
 Available via Context:
 - `Context.Random` — optimistic deterministic random (xoshiro128**)
 - `Context.ServerRandom` — server-only random (null on client in Optimistic mode)
-- `Context.ServerTimeTicks` — synchronized UTC ticks
+- `Context.ServerTimeTicks` — synchronized UTC ticks; in client UI code (countdowns) read `MetaClient.ServerTimeTicks`
 - `Context.IsServer` / `Context.IsClient` — execution side
 - `Context.ExecutionMode` — current execution mode
 - `Context.EntityId` — current entity ID

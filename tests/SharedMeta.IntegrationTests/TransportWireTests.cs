@@ -1,5 +1,12 @@
 using System.Collections.Concurrent;
+using System.IO.Pipelines;
+using System.Net;
+using System.Reflection;
+using Microsoft.AspNetCore.Connections;
+using Microsoft.AspNetCore.Http.Connections.Client;
+using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.SignalR;
+using Microsoft.AspNetCore.SignalR.Client;
 using Microsoft.Extensions.DependencyInjection;
 using SharedMeta.Core;
 using SharedMeta.Core.Transport;
@@ -8,6 +15,7 @@ using SharedMeta.Debug.Mux;
 using SharedMeta.IntegrationTests.Infrastructure;
 using SharedMeta.Server.Core;
 using SharedMeta.Server.Core.Permissions;
+using SharedMeta.Server.Core.Transport;
 using SharedMeta.Test.Meta1;
 using SharedMeta.Test.Meta1.Client;
 using SharedMeta.Transport.HttpPolling;
@@ -54,6 +62,7 @@ public class TransportWireTests
         var api = await player.CreateResolver().GetServiceAsync<CounterServiceApiClient>(entityId);
         await api.AddValueAsync(5, 1);
         Assert.Equal(5, player.CreateResolver().GetState<CounterState>(entityId).Sum);
+        Assert.InRange(player.MetaClient.ServerTimeTicks, DateTime.UtcNow.AddMinutes(-1).Ticks, DateTime.UtcNow.AddMinutes(1).Ticks);
         Assert.Equal(transport is "signalr" or "mux", hubCalls.Methods.ContainsKey("RpcCall"));
         Assert.Equal(transport == "mux-batched", hubCalls.Methods.ContainsKey("BatchRpcCall"));
         Assert.Equal(5, await new CounterServiceQueryApi(connection, player.Serializer).EntityApi(entityId).PeekSumAsync());
@@ -113,6 +122,103 @@ public class TransportWireTests
 
         Assert.False(ended);
         Assert.True(connection.IsConnected);
+    }
+
+    /// <summary>A single-threaded client (a browser) cannot wait for the socket inside Dispose.</summary>
+    [Fact(Timeout = 60_000)]
+    public async Task SignalR_Dispose_ClosesTheHubWithoutWaitingForIt()
+    {
+        var close = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var sockets = new Sockets { MayClose = close.Task };
+        await using var host = await WireHost.StartAsync(_fixture);
+        var connection = new SignalRConnection(host.BaseUrl + "/meta-hub", configureBuilder: sockets.Watch);
+        var ended = 0;
+        connection.OnDisconnected += _ => Interlocked.Increment(ref ended);
+        await connection.ConnectAsync();
+
+        var disposing = Task.Run(connection.Dispose);
+        try { await disposing.WaitAsync(TimeSpan.FromSeconds(10)); }
+        finally { close.SetResult(); }
+
+        Assert.False(connection.IsConnected);
+        await Until(() => sockets.Open == 0);
+        await Task.Delay(300); // the hub reports its end after the socket is closed
+        Assert.Equal(0, Volatile.Read(ref ended));
+    }
+
+    [Fact(Timeout = 60_000)]
+    public async Task SignalR_DisposeWhileConnecting_LeavesNoConnectionOpen()
+    {
+        await using var host = await WireHost.StartAsync(_fixture);
+        SignalRConnection? connection = null;
+        connection = new SignalRConnection(host.BaseUrl + "/meta-hub", configureBuilder: _ => connection!.Dispose());
+
+        await Assert.ThrowsAsync<ObjectDisposedException>(connection.ConnectAsync);
+        Assert.False(connection.IsConnected);
+        await Assert.ThrowsAsync<ObjectDisposedException>(connection.ConnectAsync);
+    }
+
+    [Fact(Timeout = 60_000)]
+    public async Task SignalR_DisposeDuringTheHandshake_LeavesNoConnectionOpen()
+    {
+        var open = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var sockets = new Sockets { MayOpen = open.Task };
+        await using var host = await WireHost.StartAsync(_fixture);
+        var connection = new SignalRConnection(host.BaseUrl + "/meta-hub", configureBuilder: sockets.Watch);
+
+        var connecting = connection.ConnectAsync();
+        await sockets.Opening.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        connection.Dispose();
+        open.SetResult();
+
+        await Assert.ThrowsAnyAsync<Exception>(() => connecting);
+        await Until(() => sockets.Open == 0);
+        Assert.False(connection.IsConnected);
+    }
+
+    /// <summary>A connect given up for being slow goes on while the next one runs.</summary>
+    [Fact(Timeout = 60_000)]
+    public async Task SignalR_OverlappingConnects_LeaveOneConnectionOpen()
+    {
+        var sockets = new Sockets();
+        await using var host = await WireHost.StartAsync(_fixture);
+        SignalRConnection? connection = null;
+        Task? other = null;
+        connection = new SignalRConnection(host.BaseUrl + "/meta-hub", configureBuilder: b =>
+        {
+            sockets.Watch(b);
+            if (other != null) return;
+            other = Task.CompletedTask;
+            other = connection!.ConnectAsync();
+        });
+        using var _ = connection;
+
+        await connection.ConnectAsync();
+        await Assert.ThrowsAnyAsync<Exception>(() => other!);
+
+        await Until(() => sockets.Open == 1);
+        Assert.True(connection.IsConnected);
+    }
+
+    /// <summary>On a UI thread the server's continuations wait for the very thread that is inside Dispose.</summary>
+    [Fact(Timeout = 60_000)]
+    public async Task InProcess_DisposeOnAUiThread_DoesNotDeadlock_AndTheServerCleansUp()
+    {
+        var handlers = new WatchedHandlers(_fixture.CreateHandlerFactory());
+        var connection = new InProcessServer(handlers).CreateConnection();
+        await using var player = new TestClientSetup(connection, "ui_dispose_" + Guid.NewGuid().ToString("N"));
+        await player.ConnectAsync();
+
+        var ui = new Thread(() =>
+        {
+            SynchronizationContext.SetSynchronizationContext(new BusyUi());
+            connection.Dispose();
+        }) { IsBackground = true };
+        ui.Start();
+
+        Assert.True(await Task.Run(() => ui.Join(TimeSpan.FromSeconds(10))));
+        Assert.False(connection.IsConnected);
+        await handlers.Disposed.Task.WaitAsync(TimeSpan.FromSeconds(10));
     }
 
     [Theory(Timeout = 60_000)]
@@ -175,6 +281,84 @@ public class TransportWireTests
     {
         for (var end = DateTime.UtcNow.AddSeconds(15); !condition(); await Task.Delay(15))
             Assert.True(DateTime.UtcNow < end, "Not in time");
+    }
+
+    /// <summary>A UI thread that is busy: what is posted to it does not run.</summary>
+    private sealed class BusyUi : SynchronizationContext
+    {
+        public override void Post(SendOrPostCallback d, object? state) { }
+    }
+
+    private sealed class WatchedHandlers(IMetaConnectionHandlerFactory inner) : IMetaConnectionHandlerFactory
+    {
+        public readonly TaskCompletionSource Disposed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public IMetaConnectionHandler Create(string connectionId, IBroadcastSender broadcastSender)
+        {
+            var handler = DispatchProxy.Create<IMetaConnectionHandler, Watcher>();
+            ((Watcher)(object)handler).Set(inner.Create(connectionId, broadcastSender), Disposed);
+            return handler;
+        }
+
+        public class Watcher : DispatchProxy
+        {
+            private IMetaConnectionHandler? _inner;
+            private TaskCompletionSource? _disposed;
+
+            public void Set(IMetaConnectionHandler inner, TaskCompletionSource disposed) => (_inner, _disposed) = (inner, disposed);
+
+            protected override object? Invoke(MethodInfo? method, object?[]? args)
+            {
+                var result = method!.Invoke(_inner, args);
+                if (method.Name == nameof(IDisposable.Dispose)) _disposed!.TrySetResult();
+                return result;
+            }
+        }
+    }
+
+    /// <summary>Counts the sockets a client has open, and can hold their opening and closing.</summary>
+    private sealed class Sockets
+    {
+        public readonly TaskCompletionSource Opening = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public Task MayOpen = Task.CompletedTask;
+        public Task MayClose = Task.CompletedTask;
+        private int _open;
+
+        public int Open => Volatile.Read(ref _open);
+        public void Opened() => Interlocked.Increment(ref _open);
+        public void Closed() => Interlocked.Decrement(ref _open);
+
+        public void Watch(IHubConnectionBuilder builder) => builder.Services.AddSingleton<IConnectionFactory>(
+            sp => new WatchedFactory(ActivatorUtilities.CreateInstance<HttpConnectionFactory>(sp), this));
+    }
+
+    private sealed class WatchedFactory(IConnectionFactory inner, Sockets sockets) : IConnectionFactory
+    {
+        public async ValueTask<ConnectionContext> ConnectAsync(EndPoint endpoint, CancellationToken cancellationToken = default)
+        {
+            sockets.Opening.TrySetResult();
+            await sockets.MayOpen;
+            var context = await inner.ConnectAsync(endpoint, cancellationToken);
+            sockets.Opened();
+            return new WatchedContext(context, sockets);
+        }
+    }
+
+    private sealed class WatchedContext(ConnectionContext inner, Sockets sockets) : ConnectionContext
+    {
+        private int _closed;
+
+        public override string ConnectionId { get => inner.ConnectionId; set => inner.ConnectionId = value; }
+        public override IFeatureCollection Features => inner.Features;
+        public override IDictionary<object, object?> Items { get => inner.Items; set => inner.Items = value; }
+        public override IDuplexPipe Transport { get => inner.Transport; set => inner.Transport = value; }
+
+        public override async ValueTask DisposeAsync()
+        {
+            await sockets.MayClose;
+            await inner.DisposeAsync();
+            if (Interlocked.Exchange(ref _closed, 1) == 0) sockets.Closed();
+        }
     }
 
     private sealed class HubCalls : IHubFilter

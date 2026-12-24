@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.SignalR.Client;
 using SharedMeta.Core.Logging;
@@ -21,12 +22,13 @@ namespace SharedMeta.Transport.SignalR
         private readonly Func<Task<string?>>? _accessTokenProvider;
         private readonly string? _clientVersion;
         private readonly Action<IHubConnectionBuilder>? _configureBuilder;
-        private HubConnection? _hubConnection;
-        private IMetaHub? _hub;
+        // The hub and its proxy change together: apart, one of them could be of another connect.
+        private volatile Link? _link;
+        private volatile bool _disposed;
         private string _connectionId = "";
 
         public override string ConnectionId => _connectionId;
-        public override bool IsConnected => _hubConnection?.State == HubConnectionState.Connected;
+        public override bool IsConnected => _link?.Hub.State == HubConnectionState.Connected;
         protected override string? DefaultClientVersion => _clientVersion;
 
         private SignalRConnection(string serverUrl, Func<Task<string?>>? accessTokenProvider, string? clientVersion, Action<IHubConnectionBuilder>? configureBuilder)
@@ -44,14 +46,15 @@ namespace SharedMeta.Transport.SignalR
         }
 
         protected override IMetaHub RequireHub()
-            => IsConnected && _hub is { } hub ? hub : throw new InvalidOperationException("Not connected");
+            => ConnectedHub() ?? throw new InvalidOperationException("Not connected");
+
+        private IMetaHub? ConnectedHub()
+            => _link is { } link && link.Hub.State == HubConnectionState.Connected ? link.Proxy : null;
 
         public override async Task ConnectAsync()
         {
-            var previous = _hubConnection;
-            _hubConnection = null;
-            _hub = null;
-            if (previous != null) _ = CloseReplacedHubAsync(previous);
+            if (_disposed) throw new ObjectDisposedException(nameof(SignalRConnection));
+            Replace(null);
 
             var builder = new HubConnectionBuilder()
                 .WithUrl(_serverUrl, options =>
@@ -62,11 +65,20 @@ namespace SharedMeta.Transport.SignalR
             _configureBuilder?.Invoke(builder);
 
             var hub = builder.Build();
-            _hubConnection = hub;
+            var link = new Link(hub);
+            // Closes also the hub of a connect that began meanwhile: the last one to get here stays.
+            Replace(link);
+            // A Dispose before this line found no hub to close.
+            if (_disposed)
+            {
+                Forget(link);
+                await CloseInBackgroundAsync(hub);
+                throw new ObjectDisposedException(nameof(SignalRConnection));
+            }
 
             // A replaced hub is disposed in the background. It can still deliver what the server sent to
             // the old connection, and would report its own end as that of the new one.
-            bool IsCurrent() => ReferenceEquals(hub, _hubConnection);
+            bool IsCurrent() => ReferenceEquals(link, _link);
 
             hub.On<SessionResponse>(nameof(IMetaHubClient.ReceiveBroadcast), response => { if (IsCurrent()) RaiseBatch(response); });
             hub.On<SessionNotice>(nameof(IMetaHubClient.ReceiveNotice), notice => { if (IsCurrent()) RaiseNotice(notice); });
@@ -87,47 +99,62 @@ namespace SharedMeta.Transport.SignalR
             await hub.StartAsync();
             if (!IsCurrent()) throw new IOException("The connection was closed or replaced while it was starting.");
             _connectionId = hub.ConnectionId ?? Guid.NewGuid().ToString("N").Substring(0, 8);
-            _hub = new MetaHubProxy(hub);
 
             MetaLog.Info($"[SignalR] Connected with ID: {_connectionId}");
         }
 
         public override async Task DisconnectAsync()
         {
-            var hub = _hubConnection;
-            if (hub == null) return;
-            await hub.StopAsync();
-            await hub.DisposeAsync();
-            Forget(hub);
+            if (_link is not { } link) return;
+            try { await link.Hub.StopAsync(); }
+            finally
+            {
+                await CloseInBackgroundAsync(link.Hub);
+                Forget(link);
+            }
         }
 
         public override async Task GracefulDisconnectAsync()
         {
-            if (!IsConnected || _hub is not { } hub) return;
+            if (ConnectedHub() is not { } hub) return;
             try { await hub.GracefulDisconnect(); }
             catch (Exception ex) { MetaLog.Debug($"[SignalR] GracefulDisconnect failed (ok): {ex.Message}"); }
         }
 
+        /// <summary>
+        /// Closes the connection in the background: a single-threaded client (a browser) cannot wait
+        /// for the socket. Call <see cref="DisconnectAsync"/> first to wait for the end.
+        /// </summary>
         public override void Dispose()
         {
-            var hub = _hubConnection;
-            if (hub == null) return;
-            hub.DisposeAsync().AsTask().Wait();
-            Forget(hub);
+            _disposed = true;
+            Replace(null);
         }
 
-        private void Forget(HubConnection hub)
+        private void Replace(Link? link)
         {
-            // Another connect may have begun meanwhile.
-            if (!ReferenceEquals(hub, _hubConnection)) return;
-            _hubConnection = null;
-            _hub = null;
+            if (Interlocked.Exchange(ref _link, link) is { } previous) _ = CloseInBackgroundAsync(previous.Hub);
         }
 
-        private static async Task CloseReplacedHubAsync(HubConnection hub)
+        // Another connect may have begun meanwhile.
+        private void Forget(Link link) => Interlocked.CompareExchange(ref _link, null, link);
+
+        private sealed class Link
         {
-            try { await hub.DisposeAsync(); }
-            catch (Exception ex) { MetaLog.Debug($"[SignalR] Closing the replaced connection failed (ok): {ex.Message}"); }
+            public readonly HubConnection Hub;
+            public readonly IMetaHub Proxy;
+
+            public Link(HubConnection hub)
+            {
+                Hub = hub;
+                Proxy = new MetaHubProxy(hub);
+            }
+        }
+
+        private static async Task CloseInBackgroundAsync(HubConnection hub)
+        {
+            try { await hub.DisposeAsync().ConfigureAwait(false); }
+            catch (Exception ex) { MetaLog.Debug($"[SignalR] Closing the connection failed (ok): {ex.Message}"); }
         }
 
         private void HandleClosed(Exception? exception)

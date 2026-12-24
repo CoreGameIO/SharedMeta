@@ -21,7 +21,8 @@ namespace SharedMeta.Client
         // The connection the server was last asked for a session on; it may have opened one there even
         // if the client never got the answer. Null when the server has none for sure.
         private string? _askedOn;
-        private bool _expectOwnNotice;
+        // Notices about this client's own replaced sessions that may still come.
+        private int _ownNotices;
         private DateTime _ownNoticeDeadline;
 
         /// <summary>The session, also while its connection is down; empty when there is none.</summary>
@@ -61,10 +62,12 @@ namespace SharedMeta.Client
         {
             Id = id;
             // Replacing a session of this very connection, the server tells the connection that it was
-            // taken over: once, while it opens the new one. A later notice is about another device.
+            // taken over, once for each. After a lost answer the next one can begin before the notice
+            // of the first has come. Any further notice is about another device.
             if (isNew)
             {
-                _expectOwnNotice = _askedOn == connectionId;
+                var stillDue = DateTime.UtcNow < _ownNoticeDeadline ? _ownNotices : 0;
+                _ownNotices = _askedOn == connectionId ? stillDue + 1 : 0;
                 _ownNoticeDeadline = DateTime.MaxValue;
             }
             _askedOn = connectionId;
@@ -93,7 +96,7 @@ namespace SharedMeta.Client
             IsConnected = endsWhenAnswered == EndsByServer;
             IsTakenOver = false;
             if (isNew) _owed = null;
-            if (_expectOwnNotice) _ownNoticeDeadline = DateTime.UtcNow + OwnNoticeLimit;
+            if (_ownNotices > 0) _ownNoticeDeadline = DateTime.UtcNow + OwnNoticeLimit;
         }
 
         public void Refused() => IsConnected = false;
@@ -113,7 +116,7 @@ namespace SharedMeta.Client
             ConnectionInterrupted();
             // The notice about our own previous session goes to the connection that had it. An
             // interrupted one can still get it: a polling transport comes back as the same connection.
-            _expectOwnNotice = false;
+            _ownNotices = 0;
             _askedOn = null;
         }
 
@@ -154,12 +157,13 @@ namespace SharedMeta.Client
         {
             ownNotice = false;
             if (IsTakenOver) return false;
-            if (_expectOwnNotice)
+            if (_ownNotices > 0 && DateTime.UtcNow < _ownNoticeDeadline)
             {
-                _expectOwnNotice = false;
-                ownNotice = DateTime.UtcNow < _ownNoticeDeadline;
-                if (ownNotice) return false;
+                _ownNotices--;
+                ownNotice = true;
+                return false;
             }
+            _ownNotices = 0;
             IsTakenOver = true;
             IsConnected = false;
             _askedOn = null;

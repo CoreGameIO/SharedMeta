@@ -382,6 +382,122 @@ public class ClientRuntimeGapTests
         Assert.Equal(1, batches);
     }
 
+    // ── Server time ──
+
+    /// <summary>The time is read by the UI thread while the transport's thread synchronizes it.</summary>
+    [Fact(Timeout = 60_000)]
+    public async Task ServerTime_ReadDuringTheFirstSync_IsNeverAbsurd()
+    {
+        ClientDispatcher? current = null;
+        long reads = 0, absurd = 0;
+        var stop = false;
+        var reader = Task.Factory.StartNew(() =>
+        {
+            while (!Volatile.Read(ref stop))
+            {
+                if (Volatile.Read(ref current) is not { } dispatcher) continue;
+                if (Math.Abs(dispatcher.ServerTimeTicks - DateTime.UtcNow.Ticks) > TimeSpan.TicksPerDay) absurd++;
+                Volatile.Write(ref reads, reads + 1);
+            }
+        }, TaskCreationOptions.LongRunning);
+
+        try
+        {
+            for (var i = 0; i < 2_000; i++)
+            {
+                var conn = new ScriptedConnection();
+                using var dispatcher = new ClientDispatcher(conn);
+                Volatile.Write(ref current, dispatcher);
+                var seen = Volatile.Read(ref reads);
+                Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref reads) > seen + 1 || reader.IsCompleted, TimeSpan.FromSeconds(10)));
+                conn.Push(new SessionResponse { SequenceNumber = 1, ServerTimeTicks = DateTime.UtcNow.Ticks });
+            }
+        }
+        finally
+        {
+            Volatile.Write(ref stop, true);
+            await reader;
+        }
+
+        Assert.Equal(0, absurd);
+    }
+
+    [Fact(Timeout = 15_000)]
+    public async Task ServerTime_FollowsTheServersClock_AndOutlivesTheClient()
+    {
+        var ahead = TimeSpan.FromHours(2);
+        var conn = new ScriptedConnection { Annotated = IdentityAnnotation() };
+        conn.NextConnect = new ConnectionSessionConnectResult
+        {
+            Success = true, SessionId = Guid.NewGuid(), IsNewSession = true, Annotated = conn.Annotated,
+            ServerTimeTicks = (DateTime.UtcNow + ahead).Ticks,
+        };
+        var client = new MetaClient(conn, Serializer, new MetaClientOptions
+        {
+            PlayerId = "clock-player", ClientAppVersion = "1.0.0", ClientSignature = GameServiceDiscoveryBase.ClientSignature,
+        });
+        void IsAheadBy(TimeSpan offset)
+        {
+            var expected = DateTime.UtcNow + offset;
+            Assert.InRange(client.ServerTimeTicks, expected.AddSeconds(-10).Ticks, expected.AddSeconds(10).Ticks);
+        }
+
+        IsAheadBy(TimeSpan.Zero);
+        await client.ConnectAsync();
+        IsAheadBy(ahead);
+        await client.DisposeAsync();
+        IsAheadBy(ahead);
+    }
+
+    [Fact(Timeout = 15_000)]
+    public async Task ServerTime_IsNotTakenFromPacketsMissedWhileAway()
+    {
+        var (dispatcher, conn, _) = await ConnectDispatcherAsync(immediate: true);
+        using var _d = dispatcher;
+        var missed = Broadcast(seq: 1, entitySeq: 6);
+        missed.ServerTimeTicks = DateTime.UtcNow.AddHours(-1).Ticks;
+        conn.NextConnect = new ConnectionSessionConnectResult
+        {
+            Success = true, SessionId = dispatcher.SessionId, Annotated = conn.Annotated,
+            ServerTimeTicks = DateTime.UtcNow.Ticks, MissedPackets = new List<SessionResponse> { missed },
+        };
+
+        await dispatcher.ConnectSessionAsync(dispatcher.SessionId, 0, mode: SessionConnectMode.Resume);
+
+        Assert.InRange(dispatcher.ServerTimeTicks, DateTime.UtcNow.AddMinutes(-1).Ticks, DateTime.UtcNow.AddMinutes(1).Ticks);
+    }
+
+    /// <summary>The header is written with the first unsent call, a checkpoint also after the server's time came.</summary>
+    [Theory]
+    [InlineData(2, 1)]
+    [InlineData(1, 2)]
+    public void ServerTime_AfterAColdStart_FollowsTheLatestSavedFile(int headerHoursAgo, int checkpointHoursAgo)
+    {
+        using var dispatcher = new ClientDispatcher(new ScriptedConnection());
+        long SavedAt(int hoursAgo) => DateTime.UtcNow.AddHours(-hoursAgo).Ticks;
+        var header = new OfflineWalHeader { SavedUtcTicks = SavedAt(headerHoursAgo), LastServerTimeTicks = SavedAt(headerHoursAgo) + TimeSpan.FromMinutes(10).Ticks };
+        var checkpoint = new OfflineEntityCheckpoint
+        {
+            EntityId = EntityId, SavedUtcTicks = SavedAt(checkpointHoursAgo), LastServerTimeTicks = SavedAt(checkpointHoursAgo) + TimeSpan.FromMinutes(20).Ticks,
+        };
+
+        dispatcher.InitializeFromOfflineStorage(header, new List<OfflineWalEntry>(), new List<OfflineEntityCheckpoint> { checkpoint }, "1.0.0", enterWaitingForNetwork: true);
+
+        var expected = DateTime.UtcNow.AddMinutes(headerHoursAgo < checkpointHoursAgo ? 10 : 20);
+        Assert.InRange(dispatcher.ServerTimeTicks, expected.AddMinutes(-1).Ticks, expected.AddMinutes(1).Ticks);
+    }
+
+    [Fact(Timeout = 15_000)]
+    public async Task Client_DisposeAsync_EndsQuietlyWhenTheConnectionCannotBeClosed()
+    {
+        var (client, conn) = await ConnectClientAsync();
+        conn.FailDisconnect = true;
+
+        await client.DisposeAsync();
+
+        Assert.True(conn.Disposed);
+    }
+
     // ── FileConfigCache ──
 
     [Fact]

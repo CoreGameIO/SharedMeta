@@ -84,9 +84,15 @@ internal sealed class ScriptedConnection : IConnection
         ? Task.FromException(new InvalidOperationException("scripted connect failure"))
         : Task.CompletedTask;
     public int Disconnects { get; private set; }
-    public Task DisconnectAsync() { Disconnects++; return Task.CompletedTask; }
+    public bool FailDisconnect { get; set; }
+    public Task DisconnectAsync()
+    {
+        Disconnects++;
+        return FailDisconnect ? Task.FromException(new IOException("scripted disconnect failure")) : Task.CompletedTask;
+    }
     public Task GracefulDisconnectAsync() => Task.CompletedTask;
-    public void Dispose() { }
+    public bool Disposed { get; private set; }
+    public void Dispose() => Disposed = true;
     public Task<bool> UnsubscribeAsync(string entityId, ushort stateTypeId) => Task.FromResult(true);
     public Task<QueryCallResponse> QueryCallAsync(QueryCallRequest request) => throw new NotSupportedException();
     public Task<bool> SetDebugOptionsAsync(DebugOptionsRequest request) => Task.FromResult(false);

@@ -8,10 +8,10 @@ namespace SharedMeta.Server.Core
     ///     originating client (timers, background jobs, server-only services); and
     /// (b) which version of each config an entity adopts (A/B tests, staged rollouts).
     ///
-    /// Register a single implementation in DI. Required when the project uses any
-    /// <c>IMetaConfigProvider&lt;&gt;</c> or any state declared with
-    /// <c>[EntityScope(EntityScope.Global)]</c>. Without registration, the framework throws
-    /// at startup with a hint to register an implementation.
+    /// Register a single implementation in DI. Required by a state with configs that is declared
+    /// <c>[EntityScope(EntityScope.Global)]</c>, or that the server itself calls when no client version
+    /// is known (no pin, no known owner): without one such a call throws with a hint to register an
+    /// implementation. A state without configs, its own or of a stateless service it uses, needs none.
     /// </summary>
     public interface IConfigVersionResolver
     {
