@@ -207,6 +207,7 @@ namespace SharedMeta.Test.Meta1
     {
         [MemoryPackOrder(0)] public int Value { get; set; }
         [MemoryPackOrder(1)] public int Version { get; set; }
+        [MemoryPackOrder(2)] public string InitRanFor { get; set; } = "";
     }
 
     [MetaService(StateType = typeof(PlainGlobalState))]
@@ -229,6 +230,7 @@ namespace SharedMeta.Test.Meta1
         public Task<int> Init(int version)
         {
             State.Version = 1;
+            State.InitRanFor = Context.CallerClientVersion ?? "";
             return Task.FromResult(1);
         }
 

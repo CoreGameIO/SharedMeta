@@ -283,7 +283,7 @@ If init returns less than `target` (e.g. the one-arg ladder style `if (version <
 
 **When `[MetaInit]` runs (changed in 0.19.0):**
 - **Activation no longer drives migration.** `OnActivateAsync` only loads persisted state.
-- First-time init and lazy migration run from `SubscribeAsync` (when a client subscribes) and from `HandleCallAsync` / `HandleQueryAsync` (when a method is dispatched). Both paths cap migration to the connecting client's resolved config branch — see [Per-Client Config Branches & State Migration](#per-client-config-branches--state-migration).
+- First-time init and lazy migration run from `SubscribeAsync` (when a client subscribes) and from `HandleCallAsync` / `HandleQueryAsync` (when a method is dispatched). Both paths migrate as far as [the client version the entity runs under](#which-client-version-an-entity-runs-under) goes.
 - For services with `[MetaInit]` but no `[MetaStateVersion]`, the generator emits a minimal lazy-init path that runs `Init` exactly once on first interaction.
 - Returned version is saved to `EntityGrainState.Version`.
 - Persistence only happens when a player interacts with the entity (the `_isDirty` flag is not set by init alone) — this prevents creating persistent state for grains that were activated but never used.
@@ -292,7 +292,7 @@ If init returns less than `target` (e.g. the one-arg ladder style `if (version <
 
 **Available during `[MetaInit]`:**
 - `Context.Random` and `Context.ServerRandom` — available for deterministic initialization (e.g., map generation)
-- `Config` / `[ServiceConfig]` accessors — resolved for the client that triggered init (subscriber, caller, or entity owner / `IConfigVersionResolver.CurrentClientVersion` for server-originated calls), exactly as a method dispatched by that client would see them. Never a historical transition branch.
+- `Config` / `[ServiceConfig]` accessors — resolved for the client version the entity runs under, exactly as the methods see them. Never a historical transition branch.
 - `Context.Version` — current schema version (the source version of this step).
 - `Context.ConfigVersions` — the versions matching those configs.
 - `State` — the entity state to initialize/migrate
@@ -452,9 +452,9 @@ services.ConfigureMeta(svc =>
 
 Every call resolves each `[ServiceConfig]` version before dispatch; which version depends on the entity's [`EntityScope`](#entity-scope-entityscope):
 
-- **Private / Shared with a live session** — the version **pinned** by the first subscriber (runtime-only, dropped when the last subscriber leaves). Every call runs under it, whoever makes it.
+- **Private / Shared with somebody subscribed** — the version the session is **pinned** to (runtime-only, dropped when the last subscriber leaves). Every call runs under it, whoever makes it.
 - **Global** — `IConfigVersionResolver.CurrentClientVersion`'s branch, for everyone.
-- **Otherwise** (no pin yet: a cold call, a cross-entity call before the owner subscribed) — the caller's own version (`RpcCall.CallerClientVersion`, set by the connection handler), or, for a call without one (server-originated, or a client that named none), the version of the current subscriber, else `CurrentClientVersion`.
+- **Private / Shared with nobody subscribed** — the entity's own version, not the caller's: the owner's, or the one a shared entity last ran under. See [Which client version an entity runs under](#which-client-version-an-entity-runs-under).
 
 Flow on each call:
 
@@ -512,7 +512,7 @@ public class AbTestConfigResolver : IConfigVersionResolver
 services.AddSingleton<IConfigVersionResolver>(new AbTestConfigResolver());
 ```
 
-`ResolveVersion` runs for `Private` / `Shared` entities whenever a config resolves without a pin: the first subscriber's pin, and calls made while no pin is held. It is never called for `[EntityScope(Global)]` entities — every observer of a Global entity must see the same branch. The client follows: it materializes each config at the version the server shipped on subscribe.
+`ResolveVersion` runs for `Private` / `Shared` entities whenever a config resolves without a pin: when the pin is set, and on calls made while no pin is held. It is never called for `[EntityScope(Global)]` entities — every observer of a Global entity must see the same branch. The client follows: it materializes each config at the version the server shipped on subscribe.
 
 ### Multiple Configs (`[ServiceConfig]`)
 
@@ -560,7 +560,7 @@ ignored. This covers `MetaOperation.ExecutedConfigVersions`, the `CallResponse<T
 `SubscribeResponse` / `SessionConnectResponse`'s `ConfigVersions`.
 
 **Per config type, uniformly:**
-- **Pins** — `Private`/`Shared`-scope entities pin each config on first subscribe
+- **Pins** — `Private`/`Shared`-scope entities pin each config while somebody is subscribed
   (`EstablishConfigPinsFromClientVersion`); a later joiner sees the pinned branch, not their own
   resolved version. The pins are runtime-only, keyed by `typeof(TConfig).FullName`.
 - **`[EntityScope(Global)]` substitution** — every config resolves under
@@ -621,9 +621,9 @@ When several rules match, the most specific `Client` pattern wins, compared posi
 
 #### Per-call resolution flow
 
-See [Per-Call Config Resolution](#per-call-config-resolution): the pin (or Global's server version) first, else the caller's `[MetaConfigVersion]` branch; both per-grain caches invalidate when a provider's `PublishGeneration` moves (runtime publish via your live-ops dashboard).
+See [Per-Call Config Resolution](#per-call-config-resolution): the pin (or Global's server version) first, else the `[MetaConfigVersion]` branch of the version the entity runs under; both per-grain caches invalidate when a provider's `PublishGeneration` moves (runtime publish via your live-ops dashboard).
 
-`RpcCall.CallerClientVersion` carries the version through the wire. `MetaContext.CallerClientVersion` mirrors it for the duration of dispatch — cross-entity calls read it and propagate it forward, so a 1.x session whose Profile cross-calls a fresh Expedition entity sees the same `clientVersion` on both ends.
+`RpcCall.CallerClientVersion` carries the client's version through the wire, and calls to other entities pass it on: an entity that has no version of its own yet (a fresh Expedition opened from a 1.x Profile) starts under it. `MetaContext.CallerClientVersion` is the version of the caller's client when that client is subscribed (its code sees the same value there), otherwise the version the entity runs under.
 
 #### `[MetaStateVersion]` — schema migration breakpoints
 
@@ -648,15 +648,9 @@ A fresh entity gets one `[MetaInit]` call targeting the highest schema its clien
 
 #### Client-aware migration cap
 
-Migration is driven by the version the call's configs resolve under, never by the newest published config. Each entry point caps the migration target to that branch:
+Migration is driven by the [version the entity runs under](#which-client-version-an-entity-runs-under), never by the newest published config. Subscribes, calls, queries and signals all cap the target at `ComputeSchemaCapForClient(that version)`; signals do not migrate.
 
-| Entry point | Cap source |
-|---|---|
-| `EntityGrain.SubscribeAsync` | `ComputeSchemaCapForClient(clientVersion)` — skipped while a non-Global pin is active |
-| `MetaProviderBase.HandleCallAsync` | `min(method's [MinStateVersion], ComputeSchemaCapForClient(caller's version))` — a call without a version uses the current subscriber's, else `CurrentClientVersion` |
-| `MetaProviderBase.HandleQueryAsync` | same as HandleCallAsync |
-
-So a 1.x client subscribing to a fresh entity gets schema 1 (base init only), even when 2.0 is published. A 2.x client subscribing later triggers lazy migration to schema 2 — unless a live session holds a pin: a newer joiner never migrates the state underneath the subscribers already there; the migration happens on the next session.
+So a 1.x client subscribing to a fresh entity gets schema 1 (base init only), even when 2.0 is published. When the player updates to 2.x, their own entity migrates to schema 2. Nobody else migrates it before that.
 
 #### `IsClientConfigCompatible` — per-entity gate
 
@@ -680,8 +674,8 @@ void DepositGift(GiftItem item);
 void UseSeasonalAbility(int abilityId);
 ```
 
-- **`[NoMigrate]`** — the method skips lazy migration entirely and pins each config named by a `[MetaStateVersion]` gate to its **schema-floor branch** (the highest config branch that does not require migration past the entity's current persisted schema). Use for cross-entity "administrative" calls (inbox/gift sending) — sending a gift to a profile shouldn't force-upgrade that profile if its owner is still on an older client. The method body is responsible for being schema-tolerant.
-- **`[MinStateVersion(N)]`** — caps migration at schema N. If the entity is below N, migrate up to N (no further); if at or above, no migration runs.
+- **`[NoMigrate]`** — the method skips lazy migration entirely and pins each config named by a `[MetaStateVersion]` gate to its **schema-floor branch** (the highest config branch that does not require migration past the entity's current persisted schema). Use for a method that has to work on any schema without migrating, even when the entity runs under the server's version. An ordinary gift does not need it: a call from another player does not migrate the profile past its owner's version. The method body is responsible for being schema-tolerant.
+- **`[MinStateVersion(N)]`** — the method never runs below schema N. Put it on a method that came with a schema step. The entity migrates as for any call; if N is still not reached (another player who has not updated, a shared entity with an old client online), the call is refused with `MetaStateVersionException` and nothing changes. A shared entity with nobody subscribed migrates to the server's current version instead. For administrative code that must not wait for the player: `GetServerApi<IService>(entityId, allowForcedMigration: true)`.
 
 #### Server-side responsibilities
 
@@ -724,7 +718,7 @@ builder.Services.AddSingleton(new MetaTransportOptions
 
 `ClientVersionPolicy.Validate` uses inclusive Min/Max bounds rigorously (the old `clientMajor == serverMajor` check is gone), so you can publish hotfixes outside the server's own version range without surprise rejections.
 
-`IPlayerVersionGrain` records the highest client version a player has ever connected with. Subsequent connects from a lower major or minor version are rejected; a lower patch is accepted — so a player can't quietly roll back their app to dodge a forced migration.
+`IPlayerVersionGrain` records the highest client version a player has ever connected with. Subsequent connects from a lower major or minor version are rejected; a lower patch is accepted — so a player can't quietly roll back their app to dodge a forced migration, and one who has updated on one device is asked to update on the others. The same record tells which version the entities of an offline player run under.
 
 ### Entity Scope (`[EntityScope]`)
 
@@ -736,28 +730,65 @@ builder.Services.AddSingleton(new MetaTransportOptions
 public partial class PlayerProfile : ISharedState { … }
 
 [SharedState]
-[EntityScope(EntityScope.Shared)]    // PvP match, party, raid
-public partial class PvpMatch : ISharedState { … }
+[EntityScope(EntityScope.Shared)]    // clan, chat, PvP match, party, raid
+public partial class Clan : ISharedState { … }
 
 [SharedState]
-[EntityScope(EntityScope.Global)]    // clan, leaderboard, global PvP
-public partial class Clan : ISharedState { … }
+[EntityScope(EntityScope.Global)]    // leaderboard, world event
+public partial class Leaderboard : ISharedState { … }
 ```
 
 | Scope | Subscribers | Config-version pin | Per-call config | Optimistic / CrossOptimistic |
 |---|---|---|---|---|
-| `Private` | Owner only (others may cross-entity-call without subscribing — e.g. send a gift). | Established on owner's first connect; dropped when the last subscriber leaves or the grain deactivates. | From pin — every caller (owner, cross-entity gift, server-internal) sees the same config. | Safe. |
-| `Shared` | First subscriber establishes the pin; later joiners run under it whatever their own branch (a newer joiner does not migrate the live session). A joiner whose code is below a `[MetaConfigStructureBoundary]` the pin is past gets the bound services force-patched. | First subscriber's resolved versions. | From pin. | Safe with caveat: observers on other branches replay under the executed configs — see [Config-Dependent Mutations on Shared Entities](#config-dependent-mutations-on-shared-entities). |
+| `Private` | The owner; others only where the [access policy](#entity-access-policy) lets them in (a friend visiting a farm). | The owner's version, whoever subscribes first; dropped when the last subscriber leaves or the grain deactivates. | From pin — every caller (owner, visitor, gift, server code) sees the same config. | Safe. |
+| `Shared` | Any number. A joiner whose code is below a `[MetaConfigStructureBoundary]` the pin is past gets the bound services force-patched. | The lowest allowed version among the subscribers, at most the server's current one. | From pin. | Safe with caveat: observers on other branches replay under the executed configs — see [Config-Dependent Mutations on Shared Entities](#config-dependent-mutations-on-shared-entities). |
 | `Global` | Open subscribe gated on `IsClientConfigCompatible`. | **Never pinned** — every call resolves freshly from `IConfigVersionResolver.CurrentClientVersion`. The provider throws if the state has configs and the resolver isn't configured. | Always under `CurrentClientVersion`-resolved version, regardless of the caller's own version. | **Unsafe for config-reading bodies** — build error `SHMETA_OPT_GLOBAL` when the service declares a config (see below). |
 
-The pin is *runtime grain state*, not persisted on `EntityGrainState`. It is dropped when the last subscriber leaves (and with the activation) — the next first-subscriber re-establishes it from scratch, naturally picking up newer configs and migrating state forward via `[MetaStateVersion]` thresholds.
+`Global` does not wait for anybody: when the server moves to a release with a `Breaking` step, clients that have not updated lose the entity at once. A clan or a chat that should wait for its members has to be `Shared`.
 
-**Cold calls into a Private or Shared entity** (no active subscriber, no pin) resolve under the caller's version; a server-originated one under the version of the player who left last, so that it does not migrate the state past what their build reads. `IConfigVersionResolver.CurrentClientVersion` is used when nobody has been subscribed yet, or when that build could not open the entity any more (its config is not published, or the state has passed a `Breaking` step). A config provider reports a missing version with an `InvalidOperationException`; any other failure of it fails the call. With none of these available the call fails with an error naming the missing resolver.
+#### Which client version an entity runs under
 
-- Another version can be passed to the server API explicitly: `GetServerApi<IService>(entityId, "2.0.0")`.
-- `Context.CallerClientVersion` is the version found this way. On calls to other entities each of them finds its own.
-- A call made by a client, or on an entity with players subscribed, takes its version along to other entities: a gift from a player on a newer build runs under **that** build and can migrate the entity of an offline receiver.
-- The version is kept in the [subscriber record](#subscriber-store) (since 0.57.0). An entity whose record was written before, or was lost, has none until its player comes back.
+The version decides the config branch and how far the state migrates. A migration cannot be undone, so the entity decides, not whoever happens to call it.
+
+| Entity | Situation | It runs under |
+|---|---|---|
+| Has an owner | the owner opens or calls it | the version of their client |
+| | a visitor, a gift, a `Query`, server code | the version the owner connected with last |
+| | that version is retired, or the owner never connected | the server's current version |
+| | the owner comes back updated while visitors are there | the owner's new version; the visitors reload |
+| `Shared` | clients of several versions are subscribed | the lowest of them that is still allowed |
+| | the last client on that version leaves, or a newer one joins and nobody holds it | the next lowest, or the server's current one when only retired clients are left; everybody subscribed reloads |
+| | nobody is there, a call arrives | the version it last ran under, or the server's current one if that is retired |
+| | nobody is there, a client opens it | the client's version, if it is still allowed |
+| | a client's call created it, nobody has opened it yet | that client's version, so that they can open it |
+| | only server code has ever called it | the server's current version |
+| | a client is newer than the server's current version | the server's current version |
+| `Global` | always | the server's current version |
+
+*Retired* means below the minimum client version ([Client Version Enforcement](#client-version-enforcement)); *the server's current version* is `IConfigVersionResolver.CurrentClientVersion`. Only major and minor count: a patch moves nobody.
+
+**The owner** of an `OwnerOnly` or `UserOwned` entity is the player with the same id. For another `Private` entity name them in the service implementation, on exactly one service of the state:
+
+```csharp
+public string? GetOwnerPlayerId() => State.OwnerId;
+```
+
+A method of that name in another shape (`static`, returning a `Task`, hidden behind an interface) fails the server build; a `private` one is not seen and does not count. Without the method the entity id is taken for the owner if a player with that id has ever connected; otherwise the entity follows the rules of a shared one, except for the limit at the server's current version. `null` or an empty string: no owner yet.
+
+**What the players see.** A reload is a new subscription with a fresh snapshot. A client that cannot read the new state (a `Breaking` step) gets `IncompatibleFeatureException` when it subscribes again, or opens the entity later: show "update the game to open the clan". After a move the entity waits up to a minute for everybody to come back before it moves further.
+
+**Server code:**
+
+- `GetServerApi<IService>(entityId, "2.0.0")` runs the call under that version, whatever the entity's own is. With somebody subscribed the pin wins.
+- `GetServerApi<IService>(entityId, allowForcedMigration: true)` lets a `[MinStateVersion(N)]` method migrate an entity whose players have not updated. After a `Breaking` step they are shut out of it until they update.
+- In a server call `Context.CallerClientVersion` is the version the entity runs under. On calls to other entities each of them finds its own.
+
+**Good to know:**
+
+- Raising the minimum version does not disconnect anybody. Players who are online stay, but no longer hold an entity on their version: a shared one moves with the next join or leave, their own when they open it again. After a `Breaking` step they are asked to update there.
+- Silos have to know the minimum version. Set it through `IVersionPolicyGrain` (or `IConfigAdminGrain`); one that is set only in the `MetaTransportOptions` of a separate gateway is not seen by them.
+- The version a shared entity last ran under is kept in the [subscriber record](#subscriber-store).
+- A config provider reports a missing version with an `InvalidOperationException`; the entity then runs under the server's version. Any other failure fails the call, and so does a version newer than this silo's current one, in the middle of a rolling deploy: such a call can be repeated.
 
 **Why `Optimistic` is unsafe on `[EntityScope(Global)]`:** the server normalizes to `CurrentClientVersion` for dispatch, so a client on a different config version runs its local-first optimistic pass under a different config branch than the server — a method that reads config desyncs. Use `Server` / `ServerPatch` / `ServerReplace` / `Query` / `Signal` / `LocalQuery` on Global entities.
 
@@ -1371,6 +1402,8 @@ Server code that is not itself running inside a meta call — admin tooling, fra
 ```csharp
 await grainFactory.GetServerApi<IProfileService>(playerId).AddResourcesAsync("gold", 500);
 ```
+
+Optional arguments: a client version to run the call under, and `allowForcedMigration` for a method that needs a newer schema than the players have reached. See [Which client version an entity runs under](#which-client-version-an-entity-runs-under).
 
 It routes through `IEntityGrainBase.HandleCallFromEntityAsync`, the same server-internal entry cross-entity calls use, so the call is an ordinary dispatch — replay recording, broadcast to every subscriber, persistence and sequence advance all happen, and a connected player sees the effect immediately. The entity needs no active subscriber: a cold entity activates, runs its migration ladder and persists.
 
@@ -3806,6 +3839,8 @@ public bool IsAuthorized(string playerId)
 }
 ```
 
+An entity that belongs to one player but has an id of its own should also declare `public string? GetOwnerPlayerId()`: it decides [whose client version the entity follows](#which-client-version-an-entity-runs-under), not who may subscribe.
+
 ---
 
 ## 14. Persistence Configuration
@@ -4109,14 +4144,14 @@ builder.Host.UseSerilog((ctx, config) => config
 
 ```xml
 <ItemGroup>
-  <PackageReference Include="CoreGame.SharedMeta.Core" Version="0.56.0" />
-  <PackageReference Include="CoreGame.SharedMeta.Client" Version="0.56.0" />
-  <PackageReference Include="CoreGame.SharedMeta.Serialization.MemoryPack" Version="0.56.0" />
-  <PackageReference Include="CoreGame.SharedMeta.Transport.SignalR.Client" Version="0.56.0" />
-  <PackageReference Include="CoreGame.SharedMeta.Generator" Version="0.56.0"
+  <PackageReference Include="CoreGame.SharedMeta.Core" Version="0.57.0" />
+  <PackageReference Include="CoreGame.SharedMeta.Client" Version="0.57.0" />
+  <PackageReference Include="CoreGame.SharedMeta.Serialization.MemoryPack" Version="0.57.0" />
+  <PackageReference Include="CoreGame.SharedMeta.Transport.SignalR.Client" Version="0.57.0" />
+  <PackageReference Include="CoreGame.SharedMeta.Generator" Version="0.57.0"
                     PrivateAssets="all" OutputItemType="analyzer" />
   <!-- Optional: MessagePack protocol for SignalR (better performance) -->
-  <!-- <PackageReference Include="CoreGame.SharedMeta.Transport.SignalR.MessagePack" Version="0.56.0" /> -->
+  <!-- <PackageReference Include="CoreGame.SharedMeta.Transport.SignalR.MessagePack" Version="0.57.0" /> -->
 </ItemGroup>
 ```
 
@@ -5149,7 +5184,7 @@ The runtime ignores the attribute. It is purely a marker for downstream tooling.
 | `[MetaInit]` | Method | State initialization/migration. One- or two-arg form: `Init(int version)` or `Init(int version, int target)` |
 | `[MetaStateVersion(N, "M.m", typeof(TConfig))]` | Class (state) | Schema migration breakpoint — schema N requires `TConfig >= M.m`. Multiple per state form an AND gate. (0.19.0+) |
 | `[NoMigrate]` | Method | Skip lazy migration; pin each gated config to its schema-floor branch. (0.19.0+) |
-| `[MinStateVersion(N)]` | Method | Cap migration target at schema N for this method. (0.19.0+) |
+| `[MinStateVersion(N)]` | Method | The method never runs below schema N; refused when the entity cannot be migrated that far. (0.19.0+; a guarantee since 0.57.0) |
 | `[MetaConfig]` | Class | Marks a class as static game configuration |
 | `[ServiceConfig(typeof(TConfig), "Name")]` | Interface | Independently-versioned config, repeatable, all symmetric (no privileged "primary") — resolves synchronously in every execution mode; the only way to bind a config. (0.33.0+) |
 | `[MetaConfigVersion(Client = …, Config = …)]` | Class (config) | Per-client config branch routing rule. Pattern grammar: literal / `x` capture / `N+` range / `*` wildcard. Multiple per class. (0.19.0+) |
@@ -5743,7 +5778,7 @@ var success = await api.PurchaseAsync("sword", 100);
 
 ### AI Agent Automation
 
-The entire workflow — defining states, service interfaces, implementations, and server/client configuration — can be automated using AI code assistants like Claude Code. Give the assistant `SharedMeta-AI.md` from the package: it describes the framework, the generated code and the conventions.
+The entire workflow — defining states, service interfaces, implementations, and server/client configuration — can be automated using AI code assistants like Claude Code. Give the assistant `SharedMeta-AI.md` from the package: it describes the framework, the generated code and the conventions. The folder [`skills/`](https://github.com/CoreGameIO/SharedMeta/tree/main/skills) of the repository has instructions for typical tasks, such as a release with a smooth migration, to copy into your project.
 
 ### Quick Reference Checklists
 

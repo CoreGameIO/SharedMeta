@@ -92,7 +92,24 @@ public class ServiceGrainStorageFailureTests
     {
         var grain = _grains.GetGrain<IPlayerVersionGrain>(_key);
         return AssertRepeatableAsync(grain, "playerVersion",
-            () => grain.RecordClientVersionAsync("2.1.0"), grain.GetMaxClientVersionAsync, before: null, after: "2.1");
+            () => grain.RecordClientVersionAsync("2.1.0"), grain.GetMaxClientVersionAsync, before: null, after: "2.1.0");
+    }
+
+    /// <summary>The entities of the player run under it, so the patch counts too; the gate compares Major.Minor only.</summary>
+    [Fact(Timeout = 30_000)]
+    public async Task PlayerVersion_KeepsTheHighestPatchOfTheHighestBranch()
+    {
+        var grain = _grains.GetGrain<IPlayerVersionGrain>(_key);
+
+        foreach (var (version, accepted, kept) in new[]
+        {
+            ("2.1.3", true, "2.1.3"), ("2.1.1", true, "2.1.3"), ("2.1.10", true, "2.1.10"),
+            ("2.0.99", false, "2.1.10"), ("2.2.0", true, "2.2.0"), ("dev", true, "2.2.0"),
+        })
+        {
+            Assert.Equal(accepted, (await grain.RecordClientVersionAsync(version)).Accepted);
+            Assert.Equal(kept, await grain.GetMaxClientVersionAsync());
+        }
     }
 
     [Fact(Timeout = 30_000)]

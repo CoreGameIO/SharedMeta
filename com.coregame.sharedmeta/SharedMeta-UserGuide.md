@@ -6,28 +6,28 @@ Quick-start reference for projects using the SharedMeta framework.
 
 ### NuGet Packages
 
-Use one version for all `CoreGame.SharedMeta.*` packages (examples below show 0.56.0).
+Use one version for all `CoreGame.SharedMeta.*` packages (examples below show 0.57.0).
 
 Shared project (game logic):
 ```xml
-<PackageReference Include="CoreGame.SharedMeta.Core" Version="0.56.0" />
-<PackageReference Include="CoreGame.SharedMeta.Generator" Version="0.56.0" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
+<PackageReference Include="CoreGame.SharedMeta.Core" Version="0.57.0" />
+<PackageReference Include="CoreGame.SharedMeta.Generator" Version="0.57.0" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
 ```
 
 Server project:
 ```xml
-<PackageReference Include="CoreGame.SharedMeta.Server" Version="0.56.0" />
-<PackageReference Include="CoreGame.SharedMeta.Server.Core" Version="0.56.0" />
-<PackageReference Include="CoreGame.SharedMeta.Orleans" Version="0.56.0" />
-<PackageReference Include="CoreGame.SharedMeta.Transport.SignalR" Version="0.56.0" />
-<PackageReference Include="CoreGame.SharedMeta.Serialization.MemoryPack" Version="0.56.0" />
+<PackageReference Include="CoreGame.SharedMeta.Server" Version="0.57.0" />
+<PackageReference Include="CoreGame.SharedMeta.Server.Core" Version="0.57.0" />
+<PackageReference Include="CoreGame.SharedMeta.Orleans" Version="0.57.0" />
+<PackageReference Include="CoreGame.SharedMeta.Transport.SignalR" Version="0.57.0" />
+<PackageReference Include="CoreGame.SharedMeta.Serialization.MemoryPack" Version="0.57.0" />
 ```
 
 Client project (.NET console, Godot) — client-only transport packages, no ASP.NET Core / Orleans:
 ```xml
-<PackageReference Include="CoreGame.SharedMeta.Client" Version="0.56.0" />
-<PackageReference Include="CoreGame.SharedMeta.Transport.SignalR.Client" Version="0.56.0" />
-<PackageReference Include="CoreGame.SharedMeta.Serialization.MemoryPack" Version="0.56.0" />
+<PackageReference Include="CoreGame.SharedMeta.Client" Version="0.57.0" />
+<PackageReference Include="CoreGame.SharedMeta.Transport.SignalR.Client" Version="0.57.0" />
+<PackageReference Include="CoreGame.SharedMeta.Serialization.MemoryPack" Version="0.57.0" />
 ```
 
 ### Unity (UPM)
@@ -503,12 +503,12 @@ Declare on a state class that schema N requires config ≥ X:
 public partial class ProfileState : ISharedState { … }
 ```
 
-Migration is **client-aware** — a 1.x client connecting to a fresh entity gets schema 1. A 2.x client creating a fresh entity gets it directly at schema 2; reaching an existing schema-1 entity, it triggers the 1→2 step. Both run under the 2.x client's own config. While a session holds a config pin, a newer joiner does not migrate it. For a step declared `Breaking = true`, the per-entity `IsClientConfigCompatible` gate rejects subscribes from clients whose config branch can't satisfy the entity's persisted schema; non-breaking steps let them in.
+Migration is **client-aware** — a 1.x client connecting to a fresh entity gets schema 1. A 2.x client creating a fresh entity gets it directly at schema 2. An existing entity migrates when its owner updates; a shared one when nobody on an old build is subscribed any more. Gifts, visits and server calls do not migrate the entity of a player who has not updated. The rules in full: [Which client version an entity runs under](https://github.com/CoreGameIO/SharedMeta/blob/main/docs/GUIDE.md#which-client-version-an-entity-runs-under). For a step declared `Breaking = true`, the per-entity `IsClientConfigCompatible` gate rejects subscribes from clients whose config branch can't satisfy the entity's persisted schema; non-breaking steps let them in.
 
 #### Per-method controls
 
-- **`[NoMigrate]`** — skip lazy migration; each gated config runs at the highest branch not requiring migration past the entity's schema. Use for cross-entity "administrative" calls (gift sending) so the recipient isn't force-upgraded.
-- **`[MinStateVersion(N)]`** — cap migration target at schema N for this method.
+- **`[NoMigrate]`** — skip lazy migration; each gated config runs at the highest branch not requiring migration past the entity's schema. Use for methods that work on any schema.
+- **`[MinStateVersion(N)]`** — the method never runs below schema N; the call is refused when the players of the entity have not updated. `GetServerApi<IService>(id, allowForcedMigration: true)` migrates anyway (administrative code).
 
 ```csharp
 [MetaMethod(Mode = ExecutionMode.Server)]
@@ -540,19 +540,21 @@ Declare the sharing model of an entity on its state class. Default (no attribute
 public partial class PlayerProfile : ISharedState { … }
 
 [SharedState]
-[EntityScope(EntityScope.Shared)]    // PvP match, party, raid
-public partial class PvpMatch : ISharedState { … }
+[EntityScope(EntityScope.Shared)]    // clan, chat, PvP match, party, raid
+public partial class Clan : ISharedState { … }
 
 [SharedState]
-[EntityScope(EntityScope.Global)]    // clan, leaderboard, global PvP
-public partial class Clan : ISharedState { … }
+[EntityScope(EntityScope.Global)]    // leaderboard, world event
+public partial class Leaderboard : ISharedState { … }
 ```
 
 | Scope | Subscribers | Config-version pin | Optimistic? |
 |---|---|---|---|
-| `Private` | Owner only (others may cross-entity-call without subscribing) | Established on owner's first connect; dropped when the last subscriber leaves | Safe |
-| `Shared` | First subscriber establishes pin; joiners run under it (a joiner below a `[MetaConfigStructureBoundary]` the pin is past is force-patched) | First subscriber's resolved versions | Safe |
+| `Private` | The owner, and whoever the access policy lets in | The owner's version; dropped when the last subscriber leaves | Safe |
+| `Shared` | Any number (a joiner below a `[MetaConfigStructureBoundary]` the pin is past is force-patched) | The lowest allowed version among the subscribers | Safe |
 | `Global` | Open subscribe gated on schema compatibility | **Never pinned** — always `IConfigVersionResolver.CurrentClientVersion`-resolved | Not safe for config-reading bodies — use Server / ServerPatch. With a declared config, `Optimistic` (the default) is a build error `SHMETA_OPT_GLOBAL`; opt out with `[MetaMethod(AllowOptimisticOnGlobal = true)]` for bodies that don't read config |
+
+A `Private` entity whose id is not the player's id (a farm friends can visit) names its owner in the service implementation: `public string? GetOwnerPlayerId() => State.OwnerId;`.
 
 Set up `MetaClientOptions.ClientAppVersion` on the client so server-side resolution can route per-client config branches:
 

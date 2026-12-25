@@ -66,6 +66,7 @@ public class EntityScopeAdvancedTests
     [Fact(Timeout = 90_000)]
     public async Task Shared_GrainDeactivation_RePinsOnNextFirstSubscriber()
     {
+        using var current = _fixture.UseCurrentClientVersion("2.0.0");
         var entityId = UniqueId("scope-share-life-");
         var aId = UniqueId("a-");
         var bId = UniqueId("b-");
@@ -125,6 +126,7 @@ public class EntityScopeAdvancedTests
     [Fact(Timeout = 60_000)]
     public async Task Shared_AllSubscribersLeave_PinDropsAndRePinsOnNextSubscriber()
     {
+        using var current = _fixture.UseCurrentClientVersion("2.0.0");
         var entityId = UniqueId("scope-share-unsub-");
         var aId = UniqueId("a-");
         var bId = UniqueId("b-");

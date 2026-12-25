@@ -271,15 +271,15 @@ public class ServiceConfigMigrationTests
         Assert.Equal(0, await StoredValueAsync(receiver));
     }
 
-    /// <summary>A client that names no version runs under the server's, and so do the calls after it has left.</summary>
+    /// <summary>A client that names no version says nothing about the player: they are known by the version they named before.</summary>
     [Fact(Timeout = 60_000)]
-    public async Task ServerCall_WhenTheLastPlayerNamedNoVersion_RunsUnderTheServersVersion()
+    public async Task ServerCall_AfterAVisitThatNamedNoVersion_RunsUnderTheVersionNamedBefore()
     {
         var entityId = UniqueId("scm-left-unnamed-");
         await VisitAsync(entityId, "0.5.0");
         await VisitAsync(entityId, "");
 
-        Assert.Equal("1.0", await ServerApi(entityId).GetConfigBranchAsync());
+        Assert.Equal("0.5", await ServerApi(entityId).GetConfigBranchAsync());
     }
 
     /// <summary>Service code sees the version its configs were resolved for.</summary>

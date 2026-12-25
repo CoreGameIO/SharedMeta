@@ -1335,7 +1335,7 @@ namespace SharedMeta.Server.Core.Session
         public async Task NotifySubscriptionRevokedAsync(string entityId, string stateTypeName)
         {
             if (!await ForgetEntityAsync(entityId, stateTypeName)) return;
-            _logger.LogWarning(
+            _logger.LogInformation(
                 "[SessionManager:{Player}] Entity {EntityId} revoked this subscription; the client re-subscribes",
                 _playerId, entityId);
 

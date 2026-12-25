@@ -1297,13 +1297,12 @@ namespace SharedMeta.Client
                     // crossed while the client was away force-patches or rejects services now.
                     connection.Network.EntityCapabilities = v.AugmentedCapabilities;
 
-                    if (v.Status == Core.Transport.SubscriptionStatus.Continued)
-                        continue; // server confirmed our state view; nothing else to apply
-
-                    if (v.StateBytes is not { Length: > 0 })
+                    // Our state may be confirmed while the entity runs under another version by now.
+                    var continued = v.Status == Core.Transport.SubscriptionStatus.Continued;
+                    if (!continued && v.StateBytes is not { Length: > 0 })
                         continue; // Refreshed without bytes — malformed, skip
 
-                    refreshed.Add((connection, v));
+                    if (!continued) refreshed.Add((connection, v));
                     var refresh = RefreshConfigs(connection, v.ConfigVersions);
                     if (refresh != null) configRefreshes.Add(refresh);
                 }

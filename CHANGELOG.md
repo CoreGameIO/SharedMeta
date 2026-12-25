@@ -1,8 +1,8 @@
 # Changelog
 
-## [Unreleased]
+## [0.57.0] - 2026-12-25
 
-Rebuild Shared and Server projects.
+An entity runs under the client version of its owner or its members, whoever calls it, so a release can migrate players gradually. Closes two security holes and fixes a large number of defects found in an audit of the codebase. Read Changed before you update. Rebuild Shared and Server projects.
 
 ### Security
 
@@ -10,8 +10,20 @@ Rebuild Shared and Server projects.
 - Query, Signal and LocalQuery methods sent as an ordinary RPC are refused; a Query sent that way skipped its `[RequirePermission]`.
 - `POST /login` refuses a `deviceId` that is a platform key (`steam:<id>`, `google:<id>`, `apple:<id>` or the prefix of a registered validator). With a public SteamID64 anyone could log in as that player.
 
+### Added
+
+- `public string? GetOwnerPlayerId()` in a service implementation names the player a `Private` entity belongs to, when its id is not the player's. A static or async one fails the build.
+- `GetServerApi<T>(id, allowForcedMigration: true)`: administrative code may migrate an entity whose players have not updated.
+- `skills/` in the repository: instructions for AI assistants to copy into a game project. The first one covers a release with a smooth migration.
+
 ### Changed
 
+- **The entity decides which client version it runs under, not whoever calls or subscribes first** (guide: "Which client version an entity runs under"):
+  - an entity with an owner follows the owner's client. A gift, a query or a visit from a newer build no longer migrates it; before, a `Breaking` step locked the owner out;
+  - a `Shared` entity runs under the lowest allowed version of its subscribers and moves on as soon as nobody holds it, not when everybody has left. It does not go past the server's current version;
+  - an entity whose version is below the minimum migrates to the server's current one.
+- **Breaking:** `[MinStateVersion(N)]` is a guarantee: the method is refused with `MetaStateVersionException` below schema N. It used to run on the old schema.
+- The guide named a clan as an example of `Global`. A clan that should wait for its members is `Shared`.
 - `ConnectionStatus.Connected` is raised for every session the client opens, the first one and after `RestartSessionAsync` included. If you open the game on it, check the detail for `"Session restarted"`.
 - `WaitingForNetwork` is raised again when the connection drops during a probe.
 - Optimistic and CrossOptimistic calls: `[Tracked]` events and `OnStateMutated` are raised after the call is sent, `OnStateMutated` once per call (it was raised for the body and again for the triggers). A handler that throws is logged and no longer fails the call.
@@ -70,7 +82,10 @@ Rebuild Shared and Server projects.
 - Standalone inspector: `list_sessions` says that it needs a silo instead of returning an empty list; the command line wins over environment variables.
 - Inspector viewer: failed calls with their chain across entities, and the capture level for them.
 - `PatchableList<T>.RemoveAll` returns the number of removed elements, as `List<T>` does.
-- A server call (`GetServerApi`, a call without a client through another entity) on the entity of a player who has left ran under the server's client version and could migrate the state past what the player's build reads. It runs under the version of the player who left last, kept in the subscriber record (`EntitySubscribersState.LastSubscriberVersion`, a new optional field).
+- A server call on the entity of a player who has left ran under the server's client version and could migrate the state past what the player's build reads.
+- Client: it could hang for good when a config had to be downloaded for a replay while another entity was being opened.
+- Client: after a resume without a snapshot it kept its old configs, though the entity could run under others by then.
+- `[MetaInit]` saw the client version of the previous call in `Context.CallerClientVersion`.
 - `Context.CallerClientVersion` was `null` in a server call on an entity without players, and on a Global entity the version of some subscriber. It is the server's client version there.
 - The directory of config versions kept calling silos that were gone. An observer that has not repeated `SubscribeAsync` for 5 minutes is now forgotten; `BroadcastingConfigProvider` repeats it every minute.
 - A config version that has gone from the registry was still offered as the latest patch if the notice about it was lost.
@@ -89,6 +104,12 @@ Rebuild Shared and Server projects.
 - The text of a desync report was not valid JSON for a dictionary cleared and refilled in one call.
 - `MetaTokenManager`: a `proactiveSkew` above 5 minutes had no effect. A token shorter than the skew is renewed after half of its life.
 - Client meter `sharedmeta.client.connection.state.transition` counts background reconnects, with the states `reconnecting`, `reconnected` and `waiting_for_network`.
+
+### Compatibility
+
+- Clients built with 0.56 work with a 0.57 server; new wire and storage fields are optional.
+- While 0.56 and 0.57 silos run together, an entity on a 0.56 silo still takes the version of its caller or first subscriber. Finish the rollout before you raise the current client version.
+- The version a shared entity runs under is recorded from 0.57 on. Until players have opened such an entity once, a server call migrates it to the server's current version, as in 0.56. Do not combine this update with a `Breaking` schema step.
 
 ## [0.56.0] - 2026-12-23
 

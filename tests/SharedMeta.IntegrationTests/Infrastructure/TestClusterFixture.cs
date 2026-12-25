@@ -94,6 +94,27 @@ public class TestClusterFixture : IAsyncLifetime
     public IDisposable UseMaxStallDuration(TimeSpan limit)
         => new OptionScope<SessionManagerOptions, TimeSpan>(SiloConfigurator.SessionOptions, o => o.MaxStallDuration, (o, v) => o.MaxStallDuration = v, limit);
 
+    /// <summary>Retires every client version below <paramref name="version"/>, until disposed.</summary>
+    public async Task<IAsyncDisposable> UseMinClientVersionAsync(string version)
+    {
+        var policy = GrainFactory.GetGrain<IVersionPolicyGrain>("global");
+        await policy.SetMinClientVersionAsync(version);
+        return new AsyncScope(() => policy.SetMinClientVersionAsync(null));
+    }
+
+    /// <summary>The client version the server counts as current, until disposed.</summary>
+    public IDisposable UseCurrentClientVersion(string version)
+    {
+        var resolver = TestServerConfiguration.ConfigVersionResolver;
+        var scope = new OptionScope<TestConfigVersionResolver, string>([resolver], r => r.CurrentClientVersion, (r, v) => r.CurrentClientVersion = v, version);
+        return scope;
+    }
+
+    private sealed class AsyncScope(Func<Task> end) : IAsyncDisposable
+    {
+        public async ValueTask DisposeAsync() => await end();
+    }
+
     private sealed class OptionScope<TOptions, TValue> : IDisposable
     {
         private readonly List<(TOptions Options, TValue Value)> _before = new();
@@ -267,6 +288,13 @@ public class TestClusterFixture : IAsyncLifetime
 
                     // The config registry behind IConfigAdminGrain.
                     SharedMeta.Orleans.Config.ConfigVersioningExtensions.AddSharedMetaConfigVersioning(services);
+
+                    // Reads the bounds from the grain every time, so a test that raises the minimum
+                    // sees it at once.
+                    services.AddSingleton(sp => new ClientVersionPolicy(grainFactory: sp.GetRequiredService<IGrainFactory>())
+                    {
+                        RefreshInterval = TimeSpan.Zero,
+                    });
 
                     // Configure test meta services
                     services.ConfigureTestMeta();

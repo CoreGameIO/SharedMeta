@@ -46,38 +46,31 @@ namespace SharedMeta.Core
     public enum EntityScope
     {
         /// <summary>
-        /// Single-owner entity — typically the player's profile or a player-owned activity
-        /// (e.g. solo expedition). Only the owner subscribes; other players may issue calls
-        /// (e.g. send a gift) without subscribing.
+        /// Belongs to one player — the profile, a solo expedition, a farm that friends may visit. Who may
+        /// subscribe is decided by the <see cref="EntityAccessPolicy"/>.
         ///
-        /// Config-version pin is established on the owner's subscribe and lives in grain
-        /// memory for the active session. State migrates forward via <c>[MetaStateVersion]</c>
-        /// thresholds when the subscriber's resolved config requires a higher schema.
-        /// When the grain deactivates (no active subscribers + idle TTL) the pin is dropped;
-        /// next activation re-establishes it from the next subscribe.
-        ///
-        /// Cold calls into a deactivated Private entity (no active subscriber) fall back to
-        /// project policy via <c>IConfigVersionResolver</c>.
+        /// The entity runs under the client version of its owner, whoever calls or visits it, and under
+        /// the server's current version once the owner's is no longer allowed. The owner is the player with
+        /// the entity's id; a service implementation names another one with
+        /// <c>public string? GetOwnerPlayerId()</c>.
         /// </summary>
         Private = 0,
 
         /// <summary>
-        /// Multi-player session entity — e.g. a PvP match, a co-op raid, an ephemeral party.
-        /// The first subscriber establishes the config-version pin for the duration of the
-        /// active session; every call runs under it. Joiners on any version are admitted:
-        /// configs evolve additively, and where a <c>[MetaConfigStructureBoundary]</c> lies
-        /// between a joiner's version and the pin, that joiner takes the affected services as
-        /// server patches instead of replaying them. The admissible client range is enforced
-        /// at the transport (<c>MinClientVersion</c> / <c>MaxClientVersion</c>).
+        /// Belongs to several players — a clan, a chat, a PvP match, a party. While somebody is
+        /// subscribed it runs under the lowest allowed client version among them, and moves on when nobody
+        /// holds that version any more. With nobody subscribed it keeps the version it last ran under while
+        /// that one is allowed. It does not go past the server's current version.
         ///
-        /// When all subscribers leave and the grain deactivates, the pin is dropped. The next
-        /// session naturally picks up newer versions and migrates state via
-        /// <c>[MetaStateVersion]</c> thresholds.
+        /// Joiners on any version are admitted unless a <c>Breaking</c> schema step excludes them: where a
+        /// <c>[MetaConfigStructureBoundary]</c> lies between a joiner's version and the entity's, that joiner
+        /// takes the affected services as server patches instead of replaying them.
         /// </summary>
         Shared = 1,
 
         /// <summary>
-        /// Global / shared-world entity — e.g. a clan, a leaderboard, a global PvP arena.
+        /// Shared-world entity — e.g. a leaderboard, a world event. It does not wait for its clients: a
+        /// <c>Breaking</c> step shuts out everybody who has not updated as soon as the server moves on.
         /// No per-session pin; the entity always operates under the versions resolved from
         /// <c>IConfigVersionResolver.CurrentClientVersion</c>; a subscriber is rejected only when
         /// a <c>Breaking</c> schema step needs a config branch it cannot resolve. After a rollout,
@@ -781,14 +774,15 @@ namespace SharedMeta.Core
     }
 
     /// <summary>
-    /// Caps lazy schema migration for this method. If the entity's state schema is below
-    /// <see cref="StateVersion"/>, the framework migrates only up to <see cref="StateVersion"/>
-    /// before dispatching — never beyond. If the schema is already at or above
-    /// <see cref="StateVersion"/>, no migration runs (the method may still observe a higher schema).
+    /// The method never runs on a state schema below <see cref="StateVersion"/>. Put it on a method that
+    /// came with a schema step and works with what the step added.
     /// <para>
-    /// Use when a release intentionally raises the floor for a specific operation (e.g. a new
-    /// feature path requires schema ≥ 2) without forcing a full migration to whatever the
-    /// current latest schema is.
+    /// An entity below that schema migrates as for any call, as far as its client version goes. A
+    /// shared entity with nobody subscribed goes on to the server's current version. Where the schema
+    /// still is not reached (a shared entity with a subscriber on an old build, the entity of another
+    /// player who has not updated) the call is refused with <see cref="MetaStateVersionException"/> and
+    /// changes nothing. Server code can migrate the entity anyway: <c>GetServerApi(…,
+    /// allowForcedMigration: true)</c>.
     /// </para>
     /// <para>
     /// Conflicts with <see cref="NoMigrateAttribute"/> on the same method (compile-time error).

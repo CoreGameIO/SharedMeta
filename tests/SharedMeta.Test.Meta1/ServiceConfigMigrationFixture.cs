@@ -60,6 +60,14 @@ namespace SharedMeta.Test.Meta1
         [MetaMethod(Alias = "AskConfigBranch", Mode = ExecutionMode.Server)]
         Task<string> AskConfigBranch(string other);
 
+        /// <summary>Came with schema 2. Returns the schema it ran on.</summary>
+        [MetaMethod(Alias = "UseNewFeature", Mode = ExecutionMode.Server), MinStateVersion(2)]
+        Task<int> UseNewFeature();
+
+        /// <summary>Has this entity call <see cref="UseNewFeature"/> of <paramref name="other"/>.</summary>
+        [MetaMethod(Alias = "UseNewFeatureOf", Mode = ExecutionMode.Server)]
+        Task<int> UseNewFeatureOf(string other);
+
         /// <summary>Leaves the branch and the caller's version a signal sees in <see cref="ServiceConfigMigrationService.SeenBySignal"/>.</summary>
         [MetaMethod(Alias = "NoteConfigBranch", Mode = ExecutionMode.Signal)]
         void NoteConfigBranch(string probe);
@@ -98,6 +106,11 @@ namespace SharedMeta.Test.Meta1
 
         public async Task<string> AskConfigBranch(string other)
             => await GetIServiceConfigMigrationService(other).GetConfigBranchAsync();
+
+        public Task<int> UseNewFeature() => Task.FromResult(S.Value);
+
+        public async Task<int> UseNewFeatureOf(string other)
+            => await GetIServiceConfigMigrationService(other).UseNewFeatureAsync();
 
         public void NoteConfigBranch(string probe)
             => SeenBySignal[probe] = $"{Config.Major}.{Config.Minor} for {Context.CallerClientVersion}";

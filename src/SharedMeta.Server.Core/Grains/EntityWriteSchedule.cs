@@ -27,6 +27,9 @@ internal sealed class EntityWriteSchedule
     /// </summary>
     public bool IsOwed { get; private set; }
 
+    /// <summary>A migration ran for a call that failed: the store still has the state from before it.</summary>
+    public bool HasUnwrittenMigration => _migrated;
+
     public int CallsSinceWrite { get; private set; }
 
     public void Changed() => IsDirty = true;

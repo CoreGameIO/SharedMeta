@@ -37,6 +37,10 @@ namespace SharedMeta.Generator.Generators
         /// a base class. Null when there is none.
         /// </summary>
         public string? IsAuthorizedDeclaredIn { get; set; }
+        /// <summary>The type that declares the impl's usable <c>GetOwnerPlayerId()</c>, found like the one above.</summary>
+        public string? OwnerDeclaredIn { get; set; }
+        /// <summary>The impl has a <c>GetOwnerPlayerId()</c> that the entity cannot ask.</summary>
+        public bool OwnerMethodUnusable { get; set; }
         public string? MetaInitMethodName { get; set; }
         /// <summary>
         /// Number of parameters on the <c>[MetaInit]</c> method.
@@ -221,6 +225,13 @@ namespace SharedMeta.Generator.Generators
             }
 
             info.IsAuthorizedDeclaredIn = FindIsAuthorized(symbol)?.ContainingType.ToDisplayString();
+            var ownerMethod = FindGetOwnerPlayerId(symbol);
+            if (ownerMethod != null)
+            {
+                info.OwnerMethodUnusable = ownerMethod.DeclaredAccessibility != Accessibility.Public || ownerMethod.IsStatic
+                    || ownerMethod.IsGenericMethod || ownerMethod.ReturnType.SpecialType != SpecialType.System_String;
+                if (!info.OwnerMethodUnusable) info.OwnerDeclaredIn = ownerMethod.ContainingType.ToDisplayString();
+            }
 
             // [MetaInit]: one per service, Task<int> Init(int version) or Init(int version, int target).
             // Anything else would surface as a raw compile error inside the generated provider.
@@ -472,6 +483,43 @@ namespace SharedMeta.Generator.Generators
         }
 
         /// <summary>
+        /// The nearest <c>GetOwnerPlayerId</c> without parameters, whatever its shape: one that hides a
+        /// usable method of a base class counts, and so does an explicit interface implementation.
+        /// </summary>
+        private static IMethodSymbol? FindGetOwnerPlayerId(INamedTypeSymbol impl)
+        {
+            for (INamedTypeSymbol? type = impl; type != null; type = type.BaseType)
+            {
+                var methods = type.GetMembers().OfType<IMethodSymbol>().Where(m => m.Parameters.Length == 0).ToList();
+                var method = methods.FirstOrDefault(m => m.Name == "GetOwnerPlayerId")
+                    ?? methods.FirstOrDefault(m => m.Name.EndsWith(".GetOwnerPlayerId", System.StringComparison.Ordinal));
+                if (method != null) return method;
+            }
+            return null;
+        }
+
+        /// <summary>The service that names the owner of a Private state's entities; other scopes have none.</summary>
+        private static List<ServiceImplInfo> OwnerRulesOf(List<ServiceImplInfo> services)
+            => services.Any(s => s.EntityScopeValue != 0)
+                ? new List<ServiceImplInfo>()
+                : services.Where(s => s.OwnerDeclaredIn != null).GroupBy(s => s.OwnerDeclaredIn).Select(g => g.First()).ToList();
+
+        private static void EmitOwnerErrors(StringBuilder sb, Dictionary<string, List<ServiceImplInfo>> byStateType)
+        {
+            foreach (var state in byStateType)
+            {
+                // The owner of an OwnerOnly or UserOwned entity is its id, and only a Private one has any.
+                if (state.Value.All(s => s.EntityScopeValue == 0 && s.AccessPolicy <= AuthorizedPolicy))
+                    foreach (var service in state.Value.Where(s => s.OwnerMethodUnusable))
+                        sb.AppendLine($"#error SharedMeta: '{service.ImplClassFullName}' has a GetOwnerPlayerId that cannot name the owner of the entity. It has to be 'public string? GetOwnerPlayerId()', an instance method without parameters. Rename it if it means something else.");
+                var rules = OwnerRulesOf(state.Value);
+                if (rules.Count < 2) continue;
+                var impls = string.Join(", ", rules.Select(s => $"'{s.ImplClassFullName}'"));
+                sb.AppendLine($"#error SharedMeta: '{state.Key}' has several different GetOwnerPlayerId methods ({impls}). An entity has one owner, so only one of them would be asked. Keep one.");
+            }
+        }
+
+        /// <summary>
         /// An <c>Authorized</c> state is closed to everybody without <c>IsAuthorized</c>, and only one
         /// is asked: a second, stricter rule would silently not apply. Checked where all services of
         /// the state are visible, in the server project.
@@ -580,6 +628,7 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("// Server-side meta configuration - generated directly in Server project.");
             EmitServerMetaServiceComboErrors(sb, invalidServices);
             EmitAuthorizationErrors(sb, byStateType);
+            EmitOwnerErrors(sb, byStateType);
             sb.AppendLine("#nullable enable");
             sb.AppendLine("using System;");
             sb.AppendLine("using System.Collections.Generic;");
@@ -1176,6 +1225,24 @@ namespace SharedMeta.Generator.Generators
                 }
             }
 
+            if (OwnerRulesOf(services).FirstOrDefault() is { } ownerService)
+            {
+                sb.AppendLine("        public override bool NamesOwner => true;");
+                sb.AppendLine();
+                sb.AppendLine("        public override string? GetOwnerPlayerId()");
+                sb.AppendLine("        {");
+                sb.AppendLine("            SharedMeta.Core.MetaContextAccessor.Current = MetaContext;");
+                sb.AppendLine("            try");
+                sb.AppendLine("            {");
+                sb.AppendLine($"                return (({ownerService.ImplClassFullName})Get{GetBaseName(ownerService.InterfaceName)}()).GetOwnerPlayerId();");
+                sb.AppendLine("            }");
+                sb.AppendLine("            finally");
+                sb.AppendLine("            {");
+                sb.AppendLine("                SharedMeta.Core.MetaContextAccessor.Current = null;");
+                sb.AppendLine("            }");
+                sb.AppendLine("        }");
+            }
+
             sb.AppendLine();
             sb.AppendLine("        protected override object? CreatePatchWrapper(SharedMeta.Core.Patch.PatchNode root)");
             sb.AppendLine("        {");
@@ -1498,7 +1565,6 @@ namespace SharedMeta.Generator.Generators
                         foreach (var field in conds.Select(ConditionProvider).Distinct())
                             providerGuards.Add($"{field} != null");
 
-                        // _migrationCap honours [MinStateVersion(N)] on the dispatched method.
                         // int.MaxValue (default) means uncapped, so the && comparison is a no-op.
                         var capGuard = $"{targetSchema} <= _migrationCap";
                         var guardExpr = providerGuards.Count > 0
@@ -1613,7 +1679,7 @@ namespace SharedMeta.Generator.Generators
                     sb.AppendLine();
 
                     // _migrationCap is honoured by RunInitAsync's per-step guards. int.MaxValue
-                    // means uncapped (default). [MinStateVersion(N)] sets it to N for one call.
+                    // means uncapped (default).
                     sb.AppendLine("        private int _migrationCap = int.MaxValue;");
                     sb.AppendLine();
 

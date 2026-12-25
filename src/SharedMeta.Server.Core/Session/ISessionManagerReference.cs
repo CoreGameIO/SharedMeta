@@ -26,9 +26,9 @@ public interface ISessionManagerReference : IGrainWithStringKey
     Task NotifyEntityDeactivatingAsync(string entityId, string stateTypeName);
 
     /// <summary>
-    /// [OneWay] The entity dropped this player's subscription — an administrator migrated its
-    /// state past the branch its subscribers were admitted on. The session forgets the entity
-    /// and tells the client, which subscribes again through the full compatibility checks.
+    /// [OneWay] The entity dropped this player's subscription: it moved to another client version than
+    /// the one its subscribers were admitted under. The session forgets the entity and tells the
+    /// client, which subscribes again through the full compatibility checks.
     /// </summary>
     [OneWay]
     Task NotifySubscriptionRevokedAsync(string entityId, string stateTypeName);

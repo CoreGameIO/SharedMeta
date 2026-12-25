@@ -99,6 +99,75 @@ public class ServerConfigurationDiagnosticsTests
         Assert.Contains("((GenTest.Room)GetRoom()).IsAuthorized(playerId)", result.File("ServerMetaConfiguration.g.cs"));
     }
 
+    private static string Owned(string implBody, string extra = "", string implBase = "", string scope = "")
+        => Authorized(implBody, extra, implBase).Replace(", AccessPolicy = EntityAccessPolicy.Authorized", "")
+            .Replace("public partial class RoomState", scope + " public partial class RoomState");
+
+    [Theory]
+    [InlineData("public string? GetOwnerPlayerId() => \"p\";", "", "")]
+    [InlineData("", "public abstract class OwnedByPlayer { public string GetOwnerPlayerId() => \"p\"; }", "OwnedByPlayer, ")]
+    public void GetOwnerPlayerId_OwnOrInherited_IsAsked(string body, string extra, string implBase)
+    {
+        var result = RunServer(Owned(body, extra, implBase));
+
+        Assert.True(result.Errors.Count == 0, result.ErrorText);
+        Assert.Contains("((GenTest.Room)GetRoom()).GetOwnerPlayerId()", result.File("ServerMetaConfiguration.g.cs"));
+        Assert.Contains("override bool NamesOwner => true", result.File("ServerMetaConfiguration.g.cs"));
+    }
+
+    [Theory]
+    [InlineData("", "")]
+    [InlineData("public string? GetOwnerPlayerId(int slot) => null;", "")]
+    // Private members of a referenced assembly are not visible to the compiler, so this one cannot be reported.
+    [InlineData("private string? GetOwnerPlayerId() => null;", "")]
+    // A shared entity belongs to nobody.
+    [InlineData("public string? GetOwnerPlayerId() => null;", "[EntityScope(EntityScope.Shared)]")]
+    public void WithoutAUsableGetOwnerPlayerId_NobodyIsAsked(string body, string scope)
+    {
+        var result = RunServer(Owned(body, scope: scope));
+
+        Assert.True(result.Errors.Count == 0, result.ErrorText);
+        Assert.DoesNotContain("NamesOwner", result.File("ServerMetaConfiguration.g.cs"));
+    }
+
+    // Meant to name the owner, and not usable. Ignored, the first visitor on a newer build would migrate the entity.
+    [Theory]
+    [InlineData("protected string? GetOwnerPlayerId() => null;", "", "")]
+    [InlineData("public static string? GetOwnerPlayerId() => null;", "", "")]
+    [InlineData("public Task<string?> GetOwnerPlayerId() => Task.FromResult<string?>(null);", "", "")]
+    [InlineData("string? IOwned.GetOwnerPlayerId() => null;", "public interface IOwned { string? GetOwnerPlayerId(); }", "IOwned, ")]
+    [InlineData("public new int GetOwnerPlayerId() => 0;", "public abstract class OwnedByPlayer { public string GetOwnerPlayerId() => \"p\"; }", "OwnedByPlayer, ")]
+    public void GetOwnerPlayerId_OfAnotherShape_FailsTheBuild(string body, string extra, string implBase)
+    {
+        var result = RunServer(Owned(body, extra, implBase));
+
+        var error = Assert.Single(result.Errors);
+        Assert.Equal("CS1029", error.Id);
+        Assert.Contains("public string? GetOwnerPlayerId()", error.GetMessage());
+    }
+
+    /// <summary>The owner of an OwnerOnly entity is its id: the name is free there.</summary>
+    [Fact]
+    public void GetOwnerPlayerId_OfAnotherShape_OnAnOwnerOnlyState_IsLeftAlone()
+    {
+        var source = Authorized("private string? GetOwnerPlayerId() => null;").Replace("EntityAccessPolicy.Authorized", "EntityAccessPolicy.OwnerOnly");
+        var result = RunServer(source);
+
+        Assert.True(result.Errors.Count == 0, result.ErrorText);
+    }
+
+    [Fact]
+    public void TwoDifferentGetOwnerPlayerId_FailTheBuild()
+    {
+        const string body = "public string? GetOwnerPlayerId() => null;";
+        var result = RunServer(Owned(body, SecondService.Replace("public bool IsAuthorized(string playerId) => false;", body)));
+
+        var error = Assert.Single(result.Errors);
+        Assert.Equal("CS1029", error.Id);
+        Assert.Contains("GenTest.Room", error.GetMessage());
+        Assert.Contains("GenTest.Chat", error.GetMessage());
+    }
+
     private const string PlainService = GenericHeader + """
         namespace GenTest
         {

@@ -93,6 +93,8 @@ public class TestClientSetup : IAsyncDisposable
             new VersionEchoConfigProvider<SharedMeta.Test.Meta1.SharedMigrationConfig>(v => new SharedMeta.Test.Meta1.SharedMigrationConfig { Major = v.Major }));
         _client.Resolver.RegisterConfigProvider(
             new VersionEchoConfigProvider<SharedMeta.Test.Meta1.BoundaryConfig>(v => new SharedMeta.Test.Meta1.BoundaryConfig { Step = v.Major * 10 }));
+        _client.Resolver.RegisterConfigProvider(
+            new VersionEchoConfigProvider<SharedMeta.Test.Meta1.SeasonConfig>(v => new SharedMeta.Test.Meta1.SeasonConfig { Major = v.Major, Minor = v.Minor }));
         // Delayed like a download, so a version first named by the server is not here at once.
         _client.Resolver.RegisterConfigProvider(
             new VersionEchoConfigProvider<SharedMeta.Test.Meta1.ExecutedReplayConfig>(

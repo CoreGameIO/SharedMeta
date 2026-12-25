@@ -87,6 +87,7 @@ public static class TestServerConfiguration
         // 0.33.0 Phase B: [ServiceConfig] schema-floor migration parity fixture.
         services.AddSingleton<IMetaConfigProvider<ServiceConfigMigrationConfig>>(new TestServiceConfigMigrationConfigProvider());
         services.AddSingleton<IMetaConfigProvider<SharedMigrationConfig>>(new TestSharedMigrationConfigProvider());
+        services.AddSingleton<IMetaConfigProvider<SeasonConfig>>(new TestSeasonConfigProvider());
         services.AddSingleton<IMetaConfigProvider<BoundaryConfig>>(new TestBoundaryConfigProvider());
         services.AddSingleton<IMetaConfigProvider<AsyncFloorConfig>>(AsyncFloorProvider);
         services.AddSingleton<IMetaConfigProvider<ExecutedReplayConfig>>(new TestExecutedReplayConfigProvider());
@@ -324,7 +325,27 @@ public class TestSymmetricFixtureShopConfigProvider : IMetaConfigProvider<Symmet
 /// </summary>
 public class TestSymmetricFixtureVaultConfigProvider : IMetaConfigProvider<SymmetricFixtureVaultConfig>
 {
-    public SymmetricFixtureVaultConfig GetConfig(MetaConfigVersion version) => new() { Major = version.Major };
+    /// <summary>The release has not been published for this config yet: its version cannot be resolved.</summary>
+    public static bool Unpublished
+    {
+        get => _unpublished;
+        set
+        {
+            _unpublished = value;
+            Interlocked.Increment(ref _generation);
+        }
+    }
+
+    private static bool _unpublished;
+    private static int _generation;
+
+    public int PublishGeneration => Volatile.Read(ref _generation);
+
+    public SymmetricFixtureVaultConfig GetConfig(MetaConfigVersion version)
+        => Unpublished ? throw new InvalidOperationException("The vault config is not published.") : new() { Major = version.Major };
+
+    MetaConfigVersion IMetaConfigProvider<SymmetricFixtureVaultConfig>.ResolveForClient(string? clientAppVersion, MetaConfigVersionResolver? resolver)
+        => Unpublished ? throw new InvalidOperationException("No published version of the vault config.") : new MetaConfigVersion(1, 0, 0);
 }
 
 /// <summary>
@@ -384,6 +405,11 @@ public class TestServiceConfigMigrationConfigProvider : IMetaConfigProvider<Serv
         version = Published.Where(v => v < bound).DefaultIfEmpty().Max();
         return version != default;
     }
+}
+
+public class TestSeasonConfigProvider : IMetaConfigProvider<SeasonConfig>
+{
+    public SeasonConfig GetConfig(MetaConfigVersion version) => new SeasonConfig { Major = version.Major, Minor = version.Minor };
 }
 
 public class TestBoundaryConfigProvider : IMetaConfigProvider<BoundaryConfig>

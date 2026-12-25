@@ -32,6 +32,9 @@ namespace SharedMeta.Server.Core.Transport
         /// <summary>How long a grain-fetched value is considered fresh. Default: 60 seconds.</summary>
         public static readonly TimeSpan CacheTtl = TimeSpan.FromSeconds(60);
 
+        /// <summary>How long this instance keeps what it read from the grain. <see cref="CacheTtl"/> unless set.</summary>
+        public TimeSpan RefreshInterval { get; init; } = CacheTtl;
+
         private readonly IGrainFactory? _grainFactory;
         private readonly ILogger _logger;
         private readonly string? _staticMinClientVersion;
@@ -90,6 +93,19 @@ namespace SharedMeta.Server.Core.Transport
             return new ClientVersionValidationResult(serverVersion, minClientVersion, maxClientVersion, error);
         }
 
+        /// <summary>
+        /// The version is below the effective minimum: no client of it is let in any more. False for a
+        /// version that cannot be read. One given as <c>Major.Minor</c> is compared by these two only.
+        /// </summary>
+        public async Task<bool> IsRetiredAsync(string? clientVersion)
+        {
+            if (!MetaConfigVersion.TryParseLenient(clientVersion, out var version)) return false;
+            await RefreshIfStaleAsync();
+            if (!ClientVersionBound.TryReadMin(MinClientVersion, out var min)) return false;
+            if (clientVersion!.Split('.').Length < 3) min = new MetaConfigVersion(min.Major, min.Minor);
+            return version < min;
+        }
+
         private async Task RefreshIfStaleAsync()
         {
             if (_grainFactory == null) return;
@@ -103,14 +119,14 @@ namespace SharedMeta.Server.Core.Transport
             }
             catch (Exception ex)
             {
-                _logger.LogWarning(ex, "Client version bounds could not be read — keeping the previous ones for {Ttl}", CacheTtl);
+                _logger.LogWarning(ex, "Client version bounds could not be read — keeping the previous ones for {Ttl}", RefreshInterval);
                 // Grain unavailable (storage not configured, silo starting up, etc.).
                 // Keep existing cached value; the finally block bumps expiry so we retry
-                // in CacheTtl instead of hammering an unavailable grain.
+                // in RefreshInterval instead of hammering an unavailable grain.
             }
             finally
             {
-                Interlocked.Exchange(ref _cacheExpiryTicks, (DateTime.UtcNow + CacheTtl).Ticks);
+                Interlocked.Exchange(ref _cacheExpiryTicks, (DateTime.UtcNow + RefreshInterval).Ticks);
             }
         }
 

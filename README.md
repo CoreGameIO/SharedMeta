@@ -200,7 +200,7 @@ bool owned = api.HasItemSync("sword_01");       // Synchronous read over local s
 - **Layered desync detection** — checks return values, PRNG scroll deltas, results of nested cross-entity calls, and optional field-level **Patch CRC** (`[MetaServiceImpl(..., DeepDesync = true)]`) with `PatchSchema` JSON diff formatting.
 - **Push-based reactive UI** — mark private backing fields with `[Tracked]` to generate public tracking properties and `Tracked{State}.OnChanged` notifications on the client with zero server overhead.
 - **Cross-entity calls, triggers & contracts** — call other entities from shared code via declared dependencies, attach automatic post-call `[Trigger(On = ..., Condition = ...)]` hooks, and receive server-pushed callbacks via `[MetaServiceContract]`.
-- **Config versioning & schema migration** — bind one or multiple independently-versioned configs via `[ServiceConfig(typeof(TConfig), "Name")]`, declare `[MetaConfigStructureBoundary]` to auto-downgrade legacy clients to `ServerPatch`, and migrate persisted state lazily with `[MetaStateVersion]` + `[MetaInit]` or `IStateLoadedHook`.
+- **Config versioning & schema migration** — bind one or multiple independently-versioned configs via `[ServiceConfig(typeof(TConfig), "Name")]`, declare `[MetaConfigStructureBoundary]` to auto-downgrade legacy clients to `ServerPatch`, and migrate persisted state lazily with `[MetaStateVersion]` + `[MetaInit]` or `IStateLoadedHook`. A player's entity migrates when that player updates, a clan when its connected members have.
 - **Pluggable transport & serialization** — SignalR (WebSocket, JSON or native MessagePack protocol), HTTP Long-Polling, BestHTTP / BestHTTP SignalR (Unity incl. WebGL), In-Process (tests), and Mux (multi-player socket multiplexing for load tests). Serializers: MemoryPack and MessagePack.
 - **Session resilience & auth** — session resume with missed-packet replay, request idempotency, opt-in idempotent calls that survive a lost session (applied at most once), single-session supersede, RPCs applied in the order the client sent them, JWT authentication with device/Google/Apple/Steam validators, and `Open` / `Authorized` / `OwnerOnly` / `UserOwned` entity access policies.
 - **Offline play** *(opt-in)* — `Optimistic` and `CrossOptimistic` calls keep working without a network; those marked `Idempotent` are saved on the device and applied exactly once after a reconnect or an app restart, at the time the player made them; cold start from local checkpoints. The server allows it with one setting.
@@ -355,6 +355,7 @@ Download the pre-built archive from [`SharedLibs/RiderPlugin/dist/`](https://git
 - [Framework Guide (`docs/GUIDE.md`)](docs/GUIDE.md) — complete reference covering all execution modes, configs, triggers, transformers, reactive tracking, persistence, auth, telemetry, and testing.
 - [Inspector, MCP & TimeMachine (`docs/INSPECTOR.md`)](docs/INSPECTOR.md) — Web Viewer walkthrough, 17 MCP tools, NATS JetStream multi-silo setup, and dev-server deployment.
 - [Architecture (`docs/ARCHITECTURE.md`)](docs/ARCHITECTURE.md) — layer design and core technical decisions.
+- [Skills (`skills/`)](skills/README.md) — instructions for AI assistants to copy into your game project: a release with a smooth migration.
 - [Changelog (`CHANGELOG.md`)](CHANGELOG.md) — release history and migration notes.
 
 ## Community

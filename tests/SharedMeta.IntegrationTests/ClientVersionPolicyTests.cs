@@ -35,6 +35,24 @@ public class ClientVersionPolicyTests
         Assert.Equal(allowed, (await policy.ValidateAsync(client)).IsAllowed);
     }
 
+    /// <summary>A retired version protects no entity from a migration.</summary>
+    [Theory]
+    [InlineData("1.2.0", "1.1.9", true)]
+    [InlineData("1.2.0", "1.2.0", false)]
+    [InlineData("1.2.5", "1.2.4", true)]
+    // The player's record can be from before the patch was kept.
+    [InlineData("1.2.5", "1.2", false)]
+    [InlineData("1.2.5", "1.1", true)]
+    [InlineData(null, "0.1.0", false)]
+    [InlineData("1.2.0", "dev", false)]
+    [InlineData("1.2.0", null, false)]
+    public async Task IsRetired(string? min, string? client, bool retired)
+        => Assert.Equal(retired, await new ClientVersionPolicy("2.0.0", min).IsRetiredAsync(client));
+
+    [Fact]
+    public async Task IsRetired_FollowsTheStoredMinimum()
+        => Assert.True(await new ClientVersionPolicy("2.0.0", grainFactory: StoredPolicy.Factory(min: "1.2.0", max: null)).IsRetiredAsync("1.1.0"));
+
     [Fact]
     public async Task UnreadableOverride_LeavesTheStaticBoundInForce()
     {

@@ -741,6 +741,7 @@ public sealed class InspectorService
             CallerId = callerId ?? "inspector",
             ServerTimeTicks = DateTime.UtcNow.Ticks,
             CallerClientVersion = callerClientVersion,
+            Options = string.IsNullOrEmpty(callerClientVersion) ? ServerCallOptions.None : ServerCallOptions.ExplicitVersion,
             TraceParent = trace.ToTraceParent(),
         };
 
