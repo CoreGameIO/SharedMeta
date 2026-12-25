@@ -151,12 +151,10 @@ public class ServerOriginatedCallTests
     }
 
     /// <summary>
-    /// A server-originated call runs as the entity's owner, not as the server. The service body
-    /// reads <c>Context.CallerClientVersion</c>, so the subscriber's version must reach it even
-    /// though no client made this call.
+    /// A server-originated call on an entity whose player has left still finds a config to run under.
     /// </summary>
     [Fact(Timeout = 60_000)]
-    public async Task ServerOriginatedCall_RunsUnderOwnerClientVersion()
+    public async Task ServerOriginatedCall_ForAPlayerWhoLeft_ResolvesConfig()
     {
         var entityId = $"srv_owner_{Guid.NewGuid():N}";
         var server = new InProcessServer(_fixture.CreateHandlerFactory());
@@ -168,8 +166,8 @@ public class ServerOriginatedCallTests
         var counter = await resolver.GetServiceAsync<CounterServiceApiClient>(entityId);
         await counter.AddValueAsync(5, 1);
 
-        // Drops the runtime config pin but leaves the persisted subscriber version — the shape an
-        // admin action against an offline player hits.
+        // The shape an admin action against an offline player hits: no pin and no subscriber, so the
+        // call runs under the server's current version.
         var grain = _fixture.GrainFactory.GetGrain<IEntityGrain<CounterState>>(entityId);
         await grain.UnsubscribeAsync("alice");
 

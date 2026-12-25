@@ -6,28 +6,28 @@ Quick-start reference for projects using the SharedMeta framework.
 
 ### NuGet Packages
 
-Use one version for all `CoreGame.SharedMeta.*` packages (examples below show 0.49.0).
+Use one version for all `CoreGame.SharedMeta.*` packages (examples below show 0.56.0).
 
 Shared project (game logic):
 ```xml
-<PackageReference Include="CoreGame.SharedMeta.Core" Version="0.49.0" />
-<PackageReference Include="CoreGame.SharedMeta.Generator" Version="0.49.0" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
+<PackageReference Include="CoreGame.SharedMeta.Core" Version="0.56.0" />
+<PackageReference Include="CoreGame.SharedMeta.Generator" Version="0.56.0" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
 ```
 
 Server project:
 ```xml
-<PackageReference Include="CoreGame.SharedMeta.Server" Version="0.49.0" />
-<PackageReference Include="CoreGame.SharedMeta.Server.Core" Version="0.49.0" />
-<PackageReference Include="CoreGame.SharedMeta.Orleans" Version="0.49.0" />
-<PackageReference Include="CoreGame.SharedMeta.Transport.SignalR" Version="0.49.0" />
-<PackageReference Include="CoreGame.SharedMeta.Serialization.MemoryPack" Version="0.49.0" />
+<PackageReference Include="CoreGame.SharedMeta.Server" Version="0.56.0" />
+<PackageReference Include="CoreGame.SharedMeta.Server.Core" Version="0.56.0" />
+<PackageReference Include="CoreGame.SharedMeta.Orleans" Version="0.56.0" />
+<PackageReference Include="CoreGame.SharedMeta.Transport.SignalR" Version="0.56.0" />
+<PackageReference Include="CoreGame.SharedMeta.Serialization.MemoryPack" Version="0.56.0" />
 ```
 
 Client project (.NET console, Godot) — client-only transport packages, no ASP.NET Core / Orleans:
 ```xml
-<PackageReference Include="CoreGame.SharedMeta.Client" Version="0.49.0" />
-<PackageReference Include="CoreGame.SharedMeta.Transport.SignalR.Client" Version="0.49.0" />
-<PackageReference Include="CoreGame.SharedMeta.Serialization.MemoryPack" Version="0.49.0" />
+<PackageReference Include="CoreGame.SharedMeta.Client" Version="0.56.0" />
+<PackageReference Include="CoreGame.SharedMeta.Transport.SignalR.Client" Version="0.56.0" />
+<PackageReference Include="CoreGame.SharedMeta.Serialization.MemoryPack" Version="0.56.0" />
 ```
 
 ### Unity (UPM)
@@ -528,7 +528,7 @@ builder.Services.AddSingleton(new MetaTransportOptions
 });
 ```
 
-`IPlayerVersionGrain` records the highest version a player has connected with — subsequent connects from a *lower* version are rejected (downgrade prevention).
+`IPlayerVersionGrain` records the highest version a player has connected with — subsequent connects with a lower major or minor version are rejected (downgrade prevention; a lower patch is accepted).
 
 #### Entity Scope (`[EntityScope]`) — 0.21.0+
 
@@ -613,7 +613,7 @@ builder.Services.AddMetaAuth(options =>
     options.RefreshTokenLifetime = TimeSpan.FromDays(30);
 });
 builder.Services.AddSingleton(new MetaTransportOptions { RequireAuthentication = true });
-app.MapMetaAuthEndpoints(); // POST /meta/auth/login
+app.MapMetaAuth("/meta/auth"); // POST /meta/auth/login, …
 ```
 
 ### Identity Validation (0.37.1+)
@@ -1016,8 +1016,8 @@ disables the buttons that need the server.
 
 ## Holding a Service Reference (`MetaRef<T>`, 0.40.0+)
 
-Do **not** cache an API client in a field or a DI singleton. Disconnecting an entity — and the
-session restart that follows a supersede, when the player logs in from another device — disposes
+Do **not** cache an API client in a field or a DI singleton. Disconnecting an entity — and a
+session restart, after a lost session or when the player logs in from another device — disposes
 every API client on that connection, and nothing re-subscribes on its own. The cached instance is
 then dead.
 
@@ -1055,20 +1055,19 @@ To re-subscribe after a connection dies (and to grey out the UI while you do):
 client.ConnectionInvalidated += (entityId, stateType) => { /* re-subscribe */ };
 ```
 
-Если всё же использовать клиента, захваченного до разрыва, **любой изменяющий вызов** бросит
-`ObjectDisposedException` с сервисом, методом и сущностью — включая `Optimistic`, причём до
-локального применения, так что состояние не испортится. Раньше такой вызов проходил молча:
-изменение применялось локально, отправлялось в никуда, а клиент навсегда расходился с сервером.
+If you still use a client captured before the connection died, **every changing call** throws
+`ObjectDisposedException` naming the service, method and entity. `Optimistic` calls throw as well, before
+they change anything locally, so the state stays correct.
 
-Чтения (`LocalQuery`, `{Method}Sync()`) и свойства продолжают работать — они нужны коду очистки
-и восстановления. Значит клиент, который используют только для чтений, так и будет отдавать
-данные, замороженные на момент разрыва. Для этого случая и нужен `MetaRef`.
+Reads (`LocalQuery`, `{Method}Sync()`) and properties keep working: cleanup and recovery code needs them.
+A client used only for reads therefore goes on returning data frozen at the moment of the disconnect. Use
+`MetaRef` for this case.
 
-`GetServiceAsync` / `MetaRef<T>.GetAsync()` к одной сущности можно вызывать параллельно — например,
-из обработчика `MetaConnectedEvent` и из инициализации UI одновременно. Подписка на сервер будет
-одна, а все, кто просит один и тот же тип клиента, получат один экземпляр. Если сущность отключили
-(`DisconnectAsync` или перезапуск сессии), пока подписка ещё идёт, все ожидающие вызовы сразу
-завершатся с `OperationCanceledException`, и в кэше ничего не останется.
+`GetServiceAsync` / `MetaRef<T>.GetAsync()` for one entity may be called concurrently, for example from
+your handler of the connect and from UI initialization. They share one subscribe, and everyone asking for
+the same client type gets the same instance. If the entity is disconnected (`DisconnectAsync` or a session
+restart) while the subscribe is under way, all waiting calls end at once with
+`OperationCanceledException`, and nothing is cached.
 
 ## Execution Modes
 
@@ -1184,7 +1183,7 @@ The build tells you where the patch is coarser than it could be — it is still 
 
 - **SMPATCH002** — a state object reaches code taking the raw type: a helper in a non-`partial` class, another assembly, a raw field. The fix is named in the warning: make the helper class `partial` (its static helpers then get tracked overloads), add a wrapper overload, or mark the parameter `[PatchWhole]` to accept the whole object and silence the warning.
 - **SMPATCH001** — a member type the generator cannot wrap (non-public setter, ref indexer, own API, such as an `EnumArray`). Write a `[PatchAdapter]` for it: a `partial` class deriving `PatchAdapter<T>` exposing the API your services use and calling `MarkChanged()` on writes. See [docs/GUIDE.md § Deep Desync Detection](../docs/GUIDE.md#deep-desync-detection-070), "Opaque types and `[PatchAdapter]`", for an example.
-- **SMPATCH003** — in-place changes the wrapper cannot see at all: a collection of collections, abstract / interface elements, a struct holding a mutable reference, `Queue` / `Stack` / `SortedDictionary`. Assign a new value instead of changing it in place.
+- **SMPATCH003** — in-place changes the wrapper cannot see at all: a collection of collections, abstract / interface elements, a struct holding a mutable reference, `Queue` / `Stack` / `SortedDictionary`, a `[Tracked]` field of a collection or class type. Assign a new value instead of changing it in place.
 - **SMHASH001** — a state type the canonical state hash cannot walk holds a dictionary or set; implement `ICanonicalHashable` on it.
 
 Opt a service out with `[MetaService(PatchTracking = false)]`; force-patch clients are then refused instead of being served an empty patch.
@@ -1252,9 +1251,9 @@ int item = LootRandom.Next(drops.Count);
 float h  = MapGenRandom.NextFloat();
 ```
 
-Same algorithm and seed on server and client — Optimistic/Local methods see identical values both sides. Persisted per-entity, transmitted on subscribe, and caught up on `ServerPatch` / broadcast replay via per-index scroll deltas.
+Same algorithm and seed on server and client — optimistic methods see identical values on both sides. Persisted per-entity, transmitted on subscribe, and caught up on `ServerPatch` / broadcast replay via per-index scroll deltas.
 
-**Reordering `[NamedRandom]` attributes reseeds the affected slots** (positional list) — a deliberate code change, documented because there is no meaningful "previous" random value to preserve.
+**Add new `[NamedRandom]` attributes at the end.** Streams are stored by position: in entities already saved, a reorder swaps them, and an attribute inserted or removed above others shifts them all.
 
 Keep `Context.Random` for the common case of one logical stream; reach for `[NamedRandom]` when mechanics need isolation.
 
@@ -1543,7 +1542,7 @@ Discovery is attribute-driven via `[GeneratedFromMetaMethod]`, which the SharedM
 2. Implement in `[MetaServiceImpl]` class
 3. If using new argument/return types — add `[MemoryPackable, MessagePackObject]` + `[Key(n), MemoryPackOrder(n)]`
 4. Build shared project (generator runs automatically)
-5. On client: use generated `IXServiceApiClient` to call the method
+5. On client: use the generated `{Service}ApiClient` to call the method
 
 ## Checklist: Adding a New Service
 

@@ -14,13 +14,19 @@ namespace SharedMeta.Transport.HttpPolling
 
         private readonly HttpPollingConnectionOptions _options;
         private readonly HttpClient _httpClient;
-        private readonly HttpClient _pollClient;
+        private readonly bool _ownsHttpClient;
 
+        /// <param name="httpClient">
+        /// Sends every request, the polls too; for a proxy, certificates or a test server. It stays the
+        /// caller's: <see cref="Dispose"/> leaves it alone. The timeouts of <paramref name="options"/>
+        /// apply, and its own <see cref="HttpClient.Timeout"/> when that is shorter: keep it above
+        /// <see cref="HttpPollingConnectionOptions.PollTimeout"/>.
+        /// </param>
         public HttpPollingConnection(HttpPollingConnectionOptions options, HttpClient? httpClient = null) : base("HttpPoll")
         {
             _options = options ?? throw new ArgumentNullException(nameof(options));
-            _httpClient = httpClient ?? new HttpClient { Timeout = options.RequestTimeout };
-            _pollClient = new HttpClient { Timeout = options.PollTimeout + TimeSpan.FromSeconds(5) };
+            _ownsHttpClient = httpClient == null;
+            _httpClient = httpClient ?? new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
         }
 
         protected override string? DefaultClientVersion => _options.ClientVersion;
@@ -49,22 +55,33 @@ namespace SharedMeta.Transport.HttpPolling
                 message.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json", "utf-8");
             }
 
-            using var response = await (request.IsPoll ? _pollClient : _httpClient).SendAsync(message, ct);
-            if (response.StatusCode == HttpStatusCode.Gone) throw new GoneException();
-            if (!(request.AcceptsUnauthorized && response.StatusCode == HttpStatusCode.Unauthorized))
-                response.EnsureSuccessStatusCode();
+            var limit = !request.IsPoll ? _options.RequestTimeout
+                : _options.PollTimeout == Timeout.InfiniteTimeSpan ? _options.PollTimeout
+                : _options.PollTimeout + TimeSpan.FromSeconds(5);
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(limit);
+            try
+            {
+                using var response = await _httpClient.SendAsync(message, timeout.Token);
+                if (IsGone((int)response.StatusCode)) throw new GoneException();
+                if (!(request.AcceptsUnauthorized && response.StatusCode == HttpStatusCode.Unauthorized))
+                    response.EnsureSuccessStatusCode();
 
-            var json = await response.Content.ReadAsByteArrayAsync(ct);
-            return json.AsSpan().Trim(" \t\r\n"u8).IsEmpty
-                ? null
-                : (TResponse?)JsonSerializer.Deserialize(json, JsonOptions.GetTypeInfo(typeof(TResponse)));
+                var json = await response.Content.ReadAsByteArrayAsync(timeout.Token);
+                return json.AsSpan().Trim(" \t\r\n"u8).IsEmpty
+                    ? null
+                    : (TResponse?)JsonSerializer.Deserialize(json, JsonOptions.GetTypeInfo(typeof(TResponse)));
+            }
+            catch (OperationCanceledException ex) when (timeout.IsCancellationRequested && !ct.IsCancellationRequested)
+            {
+                throw new TaskCanceledException($"No answer to {request.Path} within {limit.TotalSeconds:0.#} s.", new TimeoutException(ex.Message, ex));
+            }
         }
 
         public override void Dispose()
         {
             base.Dispose();
-            _httpClient.Dispose();
-            _pollClient.Dispose();
+            if (_ownsHttpClient) _httpClient.Dispose();
         }
     }
 }

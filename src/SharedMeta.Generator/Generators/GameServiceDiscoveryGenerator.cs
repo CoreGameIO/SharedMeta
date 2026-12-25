@@ -14,7 +14,6 @@ namespace SharedMeta.Generator.Generators
     {
         public string ServiceName { get; set; } = "";
         public string MethodAlias { get; set; } = "";
-        public string SignatureString { get; set; } = "";
         public ulong SignatureHash { get; set; }
         public bool IsQuery { get; set; }
         public bool IsOpenAccess { get; set; }
@@ -49,8 +48,7 @@ namespace SharedMeta.Generator.Generators
         /// <summary>
         /// Mirror of <c>[MetaMethod(GenerateClientApi = ...)]</c>. Default true.
         /// When false: client API is not generated AND direct client-originated RPC is rejected
-        /// at the EntityGrain entry points (HandleCallAsync / HandleQueryAsync / HandleSignalAsync)
-        /// via the generated <c>IsClientCallable</c> override. Cross-entity and sibling calls
+        /// by checks in the generated dispatchers. Cross-entity and sibling calls
         /// remain available because they don't traverse the client-RPC boundary.
         /// </summary>
         public bool GenerateClientApi { get; set; } = true;
@@ -223,8 +221,8 @@ namespace SharedMeta.Generator.Generators
                 var metaMethodAttr = member.GetAttributes().FirstOrDefault(a =>
                     a.AttributeClass?.ToDisplayString() == "SharedMeta.Core.MetaMethodAttribute");
 
-                var methodAlias = member.Name;
-                int methodVersion = 0;
+                var methodAlias = MetaMethodFacts.Alias(metaMethodAttr, member.Name);
+                int methodVersion = MetaMethodFacts.Version(metaMethodAttr);
                 int minCompatibleVersion = 0;
                 bool generateClientApi = true;
                 int deepStateCheck = 0; // SnapshotTiming.None
@@ -232,13 +230,6 @@ namespace SharedMeta.Generator.Generators
                 string? declaredMode = null;
                 if (metaMethodAttr != null)
                 {
-                    var aliasArg = metaMethodAttr.NamedArguments.FirstOrDefault(a => a.Key == "Alias");
-                    if (!aliasArg.Value.IsNull && aliasArg.Value.Value is string alias && !string.IsNullOrEmpty(alias))
-                    {
-                        methodAlias = alias;
-                    }
-                    var versionArg = metaMethodAttr.NamedArguments.FirstOrDefault(a => a.Key == "Version");
-                    if (!versionArg.Value.IsNull && versionArg.Value.Value is int v) methodVersion = v;
                     var minCompatArg = metaMethodAttr.NamedArguments.FirstOrDefault(a => a.Key == "MinCompatibleVersion");
                     if (!minCompatArg.Value.IsNull && minCompatArg.Value.Value is int mcv) minCompatibleVersion = mcv;
                     // Resolved through the shared rule so the server signature advertises the same
@@ -265,7 +256,6 @@ namespace SharedMeta.Generator.Generators
                 {
                     ServiceName = info.InterfaceName,
                     MethodAlias = methodAlias,
-                    SignatureString = signatureString,
                     SignatureHash = signatureHash,
                     Version = methodVersion,
                     MinCompatibleVersion = minCompatibleVersion,
@@ -351,9 +341,13 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("        /// <summary>Maps state type name (simple or full) to Type.</summary>");
             sb.AppendLine("        protected static readonly Dictionary<string, Type> _stateTypeByName = new()");
             sb.AppendLine("        {");
-            foreach (var service in serviceList.GroupBy(s => s.StateTypeFullName).Select(g => g.First()))
+            var states = serviceList.GroupBy(s => s.StateTypeFullName).Select(g => g.First()).ToList();
+            // A short name two states share names neither: they are found by the full name only.
+            var ambiguous = new HashSet<string>(states.GroupBy(s => s.StateTypeName).Where(g => g.Count() > 1).Select(g => g.Key!));
+            foreach (var service in states)
             {
-                sb.AppendLine($"            {{ \"{service.StateTypeName}\", typeof({service.StateTypeFullName}) }},");
+                if (!ambiguous.Contains(service.StateTypeName!))
+                    sb.AppendLine($"            {{ \"{service.StateTypeName}\", typeof({service.StateTypeFullName}) }},");
                 if (service.StateTypeName != service.StateTypeFullName)
                 {
                     sb.AppendLine($"            {{ \"{service.StateTypeFullName}\", typeof({service.StateTypeFullName}) }},");
@@ -761,10 +755,5 @@ namespace SharedMeta.Generator.Generators
             var escaped = s.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\r", "\\r").Replace("\n", "\\n");
             return "\"" + escaped + "\"";
         }
-
-        // Const-name builder lives on SignatureHashGenerator so other generators can produce
-        // matching identifiers against GameMethodIds. See SignatureHashGenerator.MakeMethodIdConstName.
-        private static string MakeSafeConstName(string serviceName, string methodAlias, int version)
-            => SignatureHashGenerator.MakeMethodIdConstName(serviceName, methodAlias, version);
     }
 }

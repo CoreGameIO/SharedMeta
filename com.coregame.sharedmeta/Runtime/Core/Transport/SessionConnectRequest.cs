@@ -35,7 +35,7 @@ namespace SharedMeta.Core.Transport
         [Id(4), Key(4)] public string? ClientVersion { get; set; }
 
         /// <summary>
-        /// 0.22.0+: FNV-1a hash of the client's full <see cref="MetaClientSignature"/>
+        /// SHA-256 based hash of the client's full <see cref="MetaClientSignature"/>
         /// (sorted KnownMethods + per-method ArgHash + Version). Phase-1 handshake key.
         /// <para>
         /// When non-zero, the server looks up the matching <see cref="ClientSignatureAnnotated"/>
@@ -89,9 +89,8 @@ namespace SharedMeta.Core.Transport
         /// <c>Continued</c> (no gap, no state shipped) or <c>Refreshed</c> (gap detected,
         /// fresh state included).
         /// <para>
-        /// Replaces the previous server-driven re-subscribe flow that read from
-        /// <c>SessionManagerGrainState.SubscribedEntities</c> — subscriptions are now
-        /// owned by the client, the server reconstructs them from this claim list on Resume.
+        /// Subscriptions are owned by the client; the server reconstructs them from this claim list
+        /// on Resume.
         /// </para>
         /// <para>
         /// Null/empty for <c>StartNew</c> connects and for first-ever connects with no

@@ -57,8 +57,14 @@ internal sealed class ScriptedConnection : IConnection
         string? clientAppVersion = null, ulong clientSignatureHash = 0,
         SessionConnectMode mode = SessionConnectMode.StartNew, long lastCompletedRequestId = 0,
         List<SubscriptionClaim>? claimedSubscriptions = null)
-        => Task.FromResult(ConnectQueue.TryDequeue(out var queued) ? queued
+    {
+        BeforeConnectAnswer?.Invoke();
+        return Task.FromResult(ConnectQueue.TryDequeue(out var queued) ? queued
             : NextConnect ?? throw new InvalidOperationException("no scripted connect"));
+    }
+
+    /// <summary>What the server sends before its answer to SessionConnect is taken.</summary>
+    public Action? BeforeConnectAnswer { get; set; }
 
     /// <summary>Answers for the next SessionConnect calls, in order; NextConnect once empty.</summary>
     public ConcurrentQueue<ConnectionSessionConnectResult> ConnectQueue { get; } = new();
@@ -108,7 +114,9 @@ internal sealed class ScriptedConnection : IConnection
         add => _requireReconnect += value;
         remove => _requireReconnect -= value;
     }
-    public event Action<TransportDisconnectReason>? OnDisconnected { add { } remove { } }
+    public event Action<TransportDisconnectReason>? OnDisconnected;
+    /// <summary>The connection ends; the test sets <see cref="IsConnected"/> itself if it matters.</summary>
+    public void Disconnect(TransportDisconnectReason reason) => OnDisconnected?.Invoke(reason);
     public event Action? OnReconnecting { add { } remove { } }
     private Action? OnReconnectedHandlers;
     public event Action? OnReconnected

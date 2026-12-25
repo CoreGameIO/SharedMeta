@@ -261,6 +261,9 @@ public class TestClusterFixture : IAsyncLifetime
                         (sp, _) => new LosableSubscriptionStorage(
                             sp.GetRequiredKeyedService<global::Orleans.Storage.IGrainStorage>("Default")));
 
+                    // The config registry behind IConfigAdminGrain.
+                    SharedMeta.Orleans.Config.ConfigVersioningExtensions.AddSharedMetaConfigVersioning(services);
+
                     // Configure test meta services
                     services.ConfigureTestMeta();
                 });

@@ -18,6 +18,10 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Compile Include="..\SharedMeta.Server.Core\Grains\PersistentStateExtensions.cs" Link="Shared\PersistentStateExtensions.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="..\SharedMeta.Server.Core\SharedMeta.Server.Core.csproj" />
   </ItemGroup>
 

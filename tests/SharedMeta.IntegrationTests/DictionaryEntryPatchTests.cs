@@ -366,6 +366,22 @@ public class DictionaryEntryPatchTests
         Assert.Contains("\"x\": 5", json);
     }
 
+    [Fact]
+    public void Renderer_ClearedAndRefilledDictionary_IsValidJson()
+    {
+        var (_, _, root, wrapper) = Track();
+        wrapper.Counters.Clear();
+        wrapper.Counters["x"] = 5;
+        root.Prune();
+
+        var json = PatchTextRenderer.ToJson(root, RosterStatePatchSchema.Instance, _serializer);
+
+        using var parsed = System.Text.Json.JsonDocument.Parse(json);
+        var counters = parsed.RootElement.GetProperty("Counters");
+        Assert.Equal(5, counters.GetProperty("entries").GetProperty("x").GetInt32());
+        Assert.Equal(1, counters.GetProperty("ops").GetArrayLength());
+    }
+
     // The receiver ("before") holds the same content with its dictionaries in reverse order, as a
     // client rebuilt from a snapshot may: nothing in the patch may depend on iteration order.
     private (RosterState State, RosterState Before, PatchNode Root, RosterStatePatchWrapper Wrapper) Track(bool reversed = false)

@@ -16,8 +16,8 @@ namespace SharedMeta.Orleans.Config
     /// <c>IGrainFactory.CreateObjectReference&lt;IConfigUpdateObserver&gt;</c> at construction time.
     /// Multiple silos in the same cluster each register their own provider; the directory grain
     /// fans out to all of them. Observer references are in-memory on the directory grain (not
-    /// persisted) — silo restart drops them, and the restarted silo's provider re-registers as
-    /// part of its normal startup. Orleans does not guarantee at-least-once delivery for observer
+    /// persisted), so every subscriber repeats its subscription
+    /// (<see cref="IConfigDirectoryGrain.SubscribeAsync"/>). Orleans does not guarantee at-least-once delivery for observer
     /// callbacks, so on cache miss the provider always falls back to <c>IConfigRegistry.GetAsync</c>;
     /// the observer path is a fast invalidation signal, not a durable event log.</para>
     /// </summary>
@@ -30,9 +30,9 @@ namespace SharedMeta.Orleans.Config
         /// <see cref="IConfigStoreGrain"/>.
         ///
         /// <para><c>[OneWay]</c>: the directory grain fires this as fire-and-forget — it does
-        /// NOT await the observer's response. Critical for liveness: without [OneWay], a
-        /// dead observer reference (silo gone away, GC'd object reference) would hang the
-        /// grain's await indefinitely and block the entire fan-out for surviving observers.
+        /// NOT await the observer's response. Without [OneWay] a dead observer reference (silo
+        /// gone away, GC'd object reference) would hold the fan-out until the response timeout,
+        /// before the surviving observers are told.
         /// Mirrors the <c>ISessionObserver</c> pattern used by SessionManager.</para>
         /// </summary>
         [OneWay]

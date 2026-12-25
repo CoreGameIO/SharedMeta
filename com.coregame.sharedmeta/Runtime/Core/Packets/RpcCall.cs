@@ -13,10 +13,10 @@ namespace SharedMeta.Core
     public partial class RpcCall
     {
         /// <summary>
-        /// 0.24.0+ Method identifier. Client→server hops carry the client's global index
+        /// Method identifier. Client→server hops carry the client's global index
         /// (translated to server's by <c>MetaConnectionHandler</c> via the per-signature
         /// clientToServer map). Server↔server (cross-entity) hops carry the server's global
-        /// index directly. Coexists with ServiceName/MethodName/MethodVersion during migration.
+        /// index directly.
         /// </summary>
         [Id(0), Key(0)] public ushort MethodId { get; set; }
 

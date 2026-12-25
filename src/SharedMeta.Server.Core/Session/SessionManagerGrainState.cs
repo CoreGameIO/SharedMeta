@@ -15,9 +15,8 @@ namespace SharedMeta.Server.Core.Session
     /// </para>
     /// <para>
     /// Persisted only what's needed to honour a Resume from the same client:
-    /// <see cref="CurrentSessionId"/>, <see cref="SequenceNumber"/>,
-    /// <see cref="SubscribedEntities"/> map (entity id → state type) for transparent
-    /// rehydration, and <see cref="PendingPackets"/> so the client's <c>LastAcknowledgedSequence</c>
+    /// <see cref="CurrentSessionId"/>, <see cref="SequenceNumber"/>
+    /// and <see cref="PendingPackets"/> so the client's <c>LastAcknowledgedSequence</c>
     /// can still pull missed broadcasts after grain reactivation. <c>_observerManager</c>
     /// is NOT persisted (live refs can't survive); the first request from
     /// <c>MetaConnectionHandler</c> after reactivation re-establishes the observer via
@@ -39,10 +38,8 @@ namespace SharedMeta.Server.Core.Session
         /// missed-packet replay starts after the right boundary.</summary>
         [Id(2), Key(2), MemoryPackOrder(2)] public long SequenceNumber { get; set; }
 
-        /// <summary>Entity subscriptions the session held at deactivation time. After
-        /// reactivation these are staged in the grain's saved-subscriptions structure so
-        /// the first Resume re-attaches the player to every entity without the client
-        /// having to walk its in-memory list.</summary>
+        /// <summary>Not used: always empty and never read. The client names its subscriptions when it
+        /// resumes. The slot must not be reused for something else.</summary>
         [Id(3), Key(3), MemoryPackOrder(3)] public Dictionary<string, PersistedSubscriptionInfo> SubscribedEntities { get; set; } = new();
 
         /// <summary>Outgoing broadcast/RPC-response buffer that the client may still
@@ -62,10 +59,7 @@ namespace SharedMeta.Server.Core.Session
     }
 
     /// <summary>
-    /// 0.24.0+ One subscribed entity persisted on the SessionManagerGrain. The grain
-    /// uses these on Resume to re-issue Subscribe calls into each <c>EntityGrain</c>
-    /// transparently, avoiding the client-driven re-subscribe round-trips that the
-    /// Reconnect recovery path runs.
+    /// Element of <see cref="SessionManagerGrainState.SubscribedEntities"/>. Not used.
     /// </summary>
     [MemoryPackable(GenerateType.VersionTolerant), MessagePackObject, GenerateSerializer]
     public partial class PersistedSubscriptionInfo

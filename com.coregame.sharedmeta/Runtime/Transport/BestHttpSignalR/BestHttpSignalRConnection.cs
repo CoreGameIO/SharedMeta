@@ -37,7 +37,8 @@ namespace SharedMeta.Transport.BestHttp
         /// <summary>
         /// How often the client sends ping messages to the server.
         /// Must be less than the server's ClientTimeoutInterval (default 30s).
-        /// Set to match the server's KeepAliveInterval.
+        /// The other direction is the server's own: with nothing received for 30 seconds this client
+        /// closes the connection, so keep the server's KeepAliveInterval well below that (default 15s).
         /// </summary>
         public TimeSpan PingInterval { get; set; } = TimeSpan.FromSeconds(15);
 
@@ -254,9 +255,11 @@ namespace SharedMeta.Transport.BestHttp
 
         public override void Dispose()
         {
-            _hub?.StartClose();
+            // Forgotten first: the plugin can report the end inside StartClose.
+            var hub = _hub;
             _hub = null;
             _proxy = null;
+            hub?.StartClose();
         }
     }
 

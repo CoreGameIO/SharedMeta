@@ -32,7 +32,7 @@ namespace SharedMeta.Core
         {
             throw new NotSupportedException(
                 "GetState is not supported in CrossOptimistic context. " +
-                "Use Server or Optimistic mode for cross-entity state reading.");
+                "Only the server can read another entity's state: use Mode = ExecutionMode.Server, ServerPatch or ServerReplace.");
         }
 
         public override bool TryGetCached(Type key, out object? value)

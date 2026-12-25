@@ -9,6 +9,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 using Orleans;
 using Orleans.Runtime;
 using SharedMeta.Server.Core.Config.Admin;
+using SharedMeta.Server.Core.Grains;
 
 namespace SharedMeta.Orleans.Config.Admin
 {
@@ -73,6 +74,7 @@ namespace SharedMeta.Orleans.Config.Admin
             if (string.IsNullOrWhiteSpace(version))
                 throw new ArgumentException("version is required", nameof(version));
 
+            _state.State.Records.TryGetValue(version, out var previous);
             _state.State.Records[version] = new ConfigVersionInfo
             {
                 Version = version,
@@ -82,7 +84,11 @@ namespace SharedMeta.Orleans.Config.Admin
                 Notes = notes,
                 Origin = origin ?? "",
             };
-            await _state.WriteStateAsync();
+            await _state.WriteOrUndoAsync(this, () =>
+            {
+                if (previous == null) _state.State.Records.Remove(version);
+                else _state.State.Records[version] = previous;
+            });
             _logger.LogInformation(
                 "ConfigMetadata[{Name}]: recorded {Version} (origin={Origin}, by={By}, {Size} B)",
                 this.GetPrimaryKeyString(), version, origin, publishedBy, sizeBytes);
@@ -90,9 +96,9 @@ namespace SharedMeta.Orleans.Config.Admin
 
         public async Task RemoveAsync(string version)
         {
-            if (_state.State.Records.Remove(version))
+            if (_state.State.Records.Remove(version, out var removed))
             {
-                await _state.WriteStateAsync();
+                await _state.WriteOrUndoAsync(this, () => _state.State.Records[version] = removed);
                 _logger.LogInformation(
                     "ConfigMetadata[{Name}]: removed {Version}",
                     this.GetPrimaryKeyString(), version);
@@ -124,7 +130,11 @@ namespace SharedMeta.Orleans.Config.Admin
 
             if (!changed) return; // already in the desired state — no write
 
-            await _state.WriteStateAsync();
+            await _state.WriteOrUndoAsync(this, () =>
+            {
+                if (held) _state.State.HeldBranches.Remove(branchKey);
+                else _state.State.HeldBranches.Add(branchKey);
+            });
             _logger.LogInformation(
                 "ConfigMetadata[{Name}]: branch {Branch} hold → {Held}",
                 this.GetPrimaryKeyString(), branchKey, held);

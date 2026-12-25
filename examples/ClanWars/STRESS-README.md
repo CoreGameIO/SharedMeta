@@ -80,14 +80,7 @@ Run both simultaneously to exercise the per-client config-branch routing (`[Meta
 
 ## Graceful shutdown
 
-The server exposes `/stop` and `/stop/{seconds}`. Trigger via curl / browser:
-
-```
-http://localhost:5050/stop          # immediate graceful shutdown
-http://localhost:5050/stop/5        # 5 s grace before shutdown
-```
-
-The endpoint flips a middleware gate first (rejects new connections), pushes `SessionTerminated` to active clients, then calls `lifetime.StopApplication()`. Orleans runs `OnDeactivateAsync` on every grain, including SessionManagerGrain which persists `CurrentSessionId / SequenceNumber / PendingPackets / LastDispatchedRequestId` so a subsequent Resume after restart works without losing in-flight RPCs.
+Stop the server with Ctrl+C. Orleans deactivates every grain, `SessionManagerGrain` included, which saves its session record.
 
 ## Profiling allocations
 
@@ -99,7 +92,7 @@ dotnet-counters monitor --counters System.Runtime --process-id (Get-Process Clan
 ```
 
 For per-RPC alloc accounting use the in-process micro-benchmarks at
-[tests/SharedMeta.IntegrationTests/AllocationBenchmarks.cs](../../tests/SharedMeta.IntegrationTests/AllocationBenchmarks.cs) (run with the `--filter` shown there).
+[tests/SharedMeta.IntegrationTests/AllocationBenchmarks.cs](../../tests/SharedMeta.IntegrationTests/AllocationBenchmarks.cs) (run with the command shown there).
 
 ## Notes
 

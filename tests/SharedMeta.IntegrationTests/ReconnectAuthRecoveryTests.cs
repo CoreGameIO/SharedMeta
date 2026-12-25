@@ -116,13 +116,21 @@ public class ReconnectAuthRecoveryTests
         }
         public event Action<string>? OnRequireSessionReconnect
         {
-            add => _inner.OnRequireSessionReconnect += value;
-            remove => _inner.OnRequireSessionReconnect -= value;
+            add { _inner.OnRequireSessionReconnect += value; _requireReconnect += value; }
+            remove { _inner.OnRequireSessionReconnect -= value; _requireReconnect -= value; }
         }
+        private Action<string>? _requireReconnect;
+        public void RequireReconnect() => _requireReconnect?.Invoke("test");
         public event Action<TransportDisconnectReason>? OnDisconnected
         {
-            add => _inner.OnDisconnected += value;
-            remove => _inner.OnDisconnected -= value;
+            add { _inner.OnDisconnected += value; _disconnected += value; }
+            remove { _inner.OnDisconnected -= value; _disconnected -= value; }
+        }
+        private Action<TransportDisconnectReason>? _disconnected;
+        public void Lose()
+        {
+            _inner.DisconnectAsync().GetAwaiter().GetResult();
+            _disconnected?.Invoke(TransportDisconnectReason.NetworkError);
         }
         public event Action? OnReconnecting
         {
@@ -281,15 +289,64 @@ public class ReconnectAuthRecoveryTests
         Assert.IsAssignableFrom<InvalidOperationException>(ex);
     }
 
-    private static readonly AsyncLocal<bool> CountTransitionsHere = new();
+    internal static readonly AsyncLocal<bool> CountTransitionsHere = new();
+
+    [Fact(Timeout = 60_000)]
+    public async Task Reconnect_IsRecordedAsTransitions()
+    {
+        using var listener = ListenToTransitions(out var transitions);
+        CountTransitionsHere.Value = true;
+        var (_, conn, _) = await ConnectAsync("transitions-" + Guid.NewGuid().ToString("N")[..8]);
+
+        conn.RequireReconnect();
+        while (transitions.Count < 4) await Task.Delay(20);
+
+        Assert.Equal(("disconnected", "connecting"), transitions.First());
+        Assert.Contains(transitions, t => t is { From: "connected", To: "reconnecting" });
+        Assert.Equal("connected", transitions.Last().To);
+        Assert.All(transitions.Zip(transitions.Skip(1)), pair => Assert.Equal(pair.First.To, pair.Second.From));
+    }
 
     [Fact(Timeout = 60_000)]
     public async Task ColdConnect_Rejection_RecordsOneFailedTransition()
     {
         // A rejected SessionConnect recorded connecting → failed twice: once before the throw and
         // again in the catch that rethrows it.
-        var transitions = new System.Collections.Concurrent.ConcurrentQueue<(string? From, string? To)>();
-        using var listener = new System.Diagnostics.Metrics.MeterListener();
+        using var listener = ListenToTransitions(out var transitions);
+
+        var (client, conn) = CreateUnconnected("cold-failcount-" + Guid.NewGuid().ToString("N")[..8]);
+        conn.FailNextWith(SessionConnectFailureReason.IdentityUnknown);
+        CountTransitionsHere.Value = true;
+
+        await Assert.ThrowsAsync<MetaSessionConnectException>(() => client.ConnectAsync());
+
+        // The connection that did open is closed again on the way, which is a part of the failure.
+        Assert.Equal(new (string?, string?)[] { ("disconnected", "connecting"), ("connecting", "failed") }, transitions);
+    }
+
+    [Fact(Timeout = 60_000)]
+    public async Task ConnectionLostWhileConnectedIsReported_IsRecorded()
+    {
+        using var listener = ListenToTransitions(out var transitions);
+        var (client, conn) = CreateUnconnected("lost-at-connect-" + Guid.NewGuid().ToString("N")[..8]);
+        CountTransitionsHere.Value = true;
+        client.OnConnectionStatusChanged += (status, _) =>
+        {
+            if (status == ConnectionStatus.Connected) conn.Lose();
+        };
+
+        await client.ConnectAsync();
+
+        Assert.Equal(
+            new (string?, string?)[] { ("disconnected", "connecting"), ("connecting", "connected"), ("connected", "disconnected") },
+            transitions);
+    }
+
+    internal static System.Diagnostics.Metrics.MeterListener ListenToTransitions(
+        out System.Collections.Concurrent.ConcurrentQueue<(string? From, string? To)> seen)
+    {
+        var transitions = seen = new();
+        var listener = new System.Diagnostics.Metrics.MeterListener();
         listener.InstrumentPublished = (i, l) =>
         {
             if (i.Meter.Name == SharedMeta.Client.Telemetry.SharedMetaClientMeters.MeterName
@@ -309,15 +366,7 @@ public class ReconnectAuthRecoveryTests
             transitions.Enqueue((from, to));
         });
         listener.Start();
-
-        var (client, conn) = CreateUnconnected("cold-failcount-" + Guid.NewGuid().ToString("N")[..8]);
-        conn.FailNextWith(SessionConnectFailureReason.IdentityUnknown);
-        CountTransitionsHere.Value = true;
-
-        await Assert.ThrowsAsync<MetaSessionConnectException>(() => client.ConnectAsync());
-
-        Assert.Single(transitions, t => t is { From: "connecting", To: "failed" });
-        Assert.DoesNotContain(transitions, t => t.To == "connected");
+        return listener;
     }
 
     [Fact(Timeout = 60_000)]

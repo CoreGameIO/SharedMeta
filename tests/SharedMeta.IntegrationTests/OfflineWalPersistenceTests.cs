@@ -1791,9 +1791,16 @@ public class OfflineWalPersistenceTests : IDisposable
         await client.ConnectAsync();
         var api = await client.GetServiceAsync<OfflineBaseServiceApiClient>(entityId);
 
-        conn.ForceRpcSuperseded = true;
+        conn.SimulateReconnectExhausted();
         await api.RecordProgressAsync(33);
+        await client.SaveOfflineCheckpointsAsync();
+        Assert.NotEmpty(storage.LoadAllCheckpoints(playerId));
+        conn.ForceRpcSuperseded = true;
+        conn.NetworkAvailable = true;
+        _ = client.TryReconnectNowAsync();
         await WaitUntilAsync(() => listener.Dropped.Count > 0);
+        // It holds the call that was just reported as lost.
+        Assert.Empty(storage.LoadAllCheckpoints(playerId));
 
         Assert.Single(listener.Dropped);
         Assert.Equal(entityId, listener.Dropped[0].EntityId);

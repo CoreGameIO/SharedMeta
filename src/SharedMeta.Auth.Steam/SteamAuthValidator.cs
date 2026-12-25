@@ -33,7 +33,8 @@ namespace SharedMeta.Auth.Steam
     /// - Requires Publisher Web API Key — without it, cannot validate tickets
     /// - Steam checks that the ticket was issued for the correct AppId
     /// - SteamID64 is the permanent, immutable user identifier
-    /// - Ticket is single-use and expires quickly — replay attacks are impractical
+    /// - A ticket stops working when the player leaves the game (cancels it); this class does not
+    ///   remember tickets, so until then a stolen one can be used again
     /// </summary>
     public class SteamAuthValidator : IExternalAuthValidator
     {
@@ -59,6 +60,10 @@ namespace SharedMeta.Auth.Steam
         {
             if (string.IsNullOrEmpty(platformToken))
                 throw new ExternalAuthException("Session ticket is empty");
+            // It goes into a URL next to the publisher key.
+            foreach (var c in platformToken)
+                if (!Uri.IsHexDigit(c))
+                    throw new ExternalAuthException("Session ticket is not a hex string");
 
             var url = $"{SteamApiUrl}?key={_options.WebApiKey}" +
                       $"&appid={_options.AppId}" +
@@ -104,13 +109,7 @@ namespace SharedMeta.Auth.Steam
         {
             var search = "\"" + key + "\":\"";
             var idx = json.IndexOf(search, StringComparison.Ordinal);
-            if (idx < 0)
-            {
-                // Try without quotes (for non-string values like "result":"OK")
-                search = "\"" + key + "\":\"";
-                idx = json.IndexOf(search, StringComparison.Ordinal);
-                if (idx < 0) return null;
-            }
+            if (idx < 0) return null;
             var start = idx + search.Length;
             var end = json.IndexOf('"', start);
             return end < 0 ? null : json.Substring(start, end - start);

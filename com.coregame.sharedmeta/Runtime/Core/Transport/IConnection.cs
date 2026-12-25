@@ -243,8 +243,7 @@ namespace SharedMeta.Core.Transport
         public ulong ServerSignatureHash { get; set; }
 
         /// <summary>
-        /// 0.24.0+ Annotated client signature (verdict + id mapping) — supersedes
-        /// <see cref="Capabilities"/>. Populated when the server already knew this clientHash
+        /// Annotated client signature (verdict + id mapping). Populated when the server already knew this clientHash
         /// AND its cached annotations are current for the reported
         /// <see cref="ServerSignatureHash"/>. Null when phase-2 is needed.
         /// </summary>

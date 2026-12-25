@@ -61,6 +61,17 @@ internal static class GeneratorHarness
         return Drive(compilation);
     }
 
+    /// <summary>
+    /// A shared project as games have it: no reference to the server packages, unlike
+    /// <see cref="RunShared(string, string)"/>, where the generator sees a server project.
+    /// </summary>
+    public static Result RunClientOnly(string source) => Drive(CSharpCompilation.Create(
+        "GenTest.Shared",
+        new[] { CSharpSyntaxTree.ParseText(source, new CSharpParseOptions(LanguageVersion.Latest)) },
+        s_references.Value.Where(r => !Path.GetFileName(r.Display ?? "").StartsWith("SharedMeta.Server", StringComparison.Ordinal)
+                                      && !Path.GetFileName(r.Display ?? "").StartsWith("SharedMeta.Orleans", StringComparison.Ordinal)),
+        new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, nullableContextOptions: NullableContextOptions.Enable)));
+
     /// <summary>Compiles <paramref name="sharedSource"/>, then a server project that references it.</summary>
     public static Result RunServer(string sharedSource) => RunServer(new[] { sharedSource });
 
@@ -92,7 +103,8 @@ internal static class GeneratorHarness
     /// runs <paramref name="consumerSource"/> as a final assembly referencing all of them (a server
     /// project: the harness references SharedMeta.Server.Core everywhere).
     /// </summary>
-    public static Result RunMulti(string[] sharedSources, bool chain = false, string consumerSource = "namespace GenTest.Host { internal static class Anchor { } }")
+    public static Result RunMulti(string[] sharedSources, bool chain = false, string consumerSource = "namespace GenTest.Host { internal static class Anchor { } }",
+        OutputKind consumerKind = OutputKind.DynamicallyLinkedLibrary)
     {
         var images = new List<MetadataReference>();
         for (int i = 0; i < sharedSources.Length; i++)
@@ -116,7 +128,7 @@ internal static class GeneratorHarness
             "GenTest.Consumer",
             new[] { CSharpSyntaxTree.ParseText(consumerSource, new CSharpParseOptions(LanguageVersion.Latest)) },
             s_references.Value.Concat(images),
-            new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, nullableContextOptions: NullableContextOptions.Enable)));
+            new CSharpCompilationOptions(consumerKind, nullableContextOptions: NullableContextOptions.Enable)));
     }
 
     private static Result Drive(Compilation compilation)

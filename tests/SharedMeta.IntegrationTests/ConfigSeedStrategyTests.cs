@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 using Orleans;
 using SharedMeta.Core;
@@ -20,6 +21,7 @@ public sealed class HashDiffSeedConfig { }
 public sealed class HashDiffNullBranchConfig { }
 public sealed class HashDiffNullEmptyConfig { }
 public sealed class HashDiffHeldConfig { }
+[MemoryPack.MemoryPackable] public partial class SeedUnreadableConfig { public int Knob { get; set; } }
 
 /// <summary>
 /// 0.32.0 — <see cref="ConfigSeedStrategy.LoadIfHashDiff"/>: the loader reports a stable
@@ -133,15 +135,34 @@ public class ConfigSeedStrategyTests
             await registry.ListVersionsAsync(typeof(HashDiffHeldConfig)));
     }
 
-    private async Task RunSeed<TConfig>(IConfigBootstrapper bootstrapper, IConfigRegistry registry)
+    [Theory(Timeout = 30_000)]
+    [InlineData(ConfigSeedStrategy.LoadIfHashDiff)]
+    [InlineData(ConfigSeedStrategy.LoadAlways)]
+    public async Task BytesThatAreNotTheConfig_AreNotSeeded(ConfigSeedStrategy strategy)
+    {
+        var registry = new GrainConfigRegistry(_fixture.GrainFactory);
+        var version = new MetaConfigVersion(1, (int)strategy, 0);
+        var services = new ServiceCollection().AddSingleton<IMetaSerializer>(_fixture.Serializer).BuildServiceProvider();
+        var bs = new FakeBootstrapper { Version = version, Bytes = new byte[] { 200, 1, 2 } };
+
+        await RunSeed<SeedUnreadableConfig>(bs, registry, services, strategy);
+        Assert.DoesNotContain(version, await registry.ListVersionsAsync(typeof(SeedUnreadableConfig)));
+
+        bs.Bytes = _fixture.Serializer.Pack(new SeedUnreadableConfig { Knob = 1 }).ToArray();
+        await RunSeed<SeedUnreadableConfig>(bs, registry, services, strategy);
+        Assert.Contains(version, await registry.ListVersionsAsync(typeof(SeedUnreadableConfig)));
+    }
+
+    private async Task RunSeed<TConfig>(IConfigBootstrapper bootstrapper, IConfigRegistry registry,
+        IServiceProvider? services = null, ConfigSeedStrategy strategy = ConfigSeedStrategy.LoadIfHashDiff)
         where TConfig : class
     {
         var svc = new ConfigBootstrapHostedService(
-            new NullServiceProvider(),
+            services ?? new NullServiceProvider(),
             new SingleTypeCatalog<TConfig>(),
             registry,
             _fixture.GrainFactory,
-            Options.Create(new ConfigsOptions { Strategy = ConfigSeedStrategy.LoadIfHashDiff }),
+            Options.Create(new ConfigsOptions { Strategy = strategy }),
             bootstrapper: bootstrapper);
         await svc.StartAsync(CancellationToken.None);
         await svc.StopAsync(CancellationToken.None);

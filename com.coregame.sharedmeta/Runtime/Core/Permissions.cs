@@ -164,14 +164,20 @@ namespace SharedMeta.Core
     }
 
     /// <summary>
-    /// Thrown by the generated server dispatcher when a client calls a
-    /// <c>[MetaMethod(GenerateClientApi = false)]</c> method. A refusal before the method runs —
-    /// the entity's state is untouched, so the call consumes no operation sequence.
+    /// The refusal of a client call to a <c>[MetaMethod(GenerateClientApi = false)]</c> method, or of a
+    /// Query, Signal or LocalQuery method sent as an ordinary call. A refusal before the method runs — the entity's state is
+    /// untouched, so the call consumes no operation sequence.
     /// </summary>
     public class MetaNotClientCallableException : InvalidOperationException
     {
         public MetaNotClientCallableException(string service, string method)
             : base($"Method '{service}.{method}' is not callable from clients")
+        {
+        }
+
+        /// <param name="declaredMode">The method's mode, which has a channel of its own or none.</param>
+        public MetaNotClientCallableException(string service, string method, ExecutionMode declaredMode)
+            : base($"Method '{service}.{method}' is not callable as an RPC: it is declared as {declaredMode}")
         {
         }
     }

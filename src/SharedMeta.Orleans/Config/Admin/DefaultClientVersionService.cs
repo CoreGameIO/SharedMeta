@@ -87,7 +87,21 @@ namespace SharedMeta.Orleans.Config.Admin
             var grain = _grains.GetGrain<ICurrentClientVersionGrain>(0);
             var stored = await grain.GetAsync().ConfigureAwait(false);
 
-            if (string.IsNullOrWhiteSpace(stored))
+            if (!string.IsNullOrWhiteSpace(stored) && !MetaConfigVersion.TryParseLenient(stored, out _))
+            {
+                _logger.LogWarning(
+                    "DefaultClientVersionService: the stored current client version '{Stored}' is not a version — using '{Current}'",
+                    stored, _current);
+                stored = null;
+            }
+
+            if (!MetaConfigVersion.TryParseLenient(_current, out _) && string.IsNullOrWhiteSpace(stored))
+            {
+                _logger.LogWarning(
+                    "DefaultClientVersionService: ClientVersion:Current '{Current}' is not a version (expected Major.Minor.Patch) — server-side calls will find no config rule for it",
+                    _current);
+            }
+            else if (string.IsNullOrWhiteSpace(stored))
             {
                 _logger.LogInformation(
                     "DefaultClientVersionService: bootstrap ICurrentClientVersionGrain from appsettings ('{Current}')",
@@ -138,7 +152,7 @@ namespace SharedMeta.Orleans.Config.Admin
             try
             {
                 var stored = await _grains.GetGrain<ICurrentClientVersionGrain>(0).GetAsync().ConfigureAwait(false);
-                if (!string.IsNullOrWhiteSpace(stored) && stored != _current)
+                if (stored != _current && MetaConfigVersion.TryParseLenient(stored, out _))
                 {
                     _logger.LogInformation("DefaultClientVersionService: poll '{Old}' → '{New}'", _current, stored);
                     _current = stored!;

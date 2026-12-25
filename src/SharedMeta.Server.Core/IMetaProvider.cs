@@ -80,6 +80,9 @@ namespace SharedMeta.Server.Core
         /// error means the method failed and may have left state partially changed.
         /// </summary>
         public bool Rejected { get; init; }
+
+        /// <summary>With <see cref="Error"/>: its kind for the metrics.</summary>
+        internal string? ErrorKind { get; init; }
     }
 
     /// <summary>
@@ -153,7 +156,8 @@ namespace SharedMeta.Server.Core
 
         /// <summary>
         /// Run state initialization/migration logic.
-        /// Called during grain activation with the persisted version number.
+        /// Called with the persisted version number before the first call or subscribe that needs it,
+        /// not at activation.
         /// Returns the new version to persist (return currentVersion if no migration needed).
         /// </summary>
         Task<int> InitializeStateAsync(int currentVersion);
@@ -199,17 +203,11 @@ namespace SharedMeta.Server.Core
         /// <para>
         /// Bridge services (<c>[ServerMetaService]</c>) called from within a signal body are
         /// wrapped by their normal <c>{Service}Recorder</c>, but the Recorder writes into
-        /// <see cref="SharedMeta.Core.NullServerRecordContext"/> — real side-effects happen,
+        /// <see cref="SharedMeta.Core.NullPayloadWriter"/> — real side-effects happen,
         /// recording is a no-op.
         /// </para>
         /// </summary>
         ValueTask HandleSignalAsync(RpcCall call) => default;
-
-        // Method-level classification hooks (IsQueryMethod / IsSignalMethod / IsOpenAccessQuery /
-        // IsClientCallable) intentionally live as `protected virtual` on MetaProviderBase rather
-        // than on this interface. They are an internal detail consumed by the provider's own
-        // Handle*Async methods — EntityGrain doesn't need to know which methods are queries,
-        // signals, or client-callable; it just routes the call and lets the provider validate.
 
         /// <summary>
         /// Returns true when the configs resolved for <paramref name="callerClientVersion"/> are

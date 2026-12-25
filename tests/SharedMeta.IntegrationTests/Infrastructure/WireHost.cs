@@ -53,6 +53,9 @@ internal sealed class WireHost : IAsyncDisposable
         return new WireHost(app, address.TrimEnd('/'));
     }
 
+    /// <summary>The server is told to stop, and still answers: as long as the rest of its shutdown takes.</summary>
+    public void BeginStopping() => _app.Lifetime.StopApplication();
+
     public async ValueTask DisposeAsync()
     {
         await _app.StopAsync();

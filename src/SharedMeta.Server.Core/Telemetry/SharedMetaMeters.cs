@@ -40,7 +40,8 @@ namespace SharedMeta.Server.Core.Telemetry
         // ── Session lifecycle ───────────────────────────────────────────────────────
 
         /// <summary>Session-connect handshake duration. Tags: <c>result</c>
-        /// (<c>success|rejected|error</c>), <c>phase</c> (<c>1|2</c> for full-signature follow-up).</summary>
+        /// (<c>success|success_rebind|rejected|error</c>; <c>success_rebind</c> — a further handshake on a
+        /// connection that already has a session).</summary>
         public static readonly Histogram<double> SessionConnectDuration =
             Meter.CreateHistogram<double>("sharedmeta.session.connect.duration", "ms",
                 "Session-connect handshake duration including version-gate + signature lookup");
@@ -51,26 +52,26 @@ namespace SharedMeta.Server.Core.Telemetry
                 "Currently active sessions");
 
         /// <summary>Session terminations. Tag: <c>reason</c>
-        /// (<c>graceful|transport_drop|superseded|server_close|version_rejected</c>).</summary>
+        /// (<c>graceful|transport_drop|superseded|stash_overflow|stall|inactivity_timeout|server_close|lost|other</c>;
+        /// <c>inactivity_timeout</c> — HTTP polling stopped asking). A client refused for its version has no
+        /// session to end: see the result of <see cref="SessionConnectDuration"/>.</summary>
         public static readonly Counter<long> SessionTerminated =
             Meter.CreateCounter<long>("sharedmeta.session.terminated.count", "{session}",
                 "Session terminations grouped by reason");
 
         // ── Entity subscribe ────────────────────────────────────────────────────────
 
-        /// <summary>Subscribe duration. Tags: <c>state_type</c>, <c>result</c> (<c>success|error</c>),
-        /// <c>cold_start</c> (<c>true|false</c> — true means grain activation happened during this call).</summary>
+        /// <summary>Subscribe duration. Tags: <c>state_type</c>, <c>result</c> (<c>success|error</c>).</summary>
         public static readonly Histogram<double> SubscribeDuration =
             Meter.CreateHistogram<double>("sharedmeta.entity.subscribe.duration", "ms",
                 "Entity subscribe duration including grain activation and capability compute");
 
-        /// <summary>Subscribe count. Tag: <c>state_type</c>, <c>force_patch_services_count</c>
-        /// (0 = clean, &gt;0 = boundary force-patch triggered for this subscriber).</summary>
+        /// <summary>Subscribe count. Tag: <c>state_type</c>.</summary>
         public static readonly Counter<long> SubscribeCount =
             Meter.CreateCounter<long>("sharedmeta.entity.subscribe.count", "{subscribe}",
-                "Subscribe count, tagged by force-patch overlay size");
+                "Entity subscribe count");
 
-        /// <summary>Currently subscribed entity-player pairs across the silo (observable — read on poll).</summary>
+        /// <summary>Currently subscribed entity-player pairs across the silo. Tag: <c>state_type</c>.</summary>
         public static readonly UpDownCounter<long> SubscribersActive =
             Meter.CreateUpDownCounter<long>("sharedmeta.entity.subscribers.active", "{subscriber}",
                 "Currently active subscriber bindings");
@@ -79,7 +80,8 @@ namespace SharedMeta.Server.Core.Telemetry
 
         /// <summary>RPC duration on the server side (between grain entry and response).
         /// Tags: <c>service</c>, <c>method</c>, <c>mode</c>
-        /// (<c>optimistic|server|local|crossopt|server_patch|server_replace</c>), <c>result</c>.</summary>
+        /// (<c>optimistic|server|cross_optimistic|server_patch|server_replace|…</c>, see
+        /// <c>MetaCallModes</c>), <c>result</c>, <c>error_kind</c> on a failure.</summary>
         public static readonly Histogram<double> RpcDuration =
             Meter.CreateHistogram<double>("sharedmeta.entity.rpc.duration", "ms",
                 "Entity RPC processing time, server side");
@@ -89,7 +91,7 @@ namespace SharedMeta.Server.Core.Telemetry
         /// queueing, grain-hop to EntityGrain, the actual method body
         /// (<see cref="RpcDuration"/>), broadcast scheduling, and response serialization.
         /// Diff with <see cref="RpcDuration"/> reveals queue-time / grain-hop overhead.
-        /// Tags: <c>service</c>, <c>method</c>, <c>result</c>.</summary>
+        /// Tags: <c>service</c>, <c>method</c>, <c>result</c>, <c>error_kind</c> on a failure.</summary>
         public static readonly Histogram<double> ServerRpcTotalDuration =
             Meter.CreateHistogram<double>("sharedmeta.server.rpc.total_duration", "ms",
                 "Full server-side RPC time at transport entry (queue + grain hop + method + response build)");
@@ -106,25 +108,27 @@ namespace SharedMeta.Server.Core.Telemetry
 
         // ── Query / Signal ──────────────────────────────────────────────────────────
 
-        /// <summary>Query call duration. Tags: <c>service</c>, <c>method</c>, <c>result</c>.</summary>
+        /// <summary>Query call duration. Tags: <c>service</c>, <c>method</c>, <c>result</c>, <c>error_kind</c>
+        /// on a failure.</summary>
         public static readonly Histogram<double> QueryDuration =
             Meter.CreateHistogram<double>("sharedmeta.entity.query.duration", "ms",
                 "Query method duration (read-only, no state sync)");
 
-        /// <summary>Signal call count. Tags: <c>service</c>, <c>method</c>.</summary>
+        /// <summary>Signal call count. Tags: <c>service</c>, <c>method</c>, <c>result</c>.</summary>
         public static readonly Counter<long> SignalCount =
             Meter.CreateCounter<long>("sharedmeta.entity.signal.count", "{signal}",
                 "Signal method fire count (client → server fire-and-forget)");
 
         // ── Cross-entity ────────────────────────────────────────────────────────────
 
-        /// <summary>Cross-entity call duration. Tags: <c>from_service</c>, <c>to_service</c>,
-        /// <c>kind</c> (<c>normal|sibling|notification|self_nested</c>), <c>result</c>.</summary>
+        /// <summary>Cross-entity call duration, measured by the entity called. Tags: <c>to_service</c>,
+        /// <c>kind</c> (<c>normal|query</c>), <c>result</c>.</summary>
         public static readonly Histogram<double> CrossEntityCallDuration =
             Meter.CreateHistogram<double>("sharedmeta.cross_entity.call.duration", "ms",
-                "Server-side cross-entity call latency (caller-grain perspective)");
+                "Server-side cross-entity call time in the target entity");
 
-        /// <summary>Cross-entity call count by kind. Tags: <c>from_service</c>, <c>to_service</c>, <c>kind</c>.</summary>
+        /// <summary>Cross-entity call count by kind. Tags: <c>to_service</c>, <c>kind</c>
+        /// (<c>normal|query|notification</c>).</summary>
         public static readonly Counter<long> CrossEntityCallCount =
             Meter.CreateCounter<long>("sharedmeta.cross_entity.call.count", "{call}",
                 "Cross-entity call count, includes Notification fire-and-forget");
@@ -137,7 +141,7 @@ namespace SharedMeta.Server.Core.Telemetry
                 "Number of subscribers a broadcast was delivered to");
 
         /// <summary>Broadcast payload size in bytes. Tags: <c>state_type</c>, <c>kind</c>
-        /// (<c>replay|patch|state</c>) — single broadcast may emit multiple kinds when 0.22+
+        /// (<c>replay|patch</c>) — single broadcast may emit multiple kinds when 0.22+
         /// per-subscriber tailoring fires.</summary>
         public static readonly Histogram<long> BroadcastPayloadBytes =
             Meter.CreateHistogram<long>("sharedmeta.broadcast.payload_bytes", "By",
@@ -151,7 +155,7 @@ namespace SharedMeta.Server.Core.Telemetry
 
         // ── Persistence ─────────────────────────────────────────────────────────────
 
-        /// <summary>State persistence write duration. Tags: <c>state_type</c>, <c>storage_provider</c>.</summary>
+        /// <summary>State persistence write duration. Tag: <c>state_type</c>.</summary>
         public static readonly Histogram<double> PersistenceWriteDuration =
             Meter.CreateHistogram<double>("sharedmeta.persistence.write.duration", "ms",
                 "WriteStateAsync duration");
@@ -169,17 +173,17 @@ namespace SharedMeta.Server.Core.Telemetry
                 "Client-signature registry lookup, tagged by hit/miss");
 
         /// <summary>Force-patch dispatch — number of RPCs that got downgraded. Tags:
-        /// <c>service</c>, <c>method</c>, <c>kind</c> (<c>method|service</c>),
-        /// <c>reason</c> (<c>min_version|boundary</c>).</summary>
+        /// <c>service</c>, <c>method</c>, <c>kind</c> (<c>method|service</c>).</summary>
         public static readonly Counter<long> ForcePatchApplied =
             Meter.CreateCounter<long>("sharedmeta.compat.force_patch.applied", "{call}",
                 "RPC dispatched through ServerPatch downgrade by compat-negotiation");
 
-        /// <summary>Method explicitly rejected by capabilities. Tags: <c>service</c>, <c>method</c>,
-        /// <c>reason</c> (<c>missing|server_only|arg_drift</c>).</summary>
+        /// <summary>RPC, Query or Signal naming a method this client may not call, or not that way.
+        /// Tags: <c>service</c>, <c>method</c>, <c>reason</c>
+        /// (<c>not_negotiated|signature_unknown|out_of_range|not_callable|rejected</c>).</summary>
         public static readonly Counter<long> MethodRejected =
             Meter.CreateCounter<long>("sharedmeta.compat.method_rejected.count", "{call}",
-                "RPC rejected by capability gate");
+                "Calls refused before dispatch: the method is not callable by this client");
 
         // ── RPC ordering (server-side stash) ────────────────────────────────────────
 
@@ -198,7 +202,7 @@ namespace SharedMeta.Server.Core.Telemetry
 
         /// <summary>Server-observed desync (when client reports via DesyncReport API). Tags:
         /// <c>service</c>, <c>method</c>, <c>kind</c>
-        /// (<c>result|patch_crc|optimistic_random|named_random</c>).</summary>
+        /// (<c>result|patch_crc|optimistic_random</c>).</summary>
         public static readonly Counter<long> DesyncDetected =
             Meter.CreateCounter<long>("sharedmeta.desync.detected", "{desync}",
                 "Desync occurrences grouped by category");

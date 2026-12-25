@@ -35,7 +35,10 @@ public sealed class InspectorCaptureSettings
     /// <summary>Players whose calls (and broadcasts to them) are captured regardless of method level.</summary>
     public Dictionary<string, InspectorLevel> WatchedPlayers { get; set; } = new();
 
-    /// <summary>Fraction of calls kept at the method/global level, 0..1. Watches are never sampled.</summary>
+    /// <summary>
+    /// Fraction of calls kept at the method/global level, 0..1. A call is kept whole, with its
+    /// triggers, broadcasts, reply and the calls it makes. Watches are never sampled.
+    /// </summary>
     public double SampleRate { get; set; } = 1.0;
 
     /// <summary>One event per subscriber for broadcasts instead of one per operation.</summary>

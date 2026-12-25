@@ -99,7 +99,7 @@ public sealed class InspectorTools
     // ── events ─────────────────────────────────────────────────────────────────
 
     [McpServerTool(Name = "recent_calls", ReadOnly = true)]
-    [Description("Newest captured events, newest first, optionally filtered. Kinds: call_completed, call_failed, call_sent, broadcast_sent, client_responded, subscribed, reclaimed, unsubscribed, session_started, session_ended. callKind: rpc, cross_entity, trigger, nested, query, signal, init. Use the returned id as sinceId to poll for newer events.")]
+    [Description("Newest captured events, newest first, optionally filtered. Kinds: call_completed, call_failed, call_sent, broadcast_sent, client_responded, subscribed, reclaimed, unsubscribed, session_started, session_ended. callKind: rpc, cross_entity, trigger, nested, query, signal, notification, init, server_service. Use the returned id as sinceId to poll for newer events.")]
     public string RecentCalls(
         [Description("Entity id filter.")] string? entityId = null,
         [Description("State type (short or full name) — with entityId narrows to one entity.")] string? stateType = null,
@@ -241,8 +241,12 @@ public sealed class InspectorTools
     }
 
     [McpServerTool(Name = "list_sessions", ReadOnly = true)]
-    [Description("Client sessions currently open on this server.")]
-    public string ListSessions() => Write(Runtime.Sessions.Snapshot());
+    [Description("Client sessions currently open on this server. Not available on a standalone inspector.")]
+    public string ListSessions()
+    {
+        try { return Write(_inspector.Sessions()); }
+        catch (InvalidOperationException ex) { throw new McpException(ex.Message, ex); }
+    }
 
     [McpServerTool(Name = "invoke_method", Destructive = true)]
     [Description("Calls a meta method on an entity as server code (like a generated ServerApi): state changes are broadcast and persisted. Disabled unless the host enabled it and allow-listed the method. args: JSON object by parameter name or array in order, in wire form (see list_methods).")]

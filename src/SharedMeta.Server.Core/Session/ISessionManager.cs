@@ -188,8 +188,9 @@ namespace SharedMeta.Server.Core.Session
         /// nobody is observing — the next connect reads the set fresh, so nothing is lost.
         /// </summary>
         /// <remarks>
-        /// Refreshes the client's gate and UI only. Enforcement re-reads entitlements per gated
-        /// call, so a missed push costs a stale UI, never an admitted call.
+        /// Refreshes the client's gate and also the set the connection stamps on its calls, which is
+        /// what <c>[RequirePermission]</c> checks. If the push is missed, a revoked permission still
+        /// admits calls until the player connects again.
         /// </remarks>
         Task PushPermissionsAsync(SharedMeta.Core.PlayerPermissions permissions);
     }

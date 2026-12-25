@@ -382,6 +382,7 @@ namespace SharedMeta.Client
             var playerId = _playerId();
             var storage = StorageFor(playerId);
             lock (_gate)
+            lock (_checkpointGate)
             {
                 List<OfflineWalEntry> dropped;
                 lock (_state)
@@ -389,13 +390,26 @@ namespace SharedMeta.Client
                     // The files may belong to the next client already.
                     if (_closed) return new List<OfflineWalEntry>();
                     dropped = InOrderLocked().ToList();
-                    if (dropped.Count == 0 && !HasFilesLocked()) return dropped;
                     ForgetLocked();
                     ForgetUnwrittenLocked(playerId);
                 }
-                if (storage != null) TryWrite("delete the saved calls", () => storage.ClearWalAndHeader(playerId!));
+                if (storage != null)
+                {
+                    TryWrite("delete the saved calls", () => storage.ClearWalAndHeader(playerId!));
+                    // They contain the calls that are gone.
+                    TryWrite("delete the checkpoints", () => storage.DeleteAllCheckpoints(playerId!));
+                }
                 return dropped;
             }
+        }
+
+        /// <summary>The entity will not be served to the player any more.</summary>
+        public void DeleteCheckpoint(string entityId, string stateTypeName)
+        {
+            var playerId = _playerId();
+            if (StorageFor(playerId) is not { } storage) return;
+            lock (_checkpointGate)
+                if (!_closed) TryWrite("delete a checkpoint", () => storage.DeleteCheckpoint(playerId!, entityId, stateTypeName));
         }
 
         /// <summary>The unsent calls of the player: those in memory or, if this client loaded none, those in the file.</summary>

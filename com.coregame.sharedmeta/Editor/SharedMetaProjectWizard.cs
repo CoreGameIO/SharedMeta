@@ -23,13 +23,16 @@ namespace SharedMeta.Editor
         // Third-party versions written into generated projects; keep at or above patched releases.
         private const string MemoryPackVersion = "1.22.0";
         private const string MessagePackVersion = "3.1.12";
+        private const string OrleansVersion = "10.1.0";
+        private const string SerilogAspNetCoreVersion = "10.0.0";
         private const string UnitySignalRVersion = "8.0.34";
 
         // Common settings
         private string _sharedMetaVersion = "";
+        [NonSerialized] private string _detectedVersion = ""; // of the installed package
         private string _sharedProjectName = "Meta.Shared";
         private string _sharedStateName = "PlayerProfile";
-        private int _transportIndex; // 0 = SignalR, 1 = HTTP Polling
+        private int _transportIndex; // into TransportOptions
         private int _serializerIndex; // 0 = MemoryPack, 1 = MessagePack
         private int _serverPort = 5000;
         private bool _enableAuth = true;
@@ -124,10 +127,9 @@ namespace SharedMeta.Editor
             LoadSettings();
             if (string.IsNullOrEmpty(_localNugetPath))
                 _localNugetPath = DetectLocalNugetPath();
+            _detectedVersion = DetectVersion();
             if (string.IsNullOrEmpty(_sharedMetaVersion))
-                _sharedMetaVersion = DetectVersionFromLocalNupkg();
-            if (string.IsNullOrEmpty(_sharedMetaVersion))
-                _sharedMetaVersion = DetectVersionFromPackageJson();
+                _sharedMetaVersion = _detectedVersion;
             CheckSerializerPackage();
             CheckTransportDependency();
         }
@@ -279,6 +281,19 @@ namespace SharedMeta.Editor
         private void DrawSettingsStep()
         {
             _sharedMetaVersion = EditorGUILayout.TextField("SharedMeta Version", _sharedMetaVersion);
+            if (string.IsNullOrEmpty(_sharedMetaVersion))
+                EditorGUILayout.HelpBox("The version of the installed package could not be found. Enter it.", MessageType.Error);
+            else if (IsVersionOverridden && !string.IsNullOrEmpty(_detectedVersion))
+            {
+                EditorGUILayout.HelpBox(
+                    $"The installed package is {_detectedVersion}, the .NET projects will reference {_sharedMetaVersion}. Client and server should use the same version.",
+                    MessageType.Warning);
+                if (GUILayout.Button($"Use {_detectedVersion}"))
+                {
+                    _sharedMetaVersion = _detectedVersion;
+                    GUI.FocusControl(null);
+                }
+            }
             _sharedProjectName = EditorGUILayout.TextField("Shared Project Name", _sharedProjectName);
             _serverProjectName = EditorGUILayout.TextField("Server Project Name", _serverProjectName);
             _sharedStateName = EditorGUILayout.TextField("Shared State Name", _sharedStateName);
@@ -307,6 +322,7 @@ namespace SharedMeta.Editor
             _serverPort = EditorGUILayout.IntField("Server Port", _serverPort);
             _enableAuth = EditorGUILayout.Toggle("Enable Auth (JWT)", _enableAuth);
             _enableNullable = EditorGUILayout.Toggle("Enable Nullable", _enableNullable);
+            EditorGUI.BeginChangeCheck();
             _useLocalNuget = EditorGUILayout.Toggle("Local NuGet (dev)", _useLocalNuget);
             if (_useLocalNuget)
             {
@@ -320,10 +336,17 @@ namespace SharedMeta.Editor
                     {
                         var projectRoot = Directory.GetParent(Application.dataPath)!.FullName;
                         _localNugetPath = ComputeRelativeDir(projectRoot, selected);
+                        GUI.changed = true;
                     }
                 }
                 EditorGUILayout.EndHorizontal();
                 EditorGUI.indentLevel--;
+            }
+            if (EditorGUI.EndChangeCheck())
+            {
+                var follows = !IsVersionOverridden;
+                _detectedVersion = DetectVersion();
+                if (follows) _sharedMetaVersion = _detectedVersion;
             }
         }
 
@@ -819,8 +842,13 @@ namespace SharedMeta.Editor
             sb.AppendLine("        [MetaMethod(Alias = \"CancelMatch\", Mode = ExecutionMode.Server)]");
             sb.AppendLine("        Task CancelMatch();");
             sb.AppendLine();
-            sb.AppendLine("        [MetaMethod(Alias = \"OnGameResult\", Mode = ExecutionMode.Server, GenerateClientApi = false)]");
-            sb.AppendLine("        void OnGameResult(int result);");
+            sb.AppendLine("        // Called after OnMatchFound. Returns the id of the game entity, null without a match.");
+            sb.AppendLine("        [MetaMethod(Alias = \"JoinGame\", Mode = ExecutionMode.Server)]");
+            sb.AppendLine("        Task<string?> JoinGame();");
+            sb.AppendLine();
+            sb.AppendLine("        // Notification: the game reports the result and does not wait for the profile.");
+            sb.AppendLine("        [MetaMethod(Alias = \"OnGameResult\", Mode = ExecutionMode.Notification)]");
+            sb.AppendLine("        void OnGameResult(string gameId, int result);");
             sb.AppendLine("    }");
             sb.AppendLine("}");
             return sb.ToString();
@@ -835,7 +863,7 @@ namespace SharedMeta.Editor
             sb.AppendLine();
             sb.AppendLine($"namespace {ns}");
             sb.AppendLine("{");
-            sb.AppendLine("    [MetaServiceImpl(typeof(IProfileService), typeof(ProfileState), typeof(ILobbyRequester))]");
+            sb.AppendLine("    [MetaServiceImpl(typeof(IProfileService), typeof(ProfileState), typeof(ILobbyRequester), typeof(IOthelloService))]");
             sb.AppendLine("    public partial class ProfileService : IProfileService, ILobbyListener");
             sb.AppendLine("    {");
             sb.AppendLine("        public void Init(string playerId)");
@@ -864,16 +892,24 @@ namespace SharedMeta.Editor
             sb.AppendLine("            State.IsSearching = false;");
             sb.AppendLine("        }");
             sb.AppendLine();
-            sb.AppendLine("        public void OnGameResult(int result)");
+            sb.AppendLine("        public async Task<string?> JoinGame()");
             sb.AppendLine("        {");
-            sb.AppendLine("            State.CurrentGameId = null;");
+            sb.AppendLine("            if (State.CurrentGameId == null) return null;");
+            sb.AppendLine("            await GetIOthelloService(State.CurrentGameId).RegisterPlayerAsync(Context.EntityId!);");
+            sb.AppendLine("            return State.CurrentGameId;");
+            sb.AppendLine("        }");
+            sb.AppendLine();
+            sb.AppendLine("        public void OnGameResult(string gameId, int result)");
+            sb.AppendLine("        {");
+            sb.AppendLine("            // A rematch goes on in a game that has been left here already.");
+            sb.AppendLine("            if (State.CurrentGameId == gameId) State.CurrentGameId = null;");
             sb.AppendLine("            if (result == 1) State.Wins++;");
             sb.AppendLine("            else if (result == -1) State.Losses++;");
             sb.AppendLine("        }");
             sb.AppendLine();
             sb.AppendLine("        // ILobbyListener — declared in the framework assembly, so [MetaMethod] has");
             sb.AppendLine("        // to sit on the implementation for these to become meta methods.");
-            sb.AppendLine("        [MetaMethod(Alias = \"OnMatchFound\", Mode = ExecutionMode.Server, GenerateClientApi = false)]");
+            sb.AppendLine("        [MetaMethod(Alias = \"OnMatchFound\", Mode = ExecutionMode.Server, GenerateClientApi = false, ReplayEvents = ReplayEvents.After)]");
             sb.AppendLine("        public void OnMatchFound(MatchFoundEvent e)");
             sb.AppendLine("        {");
             sb.AppendLine("            State.IsSearching = false;");
@@ -926,13 +962,14 @@ namespace SharedMeta.Editor
             sb.AppendLine();
             sb.AppendLine($"namespace {ns}");
             sb.AppendLine("{");
-            sb.AppendLine("    [MetaService(StateType = typeof(OthelloState))]");
+            sb.AppendLine("    [MetaService(StateType = typeof(OthelloState), AccessPolicy = EntityAccessPolicy.Authorized)]");
             sb.AppendLine("    [ServiceConfig(typeof(GameConfig), \"Config\")]");
             sb.AppendLine("    public interface IOthelloService : IMetaService");
             sb.AppendLine("    {");
             sb.AppendLine("        [MetaMethod(Alias = \"RegisterPlayer\", Mode = ExecutionMode.Server, GenerateClientApi = false)]");
             sb.AppendLine("        void RegisterPlayer(string playerId);");
             sb.AppendLine();
+            sb.AppendLine("        // A rematch, once the game is over.");
             sb.AppendLine("        [MetaMethod(Alias = \"NewGame\", Mode = ExecutionMode.Server)]");
             sb.AppendLine("        void NewGame();");
             sb.AppendLine();
@@ -951,16 +988,25 @@ namespace SharedMeta.Editor
             sb.AppendLine();
             sb.AppendLine($"namespace {ns}");
             sb.AppendLine("{");
-            sb.AppendLine("    [MetaServiceImpl(typeof(IOthelloService), typeof(OthelloState))]");
+            sb.AppendLine("    [MetaServiceImpl(typeof(IOthelloService), typeof(OthelloState), typeof(IProfileService))]");
             sb.AppendLine("    public partial class OthelloService : IOthelloService");
             sb.AppendLine("    {");
+            sb.AppendLine("        // EntityAccessPolicy.Authorized asks this before a client may subscribe.");
+            sb.AppendLine("        public bool IsAuthorized(string playerId) => State.Players.Contains(playerId);");
+            sb.AppendLine();
             sb.AppendLine("        public void RegisterPlayer(string playerId)");
             sb.AppendLine("        {");
-            sb.AppendLine("            if (!State.Players.Contains(playerId))");
-            sb.AppendLine("                State.Players.Add(playerId);");
+            sb.AppendLine("            if (State.Players.Count == 2 || State.Players.Contains(playerId)) return;");
+            sb.AppendLine("            State.Players.Add(playerId); // the first one plays black (1), the second one white (2)");
+            sb.AppendLine("            if (State.Players.Count == 2) StartGame();");
             sb.AppendLine("        }");
             sb.AppendLine();
             sb.AppendLine("        public void NewGame()");
+            sb.AppendLine("        {");
+            sb.AppendLine("            if (State.Phase == GamePhase.GameOver && State.Players.Contains(Context.CallerId!)) StartGame();");
+            sb.AppendLine("        }");
+            sb.AppendLine();
+            sb.AppendLine("        private void StartGame()");
             sb.AppendLine("        {");
             sb.AppendLine("            State.Board = new int[OthelloState.BoardSize * OthelloState.BoardSize];");
             sb.AppendLine("            // Initial 4 pieces in the center");
@@ -975,6 +1021,8 @@ namespace SharedMeta.Editor
             sb.AppendLine("        public bool PlacePiece(int row, int col)");
             sb.AppendLine("        {");
             sb.AppendLine("            if (State.Phase != GamePhase.Playing) return false;");
+            sb.AppendLine("            if (State.Players[State.CurrentPlayer - 1] != Context.CallerId) return false; // not their turn");
+            sb.AppendLine("            if (row < 0 || row >= OthelloState.BoardSize || col < 0 || col >= OthelloState.BoardSize) return false;");
             sb.AppendLine("            int idx = row * OthelloState.BoardSize + col;");
             sb.AppendLine("            if (State.Board[idx] != 0) return false;");
             sb.AppendLine();
@@ -982,6 +1030,7 @@ namespace SharedMeta.Editor
             sb.AppendLine("            if (flipped == 0) return false;");
             sb.AppendLine();
             sb.AppendLine("            State.Board[idx] = State.CurrentPlayer;");
+            sb.AppendLine("            UpdateScore();");
             sb.AppendLine("            State.CurrentPlayer = 3 - State.CurrentPlayer; // Toggle 1 <-> 2");
             sb.AppendLine();
             sb.AppendLine("            // Skip turn if no valid moves");
@@ -991,8 +1040,6 @@ namespace SharedMeta.Editor
             sb.AppendLine("                if (!HasValidMoves(State.CurrentPlayer))");
             sb.AppendLine("                    EndGame();");
             sb.AppendLine("            }");
-            sb.AppendLine();
-            sb.AppendLine("            UpdateScore();");
             sb.AppendLine("            return true;");
             sb.AppendLine("        }");
             sb.AppendLine();
@@ -1043,10 +1090,10 @@ namespace SharedMeta.Editor
             sb.AppendLine("        private void EndGame()");
             sb.AppendLine("        {");
             sb.AppendLine("            State.Phase = GamePhase.GameOver;");
-            sb.AppendLine("            if (State.ScoreBlack > State.ScoreWhite && State.Players.Count > 0)");
-            sb.AppendLine("                State.WinnerId = State.Players[0];");
-            sb.AppendLine("            else if (State.ScoreWhite > State.ScoreBlack && State.Players.Count > 1)");
-            sb.AppendLine("                State.WinnerId = State.Players[1];");
+            sb.AppendLine("            if (State.ScoreBlack != State.ScoreWhite)");
+            sb.AppendLine("                State.WinnerId = State.Players[State.ScoreBlack > State.ScoreWhite ? 0 : 1];");
+            sb.AppendLine("            foreach (var player in State.Players)");
+            sb.AppendLine("                GetIProfileService(player).OnGameResult(Context.EntityId!, State.WinnerId == null ? 0 : State.WinnerId == player ? 1 : -1);");
             sb.AppendLine("        }");
             sb.AppendLine("    }");
             sb.AppendLine("}");
@@ -1271,6 +1318,9 @@ namespace SharedMeta.Editor
             sb.AppendLine($"    [MetaServiceImpl(typeof(IExpeditionService), typeof(ExpeditionState), typeof(IProfileService))]");
             sb.AppendLine("    public partial class ExpeditionService : IExpeditionService");
             sb.AppendLine("    {");
+            sb.AppendLine("        // EntityAccessPolicy.Authorized asks this before a client may subscribe, query or send a signal.");
+            sb.AppendLine("        public bool IsAuthorized(string playerId) => State.OwnerId == playerId;");
+            sb.AppendLine();
             sb.AppendLine("        public void Init(string profileEntityId)");
             sb.AppendLine("        {");
             sb.AppendLine("            State.ProfileEntityId = profileEntityId;");
@@ -1298,12 +1348,12 @@ namespace SharedMeta.Editor
             sb.AppendLine("            }");
             sb.AppendLine("        }");
             sb.AppendLine();
-            sb.AppendLine("        // Query — read-only view into the entity. The framework wires a transient");
-            sb.AppendLine("        // ServerMetaContext where State is a snapshot; mutations here are discarded.");
+            sb.AppendLine("        // Query — a read-only view into the entity. It runs on the live State: do not change it here,");
+            sb.AppendLine("        // the change would reach neither the subscribers nor the storage in time.");
             sb.AppendLine("        public bool IsActive() => !State.IsComplete;");
             sb.AppendLine();
             sb.AppendLine("        // Signal — no response, no state mutation. For heartbeat / presence / telemetry.");
-            sb.AppendLine("        // State is read-only inside a signal body; the framework throws if you mutate it.");
+            sb.AppendLine("        // It runs on the live State, and nothing stops a write: do not change it here.");
             sb.AppendLine("        public void Ping(string clientTime)");
             sb.AppendLine("        {");
             sb.AppendLine("            // Example: forward to logging/metrics here. No persistence or broadcasts.");
@@ -1646,8 +1696,6 @@ namespace SharedMeta.Editor
             if (IsServerSignalR)
             {
                 sb.AppendLine("    <PackageReference Include=\"CoreGame.SharedMeta.Transport.SignalR\" />");
-                // MessagePack protocol for SignalR lives in a separate optional package —
-                // pulls in AddMetaMessagePackProtocol() used by Program.cs below.
                 if (_serializerIndex == 1)
                     sb.AppendLine("    <PackageReference Include=\"CoreGame.SharedMeta.Transport.SignalR.MessagePack\" />");
             }
@@ -1801,16 +1849,17 @@ namespace SharedMeta.Editor
             // Transport
             if (IsServerSignalR)
             {
-                sb.AppendLine("// SignalR with MessagePack binary protocol");
+                if (_serializerIndex == 1) sb.AppendLine("// SignalR with MessagePack binary protocol");
                 sb.AppendLine("builder.Services.AddSignalR(hubOptions =>");
                 sb.AppendLine("{");
                 sb.AppendLine("    if (builder.Environment.IsDevelopment())");
                 sb.AppendLine("    {");
                 sb.AppendLine("        hubOptions.EnableDetailedErrors = true;");
+                sb.AppendLine("        // A client stopped at a breakpoint stays connected. KeepAliveInterval keeps its default: a");
+                sb.AppendLine("        // client gives up on a server it hears nothing from for 30 seconds.");
                 sb.AppendLine("        hubOptions.ClientTimeoutInterval = TimeSpan.FromMinutes(30);");
-                sb.AppendLine("        hubOptions.KeepAliveInterval = TimeSpan.FromMinutes(15);");
                 sb.AppendLine("    }");
-                sb.AppendLine("}).AddMetaMessagePackProtocol();");
+                sb.AppendLine(_serializerIndex == 1 ? "}).AddMetaMessagePackProtocol();" : "});");
             }
             else
             {
@@ -2114,10 +2163,10 @@ namespace SharedMeta.Editor
                 body.AppendLine("            PlayerId = SystemInfo.deviceUniqueIdentifier,");
             body.AppendLine("            // Stamped on every SessionConnect / RPC as CallerClientVersion. Must match a config");
             body.AppendLine("            // version the server has published (or a branch covered by [MetaConfigVersion] rules) —");
-            body.AppendLine("            // the server's DefaultInstanceConfigBootstrapper publishes 0.1.0 on first run, so 0.1.0");
+            body.AppendLine("            // the generated server publishes 0.1.0 on first run, so 0.1.0");
             body.AppendLine("            // is the matching default. Update this when you ship a new client build with a bumped config.");
             body.AppendLine("            ClientAppVersion = \"0.1.0\",");
-            body.AppendLine("            // 0.24.0+ Explicitly pin this assembly's MetaClientSignature so SessionConnect can");
+            body.AppendLine("            // Explicitly pin this assembly's MetaClientSignature so SessionConnect can");
             body.AppendLine("            // negotiate the per-signature method-id map before the first RPC dispatches.");
             body.AppendLine("            // RegisterAllServices() below also publishes ClientSignatureDefault.Value as a");
             body.AppendLine("            // fallback, but the explicit pin removes ordering surprises (and the need to rely");
@@ -2125,10 +2174,10 @@ namespace SharedMeta.Editor
             body.AppendLine($"            ClientSignature = global::{_sharedProjectName}.GameServiceDiscoveryBase.ClientSignature,");
             body.AppendLine("            // Optional hooks — implement and uncomment when needed:");
             body.AppendLine("            // Diagnostics     = new MyDesyncDiagnostics(),     // IDesyncDiagnostics: OnRandomDesync/OnPatchDesync/OnResultMismatch callbacks");
-            body.AppendLine("            // ConnectionHealth = new MyConnectionHealth(),     // IConnectionHealth: Healthy ↔ Slow ↔ Unresponsive transitions for UI overlays");
+            body.AppendLine("            // ConnectionHealth = new MyConnectionHealth(),     // IConnectionHealthListener: Healthy ↔ Slow ↔ Unresponsive transitions for UI overlays");
             body.AppendLine("        });");
             body.AppendLine();
-            body.AppendLine("        // For deep request-lifecycle tracing, assign Client.Dispatcher.DiagnosticsLog");
+            body.AppendLine("        // For deep request-lifecycle tracing, set ((ClientDispatcher)Client.Dispatcher).DiagnosticsLog");
             body.AppendLine("        // to a file writer — it emits SEND/RECV/BATCH/CONFIRMED per request.");
             body.AppendLine();
             // Real downloading provider — pair with app.MapMetaConfigDownload() +
@@ -2194,10 +2243,15 @@ namespace SharedMeta.Editor
                     sb.AppendLine("        Debug.Log($\"Profile: {profile.State.DisplayName}\");");
                     sb.AppendLine();
                     sb.AppendLine("        // To start matchmaking:");
+                    sb.AppendLine("        // profile.OnMatchFound_Replayed += async _ =>");
+                    sb.AppendLine("        // {");
+                    sb.AppendLine("        //     // Only the players of a game may open it: join first.");
+                    sb.AppendLine("        //     var gameId = await profile.JoinGameAsync();");
+                    sb.AppendLine("        //     var game = await Client.GetServiceAsync<OthelloServiceApiClient>(gameId);");
+                    sb.AppendLine("        //     // The game starts when both have joined; game.State.CurrentPlayer is to move.");
+                    sb.AppendLine("        //     // await game.PlacePieceAsync(row, col);");
+                    sb.AppendLine("        // };");
                     sb.AppendLine("        // await profile.RequestMatchAsync();");
-                    sb.AppendLine("        // After match found, access the game entity (Authorized — requires entityId):");
-                    sb.AppendLine("        // var gameApi = await Client.GetServiceAsync<OthelloServiceApiClient>(gameEntityId);");
-                    sb.AppendLine("        // var gameState = Client.GetState<OthelloState>(gameEntityId);");
                     break;
                 case 2: // Expedition
                     sb.AppendLine("        // UserOwned service — convenience method (no entityId needed)");
@@ -2840,23 +2894,40 @@ namespace SharedMeta.Editor
 
         private static void EnsureScriptingDefine(string symbol)
         {
-            var namedTarget = UnityEditor.Build.NamedBuildTarget.FromBuildTargetGroup(
-                EditorUserBuildSettings.selectedBuildTargetGroup);
-            PlayerSettings.GetScriptingDefineSymbols(namedTarget, out var defines);
-            var defineList = new System.Collections.Generic.List<string>(defines);
-            if (!defineList.Contains(symbol))
+            // Every platform has a list of its own; the project has to compile after a switch as well.
+            var added = new System.Collections.Generic.List<string>();
+            foreach (var target in InstalledBuildTargets())
             {
-                defineList.Add(symbol);
-                PlayerSettings.SetScriptingDefineSymbols(namedTarget, defineList.ToArray());
-                Debug.Log($"[SharedMeta] Added {symbol} scripting define");
+                PlayerSettings.GetScriptingDefineSymbols(target, out var defines);
+                if (Array.IndexOf(defines, symbol) >= 0) continue;
+                PlayerSettings.SetScriptingDefineSymbols(target, defines.Append(symbol).ToArray());
+                added.Add(target.TargetName);
             }
+            if (added.Count > 0)
+                Debug.Log($"[SharedMeta] Added the {symbol} scripting define for {string.Join(", ", added)}");
+        }
+
+        private static System.Collections.Generic.IEnumerable<UnityEditor.Build.NamedBuildTarget> InstalledBuildTargets()
+        {
+            var active = EditorUserBuildSettings.selectedBuildTargetGroup;
+            var groups = new System.Collections.Generic.HashSet<BuildTargetGroup>();
+            if (active != BuildTargetGroup.Unknown) groups.Add(active);
+            foreach (BuildTarget target in Enum.GetValues(typeof(BuildTarget)))
+            {
+                var group = BuildPipeline.GetBuildTargetGroup(target);
+                if (group != BuildTargetGroup.Unknown && BuildPipeline.IsBuildTargetSupported(group, target))
+                    groups.Add(group);
+            }
+            foreach (var group in groups)
+                yield return UnityEditor.Build.NamedBuildTarget.FromBuildTargetGroup(group);
+            if (groups.Contains(BuildTargetGroup.Standalone))
+                yield return UnityEditor.Build.NamedBuildTarget.Server;
         }
 
         // ─── Documentation ───────────────────────────────────────────────
 
         private void WriteDocFiles(string outputDir)
         {
-            // Try to copy docs from the package directory first
             var packageRoot = FindPackageRootDir();
             if (packageRoot != null)
             {
@@ -2865,29 +2936,18 @@ namespace SharedMeta.Editor
             }
             else
             {
-                // Fallback: generate embedded versions
-                File.WriteAllText(
-                    Path.Combine(outputDir, "SharedMeta-AI.md"),
-                    GenerateAIInstructions(),
-                    Encoding.UTF8);
+                Debug.LogWarning("[SharedMeta] The package folder was not found, so SharedMeta-UserGuide.md and SharedMeta-AI.md were not copied. They are at https://github.com/CoreGameIO/SharedMeta.");
             }
         }
 
         private static string? FindPackageRootDir()
         {
-            // Check UPM package path (docs are at package root, not in docs/ subfolder)
-            var candidates = new[]
-            {
-                "Packages/com.coregame.sharedmeta",
-                Path.Combine(Application.dataPath, "../Packages/com.coregame.sharedmeta"),
-            };
-            foreach (var candidate in candidates)
-            {
-                var fullPath = Path.GetFullPath(candidate);
-                if (Directory.Exists(fullPath))
-                    return fullPath;
-            }
-            return null;
+            // For a package from git or a registry this is a folder in Library/PackageCache.
+            var package = UnityEditor.PackageManager.PackageInfo.FindForAssembly(typeof(SharedMetaProjectWizard).Assembly);
+            if (package != null) return package.resolvedPath;
+
+            var embedded = Path.GetFullPath("Packages/com.coregame.sharedmeta");
+            return Directory.Exists(embedded) ? embedded : null;
         }
 
         private static void CopyDocFile(string sourceDir, string destDir, string fileName)
@@ -2895,448 +2955,6 @@ namespace SharedMeta.Editor
             var src = Path.Combine(sourceDir, fileName);
             if (File.Exists(src))
                 File.Copy(src, Path.Combine(destDir, fileName), overwrite: true);
-        }
-
-        private static string GenerateAIInstructions()
-        {
-            return @"# SharedMeta Framework — AI Assistant Instructions
-
-This file provides context for AI code assistants (Claude, Copilot, Cursor, etc.) working on projects that use the SharedMeta framework.
-
-## What is SharedMeta
-
-SharedMeta is a framework for shared game meta-logic between Client and Server. Game logic is written once in C# and runs on both the server (Orleans grains) and the client (Unity/.NET) with optimistic execution, automatic replay, and desync detection.
-
-## Architecture
-
-```
-Client (Unity/.NET)                           Server (.NET + Orleans)
-+----------------------+                     +-----------------------------+
-| Game Code            |                     | MetaConnectionHandler       |
-|   v                  |                     |   v                         |
-| API Client (gen)     |                     | SessionManagerGrain         |
-|   v                  |                     |   (per player)              |
-| MetaClient           |   SignalR/HTTP      |   v                         |
-|   v                  | <------------------>| EntityGrain<TState>         |
-| ClientDispatcher     |                     |   (per entity)              |
-|   v                  |                     |   v                         |
-| IConnection          |                     | MetaProviderBase<TState>    |
-| (SignalR/HTTP/       |                     |   v                         |
-|  InProcess)          |                     | Service Dispatcher (gen)    |
-+----------------------+                     |   v                         |
-                                             | Service Implementation      |
-                                             |   (your game logic)         |
-                                             +-----------------------------+
-```
-
-**RPC call flow:**
-1. Client calls `api.PlayCardAsync(card)` (generated API client)
-2. Args serialized -> `IConnection.RpcCallAsync()`
-3. Server `SessionManagerGrain` routes to `EntityGrain`
-4. `EntityGrain` increments sequence -> `MetaProvider.HandleCallAsync()`
-5. `MetaProvider` sets up context (Random, ServerRandom, Replay recording)
-6. Generated dispatcher routes to `CardGameService.PlayCard(card)`
-7. Result + replay payload returned up the chain
-8. Client receives response, replays locally, returns result to game code
-
----
-
-## Critical Rules
-
-### 1. Serialization Attributes (REQUIRED)
-
-All state and DTO classes need a **transport serializer** attribute (choose one based on project setup):
-
-**With MemoryPack (use VersionTolerant for persisted state classes):**
-```csharp
-[MemoryPackable(GenerateType.VersionTolerant)]
-public partial class MyState : ISharedState
-{
-    [MemoryPackOrder(0)] public string Name { get; set; }
-    [MemoryPackOrder(1)] public int Value { get; set; }
-}
-```
-
-**With MessagePack:**
-```csharp
-[MessagePackObject]
-public partial class MyState : ISharedState
-{
-    [Key(0)] public string Name { get; set; }
-    [Key(1)] public int Value { get; set; }
-}
-```
-
-**With both (for cross-serializer compatibility):**
-```csharp
-[MemoryPackable(GenerateType.VersionTolerant), MessagePackObject]
-public partial class MyState : ISharedState
-{
-    [Key(0), MemoryPackOrder(0)] public string Name { get; set; }
-    [Key(1), MemoryPackOrder(1)] public int Value { get; set; }
-}
-```
-
-**Attribute roles:**
-- `[MemoryPackOrder(n)]` — MemoryPack field ordering. Without it, reordering/inserting fields breaks deserialization.
-- `[Key(n)]` — MessagePack field ordering.
-- States are persisted and transmitted as bytes via the chosen serializer. Orleans `[GenerateSerializer]`/`[Id(n)]` are NOT needed on game state/DTO classes.
-
-### 2. Classes Must Be Partial
-
-All state classes, service implementations, and DTO types must be `partial` — the source generator extends them.
-
-### 3. Never Use System.Random
-
-Use `Context.Random` (optimistic, identical xoshiro128** on both sides) or `Context.ServerRandom` (server-only, replayed on client).
-
-### 4. Never Use DateTime.Now
-
-Use `Context.ServerTimeTicks` (synchronized UTC ticks) instead.
-
-### 5. Floating Point Is Not Deterministic
-
-`float` and `double` arithmetic is NOT portable across platforms (x86 SSE vs ARM NEON, RyuJIT vs Mono).
-
-**Safe in shared logic:** `int`, `long`, `decimal`, `Context.Random!.Next(int max)`
-**NOT safe (Optimistic/CrossOptimistic):** `float`/`double` arithmetic, `Math.Sin`, `MathF.*`, `Context.Random!.NextFloat()`
-**Fix:** Use fixed-point arithmetic or move to `ExecutionMode.Server`.
-
----
-
-## Execution Modes
-
-| Mode | When to Use |
-|------|-------------|
-| `ExecutionMode.Optimistic` | UI-responsive actions where client can predict result (move, play card) |
-| `ExecutionMode.Server` | Actions needing `ServerRandom`, hidden state, or server-only data |
-| `ExecutionMode.Query` | Read-only of an entity the caller has NOT subscribed to (server round-trip) |
-| `ExecutionMode.LocalQuery` | Read-only over locally replicated state (no RPC; subscribed entity) |
-| `ExecutionMode.CrossOptimistic` | Cross-entity interactions (trading, multiplayer moves) |
-| `ExecutionMode.ServerPatch` | Large state where sending diffs is more efficient than full state |
-
-**Optimistic:** Client executes immediately, sends RPC, server executes authoritatively, client replays and validates.
-**Server:** Client waits for server result, then replays with recorded ServerRandom values.
-**CrossOptimistic:** Client executes on cached local state for both entities, server validates with real grain calls.
-
-### Runtime Mode Override
-```csharp
-var modeProvider = client.ModeProvider as ExecutionModeProvider;
-// 0.24.0+ keyed by ushort MethodId — use GameMethodIds.{Iface}_{Alias}_v{Version} constants
-modeProvider.SetMode(GameMethodIds.IProfileService_SetName_v0, ExecutionMode.Server);
-modeProvider.Clear(); // Reset to attribute defaults
-```
-
----
-
-## Shared State & Services
-
-### State Definition
-```csharp
-[MemoryPackable(GenerateType.VersionTolerant)]  // or [MessagePackObject], or both
-public partial class GameState : ISharedState
-{
-    [MemoryPackOrder(0)] public int Score { get; set; }
-    [MemoryPackOrder(1)] public List<Player> Players { get; set; } = new();
-    [MemoryPackOrder(2)] public GamePhase Phase { get; set; }
-}
-```
-
-### Service Interface
-```csharp
-[MetaService(StateType = typeof(GameState), AccessPolicy = EntityAccessPolicy.Open)]
-public interface ICardGameService : IMetaService
-{
-    [MetaMethod(Mode = ExecutionMode.Optimistic)]
-    bool PlayCard(Card card);
-
-    [MetaMethod(Mode = ExecutionMode.Server)]
-    void DealCards();
-
-    [MetaMethod(Mode = ExecutionMode.LocalQuery)]
-    int CardsInHand();   // client-side read over State, no RPC
-
-    [MetaMethod(Mode = ExecutionMode.CrossOptimistic)]
-    Task<bool> TradeWith(string targetEntityId, Item item);
-}
-```
-
-### Service Implementation
-```csharp
-[MetaServiceImpl(typeof(ICardGameService), typeof(GameState), typeof(IRandomService))]
-public partial class CardGameServiceImpl : ICardGameService
-{
-    // Injected by source generator:
-    // public MetaContext<GameState> Context { get; set; }
-    // public GameState State => Context.State;
-    // public string CallerId => Context.CallerId;
-    // public IRandomService RandomService { get; set; }  // dependency
-
-    public bool PlayCard(Card card)
-    {
-        if (!State.CurrentPlayer.Hand.Contains(card)) return false;
-        State.CurrentPlayer.Hand.Remove(card);
-        State.Table.Add(card);
-        return true;
-    }
-
-    public void DealCards()
-    {
-        foreach (var player in State.Players)
-        {
-            for (int i = 0; i < 6; i++)
-            {
-                int idx = Context.ServerRandom!.Next(State.Deck.Count);
-                player.Hand.Add(State.Deck[idx]);
-                State.Deck.RemoveAt(idx);
-            }
-        }
-    }
-}
-```
-
-### Context Properties (auto-injected in [MetaServiceImpl])
-- `Context.Random` — optimistic deterministic random (xoshiro128**)
-- `Context.ServerRandom` — server-only random (null on client in Optimistic mode)
-- `Context.ServerTimeTicks` — synchronized UTC ticks
-- `Context.IsServer` / `Context.IsClient` — execution side
-- `Context.ExecutionMode` — current execution mode
-- `Context.EntityId` — current entity ID
-- `State` — shortcut to `Context.State`
-- `CallerId` — shortcut to `Context.CallerId`
-
----
-
-## Cross-Entity Calls
-
-Declare the target service as a dependency in [MetaServiceImpl] — the generator
-injects a typed GetI{Service}(entityId) accessor into the partial impl:
-
-```csharp
-[MetaServiceImpl(typeof(IExpeditionService), typeof(ExpeditionState), typeof(IProfileService))]
-public partial class ExpeditionService : IExpeditionService
-{
-    // Generator injects: GetIProfileService(string entityId).
-
-    public async Task<MoveResult> Move(int dx, int dy)
-    {
-        var profile = GetIProfileService(State.ProfileEntityId!);
-        bool spent = await profile.SpendEnergyAsync(Config.MoveCost);
-        // ...
-    }
-}
-```
-
-Do NOT use Context.GetEntityApi<T>(id) — removed in 0.12.4. The generated
-GetI{Service} method is the only supported entry point.
-
-On server: resolves target grain, calls HandleCallFromEntityAsync.
-On client (CrossOptimistic): executes on cached local state.
-
----
-
-## Triggers & Subscribers
-
-### Triggers — auto-execute after another method:
-```csharp
-[MetaMethod(Mode = ExecutionMode.Optimistic)]
-void Defend(Card card);
-
-[Trigger(On = ""Defend"", Condition = ""ShouldAutoEndAttack"")]
-void OnDefendComplete();
-```
-
-### Framework contracts (e.g. matchmaking) — inherit + annotate the impl:
-```csharp
-[MetaService(StateType = typeof(ProfileState))]
-public interface IProfileService : IMetaService, ILobbyListener { }
-
-[MetaServiceImpl(typeof(IProfileService), typeof(ProfileState))]
-public partial class ProfileService : IProfileService
-{
-    [MetaMethod(Alias = ""OnMatchFound"", Mode = ExecutionMode.Server, GenerateClientApi = false, ReplayEvents = ReplayEvents.After)]
-    public void OnMatchFound(MatchFoundEvent e) => State.CurrentGameId = e.MatchId;
-}
-```
-The attribute goes on the implementation because the declarations live in the framework
-assembly. GenerateClientApi = false makes them server-originated only; Server rather than
-Notification so the caller can await delivery. ReplayEvents = After generates the client event.
-
-### Client-side subscriptions:
-```csharp
-var profile = await client.GetProfileServiceAsync();
-profile.OnMatchFound_Replayed += e => Console.WriteLine($""Match found: {e.MatchId}"");
-```
-
----
-
-## Argument Transformers
-
-Transform complex types into simple serializable types for RPC:
-```csharp
-[Transformer]
-public class Vector3Transformer : IArgumentTransformer<Vector3, int[]>
-{
-    public int[] Box(Vector3 v) => new[] { v.X, v.Y, v.Z };
-    public Vector3 Unbox(int[] a) => new Vector3(a[0], a[1], a[2]);
-}
-
-// State-aware:
-[Transformer]
-public class PlayerTransformer : IStateArgumentTransformer<Player, int, GameState>
-{
-    public int Box(Player player, GameState state) => player.Id;
-    public Player Unbox(int id, GameState state) =>
-        state.Players.FirstOrDefault(p => p.Id == id);
-}
-```
-
-Usage: `[Transform(typeof(Vector3Transformer))]` or `[SkipTransform]` on parameters.
-
----
-
-## Matchmaking (Lobby)
-
-```csharp
-// Server: services.AddSharedMetaLobby();
-[MetaServiceImpl(typeof(IProfileService), typeof(ProfileState), typeof(ILobbyRequester))]
-public partial class ProfileService : IProfileService
-{
-    public async Task RequestMatch(int playerCount)
-        => State.Searching = await LobbyRequester.RequestMatchAsync(
-            new MatchRequest { GameMode = ""duel"", PlayerCount = playerCount, MaxWaitSeconds = 60 });
-}
-```
-
-Flow: RequestMatch -> LobbyGrain queue -> match forms -> injected ILobbyListenerServerApi -> OnMatchFound dispatches on the profile entity -> broadcast to subscribers.
-
----
-
-## Entity Access Policy
-
-| Policy | Behavior |
-|--------|----------|
-| `Open` | Anyone can subscribe |
-| `OwnerOnly` / `UserOwned` | Only if entityId == playerId |
-| `Authorized` | Custom `CheckAccessAsync()` in MetaProvider |
-
----
-
-## Persistence
-
-| Policy | Behavior |
-|--------|----------|
-| `EveryCall` | Save after every RPC (default, safest) |
-| `EveryNRequests(N)` | Save every N requests |
-| `EveryNMinutes(M)` | Save when M minutes passed |
-| `RequestsOrTime(N, M)` | N requests OR M minutes |
-| `OnDeactivationOnly` | Max performance, risk of data loss |
-
-ForcePersist: `[MetaMethod(ForcePersist = true)]` — always persist after this method (for purchases, currency).
-
----
-
-## Code Generation
-
-The source generator (`CoreGame.SharedMeta.Generator`) produces:
-- `*Dispatcher.g.cs` — server-side method routing (switch-based)
-- `*ApiClient.g.cs` — typed client API with async methods
-- `*ServiceExtensions.g.cs` — DI registration helpers
-- `*.Context.g.cs` — Context/State/dependency injection
-- `ServerMetaConfiguration.g.cs` — MetaProvider + service registration
-
-**Do not write** dispatcher, API client, or context injection code manually.
-
----
-
-## Attribute Reference
-
-| Attribute | Target | Description |
-|-----------|--------|-------------|
-| `[MetaService]` | Interface | Marks shared service (StateType, AccessPolicy) |
-| `[MetaMethod]` | Method | Execution mode, Alias, Version, GenerateClientApi, SkipServerOnFalse, ForcePersist |
-| `[MetaServiceImpl]` | Class | Marks implementation for context injection |
-| `[Trigger]` | Method | Auto-execute after condition on another method |
-| `[Transformer]` | Class | Register argument transformer |
-| `[Transform]` | Parameter | Explicit transformer for parameter |
-| `[SkipTransform]` | Parameter | Disable auto-transformation |
-| `[MemoryPackable]` | Class | MemoryPack transport serialization |
-| `[MessagePackObject]` | Class | MessagePack transport serialization |
-| `[MemoryPackOrder(n)]` | Property | MemoryPack field ordering for version tolerance |
-| `[Key(n)]` | Property | MessagePack field ordering for version tolerance |
-
----
-
-## Common Patterns
-
-### Adding a Method
-1. Add to interface with `[MetaMethod(Mode = ...)]`
-2. Implement in `[MetaServiceImpl]` class
-3. New arg/return types need serializer attr (`[MemoryPackable]`/`[MessagePackObject]`) with `[MemoryPackOrder(n)]`/`[Key(n)]` on properties
-4. Build — generator updates dispatchers and API clients
-
-### Adding a Service
-1. State class: serializer attr (`[MemoryPackable]`/`[MessagePackObject]`), `ISharedState`, `[MemoryPackOrder(n)]`/`[Key(n)]` on every property
-2. Interface: `[MetaService(StateType = typeof(TState))]` extending `IMetaService`
-3. Implementation: `[MetaServiceImpl(typeof(IService), typeof(TState))]`, must be `partial`
-4. Server: `services.ConfigureMeta(svc => svc.AddTransient<IService, ServiceImpl>());`
-5. Build — generator creates everything
-
-### Adding New Fields (Version Tolerance)
-- Never reuse or change existing `[MemoryPackOrder(n)]` / `[Key(n)]` values
-- Always append with next sequential ID
-- Use nullable types or defaults for new fields
-
-### Server Setup
-```csharp
-builder.Host.UseOrleans(silo =>
-{
-    silo.UseLocalhostClustering()
-        .AddFileGrainStorage(""Default"", o => o.RootDirectory = ""./data"")
-        .ConfigureServices(services =>
-        {
-            services.AddSingleton<IMetaSerializer>(new MemoryPackMetaSerializer());
-            services.ConfigureMeta(svc => { svc.AddTransient<IMyService, MyServiceImpl>(); });
-        });
-});
-builder.Services.AddSignalR().AddMetaMessagePackProtocol();
-app.MapHub<MetaHub>(""/meta"");
-```
-
-### Client Setup
-```csharp
-var connection = new SignalRConnection(serverUrl);
-var serializer = new MemoryPackMetaSerializer();
-var client = new MetaClient(connection, serializer, new MetaClientOptions { PlayerId = playerId });
-client.Resolver.RegisterAllServices();
-await client.ConnectAsync();
-
-var api = await client.GetServiceAsync<IMyServiceApiClient>(entityId);
-api.DoSomething(args);
-
-// Main loop — required for game engines
-while (true) { client.Dispatcher.ProcessPendingBroadcasts(); await Task.Delay(33); }
-```
-
-Unity: Call `ProcessPendingBroadcasts()` from `MonoBehaviour.Update()`.
-
----
-
-## Pitfalls
-
-1. Missing `partial` — build fails
-2. Missing `[MemoryPackOrder(n)]`/`[Key(n)]` — serializer uses declaration order, reordering/inserting fields breaks deserialization
-3. `System.Random` — guaranteed desync
-4. Missing serializer attribute on nested types (`[MemoryPackable]`/`[MessagePackObject]`) — runtime exception
-5. Async I/O in service methods — services are synchronous
-6. Modifying state outside service methods — bypasses replay tracking
-7. Reusing `[MemoryPackOrder(n)]`/`[Key(n)]` after removing fields — data corruption
-8. `float`/`double` in Optimistic logic — platform-dependent desync
-9. `DateTime.Now` instead of `Context.ServerTimeTicks` — clock difference
-10. Dictionary iteration in deterministic logic — order not guaranteed
-
-For full documentation see: https://github.com/CoreGameIO/SharedMeta
-";
         }
 
         // ─── Helpers ─────────────────────────────────────────────────────
@@ -3440,17 +3058,8 @@ For full documentation see: https://github.com/CoreGameIO/SharedMeta
             return true;
         }
 
-        /// <summary>
-        /// Resolves the actual SharedMeta NuGet package version.
-        /// When using local nupkgs, scans the folder for the real version (e.g., "0.1.0-local").
-        /// Otherwise returns _sharedMetaVersion from package.json.
-        /// </summary>
-        private string ResolveSharedMetaPackageVersion()
-        {
-            // _sharedMetaVersion is the user-visible version field (auto-detected on init, editable in UI).
-            // Always use it — it's the authoritative source for package version.
-            return _sharedMetaVersion;
-        }
+        /// <summary>The user typed a version other than the installed one.</summary>
+        private bool IsVersionOverridden => _sharedMetaVersion != _detectedVersion;
 
         /// <summary>
         /// Writes Directory.Packages.props at <paramref name="outputDir"/> if none exists there.
@@ -3471,7 +3080,7 @@ For full documentation see: https://github.com/CoreGameIO/SharedMeta
             }
 
             // No parent CPM — generate a standalone one
-            var ver = ResolveSharedMetaPackageVersion();
+            var ver = _sharedMetaVersion;
             var sb = new StringBuilder();
             sb.AppendLine("<Project>");
             sb.AppendLine("  <PropertyGroup>");
@@ -3479,42 +3088,8 @@ For full documentation see: https://github.com/CoreGameIO/SharedMeta
             sb.AppendLine("  </PropertyGroup>");
             sb.AppendLine();
             sb.AppendLine("  <ItemGroup>");
-            sb.AppendLine($"    <PackageVersion Include=\"CoreGame.SharedMeta.Core\" Version=\"{ver}\" />");
-            sb.AppendLine($"    <PackageVersion Include=\"CoreGame.SharedMeta.Client\" Version=\"{ver}\" />");
-            sb.AppendLine($"    <PackageVersion Include=\"CoreGame.SharedMeta.Generator\" Version=\"{ver}\" />");
-
-            if (isServer)
-            {
-                sb.AppendLine($"    <PackageVersion Include=\"CoreGame.SharedMeta.Server\" Version=\"{ver}\" />");
-                sb.AppendLine($"    <PackageVersion Include=\"CoreGame.SharedMeta.Server.Core\" Version=\"{ver}\" />");
-                sb.AppendLine($"    <PackageVersion Include=\"CoreGame.SharedMeta.Orleans\" Version=\"{ver}\" />");
-
-                if (IsServerSignalR)
-                {
-                    sb.AppendLine($"    <PackageVersion Include=\"CoreGame.SharedMeta.Transport.SignalR\" Version=\"{ver}\" />");
-                    if (_serializerIndex == 1)
-                        sb.AppendLine($"    <PackageVersion Include=\"CoreGame.SharedMeta.Transport.SignalR.MessagePack\" Version=\"{ver}\" />");
-                }
-                else
-                    sb.AppendLine($"    <PackageVersion Include=\"CoreGame.SharedMeta.Transport.HttpPolling\" Version=\"{ver}\" />");
-
-                if (_serializerIndex == 0)
-                    sb.AppendLine($"    <PackageVersion Include=\"CoreGame.SharedMeta.Serialization.MemoryPack\" Version=\"{ver}\" />");
-                else
-                    sb.AppendLine($"    <PackageVersion Include=\"CoreGame.SharedMeta.Serialization.MessagePack\" Version=\"{ver}\" />");
-
-                if (_enableAuth)
-                    sb.AppendLine($"    <PackageVersion Include=\"CoreGame.SharedMeta.Auth\" Version=\"{ver}\" />");
-
-                sb.AppendLine("    <PackageVersion Include=\"Microsoft.Orleans.Server\" Version=\"10.0.0\" />");
-                sb.AppendLine("    <PackageVersion Include=\"Serilog.AspNetCore\" Version=\"10.0.0\" />");
-            }
-
-            if (_serializerIndex == 0)
-                sb.AppendLine($"    <PackageVersion Include=\"MemoryPack\" Version=\"{MemoryPackVersion}\" />");
-            else
-                sb.AppendLine($"    <PackageVersion Include=\"MessagePack\" Version=\"{MessagePackVersion}\" />");
-
+            foreach (var (id, packageVersion) in PackageVersions(isServer, ver))
+                sb.AppendLine($"    <PackageVersion Include=\"{id}\" Version=\"{packageVersion}\" />");
             sb.AppendLine("  </ItemGroup>");
             sb.AppendLine("</Project>");
 
@@ -3524,42 +3099,70 @@ For full documentation see: https://github.com/CoreGameIO/SharedMeta
                 Encoding.UTF8);
         }
 
-        private void AppendMissingPackageVersions(string propsPath, bool isServer)
+        /// <summary>Every package the generated projects reference.</summary>
+        private System.Collections.Generic.IEnumerable<(string Id, string Version)> PackageVersions(bool isServer, string sharedMetaVersion)
         {
-            var content = File.ReadAllText(propsPath);
-            var ver = ResolveSharedMetaPackageVersion();
-            var modified = false;
+            foreach (var id in SharedMetaPackages(isServer))
+                yield return (id, sharedMetaVersion);
+            if (isServer)
+            {
+                yield return ("Microsoft.Orleans.Server", OrleansVersion);
+                yield return ("Serilog.AspNetCore", SerilogAspNetCoreVersion);
+            }
+            yield return _serializerIndex == 0 ? ("MemoryPack", MemoryPackVersion) : ("MessagePack", MessagePackVersion);
+        }
 
+        private System.Collections.Generic.List<string> SharedMetaPackages(bool isServer)
+        {
             var packages = new System.Collections.Generic.List<string>
             {
                 "CoreGame.SharedMeta.Core",
                 "CoreGame.SharedMeta.Client",
                 "CoreGame.SharedMeta.Generator",
             };
+            if (!isServer) return packages;
 
-            if (isServer)
+            packages.Add("CoreGame.SharedMeta.Server");
+            packages.Add("CoreGame.SharedMeta.Server.Core");
+            packages.Add("CoreGame.SharedMeta.Orleans");
+            packages.Add(IsServerSignalR ? "CoreGame.SharedMeta.Transport.SignalR" : "CoreGame.SharedMeta.Transport.HttpPolling");
+            if (IsServerSignalR && _serializerIndex == 1)
+                packages.Add("CoreGame.SharedMeta.Transport.SignalR.MessagePack");
+            packages.Add(_serializerIndex == 0
+                ? "CoreGame.SharedMeta.Serialization.MemoryPack"
+                : "CoreGame.SharedMeta.Serialization.MessagePack");
+            if (_enableAuth)
+                packages.Add("CoreGame.SharedMeta.Auth");
+            return packages;
+        }
+
+        private void AppendMissingPackageVersions(string propsPath, bool isServer)
+        {
+            var content = File.ReadAllText(propsPath);
+            var ver = _sharedMetaVersion;
+            var modified = false;
+
+            var packages = SharedMetaPackages(isServer);
+
+            // Entries newer than the installed package stay, and the added ones follow them.
+            if (!IsVersionOverridden)
             {
-                packages.Add("CoreGame.SharedMeta.Server");
-                packages.Add("CoreGame.SharedMeta.Server.Core");
-                packages.Add("CoreGame.SharedMeta.Orleans");
-
-                if (IsServerSignalR)
+                var installed = ver;
+                foreach (var pkg in packages)
                 {
-                    packages.Add("CoreGame.SharedMeta.Transport.SignalR");
-                    if (_serializerIndex == 1)
-                        packages.Add("CoreGame.SharedMeta.Transport.SignalR.MessagePack");
+                    var entry = System.Text.RegularExpressions.Regex.Match(content, $"Include=\"{System.Text.RegularExpressions.Regex.Escape(pkg)}\" Version=\"([^\"]*)\"");
+                    if (entry.Success && TryParseVersion(entry.Groups[1].Value, out _, out _)
+                        && (string.IsNullOrEmpty(ver) || TryParseVersion(ver, out _, out _) && CompareVersions(entry.Groups[1].Value, ver) > 0))
+                        ver = entry.Groups[1].Value;
                 }
-                else
-                {
-                    packages.Add("CoreGame.SharedMeta.Transport.HttpPolling");
-                }
+                if (ver != installed && !string.IsNullOrEmpty(installed))
+                    Debug.LogWarning($"[SharedMeta] {propsPath} references SharedMeta {ver}, newer than the installed Unity package ({installed}). It is kept; update the Unity package.");
+            }
 
-                packages.Add(_serializerIndex == 0
-                    ? "CoreGame.SharedMeta.Serialization.MemoryPack"
-                    : "CoreGame.SharedMeta.Serialization.MessagePack");
-
-                if (_enableAuth)
-                    packages.Add("CoreGame.SharedMeta.Auth");
+            if (string.IsNullOrEmpty(ver))
+            {
+                Debug.LogError($"[SharedMeta] {propsPath} was not changed: the version of the installed package could not be found. Enter it in the wizard's settings.");
+                return;
             }
 
             // Update existing SharedMeta entries to the current version
@@ -3574,7 +3177,7 @@ For full documentation see: https://github.com/CoreGameIO/SharedMeta
                     if (verEnd > verStart)
                     {
                         var existingVer = content.Substring(verStart, verEnd - verStart);
-                        if (existingVer != ver)
+                        if (existingVer != ver && TryParseVersion(existingVer, out _, out _))
                         {
                             content = content.Substring(0, verStart) + ver + content.Substring(verEnd);
                             modified = true;
@@ -3583,18 +3186,12 @@ For full documentation see: https://github.com/CoreGameIO/SharedMeta
                 }
             }
 
-            // Also ensure the raw serializer NuGet package is present
-            var serializerPkg = _serializerIndex == 0 ? "MemoryPack" : "MessagePack";
-            var serializerVer = _serializerIndex == 0 ? MemoryPackVersion : MessagePackVersion;
-
             var linesToAdd = new StringBuilder();
-            foreach (var pkg in packages)
+            foreach (var (id, packageVersion) in PackageVersions(isServer, ver))
             {
-                if (!content.Contains($"\"{pkg}\""))
-                    linesToAdd.AppendLine($"    <PackageVersion Include=\"{pkg}\" Version=\"{ver}\" />");
+                if (!content.Contains($"\"{id}\""))
+                    linesToAdd.AppendLine($"    <PackageVersion Include=\"{id}\" Version=\"{packageVersion}\" />");
             }
-            if (!content.Contains($"\"{serializerPkg}\""))
-                linesToAdd.AppendLine($"    <PackageVersion Include=\"{serializerPkg}\" Version=\"{serializerVer}\" />");
 
             if (linesToAdd.Length > 0)
             {
@@ -3653,6 +3250,12 @@ For full documentation see: https://github.com/CoreGameIO/SharedMeta
             return ComputeRelativeDir(projectRoot, nupkgsPath);
         }
 
+        private string DetectVersion()
+        {
+            var local = _useLocalNuget ? DetectVersionFromLocalNupkg() : "";
+            return local.Length > 0 ? local : DetectPackageVersion();
+        }
+
         private string DetectVersionFromLocalNupkg()
         {
             if (string.IsNullOrEmpty(_localNugetPath)) return "";
@@ -3660,59 +3263,50 @@ For full documentation see: https://github.com/CoreGameIO/SharedMeta
             var nugetDir = ResolveOutputDir(_localNugetPath);
             if (!Directory.Exists(nugetDir)) return "";
 
-            var files = Directory.GetFiles(nugetDir, "CoreGame.SharedMeta.Core.*.nupkg");
-            if (files.Length == 0) return "";
-
-            var fileName = Path.GetFileNameWithoutExtension(files[0]);
             const string prefix = "CoreGame.SharedMeta.Core.";
-            if (fileName.StartsWith(prefix))
-                return fileName.Substring(prefix.Length);
+            var newest = "";
+            foreach (var file in Directory.GetFiles(nugetDir, prefix + "*.nupkg"))
+            {
+                var version = Path.GetFileNameWithoutExtension(file).Substring(prefix.Length);
+                if (TryParseVersion(version, out _, out _) && (newest.Length == 0 || CompareVersions(version, newest) > 0))
+                    newest = version;
+            }
+            return newest;
+        }
 
+        private static string DetectPackageVersion()
+        {
+            var package = UnityEditor.PackageManager.PackageInfo.FindForAssembly(typeof(SharedMetaProjectWizard).Assembly);
+            if (package != null) return package.version;
+
+            // Copied into Assets: no package to ask.
+            foreach (var guid in AssetDatabase.FindAssets("package t:TextAsset"))
+            {
+                var path = AssetDatabase.GUIDToAssetPath(guid);
+                if (!path.EndsWith("/package.json") || path.IndexOf("sharedmeta", StringComparison.OrdinalIgnoreCase) < 0) continue;
+                var match = System.Text.RegularExpressions.Regex.Match(File.ReadAllText(path), "\"version\"\\s*:\\s*\"([^\"]+)\"");
+                if (match.Success) return match.Groups[1].Value;
+            }
             return "";
         }
 
-        private static string DetectVersionFromPackageJson()
+        /// <summary>False for what is not a plain version, e.g. <c>$(SharedMetaVersion)</c>.</summary>
+        private static bool TryParseVersion(string text, out Version number, out string suffix)
         {
-            // Look for package.json in the package directory
-            var guids = AssetDatabase.FindAssets("package t:TextAsset");
-            foreach (var guid in guids)
-            {
-                var path = AssetDatabase.GUIDToAssetPath(guid);
-                if (path.EndsWith("package.json") && path.Contains("SharedMeta") || path.Contains("sharedmeta"))
-                {
-                    var json = File.ReadAllText(path);
-                    // Simple version extraction without JSON parser
-                    var versionKey = "\"version\"";
-                    var idx = json.IndexOf(versionKey, StringComparison.Ordinal);
-                    if (idx >= 0)
-                    {
-                        var colonIdx = json.IndexOf(':', idx + versionKey.Length);
-                        var quoteStart = json.IndexOf('"', colonIdx + 1);
-                        var quoteEnd = json.IndexOf('"', quoteStart + 1);
-                        if (quoteStart >= 0 && quoteEnd > quoteStart)
-                            return json.Substring(quoteStart + 1, quoteEnd - quoteStart - 1);
-                    }
-                }
-            }
+            var dash = text.IndexOf('-');
+            suffix = dash < 0 ? "" : text.Substring(dash + 1);
+            return Version.TryParse(dash < 0 ? text : text.Substring(0, dash), out number!);
+        }
 
-            // Fallback: try Packages/com.coregame.sharedmeta/package.json
-            var packageJsonPath = "Packages/com.coregame.sharedmeta/package.json";
-            if (File.Exists(packageJsonPath))
-            {
-                var json2 = File.ReadAllText(packageJsonPath);
-                var versionKey2 = "\"version\"";
-                var idx2 = json2.IndexOf(versionKey2, StringComparison.Ordinal);
-                if (idx2 >= 0)
-                {
-                    var colonIdx = json2.IndexOf(':', idx2 + versionKey2.Length);
-                    var quoteStart = json2.IndexOf('"', colonIdx + 1);
-                    var quoteEnd = json2.IndexOf('"', quoteStart + 1);
-                    if (quoteStart >= 0 && quoteEnd > quoteStart)
-                        return json2.Substring(quoteStart + 1, quoteEnd - quoteStart - 1);
-                }
-            }
-
-            return "0.2.0";
+        /// <summary>Both have to be plain versions. A pre-release comes before its release.</summary>
+        private static int CompareVersions(string a, string b)
+        {
+            TryParseVersion(a, out var numberA, out var suffixA);
+            TryParseVersion(b, out var numberB, out var suffixB);
+            var byNumber = numberA.CompareTo(numberB);
+            if (byNumber != 0) return byNumber;
+            if (suffixA.Length == 0 || suffixB.Length == 0) return suffixB.Length.CompareTo(suffixA.Length);
+            return string.Compare(suffixA, suffixB, StringComparison.OrdinalIgnoreCase);
         }
 
         // ─── Settings persistence (ProjectSettings/SharedMetaSettings.asset) ───
@@ -3720,7 +3314,8 @@ For full documentation see: https://github.com/CoreGameIO/SharedMeta
         private void SaveSettings()
         {
             var s = SharedMetaEditorSettings.instance;
-            s.wizardVersion = _sharedMetaVersion;
+            s.wizardVersionOverridden = IsVersionOverridden && !string.IsNullOrEmpty(_sharedMetaVersion);
+            s.wizardVersion = s.wizardVersionOverridden ? _sharedMetaVersion : "";
             s.sharedProjectName = _sharedProjectName;
             s.sharedStateName = _sharedStateName;
             s.transportIndex = _transportIndex;
@@ -3744,7 +3339,7 @@ For full documentation see: https://github.com/CoreGameIO/SharedMeta
         {
             var s = SharedMetaEditorSettings.instance;
             s.MigrateFromEditorPrefsIfNeeded();
-            _sharedMetaVersion = s.wizardVersion;
+            _sharedMetaVersion = s.wizardVersionOverridden ? s.wizardVersion : "";
             _sharedProjectName = s.sharedProjectName;
             _sharedStateName = s.sharedStateName;
             _transportIndex = s.transportIndex;
@@ -3757,25 +3352,8 @@ For full documentation see: https://github.com/CoreGameIO/SharedMeta
             _sharedOutputDir = string.IsNullOrEmpty(s.sharedOutputDir) ? $"Assets/Scripts/{_sharedProjectName}" : s.sharedOutputDir;
             _serverProjectName = s.serverProjectName;
 
-            // Load solutionDir with migration from legacy fields
             if (!string.IsNullOrEmpty(s.solutionDir) && s.solutionDir != "../")
-            {
                 _solutionDir = s.solutionDir;
-            }
-            else if (!string.IsNullOrEmpty(s.serverOutputDir) && s.serverOutputDir != "../Server")
-            {
-                // Legacy migration: derive solutionDir from old serverOutputDir
-                var parent = Path.GetDirectoryName(s.serverOutputDir)?.Replace('\\', '/');
-                if (!string.IsNullOrEmpty(parent))
-                    _solutionDir = parent!;
-            }
-            else if (!string.IsNullOrEmpty(s.sharedDotnetDir) && s.sharedDotnetDir != $"../{_sharedProjectName}")
-            {
-                // Legacy migration: derive from old sharedDotnetDir
-                var parent = Path.GetDirectoryName(s.sharedDotnetDir)?.Replace('\\', '/');
-                if (!string.IsNullOrEmpty(parent))
-                    _solutionDir = parent!;
-            }
             _clientOutputDir = s.clientOutputDir;
             _templateIndex = s.templateIndex;
             _wizardMode = (WizardMode)s.wizardMode;

@@ -2,6 +2,8 @@ using System.Collections;
 using System.Reflection;
 using SharedMeta.Core.Transport;
 using SharedMeta.Debug.Mux;
+using SharedMeta.Server.Core;
+using SharedMeta.Server.Core.Transport;
 using SharedMeta.Transport.HttpPolling;
 using SharedMeta.Transport.SignalR;
 using Xunit;
@@ -28,11 +30,11 @@ public class MetaHubConnectionTests
     }
 
     [Fact]
-    public void ListsMissingInTheAnswer_AreEmpty()
+    public async Task ListsMissingInTheAnswer_AreEmpty()
     {
-        var connected = new OverHub(new Bare()).SessionConnectAsync("player").Result;
+        var connected = await new OverHub(new Bare()).SessionConnectAsync("player");
         Assert.Empty(connected.MissedPackets);
-        Assert.Empty(new OverHub(new Bare()).SubscribeAsync("entity", 1).Result.StateBytes);
+        Assert.Empty((await new OverHub(new Bare()).SubscribeAsync("entity", 1)).StateBytes);
     }
 
     [Fact]
@@ -48,6 +50,36 @@ public class MetaHubConnectionTests
         Assert.Equal("Counter", verdict.StateTypeName);
         foreach (var property in typeof(SubscriptionResult).GetProperties().Where(p => p.Name is not ("StateTypeName" or "StateTypeId")))
             Assert.Equal(property.GetValue(verdict), property.GetValue(copy));
+    }
+
+    /// <summary>"No URL" and "the server could not say" are different faults, and the second one has a cause.</summary>
+    [Fact]
+    public async Task ConfigUrl_AFailingResolver_ReachesTheClientAndTheServerLog()
+    {
+        var request = new ConfigDownloadUrlRequest { ConfigTypeName = "Balance", ConfigMajorVersion = 1 };
+        var log = new ServerLog();
+
+        var answer = new BrokenResolver().Answer(request, log);
+        var error = await Assert.ThrowsAnyAsync<Exception>(() => new OverHub(new Bare { ConfigUrl = answer }).GetConfigDownloadUrlAsync("Balance", default));
+
+        Assert.Contains("the storage key is wrong", error.Message);
+        Assert.IsType<UnauthorizedAccessException>(Assert.Single(log.Exceptions));
+        Assert.Null(await new OverHub(new Bare { ConfigUrl = ((IConfigDownloadUrlResolver?)null).Answer(request) }).GetConfigDownloadUrlAsync("Balance", default));
+    }
+
+    private sealed class BrokenResolver : IConfigDownloadUrlResolver
+    {
+        public string? GetDownloadUrl(string configTypeName, SharedMeta.Core.MetaConfigVersion version)
+            => throw new UnauthorizedAccessException("the storage key is wrong");
+    }
+
+    private sealed class ServerLog : Microsoft.Extensions.Logging.ILogger
+    {
+        public readonly List<Exception?> Exceptions = new();
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(Microsoft.Extensions.Logging.LogLevel logLevel) => true;
+        public void Log<TState>(Microsoft.Extensions.Logging.LogLevel logLevel, Microsoft.Extensions.Logging.EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+            => Exceptions.Add(exception);
     }
 
     /// <summary>A default in the contract answers without asking the server, or says that it cannot.</summary>
@@ -131,7 +163,8 @@ public class MetaHubConnectionTests
         public Task<QueryCallResponse> QueryCall(QueryCallRequest request) => throw new NotSupportedException();
         public Task SignalCall(SignalCallRequest request) => throw new NotSupportedException();
         public Task<AcknowledgeResponse> AcknowledgeSequence(AcknowledgeRequest request) => throw new NotSupportedException();
-        public Task<ConfigDownloadUrlResponse> GetConfigDownloadUrl(ConfigDownloadUrlRequest request) => throw new NotSupportedException();
+        public ConfigDownloadUrlResponse? ConfigUrl;
+        public Task<ConfigDownloadUrlResponse> GetConfigDownloadUrl(ConfigDownloadUrlRequest request) => Task.FromResult(ConfigUrl!);
         public Task<DebugOptionsResponse> SetDebugOptions(DebugOptionsRequest request) => throw new NotSupportedException();
         public Task<DesyncReportResponse> SendDesyncReport(DesyncReportRequest request) => throw new NotSupportedException();
         public Task GracefulDisconnect() => throw new NotSupportedException();

@@ -1,8 +1,11 @@
 using System;
 using System.Security.Claims;
 using System.Threading.Tasks;
+using Microsoft.AspNetCore.Connections.Features;
 using Microsoft.AspNetCore.SignalR;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using SharedMeta.Core.Diagnostics;
 using SharedMeta.Core.Transport;
 using SharedMeta.Server.Core;
 using SharedMeta.Server.Core.Transport;
@@ -26,14 +29,17 @@ namespace SharedMeta.Transport.SignalR
         private readonly IConfigVersionResolutionSource? _configVersionSource;
         private readonly MetaTransportOptions? _transportOptions;
         private readonly ILogger<MetaHub> _logger;
+        private readonly IHostApplicationLifetime? _lifetime;
 
         public MetaHub(
             IMetaConnectionHandlerFactory handlerFactory,
             ILogger<MetaHub> logger,
             IConfigDownloadUrlResolver? configUrlResolver = null,
             IConfigVersionResolutionSource? configVersionSource = null,
-            MetaTransportOptions? transportOptions = null)
+            MetaTransportOptions? transportOptions = null,
+            IHostApplicationLifetime? lifetime = null)
         {
+            _lifetime = lifetime;
             _handlerFactory = handlerFactory ?? throw new ArgumentNullException(nameof(handlerFactory));
             _logger = logger ?? throw new ArgumentNullException(nameof(logger));
             _configUrlResolver = configUrlResolver;
@@ -116,9 +122,8 @@ namespace SharedMeta.Transport.SignalR
             => SessionConnectResponse.AuthenticationRequired(error);
 
         /// <summary>
-        /// 0.22.0+ phase-2 compatibility handshake. Routes to the per-connection handler so
-        /// the upcoming registry-backed implementation (Stage 4+) can stamp capabilities and
-        /// persist the signature.
+        /// Compatibility handshake: the client's signature, from which the server works out which
+        /// methods this client build can call.
         /// </summary>
         public Task<RegisterClientSignatureResponse> RegisterClientSignature(RegisterClientSignatureRequest request)
         {
@@ -189,14 +194,14 @@ namespace SharedMeta.Transport.SignalR
         /// Resolved via IConfigDownloadUrlResolver (DI) — does not go through the grain chain.
         /// </summary>
         public Task<ConfigDownloadUrlResponse> GetConfigDownloadUrl(ConfigDownloadUrlRequest request)
-            => Task.FromResult(_configUrlResolver.Answer(request));
+            => Task.FromResult(_configUrlResolver.Answer(request, _logger));
 
         /// <summary>
         /// Resolve the config version a [StatelessMetaService] should use for this client.
         /// Resolved via IConfigVersionResolutionSource (DI) — no entity, no grain chain.
         /// </summary>
         public Task<ResolveStatelessConfigVersionResponse> ResolveStatelessConfigVersion(ResolveStatelessConfigVersionRequest request)
-            => Task.FromResult(_configVersionSource.Answer(request));
+            => Task.FromResult(_configVersionSource.Answer(request, _logger));
 
         public Task<DebugOptionsResponse> SetDebugOptions(DebugOptionsRequest request)
         {
@@ -243,11 +248,25 @@ namespace SharedMeta.Transport.SignalR
 
         #endregion
 
-        public override Task OnConnectedAsync()
+        public override async Task OnConnectedAsync()
         {
             _logger.HubConnected(Context.ConnectionId);
-            return base.OnConnectedAsync();
+            if (IsStopping)
+            {
+                // Clients cut off by the shutdown come back at once, and the web server would wait for
+                // them until its shutdown timeout. The pause keeps them from coming back in a loop.
+                try { await Task.Delay(StoppingPause, Context.ConnectionAborted); }
+                catch (OperationCanceledException) { return; }
+                // Ends the connection as if the client had nothing more to say. Not Context.Abort: it
+                // tells the client to stop reconnecting.
+                Context.Features.Get<IConnectionTransportFeature>()?.Transport.Input.CancelPendingRead();
+                return;
+            }
+            await base.OnConnectedAsync();
         }
+
+        private static readonly TimeSpan StoppingPause = TimeSpan.FromSeconds(1);
+        private bool IsStopping => _lifetime?.ApplicationStopping.IsCancellationRequested == true;
 
         public override async Task OnDisconnectedAsync(Exception? exception)
         {
@@ -255,7 +274,9 @@ namespace SharedMeta.Transport.SignalR
             if (handler != null)
             {
                 _logger.HubDisconnected(Context.ConnectionId, handler.PlayerId);
-                await handler.OnDisconnectedAsync();
+                await (IsStopping
+                    ? handler.OnDisconnectedAsync(MetaSessionEndReason.ServerClose)
+                    : handler.OnDisconnectedAsync());
                 handler.Dispose();
                 Context.Items.Remove(HandlerKey);
             }

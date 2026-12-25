@@ -55,9 +55,10 @@ namespace SharedMeta.Server.Core.Grains
 
             if (cMaj > s.MaxMajor || (cMaj == s.MaxMajor && cMin > s.MaxMinor))
             {
+                var (major, minor) = (s.MaxMajor, s.MaxMinor);
                 s.MaxMajor = cMaj;
                 s.MaxMinor = cMin;
-                await _state.WriteStateAsync();
+                await _state.WriteOrUndoAsync(this, () => (_state.State.MaxMajor, _state.State.MaxMinor) = (major, minor));
             }
 
             return new ClientVersionRecordResult { Accepted = true, MaxVersion = $"{cMaj}.{cMin}" };

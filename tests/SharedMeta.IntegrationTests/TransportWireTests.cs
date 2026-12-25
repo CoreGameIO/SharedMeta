@@ -2,7 +2,9 @@ using System.Collections.Concurrent;
 using System.IO.Pipelines;
 using System.Net;
 using System.Reflection;
+using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Connections;
+using Microsoft.AspNetCore.Http.Connections;
 using Microsoft.AspNetCore.Http.Connections.Client;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.SignalR;
@@ -91,6 +93,50 @@ public class TransportWireTests
         Assert.Empty(player.DetectedIssues);
     }
 
+    /// <summary>A client passed in for its proxy or certificates carries the polls too, and stays the caller's.</summary>
+    [Fact(Timeout = 60_000)]
+    public async Task Polling_SendsEverythingThroughTheGivenClient_AndDoesNotDisposeIt()
+    {
+        await using var host = await WireHost.StartAsync(_fixture);
+        var seen = new Recorder();
+        using var http = new HttpClient(seen);
+        await using (var player = new TestClientSetup(new HttpPollingConnection(
+            new HttpPollingConnectionOptions { ServerUrl = host.BaseUrl + "/meta" }, http), $"wire_{Guid.NewGuid():N}"))
+        {
+            await player.ConnectAsync();
+            await Until(() => seen.Paths.Any(p => p.EndsWith("/poll")));
+        }
+
+        using var answer = await http.GetAsync(host.BaseUrl + "/nothing-here");
+        Assert.Equal(System.Net.HttpStatusCode.NotFound, answer.StatusCode);
+    }
+
+    [Fact(Timeout = 60_000)]
+    public async Task Polling_RequestTimeout_AppliesToTheGivenClient()
+    {
+        using var http = new HttpClient(new Recorder { Hang = true });
+        using var connection = new HttpPollingConnection(
+            new HttpPollingConnectionOptions { ServerUrl = "http://localhost:1/meta", RequestTimeout = TimeSpan.FromMilliseconds(200) }, http);
+        await connection.ConnectAsync();
+
+        var error = await Assert.ThrowsAnyAsync<Exception>(() => connection.SessionConnectAsync("player").WaitAsync(TimeSpan.FromSeconds(10)));
+
+        Assert.IsNotType<TimeoutException>(error); // that one would be of the test's own wait
+    }
+
+    private sealed class Recorder() : DelegatingHandler(new HttpClientHandler())
+    {
+        public readonly System.Collections.Concurrent.ConcurrentQueue<string> Paths = new();
+        public bool Hang;
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            Paths.Enqueue(request.RequestUri!.AbsolutePath);
+            if (Hang) await Task.Delay(Timeout.Infinite, ct);
+            return await base.SendAsync(request, ct);
+        }
+    }
+
     [Fact(Timeout = 60_000)]
     public async Task SignalR_ConnectWhileDisconnecting_KeepsTheNewConnection()
     {
@@ -122,6 +168,184 @@ public class TransportWireTests
 
         Assert.False(ended);
         Assert.True(connection.IsConnected);
+    }
+
+    private sealed class AbortingFilter : IHubFilter
+    {
+        public ValueTask<object?> InvokeMethodAsync(HubInvocationContext context, Func<HubInvocationContext, ValueTask<object?>> next)
+        {
+            context.Context.Abort();
+            return next(context);
+        }
+    }
+
+    /// <summary>The client recovers from what the server did, not from what the game asked for.</summary>
+    [Theory(Timeout = 60_000)]
+    [InlineData(true, TransportDisconnectReason.ServerDisconnect)]
+    [InlineData(false, TransportDisconnectReason.ClientRequested)]
+    public async Task SignalR_EndWithoutAnError_SaysWhoEndedIt(bool byServer, TransportDisconnectReason expected)
+    {
+        await using var host = await WireHost.StartAsync(_fixture,
+            services: s => { if (byServer) s.Configure<HubOptions>(o => o.AddFilter(new AbortingFilter())); });
+        using var connection = new SignalRConnection(host.BaseUrl + "/meta-hub");
+        var ended = new TaskCompletionSource<TransportDisconnectReason>();
+        var reports = 0;
+        connection.OnDisconnected += r => { Interlocked.Increment(ref reports); ended.TrySetResult(r); };
+        await connection.ConnectAsync();
+
+        if (byServer) _ = connection.SessionConnectAsync("wire_abort_" + Guid.NewGuid().ToString("N"));
+        else
+        {
+            await connection.DisconnectAsync();
+            Assert.True(ended.Task.IsCompleted, "the end was not reported by the time DisconnectAsync returned");
+        }
+
+        Assert.Equal(expected, await ended.Task);
+        await connection.DisconnectAsync();
+        Assert.Equal(1, reports);
+    }
+
+    [Fact(Timeout = 60_000)]
+    public async Task SignalR_DisconnectBeforeItIsOpen_ReportsNoEnd()
+    {
+        var asked = new TaskCompletionSource();
+        await using var host = await WireHost.StartAsync(_fixture, configure: app => app.Use(async (ctx, next) =>
+        {
+            asked.TrySetResult();
+            await Task.Delay(Timeout.Infinite, ctx.RequestAborted);
+            await next(ctx);
+        }));
+        using var connection = new SignalRConnection(host.BaseUrl + "/meta-hub");
+        var ended = false;
+        connection.OnDisconnected += _ => ended = true;
+        var connecting = connection.ConnectAsync();
+        await asked.Task;
+
+        await connection.DisconnectAsync();
+
+        await Assert.ThrowsAnyAsync<Exception>(() => connecting);
+        Assert.False(ended);
+        Assert.False(connection.IsConnected);
+    }
+
+    /// <summary>Whoever asks for the end second also waits for it, and it is reported once.</summary>
+    [Fact(Timeout = 60_000)]
+    public async Task SignalR_DisconnectedTwiceAtOnce_ReportsOneEnd_BeforeEitherReturns()
+    {
+        await using var host = await WireHost.StartAsync(_fixture);
+        for (var i = 0; i < 20; i++)
+        {
+            using var connection = new SignalRConnection(host.BaseUrl + "/meta-hub");
+            var ends = new ConcurrentQueue<TransportDisconnectReason>();
+            connection.OnDisconnected += ends.Enqueue;
+            await connection.ConnectAsync();
+
+            async Task<int> EndsSeenAfterAsync()
+            {
+                await connection.DisconnectAsync();
+                return ends.Count;
+            }
+            var seen = await Task.WhenAll(Task.Run(EndsSeenAfterAsync), Task.Run(EndsSeenAfterAsync));
+
+            Assert.Equal(new[] { 1, 1 }, seen);
+            Assert.Equal(TransportDisconnectReason.ClientRequested, Assert.Single(ends));
+        }
+    }
+
+    /// <summary>
+    /// A client that comes while the server stops is cut off, so that the shutdown does not wait for it
+    /// until its timeout, and goes on trying, whatever its transport: another server may take it.
+    /// </summary>
+    [Theory(Timeout = 60_000)]
+    [InlineData(HttpTransportType.WebSockets)]
+    [InlineData(HttpTransportType.ServerSentEvents)]
+    [InlineData(HttpTransportType.LongPolling)]
+    public async Task SignalR_ClientOfAStoppingServer_IsSentAway_AndDoesNotHoldTheShutdown(HttpTransportType transport)
+    {
+        var host = await WireHost.StartAsync(_fixture);
+        await using var hub = new HubConnectionBuilder()
+            .WithUrl(host.BaseUrl + "/meta-hub", o => o.Transports = transport)
+            .WithAutomaticReconnect(new ComeBackAtOnce())
+            .Build();
+        var cameBack = false;
+        hub.Reconnecting += _ => { cameBack = true; return Task.CompletedTask; };
+        host.BeginStopping();
+        await hub.StartAsync();
+        await Until(() => cameBack);
+
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        await host.DisposeAsync();
+
+        Assert.InRange(clock.Elapsed, TimeSpan.Zero, TimeSpan.FromSeconds(10));
+    }
+
+    private sealed class ComeBackAtOnce : IRetryPolicy
+    {
+        public TimeSpan? NextRetryDelay(RetryContext retryContext)
+            => retryContext.PreviousRetryCount == 0 ? TimeSpan.Zero : TimeSpan.FromMilliseconds(100);
+    }
+
+    /// <summary>The connection id belongs to the player who opened it, and the server will never take it from another.</summary>
+    [Fact(Timeout = 60_000)]
+    public async Task Polling_TokenOfAnotherPlayer_EndsTheConnection()
+    {
+        await using var host = await WireHost.StartAsync(_fixture, configure: app => app.Use((ctx, next) =>
+        {
+            if (ctx.Request.Headers.Authorization.ToString() is { Length: > 7 } bearer)
+                ctx.User = new System.Security.Claims.ClaimsPrincipal(new System.Security.Claims.ClaimsIdentity(
+                    [new System.Security.Claims.Claim("sub", bearer[7..])], "test"));
+            return next(ctx);
+        }));
+        var player = "wire_owner_" + Guid.NewGuid().ToString("N");
+        var token = player;
+        using var connection = new HttpPollingConnection(new HttpPollingConnectionOptions
+        {
+            ServerUrl = host.BaseUrl + "/meta", AccessTokenProvider = () => Task.FromResult<string?>(token),
+        });
+        var ended = new TaskCompletionSource<TransportDisconnectReason>();
+        connection.OnDisconnected += r => ended.TrySetResult(r);
+        await connection.ConnectAsync();
+        Assert.True((await connection.SessionConnectAsync(player)).Success);
+
+        // Expired, then renewed: the same connection goes on.
+        token = "";
+        await Assert.ThrowsAsync<HttpRequestException>(() => connection.AcknowledgeSequenceAsync(1));
+        token = player;
+        await connection.AcknowledgeSequenceAsync(1);
+        Assert.True(connection.IsConnected);
+
+        token = "someone_else";
+        await Assert.ThrowsAnyAsync<IOException>(() => connection.AcknowledgeSequenceAsync(1));
+
+        Assert.Equal(TransportDisconnectReason.ServerDisconnect, await ended.Task);
+        Assert.False(connection.IsConnected);
+    }
+
+    /// <summary>The server ends a connection it hears nothing from; the pings of an idle client prevent it.</summary>
+    [Fact(Timeout = 90_000)]
+    public async Task SignalR_IdleConnection_OutlivesTheServersTimeout()
+    {
+        // Above the default ping interval of 15 seconds, below the default timeout of 30.
+        var timeout = TimeSpan.FromSeconds(20);
+        await using var host = await WireHost.StartAsync(_fixture,
+            services: s => s.Configure<HubOptions>(o => o.ClientTimeoutInterval = timeout));
+        using var connection = new SignalRConnection(host.BaseUrl + "/meta-hub");
+        await using var channel = new MuxChannel(host.BaseUrl + "/meta-mux");
+        var lost = new ConcurrentQueue<string>();
+        connection.OnReconnecting += () => lost.Enqueue("signalr");
+        connection.OnDisconnected += _ => lost.Enqueue("signalr");
+        await connection.ConnectAsync();
+        await channel.StartAsync();
+        using var mux = channel.CreateConnection();
+        await mux.ConnectAsync();
+        mux.OnReconnecting += () => lost.Enqueue("mux");
+        mux.OnDisconnected += _ => lost.Enqueue("mux");
+
+        await Task.Delay(timeout + TimeSpan.FromSeconds(8));
+
+        Assert.Empty(lost);
+        Assert.True(connection.IsConnected);
+        Assert.True(mux.IsConnected);
     }
 
     /// <summary>A single-threaded client (a browser) cannot wait for the socket inside Dispose.</summary>

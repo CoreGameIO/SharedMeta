@@ -62,6 +62,44 @@ namespace SharedMeta.Generator.Utilities
             return legacy;
         }
 
+        /// <summary>The method's name on the wire: <c>Alias</c>, or the method name when it is not set or empty.</summary>
+        public static string Alias(AttributeData? metaMethodAttribute, string methodName)
+            => metaMethodAttribute != null && NamedValue(metaMethodAttribute, "Alias") is string { Length: > 0 } alias
+                ? alias
+                : methodName;
+
+        /// <summary>The method's <c>Version</c>, 0 when it is not set.</summary>
+        public static int Version(AttributeData? metaMethodAttribute)
+            => metaMethodAttribute != null && NamedValue(metaMethodAttribute, "Version") is int version ? version : 0;
+
+        /// <summary>
+        /// <see cref="Alias(AttributeData?, string)"/> for a syntax-declared method; only literals are
+        /// read when it cannot be bound.
+        /// </summary>
+        public static string Alias(MethodDeclarationSyntax method, Compilation? compilation)
+        {
+            var name = method.Identifier.Text;
+            var data = MetaMethodData(method, compilation);
+            if (data != null) return Alias(data, name);
+            return NamedLiteral(method, "Alias") is { Length: > 0 } alias ? alias : name;
+        }
+
+        /// <summary><see cref="Version(AttributeData?)"/> for a syntax-declared method.</summary>
+        public static int Version(MethodDeclarationSyntax method, Compilation? compilation)
+        {
+            var data = MetaMethodData(method, compilation);
+            if (data != null) return Version(data);
+            return int.TryParse(NamedLiteral(method, "Version"), out var version) ? version : 0;
+        }
+
+        private static string? NamedLiteral(MethodDeclarationSyntax method, string name)
+            => method.AttributeLists.SelectMany(a => a.Attributes)
+                .FirstOrDefault(a => a.Name.ToString().Contains(MetaMethodAttributeName))
+                ?.ArgumentList?.Arguments
+                .Where(a => a.NameEquals?.Name.Identifier.Text == name)
+                .Select(a => (a.Expression as LiteralExpressionSyntax)?.Token.ValueText)
+                .FirstOrDefault();
+
         /// <summary>Mode the method runs in: declared, or the attribute default Optimistic.</summary>
         public static string EffectiveModeName(MethodDeclarationSyntax method, Compilation? compilation)
             => DeclaredModeName(method, compilation) ?? "Optimistic";

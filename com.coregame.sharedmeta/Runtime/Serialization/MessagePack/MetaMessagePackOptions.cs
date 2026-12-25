@@ -10,9 +10,11 @@ namespace SharedMeta.Serialization.MessagePack
     ///
     /// For multi-assembly projects, call <see cref="Configure(Assembly[])"/> at startup
     /// to compose source-generated resolvers from all assemblies that contain
-    /// [MessagePackObject] types.
+    /// [MessagePackObject] types (e.g. EntityGrainState&lt;ProfileState&gt; needs both the
+    /// framework's and the game's).
     ///
-    /// Used by MessagePackMetaSerializer (payload serialization).
+    /// Used by MessagePackMetaSerializer (payload serialization) and by the SignalR MessagePack
+    /// protocol (transport framing).
     /// </summary>
     public static class MetaMessagePackOptions
     {
@@ -36,9 +38,16 @@ namespace SharedMeta.Serialization.MessagePack
         /// Each assembly containing [MessagePackObject] types will have its GeneratedMessagePackResolver
         /// composed into a single CompositeResolver. StandardResolverAllowPrivate is added as fallback.
         ///
-        /// Call this at startup before creating MessagePackMetaSerializer.
+        /// Call this at startup before creating MessagePackMetaSerializer or configuring SignalR.
         /// Order matters: resolvers are searched first-to-last. Put game assemblies first.
         /// </summary>
+        /// <example>
+        /// MetaMessagePackOptions.Configure(
+        ///     typeof(ProfileState).Assembly,             // game state types
+        ///     typeof(EntityGrainState&lt;&gt;).Assembly,  // framework grain state (server)
+        ///     typeof(RpcCall).Assembly                   // core RPC types
+        /// );
+        /// </example>
         public static void Configure(params Assembly[] assembliesWithMessagePackTypes)
         {
             var resolvers = new List<IFormatterResolver>();

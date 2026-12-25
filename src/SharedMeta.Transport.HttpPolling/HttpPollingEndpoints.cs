@@ -111,7 +111,7 @@ namespace SharedMeta.Transport.HttpPolling
             // already belongs to someone else would otherwise rebind their live handler and put
             // both callers on one poll queue.
             var state = mgr.GetOrCreateConnection(connectionId, subject);
-            if (state == null) return ConnectionOwnedByAnotherSubject();
+            if (state == null) return NotTheOwner(subject);
             mgr.Touch(connectionId);
 
             Guid? opened = null;
@@ -317,6 +317,9 @@ namespace SharedMeta.Transport.HttpPolling
             return Results.Json(response, MetaJsonContext.Default.PollResponse);
         }
 
+        private static ILogger? LoggerOf(HttpContext ctx)
+            => ctx.RequestServices.GetService<ILoggerFactory>()?.CreateLogger(typeof(HttpPollingEndpoints));
+
         private static async Task<IResult> HandleConfigDownloadUrl(
             HttpContext ctx,
             HttpPollingConnectionManager mgr)
@@ -328,7 +331,7 @@ namespace SharedMeta.Transport.HttpPolling
             var request = await ctx.Request.ReadFromJsonAsync(MetaJsonContext.Default.ConfigDownloadUrlRequest);
             if (request == null) return Results.BadRequest("Invalid request body");
 
-            return Results.Json(configUrlResolver.Answer(request), MetaJsonContext.Default.ConfigDownloadUrlResponse);
+            return Results.Json(configUrlResolver.Answer(request, LoggerOf(ctx)), MetaJsonContext.Default.ConfigDownloadUrlResponse);
         }
 
         /// <summary>
@@ -346,7 +349,7 @@ namespace SharedMeta.Transport.HttpPolling
             var request = await ctx.Request.ReadFromJsonAsync(MetaJsonContext.Default.ResolveStatelessConfigVersionRequest);
             if (request == null) return Results.BadRequest("Invalid request body");
 
-            return Results.Json(configVersionSource.Answer(request), MetaJsonContext.Default.ResolveStatelessConfigVersionResponse);
+            return Results.Json(configVersionSource.Answer(request, LoggerOf(ctx)), MetaJsonContext.Default.ResolveStatelessConfigVersionResponse);
         }
 
         private static async Task<IResult> HandleGracefulDisconnect(
@@ -375,7 +378,7 @@ namespace SharedMeta.Transport.HttpPolling
             var state = mgr.GetConnection(connectionId);
             if (state == null) return Results.Ok();
             if (!state.MatchesOwner(GetSubject(ctx)))
-                return ConnectionOwnedByAnotherSubject();
+                return NotTheOwner(GetSubject(ctx));
 
             await mgr.RemoveConnectionAsync(connectionId);
             return Results.Ok();
@@ -402,7 +405,7 @@ namespace SharedMeta.Transport.HttpPolling
             // principal on every request is what makes a leaked connection id useless to anyone
             // who cannot also present the token it was bound to.
             if (!state.MatchesOwner(GetSubject(ctx)))
-                return (null, ConnectionOwnedByAnotherSubject());
+                return (null, NotTheOwner(GetSubject(ctx)));
 
             mgr.Touch(connectionId);
             return (state, null);
@@ -417,8 +420,11 @@ namespace SharedMeta.Transport.HttpPolling
             return string.IsNullOrEmpty(sub) ? null : sub;
         }
 
-        private static IResult ConnectionOwnedByAnotherSubject() => Results.Json(
-            SessionConnectResponse.AuthenticationRequired(
+        // A client drops the connection on a 403 and tries again on a 401: a token that has just expired
+        // is renewed, a connection id never changes its owner.
+        private static IResult NotTheOwner(string? subject) => subject == null
+            ? AuthenticationRequired("This connection belongs to an authenticated player, and the request carries no valid access token.")
+            : Results.Json(SessionConnectResponse.AuthenticationRequired(
                 "This connection id belongs to a different authenticated player. " +
                 "Start a new connection with a fresh X-Connection-Id."),
             MetaJsonContext.Default.SessionConnectResponse,

@@ -37,6 +37,7 @@ namespace SharedMeta.Debug.Mux
     public partial class BatchRpcResult
     {
         [MemoryPackOrder(0), Id(0), Key(0)] public int CorrelationId { get; set; }
+        /// <summary>Null when the call failed on the server; its log has the reason.</summary>
         [MemoryPackOrder(1), Id(1), Key(1)] public SessionResponse Response { get; set; } = new();
     }
 

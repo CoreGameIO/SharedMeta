@@ -21,6 +21,7 @@ namespace SharedMeta.Client
     public sealed class EntityStateContainer<TState> : IEntityStateContainer where TState : class
     {
         private TState _state;
+        private Action? _raiseMutated;
 
         /// <summary>Current state. Replaced via <see cref="Replace"/> on wholesale updates;
         /// mutated in place by service methods, ServerPatch appliers, and replay paths.</summary>
@@ -54,7 +55,7 @@ namespace SharedMeta.Client
         public void NotifyMutated()
         {
             MutationCount++;
-            if (StateEvents.AreHeld) StateEvents.Raise(this, () => OnMutated?.Invoke());
+            if (StateEvents.AreHeld) StateEvents.Raise(this, _raiseMutated ??= () => OnMutated?.Invoke());
             else OnMutated?.Invoke();
         }
 

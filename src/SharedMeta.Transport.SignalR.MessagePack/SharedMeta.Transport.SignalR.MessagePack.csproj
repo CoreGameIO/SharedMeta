@@ -7,7 +7,7 @@
     <LangVersion>latest</LangVersion>
     <PackageId>CoreGame.SharedMeta.Transport.SignalR.MessagePack</PackageId>
     <IsPackable>true</IsPackable>
-    <Description>MessagePack protocol extension for SharedMeta SignalR transport. Provides AddMetaMessagePackProtocol() for both client (IHubConnectionBuilder) and server (ISignalRServerBuilder). No Orleans or server framework dependencies.</Description>
+    <Description>MessagePack protocol for the client of the SharedMeta SignalR transport: AddMetaMessagePackProtocol() for IHubConnectionBuilder. The same method for a server is in CoreGame.SharedMeta.Transport.SignalR. No Orleans or server framework dependencies.</Description>
     <PackageTags>gamedev;multiplayer;deterministic;meta;shared-logic;signalr;messagepack;transport</PackageTags>
   </PropertyGroup>
 

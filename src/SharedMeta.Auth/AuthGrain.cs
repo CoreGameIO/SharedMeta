@@ -5,6 +5,7 @@ using MemoryPack;
 using MessagePack;
 using Orleans;
 using Orleans.Runtime;
+using SharedMeta.Server.Core.Grains;
 
 namespace SharedMeta.Auth
 {
@@ -42,6 +43,9 @@ namespace SharedMeta.Auth
         {
             if (_state.State.PlayerId != null)
             {
+                // The write of the index may have failed when the key was linked. A player without a
+                // key in the index does not exist for the session check.
+                await Index(_state.State.PlayerId).AddKeyAsync(this.GetPrimaryKeyString());
                 return new AuthLoginResult
                 {
                     PlayerId = _state.State.PlayerId,
@@ -50,13 +54,8 @@ namespace SharedMeta.Auth
             }
 
             var playerId = GeneratePlayerId();
-            _state.State.PlayerId = playerId;
-            _state.State.CreatedAt = DateTime.UtcNow;
-            await _state.WriteStateAsync();
-
-            // Register this auth key in the player's index
-            var index = _grainFactory.GetGrain<IAuthIndexGrain>(playerId);
-            await index.AddKeyAsync(this.GetPrimaryKeyString());
+            await StoreAsync(playerId, DateTime.UtcNow);
+            await Index(playerId).AddKeyAsync(this.GetPrimaryKeyString());
 
             return new AuthLoginResult
             {
@@ -70,7 +69,10 @@ namespace SharedMeta.Auth
             if (_state.State.PlayerId != null)
             {
                 if (_state.State.PlayerId == playerId)
+                {
+                    await Index(playerId).AddKeyAsync(this.GetPrimaryKeyString());
                     return new AuthLinkResult { Success = true };
+                }
 
                 return new AuthLinkResult
                 {
@@ -80,12 +82,8 @@ namespace SharedMeta.Auth
                 };
             }
 
-            _state.State.PlayerId = playerId;
-            _state.State.CreatedAt = DateTime.UtcNow;
-            await _state.WriteStateAsync();
-
-            var index = _grainFactory.GetGrain<IAuthIndexGrain>(playerId);
-            await index.AddKeyAsync(this.GetPrimaryKeyString());
+            await StoreAsync(playerId, DateTime.UtcNow);
+            await Index(playerId).AddKeyAsync(this.GetPrimaryKeyString());
 
             return new AuthLinkResult { Success = true };
         }
@@ -95,16 +93,12 @@ namespace SharedMeta.Auth
             if (_state.State.PlayerId != playerId)
                 return false;
 
+            // The key itself goes last. Until then the call can be repeated, and a key listed in the
+            // index always works, so a player is never left with only dead keys there.
             var authKey = this.GetPrimaryKeyString();
-
-            // Remove from index
-            var index = _grainFactory.GetGrain<IAuthIndexGrain>(playerId);
-            await index.RemoveKeyAsync(authKey);
-
-            // Clear this grain's state
-            _state.State.PlayerId = null;
-            await _state.WriteStateAsync();
-
+            await _grainFactory.GetGrain<IRefreshTokenGrain>(playerId).RevokeByAuthKeyAsync(authKey);
+            await Index(playerId).RemoveKeyAsync(authKey);
+            await StoreAsync(null, _state.State.CreatedAt);
             return true;
         }
 
@@ -119,17 +113,18 @@ namespace SharedMeta.Auth
             if (playerId == null)
                 return null;
 
-            var authKey = this.GetPrimaryKeyString();
-
-            // Remove from index
-            var index = _grainFactory.GetGrain<IAuthIndexGrain>(playerId);
-            await index.RemoveKeyAsync(authKey);
-
-            // Clear this grain's state
-            _state.State.PlayerId = null;
-            await _state.WriteStateAsync();
-
+            await UnlinkAsync(playerId);
             return playerId;
+        }
+
+        private IAuthIndexGrain Index(string playerId) => _grainFactory.GetGrain<IAuthIndexGrain>(playerId);
+
+        private Task StoreAsync(string? playerId, DateTime createdAt)
+        {
+            var (oldPlayerId, oldCreatedAt) = (_state.State.PlayerId, _state.State.CreatedAt);
+            (_state.State.PlayerId, _state.State.CreatedAt) = (playerId, createdAt);
+            return _state.WriteOrUndoAsync(this,
+                () => (_state.State.PlayerId, _state.State.CreatedAt) = (oldPlayerId, oldCreatedAt));
         }
 
         /// <summary>
@@ -178,19 +173,19 @@ namespace SharedMeta.Auth
 
         public async Task AddKeyAsync(string authKey)
         {
-            if (!_state.State.AuthKeys.Contains(authKey))
-            {
-                _state.State.AuthKeys.Add(authKey);
-                await _state.WriteStateAsync();
-            }
+            var keys = _state.State.AuthKeys;
+            if (keys.Contains(authKey)) return;
+            keys.Add(authKey);
+            await _state.WriteOrUndoAsync(this, () => keys.Remove(authKey));
         }
 
         public async Task RemoveKeyAsync(string authKey)
         {
-            if (_state.State.AuthKeys.Remove(authKey))
-            {
-                await _state.WriteStateAsync();
-            }
+            var keys = _state.State.AuthKeys;
+            var at = keys.IndexOf(authKey);
+            if (at < 0) return;
+            keys.RemoveAt(at);
+            await _state.WriteOrUndoAsync(this, () => keys.Insert(at, authKey));
         }
 
         public Task<List<string>> GetKeysAsync()

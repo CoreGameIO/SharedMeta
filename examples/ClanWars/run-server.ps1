@@ -7,9 +7,7 @@
     Builds (if needed) and runs ClanWars.Server. The server hosts:
       - SignalR MetaHub at        http://localhost:{Port}/meta
       - SignalR Mux hub at        http://localhost:{Port}/meta-mux  (for shared-socket stress)
-      - HTTP polling endpoint at  http://localhost:{Port}/meta-http
       - Prometheus metrics at     http://localhost:{Port}/metrics
-      - /stop and /stop/{seconds} for graceful shutdown via HTTP
 
     Silo port  = 11111 + (Port - 5050)
     Gateway    = 30000 + (Port - 5050)
@@ -63,9 +61,7 @@ Write-Host "[run-server] Starting on http://localhost:$Port ($Framework / $Confi
 Write-Host "[run-server] Endpoints:"
 Write-Host "  /meta            SignalR MetaHub"
 Write-Host "  /meta-mux        SignalR Mux hub (multi-tag shared sockets)"
-Write-Host "  /meta-http       HTTP long-polling"
 Write-Host "  /metrics         Prometheus scrape"
-Write-Host "  /stop[/{N}]      Graceful shutdown (optional N-second grace)"
 Write-Host ""
 
 # `--` separator tells `dotnet run` to forward subsequent args to the app

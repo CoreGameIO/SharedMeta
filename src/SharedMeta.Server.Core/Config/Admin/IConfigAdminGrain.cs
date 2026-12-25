@@ -48,7 +48,9 @@ namespace SharedMeta.Server.Core.Config.Admin
         /// re-publish is a no-op; drift (different content under the same version) throws
         /// <see cref="ConfigContentDriftException"/> unless <paramref name="failOnDrift"/> is false —
         /// a published version is served as immutable, so a correction needs a new patch.
-        /// Records the audit entry via <see cref="IConfigMetadataGrain"/> when bytes were written.
+        /// Bytes that cannot be read as the config are refused with <see cref="System.ArgumentException"/>.
+        /// Records the audit entry via <see cref="IConfigMetadataGrain"/> when bytes were written, or when
+        /// the version was published before without one.
         /// </summary>
         /// <param name="origin">Project-supplied label for delivery route (e.g. <c>"upload"</c>, <c>"edit"</c>).</param>
         Task<ConfigOverview> UploadAsync(string name, string version, byte[] bytes, string origin, string publishedBy, string? notes = null, bool failOnDrift = true);

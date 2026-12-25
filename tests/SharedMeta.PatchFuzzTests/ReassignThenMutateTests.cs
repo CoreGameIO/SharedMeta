@@ -19,6 +19,11 @@ public class ReassignThenMutateTests
     private static Hero MakeHero(int id, string name = "H") => new() { Id = id, Name = name, Hp = 100 };
 
     // ── Numbers (PatchableList<int>) ─────────────────────────────────
+    /// <summary>The same expression has to compile against the state and against its wrapper.</summary>
+    [Fact]
+    public void Numbers_RemoveAll_ReturnsTheCount()
+        => AssertRoundtrip(SeedWithNumbers(1, 2, 3), w => Assert.Equal(2, w.Numbers.RemoveAll(n => n > 1)));
+
     [Fact]
     public void Numbers_PropertyAssign_ThenAdd()
         => AssertRoundtrip(SeedWithNumbers(1, 2, 3), w =>

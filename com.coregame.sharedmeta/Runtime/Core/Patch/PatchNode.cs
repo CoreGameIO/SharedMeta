@@ -530,15 +530,7 @@ namespace SharedMeta.Core.Patch
         /// This node travels whole: its value is produced at <see cref="Prune"/>, and nothing is
         /// recorded under it any more. For a collection handed out raw to code the tracker cannot follow.
         /// </summary>
-        public void MarkSelfTerminalDeferred(Func<byte[]> produce)
-        {
-            Value = null;
-            DropChildren();
-            StructuralOps = null;
-            PendingValue = produce;
-            HasChanges = true;
-            PropagateChanges();
-        }
+        public void MarkSelfTerminalDeferred(Func<byte[]> produce) => MarkTerminalDeferred(produce);
 
         /// <summary>
         /// Every serialized field of the object this node stands for travels whole, serialized at

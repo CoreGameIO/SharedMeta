@@ -57,7 +57,7 @@ namespace SharedMeta.Generator.Generators
             => ImmutableArray.Create(PositionalOnUnordered, UnorderedLoop, OrderDependentBody);
 
         // ExecutionMode values that run the method body on the client: Optimistic, Server, CrossOptimistic.
-        private static readonly HashSet<int> ClientRunModes = new() { 1, 2, 3 };
+        private static readonly HashSet<string> ClientRunModes = new() { "Optimistic", "Server", "CrossOptimistic" };
 
         private static readonly HashSet<string> OrderSensitive = new()
         {
@@ -496,17 +496,8 @@ namespace SharedMeta.Generator.Generators
         private static string? ModeOf(IMethodSymbol method)
         {
             var attr = method.GetAttributes().FirstOrDefault(a => a.AttributeClass?.ToDisplayString() == "SharedMeta.Core.MetaMethodAttribute");
-            var mode = 1; // a method without [MetaMethod] / Mode is Optimistic
-            if (attr != null)
-            {
-                foreach (var arg in attr.NamedArguments)
-                {
-                    if (arg.Key == "Mode" && arg.Value.Value is int m) mode = m;
-                    if ((arg.Key == "Query" || arg.Key == "Signal") && arg.Value.Value is true) return null;
-                }
-            }
-            if (!ClientRunModes.Contains(mode)) return null;
-            return mode switch { 1 => "Optimistic", 2 => "Server", _ => "CrossOptimistic" };
+            var mode = Utilities.MetaMethodFacts.EffectiveModeName(attr);
+            return ClientRunModes.Contains(mode) ? mode : null;
         }
 
         private static IEnumerable<INamedTypeSymbol> AllTypes(INamespaceSymbol ns)

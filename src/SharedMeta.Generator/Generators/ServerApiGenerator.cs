@@ -335,21 +335,9 @@ namespace SharedMeta.Generator.Generators
 
         internal static (string alias, int version) ReadAliasAndVersion(IMethodSymbol method)
         {
-            var alias = method.Name;
-            var version = 0;
             var attr = method.GetAttributes().FirstOrDefault(a =>
                 a.AttributeClass?.ToDisplayString() == "SharedMeta.Core.MetaMethodAttribute");
-            if (attr == null) return (alias, version);
-
-            var aliasArg = attr.NamedArguments.FirstOrDefault(a => a.Key == "Alias");
-            if (!aliasArg.Value.IsNull && aliasArg.Value.Value is string a2 && !string.IsNullOrEmpty(a2))
-                alias = a2;
-
-            var versionArg = attr.NamedArguments.FirstOrDefault(a => a.Key == "Version");
-            if (!versionArg.Value.IsNull && versionArg.Value.Value is int v)
-                version = v;
-
-            return (alias, version);
+            return (Utilities.MetaMethodFacts.Alias(attr, method.Name), Utilities.MetaMethodFacts.Version(attr));
         }
 
         /// <summary>Declared mode check; the obsolete <c>Query</c> / <c>Signal</c> flags count.</summary>

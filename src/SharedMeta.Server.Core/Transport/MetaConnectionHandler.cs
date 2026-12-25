@@ -227,7 +227,7 @@ namespace SharedMeta.Server.Core.Transport
         /// capability gates) — built only when someone observes.
         /// </summary>
         private void ReportRejected(string op, string? traceParent, string? entityId, long requestId, MethodTags tags,
-            in ServerRpcTotalMeasurement measurement)
+            string result, string? errorKind, double durationMs)
         {
             if (!_telemetry.HasObservers) return;
             MetaTraceContext trace = default;
@@ -235,7 +235,15 @@ namespace SharedMeta.Server.Core.Transport
             if (!trace.IsValid) trace = MetaTraceContext.CreateRandom();
             var context = new MetaCallContext(trace, op, PlayerId.Length > 0 ? PlayerId : null, entityId,
                 tags.StateType, tags.ServiceName, tags.MethodName, _sessionIdText.Length > 0 ? _sessionIdText : null, requestId);
-            ReportCall(context, op, tags, measurement.Result, measurement.ErrorKind, measurement.ElapsedMs);
+            ReportCall(context, op, tags, result, errorKind, durationMs);
+        }
+
+        /// <summary>A Query or Signal that named a method this client may not call that way.</summary>
+        private void RefuseMethod(string op, string? traceParent, string? entityId, MethodTags tags, string reason, long start)
+        {
+            MetricEvents.Compat.MethodRejected(tags, reason);
+            ReportRejected(op, traceParent, entityId, 0, tags, MetaCallResults.Rejected, MetaCallErrorKinds.Rejected,
+                Stopwatch.GetElapsedTime(start).TotalMilliseconds);
         }
 
         private static string ErrorKindOf(SessionErrorKind kind) => kind switch
@@ -403,6 +411,7 @@ namespace SharedMeta.Server.Core.Transport
                 playerId: string.IsNullOrEmpty(request.PlayerId) ? null : request.PlayerId);
             using var __sc = SessionConnectMeasurement.Start(__t.Activity);
             SessionConnectResponse? __scResponse = null;
+            var failed = false;
             try
             {
                 if (string.IsNullOrEmpty(request.PlayerId))
@@ -559,6 +568,7 @@ namespace SharedMeta.Server.Core.Transport
             catch (Exception ex)
             {
                 _logger.HandlerSessionConnectError(ex);
+                failed = true;
                 ReleaseSession();
                 __scResponse = new SessionConnectResponse { Success = false, Error = ex.Message };
                 return __scResponse;
@@ -571,9 +581,7 @@ namespace SharedMeta.Server.Core.Transport
                 if (success && Interlocked.Exchange(ref _sessionGaugeHeld, 1) == 1)
                     __sc.MarkResult("success_rebind");
                 else
-                    __sc.MarkResult(success ? "success"
-                        : __scResponse?.NeedsSignatureRegistration == true ? "needs_signature_registration"
-                        : "rejected");
+                    __sc.MarkResult(success ? "success" : failed ? "error" : "rejected");
             }
         }
 
@@ -772,10 +780,7 @@ namespace SharedMeta.Server.Core.Transport
                 {
                     Success = result.Success,
                     Error = result.Error,
-                    // ROM → byte[] on the wire boundary (SubscribeResponse.StateBytes stays
-                    // byte[] for client compatibility; flipping to ROM is a separate Unity-side
-                    // change). The pool-rented buffer behind `result.StateBytes` is released
-                    // by the producing EntityGrain at its next HandleCallAsync entry.
+                    // A copy: the entity reuses the buffer behind `result.StateBytes` in its next call.
                     StateBytes = result.StateBytes.IsEmpty ? Array.Empty<byte>() : result.StateBytes.ToArray(),
                     EntitySequenceNumber = result.EntitySequenceNumber,
                     OptimisticRandomBytes = result.OptimisticRandomBytes,
@@ -892,6 +897,14 @@ namespace SharedMeta.Server.Core.Transport
                         $"Method '{resolvedService}.{resolvedMethod}' (v{resolvedVersion}) is rejected for this client signature.");
                 }
 
+                if (_serverSignature?.GetMethodEntry(serverMethodId)?.Mode is SharedMeta.Core.ExecutionMode.Query
+                    or SharedMeta.Core.ExecutionMode.Signal or SharedMeta.Core.ExecutionMode.LocalQuery)
+                {
+                    __m.MarkRejected();
+                    MetricEvents.Compat.MethodRejected(tags, "not_callable");
+                    return await Refuse($"Method '{resolvedService}.{resolvedMethod}' is not callable as an RPC.");
+                }
+
                 var stateTypeName = await ResolveClientStateTypeAsync(request.StateTypeId, _clientSignatureHash);
                 if (stateTypeName == null)
                 {
@@ -990,7 +1003,7 @@ namespace SharedMeta.Server.Core.Transport
                 // Refused before the scope opened (session / signature / capability gates):
                 // observers still see the call, so rejection rates show up in analytics.
                 if (__ctx == null && __m.Result != MetaCallResults.Success)
-                    ReportRejected(MetaCallOps.Rpc, request.TraceParent, request.EntityId, request.RequestId, tags, __m);
+                    ReportRejected(MetaCallOps.Rpc, request.TraceParent, request.EntityId, request.RequestId, tags, __m.Result, __m.ErrorKind, __m.ElapsedMs);
             }
         }
 
@@ -1009,12 +1022,25 @@ namespace SharedMeta.Server.Core.Transport
 
                 var (lookup, serverMethodId) = await ResolveMethodAsync(request.MethodId);
                 if (lookup != MethodLookup.Found)
+                {
+                    RefuseMethod(MetaCallOps.Query, request.TraceParent, request.EntityId, tags, TagOf(lookup), start);
                     return new QueryCallResponse { Error = Describe(lookup, request.MethodId) };
+                }
 
-                // Resolve service name for grain routing (`QueryEntityAsync` keys by it).
-                var (resolvedService, _, _) = ResolveServerMethodEntry(serverMethodId);
-                if (resolvedService == null)
+                tags = _telemetry.GetTags(_serverSignature, serverMethodId);
+                var entry = _serverSignature?.GetMethodEntry(serverMethodId);
+                if (entry == null)
+                {
+                    RefuseMethod(MetaCallOps.Query, request.TraceParent, request.EntityId, tags, TagOf(MethodLookup.NotCallable), start);
                     return new QueryCallResponse { Error = $"Query method id {request.MethodId} is unknown on this server." };
+                }
+                // Which methods are queries is the server's declaration, never the client's word.
+                if (entry.Mode != SharedMeta.Core.ExecutionMode.Query)
+                {
+                    RefuseMethod(MetaCallOps.Query, request.TraceParent, request.EntityId, tags, TagOf(MethodLookup.NotCallable), start);
+                    return new QueryCallResponse { Error = $"Method '{entry.ServiceName}.{entry.Alias}' is not a query method." };
+                }
+                var resolvedService = entry.ServiceName;
 
                 var call = new RpcCall
                 {
@@ -1026,7 +1052,6 @@ namespace SharedMeta.Server.Core.Transport
                     CallerPermissions = _permissionNames
                 };
 
-                tags = _telemetry.GetTags(_serverSignature, serverMethodId);
                 using var __t = StartScope(SharedMetaActivities.SpanServerQuery, MetaCallOps.Query,
                     request.TraceParent, request.EntityId, 0, tags);
                 __ctx = __t.Context;
@@ -1076,16 +1101,25 @@ namespace SharedMeta.Server.Core.Transport
                 if (lookup != MethodLookup.Found)
                 {
                     _logger.LogWarning("[Handler] Signal rejected — {Reason}", Describe(lookup, request.MethodId));
+                    RefuseMethod(MetaCallOps.Signal, request.TraceParent, request.EntityId, tags, TagOf(lookup), start);
                     return;
                 }
 
-                // Resolve service name for grain routing (`SignalEntityAsync` keys by it).
-                var (resolvedService, _, _) = ResolveServerMethodEntry(serverMethodId);
-                if (resolvedService == null)
+                tags = _telemetry.GetTags(_serverSignature, serverMethodId);
+                var entry = _serverSignature?.GetMethodEntry(serverMethodId);
+                if (entry == null)
                 {
                     _logger.LogWarning("[Handler] Signal rejected — method id {MethodId} unknown on this server", request.MethodId);
+                    RefuseMethod(MetaCallOps.Signal, request.TraceParent, request.EntityId, tags, TagOf(MethodLookup.NotCallable), start);
                     return;
                 }
+                if (entry.Mode != SharedMeta.Core.ExecutionMode.Signal)
+                {
+                    _logger.LogWarning("[Handler] Signal rejected — {Service}.{Method} is not a signal method", entry.ServiceName, entry.Alias);
+                    RefuseMethod(MetaCallOps.Signal, request.TraceParent, request.EntityId, tags, TagOf(MethodLookup.NotCallable), start);
+                    return;
+                }
+                var resolvedService = entry.ServiceName;
 
                 var call = new RpcCall
                 {
@@ -1097,7 +1131,6 @@ namespace SharedMeta.Server.Core.Transport
                     CallerPermissions = _permissionNames
                 };
 
-                tags = _telemetry.GetTags(_serverSignature, serverMethodId);
                 using var __t = StartScope(SharedMetaActivities.SpanServerSignal, MetaCallOps.Signal,
                     request.TraceParent, request.EntityId, 0, tags);
                 __ctx = __t.Context;
@@ -1109,7 +1142,9 @@ namespace SharedMeta.Server.Core.Transport
                         resolvedService, request.EntityId);
                 else
                     await entityGrain.HandleSignalAsync(call);
-                ReportCall(__t.Context, MetaCallOps.Signal, tags, MetaCallResults.Success, null,
+                // One-way: success here means that it was sent.
+                ReportCall(__t.Context, MetaCallOps.Signal, tags,
+                    entityGrain == null ? MetaCallResults.Error : MetaCallResults.Success, entityGrain == null ? MetaCallErrorKinds.Rejected : null,
                     Stopwatch.GetElapsedTime(start).TotalMilliseconds);
             }
             catch (Exception ex)
@@ -1458,6 +1493,12 @@ namespace SharedMeta.Server.Core.Transport
                     ReleaseSession();
                 }
             }
+        }
+
+        public Task OnDisconnectedAsync(MetaSessionEndReason reason)
+        {
+            RecordEndReason(reason);
+            return OnDisconnectedAsync();
         }
 
         public async Task OnDisconnectedAsync()

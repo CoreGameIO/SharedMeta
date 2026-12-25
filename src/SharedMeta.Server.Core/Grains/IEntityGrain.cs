@@ -43,7 +43,7 @@ namespace SharedMeta.Server.Core.Grains
         /// <see cref="SubscribeAsync"/>: migration, schema gate, force-patch refcounts, snapshot.
         /// State + randoms + config version returned.</item>
         /// <item><c>Failed</c> — access policy denied or schema incompatible. Reported with
-        /// <c>FailureReason</c>; client surfaces to game via IMetaSubscriptionRecoveryHandler.</item>
+        /// <c>FailureReason</c>; the client drops the entity and tells the game.</item>
         /// </list>
         /// Replaces the older server-driven re-subscribe-from-persisted-state flow; subscriptions
         /// are now owned by the client (single source of truth), the entity grain is the verifier.

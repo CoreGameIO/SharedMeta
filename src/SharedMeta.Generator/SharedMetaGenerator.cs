@@ -50,6 +50,10 @@ namespace SharedMeta.Generator
                     spc.ReportDiagnostic(diagnostic);
                 foreach (var diagnostic in IdempotentModeValidator.Validate(symbol, ctx.SemanticModel.Compilation))
                     spc.ReportDiagnostic(diagnostic);
+                if (StateOrdinalValidator.Validate(symbol, ctx.Attributes[0], ctx.SemanticModel.Compilation) is { } noOrdinals)
+                    spc.ReportDiagnostic(noOrdinals);
+                foreach (var diagnostic in MethodOptionValidator.Validate(symbol, ctx.SemanticModel.Compilation))
+                    spc.ReportDiagnostic(diagnostic);
 
                 var configErrors = Utilities.TransformerAnalysis.DeclarationErrors(symbol, ctx.SemanticModel.Compilation);
                 if (configErrors.Count > 0)
@@ -70,7 +74,7 @@ namespace SharedMeta.Generator
                     spc.AddSource(Hint(symbol, $"{baseName}ApiClient.g.cs"), simplifiedSource);
                 }
 
-                // QueryClient Generation (for [MetaMethod(Query = true)] methods)
+                // QueryClient Generation (for Mode = ExecutionMode.Query methods)
                 var querySource = QueryClientGenerator.Generate(node, symbol, ctx.SemanticModel.Compilation);
                 if (querySource != null)
                 {
@@ -248,36 +252,7 @@ namespace SharedMeta.Generator
                 spc.AddSource(Hint(symbol, $"{info.InterfaceName}StatelessClientExtensions.g.cs"), StatelessServiceGenerator.GenerateClientExtension(info));
             });
 
-            // Stateless config-version source — source-based (Shared projects). Wrapped in
-            // #if SHAREDMETA_SERVER, mirroring ServerMetaConfigurationGenerator's dual pipeline:
-            // the real DI wiring happens in the Server-project assembly-scan pipeline below.
-            var statelessInfoPipeline = statelessImplPipeline.Select((ctx, _) =>
-            {
-                var symbol = ctx.TargetSymbol as INamedTypeSymbol;
-                if (symbol == null) return (StatelessServiceGenerator.StatelessImplInfo?)null;
-                var (info, error) = StatelessServiceGenerator.Analyze(symbol);
-                return error != null ? null : info;
-            }).Where(static info => info != null);
-
-            var collectedStatelessSource = statelessInfoPipeline.Collect();
-            var statelessSourceWithCompilation = collectedStatelessSource.Combine(context.CompilationProvider);
-
-            context.RegisterSourceOutput(statelessSourceWithCompilation, (spc, tuple) =>
-            {
-                var (infos, compilation) = tuple;
-                var valid = infos.Where(i => i != null).Select(i => i!).ToList();
-                if (valid.Count == 0) return;
-
-                var isServerProject = compilation.ReferencedAssemblyNames
-                    .Any(a => a.Name == "SharedMeta.Server.Core");
-                if (isServerProject) return; // handled by the assembly-scan pipeline below
-
-                var rootNamespace = valid.First().ImplNamespace;
-                var source = StatelessServiceGenerator.GenerateVersionSource(rootNamespace, valid, wrapped: true);
-                spc.AddSource("GeneratedStatelessConfigVersionSource.g.cs", source);
-            });
-
-            // Stateless config-version source — assembly-scan (Server projects). Scans referenced
+            // Stateless config-version source (Server projects). Scans referenced
             // assemblies for [StatelessMetaServiceImpl] types, same pattern as
             // ServerMetaConfigurationGenerator's GenerateForServerProject path.
             context.RegisterSourceOutput(context.CompilationProvider, (spc, compilation) =>
@@ -312,7 +287,7 @@ namespace SharedMeta.Generator
                 if (infos.Count == 0) return;
 
                 var rootNamespace = infos.First().ImplNamespace;
-                var source = StatelessServiceGenerator.GenerateVersionSource(rootNamespace, infos, wrapped: false);
+                var source = StatelessServiceGenerator.GenerateVersionSource(rootNamespace, infos);
                 spc.AddSource("GeneratedStatelessConfigVersionSource.g.cs", source);
             });
 
@@ -445,56 +420,32 @@ namespace SharedMeta.Generator
                 }
             });
 
-            // Server Meta Configuration Generation - Source-based (for Shared projects)
-            // Collects [MetaServiceImpl] classes from SOURCE and generates with #if wrapper.
-            var serverConfigSourcePipeline = context.SyntaxProvider.ForAttributeWithMetadataName(
+            // Declarations of this project itself. The server configuration below is built from
+            // referenced assemblies, so what is wrong here has to be reported here.
+            var declaredImpls = context.SyntaxProvider.ForAttributeWithMetadataName(
                 "SharedMeta.Core.MetaServiceImplAttribute",
                 predicate: static (node, _) => node is ClassDeclarationSyntax,
-                transform: static (ctx, _) =>
-                {
-                    var symbol = ctx.TargetSymbol as INamedTypeSymbol;
-                    if (symbol == null) return null;
-                    return ServerMetaConfigurationGenerator.Analyze(symbol, ctx.SemanticModel.Compilation);
-                }
-            ).Where(static info => info != null);
+                transform: static (ctx, _) => ctx
+            );
 
-            var collectedSourceImpls = serverConfigSourcePipeline.Collect();
-
-            // Combine with compilation to check if this is NOT a server project, and with the
-            // collected interfaces to name GameServiceDiscoveryBase's namespace by the same rule
-            // the discovery output uses.
-            var sourceImplsWithCompilation = collectedSourceImpls.Combine(collectedServices).Combine(collectedStatelessSource).Combine(context.CompilationProvider);
-
-            context.RegisterSourceOutput(sourceImplsWithCompilation, (spc, tuple) =>
+            context.RegisterSourceOutput(declaredImpls, (spc, ctx) =>
             {
-                var (((impls, discovered), statelessInfos), compilation) = tuple;
-                var validImpls = impls.Where(i => i != null).ToList()!;
-                if (validImpls.Count == 0) return;
-
-                // Only generate from source in Shared projects (not server projects)
-                // Server projects use the referenced assembly pipeline below
-                var isServerProject = compilation.ReferencedAssemblyNames
-                    .Any(a => a.Name == "SharedMeta.Server.Core");
-                if (isServerProject) return;
-
-                var rootNamespace = validImpls.First()!.Namespace;
-                // Auto-emit AddSharedMetaConfigProvider<T>() only when the
-                // SharedMeta.Orleans assembly is referenced — pure SharedMeta.Server.Core hosts
-                // (tests, in-proc backends, alternative registries) don't see those calls.
-                var hasOrleansConfig = compilation.ReferencedAssemblyNames
-                    .Any(a => a.Name == "SharedMeta.Orleans");
-                var discoveryNamespace = discovered.FirstOrDefault(s => s != null && s.StateTypeFullName != null)?.Namespace;
-                var statelessConfigs = statelessInfos.Where(i => i != null).Select(i => i!.ConfigFullName).Distinct().ToList();
-                var source = ServerMetaConfigurationGenerator.Generate(rootNamespace, validImpls!, hasOrleansConfig,
-                    discoveryNamespace == null ? null : new[] { discoveryNamespace }, statelessConfigs);
-                if (!string.IsNullOrEmpty(source))
-                {
-                    spc.AddSource("ServerMetaConfiguration.g.cs", source!);
-                }
+                if (ctx.TargetSymbol is not INamedTypeSymbol symbol) return;
+                var error = ServerMetaConfigurationGenerator.DeclarationError(symbol, ctx.SemanticModel.Compilation);
+                if (error != null)
+                    spc.AddSource(Hint(symbol, $"{symbol.Name}.DeclarationError.g.cs"), error);
             });
 
-            // Server Meta Configuration Generation - Assembly-based (for Server projects)
-            // Scans REFERENCED ASSEMBLIES for [MetaServiceImpl] types and generates without #if wrapper.
+            // An application, because a library with the same reference is hosted by the server that
+            // references it.
+            var isServerApplication = context.CompilationProvider.Select(static (compilation, _) =>
+                compilation.Options.OutputKind is OutputKind.ConsoleApplication or OutputKind.WindowsApplication
+                && compilation.ReferencedAssemblyNames.Any(a => a.Name == "SharedMeta.Server.Core"));
+            context.RegisterSourceOutput(declaredImpls.Combine(isServerApplication), ReportImplInServerProject);
+            context.RegisterSourceOutput(statelessImplPipeline.Combine(isServerApplication), ReportImplInServerProject);
+
+            // Server Meta Configuration Generation (Server projects)
+            // Scans REFERENCED ASSEMBLIES for [MetaServiceImpl] types.
             context.RegisterSourceOutput(context.CompilationProvider, (spc, compilation) =>
             {
                 // Only generate in server projects (those that reference SharedMeta.Server.Core)
@@ -721,6 +672,22 @@ namespace SharedMeta.Generator
             });
         }
 
+
+        private static readonly DiagnosticDescriptor ImplInServerProject = new DiagnosticDescriptor(
+            id: "SHMETA_IMPL_IN_SERVER",
+            title: "Service implementation in the server project",
+            messageFormat: "'{0}' is declared in the server project itself. The server hosts the services of the assemblies it references, so this one is not registered. Move the service with its state and interface to the shared project.",
+            category: "SharedMeta",
+            defaultSeverity: DiagnosticSeverity.Warning,
+            isEnabledByDefault: true,
+            description: "Without this warning the service is first missed at run time, as an unknown service or method.");
+
+        private static void ReportImplInServerProject(SourceProductionContext spc, (GeneratorAttributeSyntaxContext Impl, bool IsServer) declared)
+        {
+            if (!declared.IsServer) return;
+            var location = (declared.Impl.TargetNode as ClassDeclarationSyntax)?.Identifier.GetLocation() ?? declared.Impl.TargetNode.GetLocation();
+            spc.ReportDiagnostic(Diagnostic.Create(ImplInServerProject, location, declared.Impl.TargetSymbol.ToDisplayString()));
+        }
 
         /// <summary>
         /// Recursively find all types with a specific attribute in a namespace.

@@ -14,7 +14,7 @@ namespace SharedMeta.Server.Core.Transport
         /// <summary>
         /// Send a response/broadcast to the client.
         /// Uses unified SessionResponse for both direct responses and broadcasts.
-        /// For broadcasts, SessionSequenceNumber = -1.
+        /// Both carry the next sequence number of the session.
         /// </summary>
         void SendBroadcast(SessionResponse message);
 
@@ -145,10 +145,17 @@ namespace SharedMeta.Server.Core.Transport
         Task<DesyncReportResponse> SendDesyncReportAsync(DesyncReportRequest request);
 
         /// <summary>
-        /// Called when transport connection is closed (timeout/network loss).
-        /// Saves subscriptions for potential reconnect.
+        /// Called when the transport connection is closed (timeout, network loss). The session waits
+        /// for the client to come back.
         /// </summary>
         Task OnDisconnectedAsync();
+
+        /// <summary>
+        /// As <see cref="OnDisconnectedAsync()"/>, from a transport that knows why it closed the
+        /// connection. The cause goes to the metrics and session observers, unless the session had
+        /// ended for another one before.
+        /// </summary>
+        Task OnDisconnectedAsync(SharedMeta.Core.Diagnostics.MetaSessionEndReason reason) => OnDisconnectedAsync();
     }
 
     /// <summary>

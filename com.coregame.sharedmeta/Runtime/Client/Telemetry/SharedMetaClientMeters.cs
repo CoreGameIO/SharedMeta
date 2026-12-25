@@ -37,7 +37,10 @@ namespace SharedMeta.Client.Telemetry
     public static class SharedMetaClientMeters
     {
         public const string MeterName = "SharedMeta.Client";
-        public const string MeterVersion = "0.48.0";
+
+        /// <summary>Meter version (the SharedMeta assembly version).</summary>
+        public static readonly string MeterVersion =
+            typeof(SharedMetaClientMeters).Assembly.GetName().Version?.ToString(3) ?? "0.0.0";
 
         public static readonly Meter Meter = new(MeterName, MeterVersion);
 
@@ -60,14 +63,16 @@ namespace SharedMeta.Client.Telemetry
             Meter.CreateHistogram<double>("sharedmeta.client.broadcast.queue_delay", "ms",
                 "Time a server broadcast waited on the client before it was applied");
 
-        /// <summary>Connection state transitions. Tags: <c>from</c>, <c>to</c> — values from
-        /// <c>disconnected | connecting | connected | reconnecting | failed</c>.</summary>
+        /// <summary>Connection state transitions, background reconnects included. Tags: <c>from</c>,
+        /// <c>to</c> — values from <c>disconnected | connecting | connected | reconnecting |
+        /// reconnected | waiting_for_network | failed</c>.</summary>
         public static readonly Counter<long> ConnectionStateTransition =
             Meter.CreateCounter<long>("sharedmeta.client.connection.state.transition", "{transition}",
                 "Connection state transitions observed by MetaClient");
 
         /// <summary>Desyncs detected by client-side validation. Tags: <c>service</c>, <c>method</c>,
-        /// <c>kind</c> (<c>result|patch_crc|optimistic_random|named_random</c>).</summary>
+        /// <c>kind</c> (<c>result|patch_crc|optimistic_random</c>). A mismatch in a named random stream
+        /// is reported to <c>IDesyncDiagnostics</c> only.</summary>
         public static readonly Counter<long> DesyncDetected =
             Meter.CreateCounter<long>("sharedmeta.client.desync.detected", "{desync}",
                 "Client-side desync detection events");
@@ -80,9 +85,9 @@ namespace SharedMeta.Client.Telemetry
     }
 
     /// <summary>
-    /// Client-side <see cref="ActivitySource"/>. Client spans are independent from
-    /// server spans for now (no wire-level W3C trace propagation yet — planned follow-up). Use
-    /// alongside the server-side trace source <c>"SharedMeta"</c> in your OpenTelemetry pipeline:
+    /// Client-side <see cref="ActivitySource"/>. A call made inside a host span continues that
+    /// trace on the server. Use alongside the server-side trace source <c>"SharedMeta"</c> in your
+    /// OpenTelemetry pipeline:
     /// <code>
     /// .AddSource(SharedMetaClientActivities.SourceName)
     /// </code>
@@ -90,12 +95,15 @@ namespace SharedMeta.Client.Telemetry
     public static class SharedMetaClientActivities
     {
         public const string SourceName = "SharedMeta.Client";
-        public const string SourceVersion = "0.48.0";
+        public static readonly string SourceVersion = SharedMetaClientMeters.MeterVersion;
 
         public static readonly ActivitySource Source = new(SourceName, SourceVersion);
 
+        /// <summary>Reserved name; the framework does not start this span.</summary>
         public const string SpanClientRpc       = "sharedmeta.client.rpc";
+        /// <summary>Reserved name; the framework does not start this span.</summary>
         public const string SpanClientReplay    = "sharedmeta.client.replay";
+        /// <summary>A cold connect: transport and session handshake.</summary>
         public const string SpanClientConnect   = "sharedmeta.client.connect";
 
         /// <summary>

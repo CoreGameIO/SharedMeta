@@ -99,6 +99,8 @@ namespace SharedMeta.Core.Transport
                 ConfigMinorVersion = version.Minor,
                 ConfigPatchVersion = version.Patch,
             }).ConfigureAwait(false);
+            if (!response.Success)
+                throw new InvalidOperationException($"The server could not resolve the download URL of config {configTypeName} {version}: {response.Error}");
             return response.DownloadUrl;
         }
 

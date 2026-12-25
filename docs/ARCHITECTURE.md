@@ -153,22 +153,19 @@ SharedMeta is a framework for **shared game meta-logic** between Client and Serv
 
 | Source | Generated | Purpose |
 |---|---|---|
-| `[MetaService]` interface | `*Dispatcher.g.cs` | Server-side method routing. Per-case inline gates: `if (context.IsClientCall) throw …` for `GenerateClientApi=false` methods (0.20.1) |
-| `[MetaService]` interface | `*ApiClient.g.cs` | Typed client API (async, execution modes). Methods with `GenerateClientApi=false` are omitted; replay events stay so broadcasts from cross-entity invocations still apply (0.20.1) |
-| `[MetaService]` interface (signal methods) | `*SignalDispatcher.g.cs` | Fire-and-forget dispatcher for `[MetaMethod(Signal=true)]` (0.12.0) |
-| `[MetaService]` interface (queries) | `*EntityQueryApi.g.cs` | Query-only client (no subscription needed) (0.12.0) |
-| `[MetaService]` interface (sync) | `*ApiClient.Sync.g.cs` | Synchronous mirror of async API for non-async user code (0.11.0) |
+| `[MetaService]` interface | `*Dispatcher.g.cs` | Server-side method routing, signals included. Per-case inline gates: `if (context.IsClientCall) throw …` for `GenerateClientApi=false` methods (0.20.1) |
+| `[MetaService]` interface | `*ApiClient.g.cs` | Typed client API (async and sync, execution modes). Methods with `GenerateClientApi=false` are omitted; replay events stay so broadcasts from cross-entity invocations still apply (0.20.1) |
+| `[MetaService]` interface (queries) | `*QueryApi.g.cs` | Query-only client (no subscription needed) |
 | `[MetaService]` interface | `*ServiceExtensions.g.cs` | DI registration |
 | `[MetaServiceImpl]` class | `*.Context.g.cs` | Consumer-specific context/state/config accessors, named-random properties, `Get{Iface}(entityId)` cross-entity accessors with self-detect for sibling-bypass (0.20.0) |
 | `[MetaServiceImpl]` namespace × dep | `{Ns}_{Dep}_EntityCallerHelpers.g.cs` | Recorder/Replayer/LocalEntityCaller/SiblingCaller/EntityCaller for one cross-entity dependency, emitted once per `(namespace, dep)` pair (0.20.0) |
 | `[MetaServiceImpl(DeepDesync=true)]` | `*_PatchTracked.g.cs` | Deep desync tracking copy |
-| `ISharedState` class | `*PatchWrapper.g.cs` | Change tracking for ServerPatch |
-| `ISharedState` class | `*PatchApplier.g.cs` | Client-side patch application |
+| `ISharedState` class | `*Patch.g.cs` | Patch wrapper (records changes on the server) and patch applier (client) |
 | `ISharedState` class | `*PatchSchema.g.cs` | Diagnostic field name mapping |
 | `[Tracked]` fields | `ChangeTracking.g.cs` | Push-based reactive tracking |
 | Assembly-level | `ServerMetaConfiguration.g.cs` | MetaProvider class (overrides `HandleQueryAsync`/`HandleSignalAsync` only when project has Query/Signal methods, 0.20.1), `[MetaInit]` migration walker, named-random descriptors |
 
-**Method signature validation:** FNV-1a 64-bit hash of service method signatures computed at connection time. Mismatch between client and server rejects connection — prevents silent protocol divergence.
+**Method signatures:** every method has an FNV-1a 64-bit hash of its arguments and return type. The client's set is compared with the server's at connection time and each method gets a verdict: `Ok`, `ForceServerPatch` or `Rejected`. The connection itself is not refused.
 
 ### 3.5 Deterministic Random: xoshiro128**
 
@@ -263,7 +260,7 @@ Client                              Server
   │                               │   │
   ├─ Serialize args ──────────────┼──→├─ Deserialize, execute authoritatively
   │                               │   ├─ Record non-deterministic values
-  │                               │   ├─ Return RpcResponse + ReplayPayload
+  │                               │   ├─ Return result + ReplayPayload   
   │←──────────────────────────────┼───┤
   ├─ Replay with server payload   │   │
   ├─ Compare result (desync check)│   │
@@ -312,8 +309,8 @@ Client                              Server
 |---|---|
 | `MinLatencyMs` / `MaxLatencyMs` | Added delay before forwarding RPC to real connection |
 | `PacketLossPercent` (0-100) | Behavior depends on `LossMode` (see below) |
-| `LossMode` | `ConnectionDrop` (full disconnect, SignalR) or `RequestHang` (throw `HttpRequestException`, HTTP polling) |
-| `SimulateDisconnect()` | Fires `OnDisconnected` event — permanent drop |
+| `LossMode` | `ConnectionDrop` (full disconnect, SignalR) or `RequestHang` (the request is never answered, HTTP polling) |
+| `SimulateDisconnect()` | Closes the real connection and fires `OnDisconnected`; the client has to connect again |
 | `SimulateTemporaryDisconnectAsync(ms)` | Real disconnect→reconnect cycle with configurable outage duration |
 | `Enabled` | Master switch; when false, all calls pass through unmodified |
 
@@ -321,7 +318,7 @@ Client                              Server
 
 **Two packet loss modes:**
 - `ConnectionDrop` — full disconnect, realistic for SignalR/WebSocket/TCP (all-or-nothing transport)
-- `RequestHang` — throws `HttpRequestException` immediately, realistic for HTTP polling where individual requests can fail. `SendAndCompleteAsync` catches the exception, keeps the request pending, and client auto-retry handles resending
+- `RequestHang` — the request is never answered, realistic for HTTP polling where each request is independent. The client notices the silence and sends it again
 
 Settings are mutable at runtime, enabling live adjustment from debug UI (see Expedition Unity example).
 
@@ -343,7 +340,7 @@ public IPayloadWriter AcquireWriter() { _crossEntityArgsWriter.Reset(); return _
 
 **Primitive-return cache.** `DispatchResult.True/False/Int[0..31]/Void` are pre-populated at silo startup by `DispatchResultCacheInitializer` (auto-registered hosted service via `ConfigureMeta`). Generated dispatchers return these cached structs for primitive method returns, skipping `serializer.Pack(value)` + scratch write entirely. Codec-aware — the cache populates using whatever `IMetaSerializer` the host registered (MemoryPack / MessagePack bytes differ).
 
-**`SessionManagerGrain` per-tick allocs.** `QueuedBroadcast`, `DeferredResponse`, `EntitySubscriptionInfo`, `StashedRpcCall` are structs (stored in `List<T>` / `Dictionary<TKey,TStruct>`, no per-add heap object). `_pendingPackets` is an expression-bodied alias to `_persistentState.State.PendingPackets!` — eliminates the parallel-list synchronization problem. `CleanupPendingPacketsBySequence` is a prefix-scan + single `RemoveRange(0, k)` (O(N−K) one-shift, replaces O(N·K) per-element `RemoveAt`). `BuildPrecedingOperations` writes directly into the destination `List<SessionOp>` (no intermediate list). `DrainHeldBroadcasts` walks the `SortedDictionary` via its struct enumerator instead of `.First()` (avoids the `IEnumerator<>` box).
+**`SessionManagerGrain`.** The per-entity bookkeeping (known sequence, held broadcasts and answers) lives in `SessionEntities`, the packets kept for a resend in `SentPackets`, the request order in `RpcOrderingBuffer<T>`. Small records are structs, operations are written straight into the outgoing list, and acknowledged packets are removed as one prefix.
 
 **What this replaces.** 0.23.1 introduced `PooledPayloadRegistry` — a silo-scoped ref-counted byte-buffer pool with a 5-bit silo / 27-bit slot encoding (`PooledPayload.Ref`), a cluster-singleton coordinator grain handing out unique `SiloId`s on bootstrap, and ownership tokens threaded through `HandleCallResult`. It shipped opt-in (`PooledPayloadOptions.UsePoolPath` default false, `SHAREDMETA_ENABLE_POOL` env var) and was never engaged in measured stress runs — the cached-writer pattern above already amortises the `byte[]` allocation across calls without lifetime discipline at the consumer level. 0.24.0 removed the registry, the coordinator grain, the startup task, and the ownership tokens (~1500 LOC across 9 files). The ROM-shape wire DTOs survived; that was the load-bearing piece.
 
@@ -355,7 +352,7 @@ Pre-0.23 wire packets identified target method by `(ServiceName : string, Method
 
 **Cross-build translation.** `MetaServerSignature` and `MetaClientSignature` both carry `GlobalIndex` per method entry. During `SessionConnect` phase-2 (`RegisterClientSignature`), `MetaConnectionHandler` builds two maps: `clientToServer[clientId] = serverId` (rejected methods get `ushort.MaxValue` sentinel) and `serverToClient[serverId] = clientId` (shipped to the client as `ClientSignatureAnnotated.ServerToClient[]` since 0.24.0; was `ClientCapabilities.ServerToClientMethodIds` in 0.22.x/0.23.x). RPC dispatch translates on receive; broadcasts translate on send.
 
-> **`GenerateClientApi = false` invariant** — methods marked server-only must STILL appear in `serverToClient` (so a `Notification`-mode broadcast can deliver to the client's local replay handler) even though they are absent from `clientToServer` (so a forged client RPC is rejected). Stripping the method from both directions — a regression discovered during the 0.23 wire-cleanup — silently dropped `OfferMembership` broadcasts on the client, producing `server=AlreadyIn / local=Ok` desyncs on the next Server-mode RPC. Fix: `ClientSignatureRegistry.ComputeCapabilitiesAndMaps` populates `serverToClient[serverMethod.GlobalIndex] = clientIdx` unconditionally when the client knows the (Service, Alias, Version) tuple, regardless of `GenerateClientApi`.
+> **`GenerateClientApi = false` invariant** — methods marked server-only must STILL appear in `serverToClient` (so a `Notification`-mode broadcast can deliver to the client's local replay handler) even though they are absent from `clientToServer` (so a forged client RPC is rejected). Stripping the method from both directions — a regression discovered during the 0.23 wire-cleanup — silently dropped `OfferMembership` broadcasts on the client, producing `server=AlreadyIn / local=Ok` desyncs on the next Server-mode RPC. Fix: `ClientSignatureRegistry` populates `serverToClient[serverMethod.GlobalIndex] = clientIdx` unconditionally when the client knows the (Service, Alias, Version) tuple, regardless of `GenerateClientApi`.
 
 **Hot-path benefits:**
 - Wire bytes per RPC: ~30 bytes saved (no string allocation, just `ushort`).
@@ -363,11 +360,9 @@ Pre-0.23 wire packets identified target method by `(ServiceName : string, Method
 - Force-patch refcounts (per-entity): `int[]` indexed by `MethodId` (sized to `MetaServerSignature.Methods.Count`) — single bounds check + array read. Replaces `Dictionary<(string,string,int),int>` (~200 B vs ~6 KB per entity at 100 methods).
 - Provider hot path is name-free: `MetaProviderBase.HandleCallAsync` / `HandleQueryAsync` / `HandleSignalAsync` never call `ResolveMethodNames(call.MethodId)`. Migration policy (`ShouldSkipMigration` / `GetMethodMinStateVersion`), runtime mode lookup (`IExecutionModeProvider.GetMode`), signal dispatch (`DispatchSignal`), and error logging (`LogProviderCallError`) are all keyed by `ushort methodId`. Triggers stored as `DispatchResult.TriggersToExecute : List<ushort>` populated by the generator with `GameMethodIds.X` constants directly — no runtime alias-to-id lookup.
 
-**Wire-breaking, not additive.** A 0.22.x client cannot dispatch against a 0.23.x server (it sends the legacy string triple which the server no longer reads; if it sends `MethodId=0` that only happens to address whatever method got globalIndex 0 in the server's canonical sort). Both sides must build 0.23+. The compat-negotiation handshake catches version skew explicitly via `ClientSignature.SignatureHash`; the `MetaConnectionHandler` rejects RPCs from clients that never registered with `"Cannot dispatch RPC: client signature not negotiated"`.
+**Wire-breaking, not additive.** A 0.22.x client cannot dispatch against a 0.23.x server (it sends the legacy string triple which the server no longer reads; if it sends `MethodId=0` that only happens to address whatever method got globalIndex 0 in the server's canonical sort). Both sides must build 0.23+. The compat-negotiation handshake catches version skew explicitly via `ClientSignature.SignatureHash`; the `MetaConnectionHandler` rejects RPCs from clients that never registered with `"Cannot dispatch: client signature not negotiated. Call RegisterClientSignatureAsync first."`.
 
-**Host wiring requirements.** Two pieces must be in place on the server host before the first RPC arrives:
-1. `services.AddSingleton<MetaServerSignature>(global::{RootNamespace}.GameServiceDiscoveryBase.ServerSignature)` at host scope. `ConfigureMeta()` adds the same registration at the silo scope; both layers need it because `MetaConnectionHandler` (host scope) resolves the signature independently from `EntityGrain` (silo scope). Hand-rolled stub signatures with empty `Alias` fields rejected every client method via `ComputeCapabilitiesAndMaps` — the early-0.24 ClanWars example hit exactly this.
-2. The `IMetaConnectionHandlerFactory` registration must pass `serverSignature: sp.GetService<MetaServerSignature>()` to the `MetaConnectionHandlerFactory` constructor. Without it, the handler's `_serverSignature` is `null`, `ResolveServerMethodEntry(serverMethodId)` returns `(null, null, 0)`, and `QueryCallAsync` / `SignalCallAsync` reject with `"method id N is unknown on this server"`. See `examples/ClanWars/ClanWars.Server/Program.cs` for the canonical wiring.
+**Host wiring.** The generated `ConfigureMeta()` registers the server signature, the signature registry and `IMetaConnectionHandlerFactory`. `UseOrleans` shares the web host's service collection, so the hubs get the same instances. Do not build `MetaConnectionHandlerFactory` by hand: its optional arguments default to "feature off", and without the signature registry it refuses every RPC and subscribe.
 
 ---
 
@@ -449,8 +444,8 @@ Configs declare ranges that map *client app version → config branch*:
 
 ```csharp
 [MetaConfig]
-[MetaConfigVersion(MajorMin: 1, MinorMin: 0, MajorMax: 1, MinorMax: 9, ConfigVersion: "1.0")]
-[MetaConfigVersion(MajorMin: 2, MinorMin: 0, ConfigVersion: "2.0")]
+[MetaConfigVersion(Client = "1.x.*", Config = "1.x.*")]
+[MetaConfigVersion(Client = "2.x.*", Config = "2.x.*")]
 public partial class ExpeditionConfig { ... }
 ```
 
@@ -462,8 +457,8 @@ Each connecting client's app version (sent via `IConnection.ClientVersion` /
 State classes declare migration breakpoints:
 
 ```csharp
-[MetaStateVersion(StateVersion: 1, MinConfigVersion: "1.0")]
-[MetaStateVersion(StateVersion: 2, MinConfigVersion: "2.0")]
+[MetaStateVersion(1, "1.0", typeof(GameConfig))]
+[MetaStateVersion(2, "2.0", typeof(GameConfig))]
 public partial class ProfileState { ... }
 ```
 
@@ -495,7 +490,7 @@ Three patterns for entity-to-entity interaction:
 Methods declared with `GenerateClientApi = false` are reserved for sibling/cross-entity invocation only. Two complementary enforcement points:
 
 - **Client-side codegen suppression:** `SimplifiedApiClientGenerator` omits the public callable from `*ApiClient.g.cs`. User code on the client cannot accidentally call the method. Broadcast handlers stay so subscribed clients still receive state changes when other entities invoke the method cross-entity, and a method opting into `[MetaMethod(ReplayEvents = ...)]` still gets its `On{Method}_Replaying` / `On{Method}_Replayed` events — the callable is suppressed, the broadcast is not
-- **Server-side dispatcher gate:** the generated service `Dispatcher` (and `SignalDispatcher`) emits `if (context.IsClientCall) throw new InvalidOperationException("…")` inside the affected method's case. A modified client crafting a raw `RpcCallRequest` directly via the transport is rejected before any user code runs
+- **Server-side dispatcher gate:** the generated service `Dispatcher` emits `if (context.IsClientCall) throw new MetaNotClientCallableException(…)` inside the affected method's case. A modified client crafting a raw `RpcCallRequest` directly via the transport is rejected before any user code runs
 
 `MetaContext.IsClientCall` (default `true`) is set by `MetaProviderBase`:
 - `HandleCallAsync(call, isClientOriginated)` propagates the parameter — `EntityGrain.HandleCallAsync` passes `true` (client RPC), `EntityGrain.HandleCallFromEntityAsync` passes `false` (cross-entity)
@@ -515,9 +510,9 @@ Methods declared with `GenerateClientApi = false` are reserved for sibling/cross
 - `Runtime/Client/` — MetaClient, ClientDispatcher
 - `Runtime/Serialization/` — MemoryPack and MessagePack serializers
 - `Runtime/Transport/` — SignalR and HTTP polling client connections
-- `Runtime/Auth/` — UnityMetaAuth, PlayerPrefsTokenStorage
-- `Analyzers/` — pre-built `SharedMeta.Generator.dll` (Roslyn analyzer)
-- `Orleans.Stubs/` — stub attributes (`[GenerateSerializer]`, `[Id]`, `[MessagePackObject]`, `[Key]`) so Unity compiles without server NuGet packages
+- `Runtime/Auth/` — UnityMetaAuthProvider, PlayerPrefsTokenStorage
+- `Runtime/Analyzers/` — pre-built `SharedMeta.Generator.dll` (Roslyn analyzer)
+- `Runtime/Orleans.Stubs/` — stub attributes (`[GenerateSerializer]`, `[Id]`, `[MessagePackObject]`, `[Key]`) so Unity compiles without server NuGet packages
 
 ### 9.2 .NET (NuGet Packages)
 
@@ -537,7 +532,7 @@ Methods declared with `GenerateClientApi = false` are reserved for sibling/cross
 
 ### 9.3 Centralized Version Management
 
-`Directory.Packages.props` at repo root manages all NuGet package versions. `Directory.Build.props` sets shared project properties. This prevents version drift across 51 .csproj files.
+`Directory.Packages.props` at repo root manages all NuGet package versions. `Directory.Build.props` sets shared project properties. This prevents version drift between the projects.
 
 ### 9.4 Local Backend Plugin (`com.coregame.sharedmeta.backend.local`)
 
@@ -560,8 +555,9 @@ The same business code runs on Orleans server and local backend without modifica
 | `SharedMeta.Test.Meta1` | Test service/state definitions for generator |
 | `SharedMeta.Test.Server` | Server host with generated configuration |
 | `SharedMeta.IntegrationTests` | Full client→server integration via InProcess transport |
-| `SharedMeta.PatchFuzzTests` | 411-test patch roundtrip suite (no Orleans, no network) |
-| NativeAOT tests | Verify generator output works with ahead-of-time compilation |
+| `SharedMeta.PatchFuzzTests` | Patch roundtrip suite (no Orleans, no network) |
+| `SharedMeta.Generator.Tests` | Generator output and diagnostics |
+| `SharedMeta.GenericSerializerTests` | Generic services and states over both serializers |
 
 **InProcess transport** (`SharedMeta.Debug`): `InProcessServer` + `InProcessConnection` enable full integration testing without network. Orleans `TestCluster` provides real grain lifecycle.
 
@@ -602,7 +598,7 @@ The same business code runs on Orleans server and local backend without modifica
 | 0.54.0 | **Version fallback covers server-originated methods.** A method clients cannot call (`Notification`, `GenerateClientApi = false`) is still replayed by every subscriber, so a changed body diverges on old clients the same way a client-called one does. Negotiation now falls back for it like for any method: the server→client id is mapped and the method is `ForceServerPatch`, while the client→server entry stays empty so a call from the client is still refused. The entity grain reads force-patched methods from the server→client map, which covers both directions. Patch-tracking copy generation and config-boundary force-patch count these methods too. |
 | 0.53.0 | **Client metrics reporting.** Percentiles cannot be averaged, so clients do not compute them: each `MetaClient` counts samples into fixed buckets shared with the server (`ClientMetricBuckets`) and posts the delta since its last accepted report over plain HTTP (`POST /meta/client-metrics`, serialized by `IMetaSerializer`, not the game hub — it must work when connecting fails). The server adds the buckets of all clients and exports Prometheus classic histograms as cumulative observable counters, so `histogram_quantile` gives fleet-wide p50/p90/p99. Client data never becomes a label unchecked: a metric must be declared (`ClientMetricDefinition`, the allowlist), service / method fold through the server's own method table like server metrics, other tag values are capped, platform is a closed set, version is cut to major.minor, counts and sums are checked against the buckets. Raw data goes to `IClientMetricsSink`. Client calls now carry the execution mode they ran in (`MetaCallModes`, shared with server tags). |
 | 0.52.0 | **Synchronous Notification callers.** A `Mode = Notification` method returning no value gets `void X(...)` next to `Task XAsync(...)` on every cross-entity caller and on `{Service}ServerApi`. A fire-and-forget call site needs no discarded Task, and stops compiling if the method leaves Notification instead of silently becoming an unawaited request/response call. A same-entity call to an async body that has not completed throws; failed OneWay sends are logged by the source grain. |
-| 0.51.0 | **Idempotent Optimistic calls.** An opted-in call carries a key (per-process client instance id + monotonic counter); the entity grain keeps, per player, the highest applied counter in its own state record (`EntityGrainState.AppliedCallMarksBytes`, written with the state) and answers a repeat with `AlreadyApplied` instead of executing it. The session record is not involved, so the check survives a hard kill of the process. With `PendingOnSessionLost = ResendIdempotent` the client keeps such calls across a lost session, renumbers them in the new session and sends them after the resubscribe snapshot. **Re-prediction:** pending Optimistic calls the session had not dispatched are re-run locally on top of a `Refreshed` snapshot instead of being erased by it. All new wire fields are optional; idempotency is on only when both sides send them. |
+| 0.51.0 | **Idempotent Optimistic calls.** An opted-in call carries a key (per-process client instance id + monotonic counter); the entity grain keeps, per player, the highest applied counter in its own state record (`EntityGrainState.AppliedCallMarks`, written with the state) and answers a repeat with `AlreadyApplied` instead of executing it. The session record is not involved, so the check survives a hard kill of the process. With `PendingOnSessionLost = ResendIdempotent` the client keeps such calls across a lost session, renumbers them in the new session and sends them after the resubscribe snapshot. **Re-prediction:** pending Optimistic calls the session had not dispatched are re-run locally on top of a `Refreshed` snapshot instead of being erased by it. All new wire fields are optional; idempotency is on only when both sides send them. |
 | 0.50.1 | **RPC numbering is per session.** A new session (`StartNew`, any session-loss recovery) restarts client request ids at 1, matching the server's ordering buffer; calls still pending then fail with `SessionLostException` instead of being resent into a session that has no subscriptions yet. Inspector failure journal: failed calls are captured whatever the capture rules, via `IMetaFailureTap`. |
 | 0.50.0 | **Audit release, lockstep deploy.** **One config model:** `[ServiceConfig]` only. Versions travel as `ConfigVersionEntry` keyed by type. Each grain keeps two caches per config type — the version per client version, and the instance per version — and pins take precedence. The client keeps one config pool per entity and waits for an executed version it lacks before delivering the response. **Sessions:** RPC ordering is always on; session-bound `ISessionManager` calls; verified SHA-256 client signatures; an entity can revoke a subscription (`NotifySubscriptionRevokedAsync`). **Client dispatch:** real frame mode, a replay hold per reply, a single drainer, snapshot-first Resume. **ServerPatch:** dictionary entries by key, set items and array elements, lazy nodes, own wire format `PatchCodec`. Project-level support covers what wrappers cannot: `[PatchAdapter]`, helper copies, whole-object fallback with SMPATCH002. **Iteration order is not part of the contract:** canonical patch order, `{State}CanonicalHash`, SMORDER analyzer. **Several service assemblies per process** (`[MetaMethodIdRange]`, signature merge) |
 | 0.49.0 | **Inspector call tap (preview module)** — a server project referencing an assembly with `[assembly: MetaCallTapProvider]` gets `IMetaCallTap` wrappers around the provider's non-async `DispatchCall` / `DispatchSignal` / init (async tail only on a real suspend) and `GeneratedMetaMethodDescriptors` with wire-type codecs; without the marker the generated code is unchanged. `MetaCallContext.ParentSpanId` rebuilds call trees; `IMetaCallObservationGate` keeps an idle observer from costing a `MetaCallInfo` per call. Capture is copied raw in the grain turn and encoded to JSON on a background worker; multi-silo goes through a broker contract (`IMetaEventSource` / `IMetaEventHistory` / `IInspectorControlChannel`), first implementation NATS JetStream + KV |

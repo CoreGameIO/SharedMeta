@@ -255,7 +255,7 @@ namespace SharedMeta.Generator.Generators
                 }
 
                 var names = string.Join(", ", requirement.Names.Select(p => "\"" + p + "\""));
-                sb.AppendLine($"        private static readonly string[] {PermissionFieldName(method)} = new string[] {{ {names} }};");
+                sb.AppendLine($"        private static readonly string[] {PermissionFieldName(method, compilation)} = new string[] {{ {names} }};");
             }
             sb.AppendLine();
 
@@ -458,7 +458,7 @@ namespace SharedMeta.Generator.Generators
             GenerateHandleBroadcastPre(sb, methods, interfaceName, namespaceName, serializer, compilation);
 
             // Trigger replay
-            GenerateTriggerReplayMethods(sb, methods, stateTypeName, interfaceName, namespaceName);
+            GenerateTriggerReplayMethods(sb, methods, stateTypeName, interfaceName, namespaceName, compilation);
 
             // Re-prediction of pending Optimistic calls after a snapshot replaced their state
             GenerateRepredict(sb, methods, interfaceName, namespaceName, stateTypeName, serializer, compilation, hasDeepDesync, triggersByMethod);
@@ -531,11 +531,11 @@ namespace SharedMeta.Generator.Generators
             var paramCount = method.ParameterList.Parameters.Count;
 
             // Parse MetaMethod attribute for default mode
-            var methodAlias = GetMethodAlias(method, methodName);
+            var methodAlias = MetaMethodFacts.Alias(method, compilation);
             // [MetaMethod(Version = N)] stamped onto RpcCall.MethodVersion so the
             // server dispatcher routes (Alias, Version) to the matching impl. Default 0 =
             // legacy/unversioned — server treats it as the lowest-versioned method under the alias.
-            var methodVersion = GetMethodVersion(method);
+            var methodVersion = MetaMethodFacts.Version(method, compilation);
             // No Mode means the attribute's default, Optimistic — the same reading discovery, the
             // server signature and the validators use. ("Server" here once made every method
             // without a Mode run server-first on the client, silently disabling
@@ -798,9 +798,7 @@ namespace SharedMeta.Generator.Generators
             // Public sync method (Optimistic) — emitted when Sync is requested on a valid sync signature.
             // Runtime guard: if IExecutionModeProvider has overridden the mode away from Optimistic
             // (e.g. loaded config promoted this method to Server), apply SyncPolicy (Throw/Warn/Silent).
-            // TODO(sync-mode-override): today we still run the local body on Warn/Silent — consider an
-            // opt-in that schedules a server round-trip instead (fire-and-discard local result) for callers
-            // that want correctness over immediacy when a config override downgrades the mode.
+            // Warn / Silent go on as an Optimistic call: local body now, the call to the server with it.
             // (LocalQuery is handled earlier by GenerateLocalQueryApiMethods and never reaches here.)
             if (wantsSync && !isAsync && defaultMode == "Optimistic")
             {
@@ -837,7 +835,7 @@ namespace SharedMeta.Generator.Generators
                 sb.AppendLine("            {");
                 if (syncPolicy == "Warn")
                 {
-                    sb.AppendLine($"                MetaLog.Warning($\"[{{ServiceName}}.{methodAlias}] Sync called but effective mode is {{mode}} — executing locally without a server round-trip.\");");
+                    sb.AppendLine($"                MetaLog.Warning($\"[{{ServiceName}}.{methodAlias}] Sync called but effective mode is {{mode}} — running as Optimistic: the body runs locally and the call is sent to the server.\");");
                     sb.AppendLine($"                _diagnostics?.OnSyncPolicyViolation(ServiceName, \"{methodAlias}\", mode);");
                 }
                 else if (syncPolicy == "Silent")
@@ -862,18 +860,18 @@ namespace SharedMeta.Generator.Generators
             var localTriggers = BuildLocalTriggerBlock(triggers, methodAlias, methodVersion, interfaceName, namespaceName, hasDeepDesync);
             if (!onlySync)
             {
-                GenerateServerMethod(sb, method, methodAlias, innerReturnType, isVoidReturn, isAsync, paramCount, callArgs, transforms, serializer, interfaceName, namespaceName, stateTypeName, hasDeepDesync, resultComparer);
-                GenerateOptimisticMethod(sb, method, methodAlias, innerReturnType, isVoidReturn, isAsync, paramCount, callArgs, transforms, serializer, interfaceName, namespaceName, stateTypeName, hasDeepDesync, skipServerOnFalse, resultComparer, deepStateCheck, localTriggers, idempotent);
-                GenerateCrossOptimisticMethod(sb, method, methodAlias, innerReturnType, isVoidReturn, isAsync, paramCount, callArgs, transforms, serializer, interfaceName, namespaceName, stateTypeName, hasDeepDesync, resultComparer, localTriggers, idempotent);
-                GenerateServerPatchMethod(sb, method, methodAlias, innerReturnType, isVoidReturn, isAsync, paramCount, callArgs, transforms, serializer, interfaceName, namespaceName, stateTypeName);
-                GenerateServerReplaceMethod(sb, method, methodAlias, innerReturnType, isVoidReturn, isAsync, paramCount, callArgs, transforms, serializer, stateTypeName, interfaceName, namespaceName);
+                GenerateServerMethod(sb, method, methodAlias, methodVersion, innerReturnType, isVoidReturn, isAsync, paramCount, callArgs, transforms, serializer, interfaceName, namespaceName, stateTypeName, hasDeepDesync, resultComparer);
+                GenerateOptimisticMethod(sb, method, methodAlias, methodVersion, innerReturnType, isVoidReturn, isAsync, paramCount, callArgs, transforms, serializer, interfaceName, namespaceName, stateTypeName, hasDeepDesync, skipServerOnFalse, resultComparer, deepStateCheck, localTriggers, idempotent);
+                GenerateCrossOptimisticMethod(sb, method, methodAlias, methodVersion, innerReturnType, isVoidReturn, isAsync, paramCount, callArgs, transforms, serializer, interfaceName, namespaceName, stateTypeName, hasDeepDesync, resultComparer, localTriggers, idempotent);
+                GenerateServerPatchMethod(sb, method, methodAlias, methodVersion, innerReturnType, isVoidReturn, isAsync, paramCount, callArgs, transforms, serializer, interfaceName, namespaceName, stateTypeName);
+                GenerateServerReplaceMethod(sb, method, methodAlias, methodVersion, innerReturnType, isVoidReturn, isAsync, paramCount, callArgs, transforms, serializer, stateTypeName, interfaceName, namespaceName);
             }
 
             // Private sync-optimistic body — only emitted for the Optimistic sync overload above.
             // LocalQuery's sync overload calls the impl directly (no _Optimistic round-trip helper).
             if (wantsSync && !isAsync && defaultMode == "Optimistic")
             {
-                GenerateOptimisticMethodSync(sb, method, methodAlias, innerReturnType, isVoidReturn, paramCount, callArgs, transforms, serializer, interfaceName, namespaceName, stateTypeName, hasDeepDesync, skipServerOnFalse, resultComparer, deepStateCheck, localTriggers, idempotent);
+                GenerateOptimisticMethodSync(sb, method, methodAlias, methodVersion, innerReturnType, isVoidReturn, paramCount, callArgs, transforms, serializer, interfaceName, namespaceName, stateTypeName, hasDeepDesync, skipServerOnFalse, resultComparer, deepStateCheck, localTriggers, idempotent);
             }
         }
 
@@ -908,6 +906,20 @@ namespace SharedMeta.Generator.Generators
                 sb.AppendLine("            }");
         }
 
+        // A state handler may call the service again. The call that raised the event ran first, so it has
+        // to be finished and sent before a handler runs: the server runs calls in the order they were
+        // sent, and the checks of this call must not include the nested one's changes. Nothing inside
+        // may await.
+        private static void EmitHoldEvents(StringBuilder sb)
+        {
+            sb.AppendLine("            using (SharedMeta.Core.Reactive.StateEvents.Hold())");
+            sb.AppendLine("            {");
+            sb.AppendLine("            _tracker.FlushAndNotify();");
+            sb.AppendLine("            _stateContainer.NotifyMutated();");
+        }
+
+        private static void EmitReleaseEvents(StringBuilder sb) => sb.AppendLine("            }");
+
         /// <param name="inRepredict">The block ends a <c>Repredict</c>, which can run inside another
         /// entity's call: then a failure is the caller's to handle, and its context is put back.</param>
         private static string? BuildLocalTriggerBlock(List<ServerDispatcherGenerator.TriggerInfo>? triggers,
@@ -921,6 +933,7 @@ namespace SharedMeta.Generator.Generators
             var ownFailure = inRepredict ? "if (ctx.CrossCallPath == null) " : "";
             var b = new StringBuilder();
             b.AppendLine("            MetaContextAccessor.Current = ctx;");
+            b.AppendLine("            _service.Context = ctx;");
             if (hasDeepDesync)
                 b.AppendLine("            ctx.PatchWrapper = null;");
             b.AppendLine("            var _trTracker = SharedMeta.Core.Reactive.ChangeTracker.Activate();");
@@ -1032,11 +1045,10 @@ namespace SharedMeta.Generator.Generators
         }
 
         private static void GenerateServerMethod(StringBuilder sb, MethodDeclarationSyntax method,
-            string methodAlias, string returnType, bool isVoidReturn, bool isAsyncServiceMethod, int paramCount, string callArgs, List<ParameterTransform> transforms,
+            string methodAlias, int methodVersion, string returnType, bool isVoidReturn, bool isAsyncServiceMethod, int paramCount, string callArgs, List<ParameterTransform> transforms,
             DetectedSerializer serializer, string interfaceName, string namespaceName, string? stateTypeName = null, bool hasDeepDesync = false, ResultComparerInfo? resultComparer = null)
         {
             var methodName = method.Identifier.Text;
-            var methodVersion = GetMethodVersion(method);
             var parameters = string.Join(", ", method.ParameterList.Parameters);
             string asyncReturnType = isVoidReturn ? "Task" : $"Task<{returnType}>";
 
@@ -1270,18 +1282,6 @@ namespace SharedMeta.Generator.Generators
             }
         }
 
-        private static void GenerateResultDeserialization(StringBuilder sb, string returnType, DetectedSerializer serializer)
-        {
-            if (serializer == DetectedSerializer.MemoryPack)
-            {
-                sb.AppendLine($"            var serverResult = MemoryPackSerializer.Deserialize<{returnType}>(response.ResultBytes)!;");
-            }
-            else
-            {
-                sb.AppendLine($"            var serverResult = _serializer.Unpack<{returnType}>(response.ResultBytes)!;");
-            }
-        }
-
         private static void GenerateResultDeserializationIndented(StringBuilder sb, string returnType, DetectedSerializer serializer)
         {
             if (serializer == DetectedSerializer.MemoryPack)
@@ -1332,13 +1332,12 @@ namespace SharedMeta.Generator.Generators
         }
 
         private static void GenerateOptimisticMethod(StringBuilder sb, MethodDeclarationSyntax method,
-            string methodAlias, string returnType, bool isVoidReturn, bool isAsyncServiceMethod, int paramCount, string callArgs, List<ParameterTransform> transforms,
+            string methodAlias, int methodVersion, string returnType, bool isVoidReturn, bool isAsyncServiceMethod, int paramCount, string callArgs, List<ParameterTransform> transforms,
             DetectedSerializer serializer, string interfaceName, string namespaceName, string? stateTypeName, bool hasDeepDesync = false, bool skipServerOnFalse = false, ResultComparerInfo? resultComparer = null, int deepStateCheck = 0,
             string? localTriggers = null, bool idempotent = false)
         {
             var callFlags = OptimisticCallFlags(idempotent);
             var methodName = method.Identifier.Text;
-            var methodVersion = GetMethodVersion(method);
             var parameters = string.Join(", ", method.ParameterList.Parameters);
             string asyncReturnType = isVoidReturn ? "Task" : $"Task<{returnType}>";
 
@@ -1404,8 +1403,7 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("            }");
             sb.AppendLine($"            catch (Exception ex) {{ MetaContextAccessor.Current = null; _tracker.Discard(); SetError(ex, global::{namespaceName}.Generated.GameMethodIds.{SignatureHashGenerator.MakeMethodIdConstName(interfaceName, methodAlias, methodVersion)}, \"{methodAlias}\"); throw; }}");
             sb.AppendLine("            MetaContextAccessor.Current = null;");
-            sb.AppendLine("            _tracker.FlushAndNotify();");
-            sb.AppendLine("            _stateContainer.NotifyMutated();");
+            EmitHoldEvents(sb);
             // Post snapshot of client state + build PayloadDebug for the upcoming RPC.
             if (deepStateCheck != 0)
             {
@@ -1508,9 +1506,10 @@ namespace SharedMeta.Generator.Generators
                 {
                     sb.AppendLine("            }");
                 }
-                sb.AppendLine();
-                sb.AppendLine("            return localResult;");
             }
+            EmitReleaseEvents(sb);
+            if (!isVoidReturn)
+                sb.AppendLine("            return localResult;");
 
             sb.AppendLine("        }");
             sb.AppendLine();
@@ -1522,13 +1521,12 @@ namespace SharedMeta.Generator.Generators
         // Body parity with the async version — identical mutations, context, tracker, fire-and-forget
         // continuation. Only differences: no `async`/`Task<>` wrapper, no `await` on impl call.
         private static void GenerateOptimisticMethodSync(StringBuilder sb, MethodDeclarationSyntax method,
-            string methodAlias, string returnType, bool isVoidReturn, int paramCount, string callArgs, List<ParameterTransform> transforms,
+            string methodAlias, int methodVersion, string returnType, bool isVoidReturn, int paramCount, string callArgs, List<ParameterTransform> transforms,
             DetectedSerializer serializer, string interfaceName, string namespaceName, string? stateTypeName, bool hasDeepDesync = false, bool skipServerOnFalse = false, ResultComparerInfo? resultComparer = null, int deepStateCheck = 0,
             string? localTriggers = null, bool idempotent = false)
         {
             var callFlags = OptimisticCallFlags(idempotent);
             var methodName = method.Identifier.Text;
-            var methodVersion = GetMethodVersion(method);
             var parameters = string.Join(", ", method.ParameterList.Parameters);
             string syncReturnType = isVoidReturn ? "void" : returnType;
 
@@ -1587,8 +1585,7 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("            }");
             sb.AppendLine($"            catch (Exception ex) {{ MetaContextAccessor.Current = null; _tracker.Discard(); SetError(ex, global::{namespaceName}.Generated.GameMethodIds.{SignatureHashGenerator.MakeMethodIdConstName(interfaceName, methodAlias, methodVersion)}, \"{methodAlias}\"); throw; }}");
             sb.AppendLine("            MetaContextAccessor.Current = null;");
-            sb.AppendLine("            _tracker.FlushAndNotify();");
-            sb.AppendLine("            _stateContainer.NotifyMutated();");
+            EmitHoldEvents(sb);
             // Post snapshot of client state + build PayloadDebug for the upcoming RPC.
             if (deepStateCheck != 0)
             {
@@ -1689,21 +1686,21 @@ namespace SharedMeta.Generator.Generators
                 {
                     sb.AppendLine("            }");
                 }
-                sb.AppendLine();
-                sb.AppendLine("            return localResult;");
             }
+            EmitReleaseEvents(sb);
+            if (!isVoidReturn)
+                sb.AppendLine("            return localResult;");
 
             sb.AppendLine("        }");
             sb.AppendLine();
         }
 
         private static void GenerateCrossOptimisticMethod(StringBuilder sb, MethodDeclarationSyntax method,
-            string methodAlias, string returnType, bool isVoidReturn, bool isAsyncServiceMethod, int paramCount, string callArgs, List<ParameterTransform> transforms,
+            string methodAlias, int methodVersion, string returnType, bool isVoidReturn, bool isAsyncServiceMethod, int paramCount, string callArgs, List<ParameterTransform> transforms,
             DetectedSerializer serializer, string interfaceName, string namespaceName, string? stateTypeName, bool hasDeepDesync = false, ResultComparerInfo? resultComparer = null,
             string? localTriggers = null, bool idempotent = false)
         {
             var methodName = method.Identifier.Text;
-            var methodVersion = GetMethodVersion(method);
             var parameters = string.Join(", ", method.ParameterList.Parameters);
             string asyncReturnType = isVoidReturn ? "Task" : $"Task<{returnType}>";
             string awaitPrefix = isAsyncServiceMethod ? "await " : "";
@@ -1758,8 +1755,7 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("            }");
             sb.AppendLine($"            catch (Exception ex) {{ MetaContextAccessor.Current = null; _tracker.Discard(); SetError(ex, global::{namespaceName}.Generated.GameMethodIds.{SignatureHashGenerator.MakeMethodIdConstName(interfaceName, methodAlias, methodVersion)}, \"{methodAlias}\"); throw; }}");
             sb.AppendLine("            MetaContextAccessor.Current = null;");
-            sb.AppendLine("            _tracker.FlushAndNotify();");
-            sb.AppendLine("            _stateContainer.NotifyMutated();");
+            EmitHoldEvents(sb);
             // Capture local deltas synchronously — MUST happen before the fire-and-forget ContinueWith
             // or subsequent Optimistic calls on the same ApiClient will race and advance the random
             // state further by the time this continuation runs, producing a phantom desync.
@@ -1839,20 +1835,20 @@ namespace SharedMeta.Generator.Generators
                 sb.AppendLine("                    }");
                 sb.AppendLine($"                    catch (Exception _ddEx) {{ SharedMeta.Core.Logging.MetaLog.Error(\"[CrossOptimistic-Continuation] {methodAlias}: \" + _ddEx, _ddEx); }}");
                 sb.AppendLine("                });");
-                sb.AppendLine();
-                sb.AppendLine("            return localResult;");
             }
+            EmitReleaseEvents(sb);
+            if (!isVoidReturn)
+                sb.AppendLine("            return localResult;");
 
             sb.AppendLine("        }");
             sb.AppendLine();
         }
 
         private static void GenerateServerPatchMethod(StringBuilder sb, MethodDeclarationSyntax method,
-            string methodAlias, string returnType, bool isVoidReturn, bool isAsyncServiceMethod, int paramCount, string callArgs, List<ParameterTransform> transforms,
+            string methodAlias, int methodVersion, string returnType, bool isVoidReturn, bool isAsyncServiceMethod, int paramCount, string callArgs, List<ParameterTransform> transforms,
             DetectedSerializer serializer, string interfaceName, string namespaceName, string? stateTypeName)
         {
             var methodName = method.Identifier.Text;
-            var methodVersion = GetMethodVersion(method);
             var parameters = string.Join(", ", method.ParameterList.Parameters);
             string asyncReturnType = isVoidReturn ? "Task" : $"Task<{returnType}>";
             string awaitPrefix = isAsyncServiceMethod ? "await " : "";
@@ -1946,11 +1942,10 @@ namespace SharedMeta.Generator.Generators
         }
 
         private static void GenerateServerReplaceMethod(StringBuilder sb, MethodDeclarationSyntax method,
-            string methodAlias, string returnType, bool isVoidReturn, bool isAsyncServiceMethod, int paramCount, string callArgs, List<ParameterTransform> transforms,
+            string methodAlias, int methodVersion, string returnType, bool isVoidReturn, bool isAsyncServiceMethod, int paramCount, string callArgs, List<ParameterTransform> transforms,
             DetectedSerializer serializer, string? stateTypeName, string interfaceName, string namespaceName)
         {
             var methodName = method.Identifier.Text;
-            var methodVersion = GetMethodVersion(method);
             var parameters = string.Join(", ", method.ParameterList.Parameters);
             string asyncReturnType = isVoidReturn ? "Task" : $"Task<{returnType}>";
             string awaitPrefix = isAsyncServiceMethod ? "await " : "";
@@ -2094,11 +2089,6 @@ namespace SharedMeta.Generator.Generators
 
         private static void GenerateContextMethods(StringBuilder sb, string? stateTypeName, bool hasDeepDesync = false)
         {
-            sb.AppendLine("        private void SetContext(byte[] replayContext)");
-            sb.AppendLine("        {");
-            sb.AppendLine("            SetContext(replayContext, null, 0, null);");
-            sb.AppendLine("        }");
-            sb.AppendLine();
             sb.AppendLine("        private void SetContext(byte[] replayContext, string? callerId, long serverTimeTicks = 0, System.Collections.Generic.IReadOnlyList<global::SharedMeta.Core.ConfigVersionEntry>? executedConfigVersions = null)");
             sb.AppendLine("        {");
             sb.AppendLine($"            var ctx = new ClientMetaContext<{stateTypeName}>(_state, _serializer);");
@@ -2159,6 +2149,11 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("        private void RestoreQueryContext(SharedMeta.Core.MetaContext? prev)");
             sb.AppendLine("        {");
             sb.AppendLine("            MetaContextAccessor.Current = prev;");
+            // The service prefers its own field to the ambient context: left there, this read-only
+            // context would serve whatever runs next. Null makes it follow the ambient one.
+            sb.AppendLine($"            _service.Context = (prev as MetaContext<{stateTypeName}>)!;");
+            if (hasDeepDesync)
+                sb.AppendLine($"            _patchTrackedService.Context = (prev as MetaContext<{stateTypeName}>)!;");
             sb.AppendLine("        }");
             sb.AppendLine();
         }
@@ -2212,8 +2207,8 @@ namespace SharedMeta.Generator.Generators
             foreach (var method in preMethods)
             {
                 var methodName = method.Identifier.Text;
-                var alias = GetMethodAlias(method, methodName);
-                var version = GetMethodVersion(method);
+                var alias = MetaMethodFacts.Alias(method, compilation);
+                var version = MetaMethodFacts.Version(method, compilation);
                 var idConst = "global::" + namespaceName + ".Generated.GameMethodIds." + SignatureHashGenerator.MakeMethodIdConstName(interfaceName, alias, version);
                 var eventName = GetEventName(methodName, "Replaying");
                 var paramCount = method.ParameterList.Parameters.Count;
@@ -2274,8 +2269,8 @@ namespace SharedMeta.Generator.Generators
                 sb.AppendLine("            {");
                 foreach (var method in broadcastingMethods)
                 {
-                    var alias = GetMethodAlias(method, method.Identifier.Text);
-                    var version = GetMethodVersion(method);
+                    var alias = MetaMethodFacts.Alias(method, compilation);
+                    var version = MetaMethodFacts.Version(method, compilation);
                     var idConst = "global::" + namespaceName + ".Generated.GameMethodIds." +
                         SignatureHashGenerator.MakeMethodIdConstName(interfaceName, alias, version);
                     sb.AppendLine($"                case {idConst}:");
@@ -2301,10 +2296,10 @@ namespace SharedMeta.Generator.Generators
             // Compute PatchApplier full name
             var applierName = stateTypeName + "PatchApplier";
 
-            foreach (var method in methods.Where(m => !IsQueryMethod(m, compilation) && !IsLocalQueryMethod(m, compilation)))
+            foreach (var method in broadcastingMethods)
             {
-                var alias = GetMethodAlias(method, method.Identifier.Text);
-                var version = GetMethodVersion(method);
+                var alias = MetaMethodFacts.Alias(method, compilation);
+                var version = MetaMethodFacts.Version(method, compilation);
                 var idConst = "global::" + namespaceName + ".Generated.GameMethodIds." + SignatureHashGenerator.MakeMethodIdConstName(interfaceName, alias, version);
                 sb.AppendLine($"                case {idConst}:");
                 sb.AppendLine("                {");
@@ -2329,7 +2324,7 @@ namespace SharedMeta.Generator.Generators
         }
 
         private static void GenerateTriggerReplayMethods(StringBuilder sb, List<MethodDeclarationSyntax> methods, string? stateTypeName,
-            string interfaceName, string namespaceName)
+            string interfaceName, string namespaceName, Compilation? compilation)
         {
             var applierName = stateTypeName + "PatchApplier";
 
@@ -2392,11 +2387,12 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("            switch (methodId)");
             sb.AppendLine("            {");
 
-            foreach (var method in methods)
+            // The kinds left out cannot be triggers.
+            foreach (var method in methods.Where(m => !IsQueryMethod(m, compilation) && !IsLocalQueryMethod(m, compilation) && !IsSignalMethod(m, compilation)))
             {
                 var methodName = method.Identifier.Text;
-                var methodAlias = GetMethodAlias(method, methodName);
-                var methodVersion = GetMethodVersion(method);
+                var methodAlias = MetaMethodFacts.Alias(method, compilation);
+                var methodVersion = MetaMethodFacts.Version(method, compilation);
                 var paramCount = method.ParameterList.Parameters.Count;
                 var returnTypeStr = method.ReturnType.ToString();
                 bool isAsyncMethod = IsAwaitable(returnTypeStr);
@@ -2459,8 +2455,8 @@ namespace SharedMeta.Generator.Generators
                 {
                     var onlyInsideAnotherCall = IsGenerateClientApiFalse(method, compilation) || IsQueryMethod(method, compilation);
                     var methodName = method.Identifier.Text;
-                    var alias = GetMethodAlias(method, methodName);
-                    var version = GetMethodVersion(method);
+                    var alias = MetaMethodFacts.Alias(method, compilation);
+                    var version = MetaMethodFacts.Version(method, compilation);
                     var idConst = $"global::{namespaceName}.Generated.GameMethodIds.{SignatureHashGenerator.MakeMethodIdConstName(interfaceName, alias, version)}";
                     var paramCount = method.ParameterList.Parameters.Count;
                     var transforms = paramCount > 0
@@ -2577,30 +2573,6 @@ namespace SharedMeta.Generator.Generators
                     : $"                    {t.DeclaredType} {Identifiers.Escape(t.Name)} = default!;");
             }
         }
-
-        private static string GetMethodAlias(MethodDeclarationSyntax method, string defaultName)
-        {
-            var attributes = method.AttributeLists.SelectMany(a => a.Attributes);
-            var metaMethod = attributes.FirstOrDefault(a => a.Name.ToString().Contains("MetaMethod"));
-            if (metaMethod != null)
-            {
-                var aliasArg = metaMethod.ArgumentList?.Arguments
-                    .FirstOrDefault(arg => arg.NameEquals != null && arg.NameEquals.Name.Identifier.Text == "Alias");
-                if (aliasArg != null && aliasArg.Expression is LiteralExpressionSyntax literal)
-                {
-                    return literal.Token.ValueText;
-                }
-            }
-            return defaultName;
-        }
-
-        /// <summary>
-        /// Internal helper for sibling generators (e.g. <c>ServiceRegistrationGenerator</c>) that
-        /// need the same <c>[MetaMethod(Alias)]</c> resolution rule without re-implementing it.
-        /// Defaults to the method's identifier text when no alias is declared.
-        /// </summary>
-        internal static string GetMethodAliasInternal(MethodDeclarationSyntax method)
-            => GetMethodAlias(method, method.Identifier.Text);
 
         /// <summary>
         /// helper: emit the per-version body of a service broadcast case. Identical
@@ -2767,23 +2739,6 @@ namespace SharedMeta.Generator.Generators
         }
 
         /// <summary>
-        /// Reads <c>[MetaMethod(Version = N)]</c> from a service-interface method declaration.
-        /// Defaults to 0 (legacy / unversioned). Stamped onto the wire as <c>RpcCall.MethodVersion</c>
-        /// so the server dispatcher routes <c>(Alias, Version)</c> to the correct impl.
-        /// </summary>
-        internal static int GetMethodVersion(MethodDeclarationSyntax method)
-        {
-            var attributes = method.AttributeLists.SelectMany(a => a.Attributes);
-            var metaMethod = attributes.FirstOrDefault(a => a.Name.ToString().Contains("MetaMethod"));
-            if (metaMethod == null) return 0;
-            var versionArg = metaMethod.ArgumentList?.Arguments
-                .FirstOrDefault(arg => arg.NameEquals != null && arg.NameEquals.Name.Identifier.Text == "Version");
-            if (versionArg?.Expression is LiteralExpressionSyntax lit && int.TryParse(lit.Token.ValueText, out var v))
-                return v;
-            return 0;
-        }
-
-        /// <summary>
         /// Emits the client API for a <c>[MetaMethod(Mode = ExecutionMode.LocalQuery)]</c> method:
         /// a synchronous <c>{Method}Sync(...)</c> and/or an asynchronous <c>{Method}Async(...)</c>,
         /// chosen by <c>Sync</c> (default <see cref="SyncApi.OnlySync"/> for LocalQuery, so sync-only
@@ -2896,7 +2851,7 @@ namespace SharedMeta.Generator.Generators
             EmitPermissionGate(sb, method, compilation, methodAlias);
             EmitCallScope(sb, methodAlias, "Signal", "global::SharedMeta.Core.Diagnostics.MetaCallModes.Signal");
 
-            var methodVersion = GetMethodVersion(method);
+            var methodVersion = MetaMethodFacts.Version(method, compilation);
             if (capabilitiesEnabled)
             {
                 // Signals are in the client signature precisely so negotiation can reject them;
@@ -3098,10 +3053,10 @@ namespace SharedMeta.Generator.Generators
         /// Field holding a gated method's permission names on the generated client. Keyed by alias
         /// and version like the method id constants, so two versions of one alias stay distinct.
         /// </summary>
-        private static string PermissionFieldName(MethodDeclarationSyntax method)
+        private static string PermissionFieldName(MethodDeclarationSyntax method, Compilation? compilation)
         {
-            var alias = GetMethodAlias(method, method.Identifier.Text);
-            return $"_perm_{alias}_v{GetMethodVersion(method)}";
+            var alias = MetaMethodFacts.Alias(method, compilation);
+            return $"_perm_{alias}_v{MetaMethodFacts.Version(method, compilation)}";
         }
 
         /// <summary>
@@ -3116,7 +3071,7 @@ namespace SharedMeta.Generator.Generators
             var requirement = MetaMethodFacts.ReadRequiredPermissions(method, compilation);
             if (!requirement.IsGated) return;
 
-            var field = PermissionFieldName(method);
+            var field = PermissionFieldName(method, compilation);
             sb.AppendLine($"            if (!global::SharedMeta.Core.PermissionGate.IsAllowed(_network.Permissions, {field}))");
             sb.AppendLine($"                throw global::SharedMeta.Core.PermissionGate.Denied(ServiceName, \"{methodAlias}\", {field});");
         }

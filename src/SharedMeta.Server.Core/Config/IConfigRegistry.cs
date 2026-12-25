@@ -115,7 +115,9 @@ namespace SharedMeta.Server.Core.Config
             if (configBytes is null) throw new ArgumentNullException(nameof(configBytes));
 
             var existing = await registry.GetAsync(configType, version);
-            if (existing is null)
+            // Bytes without a listed version are what a publish that failed halfway leaves behind:
+            // nobody was told about them, so this publish starts over.
+            if (existing is null || !Contains(await registry.ListVersionsAsync(configType), version))
             {
                 await registry.PublishAsync(configType, version, configBytes);
                 return ConfigPublishOutcome.PublishedNew;
@@ -134,6 +136,13 @@ namespace SharedMeta.Server.Core.Config
 
             await registry.PublishAsync(configType, version, configBytes);
             return ConfigPublishOutcome.OverwrittenAfterDrift;
+        }
+
+        private static bool Contains(IReadOnlyList<MetaConfigVersion> versions, MetaConfigVersion version)
+        {
+            for (int i = 0; i < versions.Count; i++)
+                if (versions[i] == version) return true;
+            return false;
         }
 
         // 0.28.0+ Typed generic overloads. Project / framework code that already knows

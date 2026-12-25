@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using Microsoft.Extensions.Logging;
+using SharedMeta.Core.Diagnostics;
 using SharedMeta.Server.Core.Transport;
 
 namespace SharedMeta.Transport.HttpPolling
@@ -84,18 +85,21 @@ namespace SharedMeta.Transport.HttpPolling
         /// <summary>
         /// Explicitly remove a connection (client disconnect).
         /// </summary>
-        public async Task RemoveConnectionAsync(string connectionId)
+        public Task RemoveConnectionAsync(string connectionId)
+            => RemoveConnectionAsync(connectionId, MetaSessionEndReason.TransportDrop);
+
+        private async Task RemoveConnectionAsync(string connectionId, MetaSessionEndReason reason)
         {
             if (_connections.TryRemove(connectionId, out var state))
             {
                 _logger.LogInformation("HTTP polling connection removed: {ConnectionId} (player={PlayerId})",
                     connectionId, state.Handler.PlayerId);
-                await state.Handler.OnDisconnectedAsync();
+                await state.Handler.OnDisconnectedAsync(reason);
                 state.Handler.Dispose();
             }
         }
 
-        private void CleanupInactive(object? timerState)
+        internal void CleanupInactive(object? timerState)
         {
             var cutoff = DateTime.UtcNow - _inactivityTimeout;
 
@@ -105,7 +109,7 @@ namespace SharedMeta.Transport.HttpPolling
                 {
                     _logger.LogInformation("HTTP polling connection timed out: {ConnectionId} (player={PlayerId})",
                         kvp.Key, kvp.Value.Handler.PlayerId);
-                    _ = RemoveConnectionAsync(kvp.Key);
+                    _ = RemoveConnectionAsync(kvp.Key, MetaSessionEndReason.InactivityTimeout);
                 }
             }
         }
@@ -120,7 +124,7 @@ namespace SharedMeta.Transport.HttpPolling
         {
             var removals = new List<Task>();
             foreach (var connectionId in _connections.Keys)
-                removals.Add(RemoveConnectionAsync(connectionId));
+                removals.Add(RemoveConnectionAsync(connectionId, MetaSessionEndReason.ServerClose));
             return Task.WhenAll(removals);
         }
 
@@ -132,7 +136,7 @@ namespace SharedMeta.Transport.HttpPolling
             // left (manager used without MapMetaHttpPolling) gets a last-chance notify.
             foreach (var kvp in _connections)
             {
-                kvp.Value.Handler.OnDisconnectedAsync().Wait();
+                kvp.Value.Handler.OnDisconnectedAsync(MetaSessionEndReason.ServerClose).Wait();
                 kvp.Value.Handler.Dispose();
             }
             _connections.Clear();

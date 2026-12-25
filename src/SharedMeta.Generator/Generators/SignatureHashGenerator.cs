@@ -11,16 +11,6 @@ namespace SharedMeta.Generator.Generators
     public static class SignatureHashGenerator
     {
         /// <summary>
-        /// Compute a signature hash for a method.
-        /// Format: {ServiceName}.{MethodAlias}({ParamType1},{ParamType2},...)->{ReturnType}
-        /// </summary>
-        public static ulong ComputeMethodHash(string serviceName, string methodAlias, IMethodSymbol method)
-        {
-            var signature = BuildSignatureString(serviceName, methodAlias, method);
-            return ComputeFnv1aHash(signature);
-        }
-
-        /// <summary>
         /// Build canonical signature string for a method.
         /// </summary>
         public static string BuildSignatureString(string serviceName, string methodAlias, IMethodSymbol method)

@@ -19,6 +19,10 @@ namespace SharedMeta.Generator.Generators
     /// </summary>
     internal static class CanonicalHashGenerator
     {
+        /// <summary>The serializer skips the member.</summary>
+        internal static bool IsNotSerialized(ISymbol member)
+            => member.GetAttributes().Any(a => a.AttributeClass?.Name is "MemoryPackIgnoreAttribute" or "IgnoreMemberAttribute" or "NonSerializedAttribute");
+
         internal static readonly DiagnosticDescriptor OrderDependentBytes = new(
             "SMHASH001",
             "State member hashed through iteration-order-dependent bytes",
@@ -367,9 +371,6 @@ namespace SharedMeta.Generator.Generators
                 _diagnostics.Add(Diagnostic.Create(OrderDependentBytes, location,
                     owner.ContainingType?.Name ?? "", owner.Name, key.ToDisplayString(), unordered));
             }
-
-            private static bool IsNotSerialized(ISymbol member)
-                => member.GetAttributes().Any(a => a.AttributeClass?.Name is "MemoryPackIgnoreAttribute" or "IgnoreMemberAttribute" or "NonSerializedAttribute");
 
             // A dictionary / hash set reachable through the fields of a type hashed as bytes. Only what
             // the compilation can see: private members of referenced assemblies are not imported.

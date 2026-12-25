@@ -134,8 +134,9 @@ namespace SharedMeta.Core
     /// random streams within one entity (e.g. "Combat" vs "Loot") so advancing one does not affect another.
     /// </para>
     /// <para>
-    /// Reordering or adding/removing attributes is a code change: positional storage means renamed or shifted
-    /// entries are re-seeded from the default derivation. The existing entity's unrelated randoms keep advancing.
+    /// Add new attributes at the end. Streams are stored by position, without names: in entities already
+    /// saved, a reorder swaps the streams, and an attribute inserted or removed above others shifts them
+    /// all, so a stream continues another one's sequence and its own <see cref="Seed"/> is not used.
     /// </para>
     /// </summary>
     [AttributeUsage(AttributeTargets.Class, AllowMultiple = true)]
@@ -198,8 +199,9 @@ namespace SharedMeta.Core
         /// bound to this config.</summary>
         public string MinConfigVersion { get; }
 
-        /// <summary>Optional developer-facing explanation of what broke and why. Surfaced
-        /// in diagnostic logs and dev tooling but never shown to end users.</summary>
+        /// <summary>Optional developer-facing explanation of what broke and why. Written to the
+        /// server log when a client is force-patched or refused because of this boundary; never
+        /// sent to the client.</summary>
         public string Reason { get; set; } = "";
 
         public MetaConfigStructureBoundaryAttribute(string minConfigVersion)
@@ -415,11 +417,11 @@ namespace SharedMeta.Core
         /// broadcasts its own subscribers), but no result is recorded into the replay payload
         /// and no exception is propagated back to the source.
         /// <para>
-        /// Constraints (validated by the generator with <c>#error</c>):
+        /// Constraints (checked by the build):
         /// <list type="bullet">
         /// <item>Return type must be <c>void</c>, <c>Task</c> or <c>ValueTask</c> — no value.</item>
         /// <item>Implicit <c>GenerateClientApi = false</c> — clients never originate notifications.</item>
-        /// <item>Cannot combine with <c>Sync</c>, <c>SkipServerOnFalse</c>, <c>ForcePersist</c>.</item>
+        /// <item>Cannot combine with <c>Sync</c> or <c>SkipServerOnFalse</c>, which concern the client's method.</item>
         /// <item>Cannot be overridden at runtime — structural trait.</item>
         /// </list>
         /// </para>
@@ -463,10 +465,11 @@ namespace SharedMeta.Core
         /// <summary>Throw InvalidOperationException. Default — catches misuse immediately.</summary>
         Throw = 0,
 
-        /// <summary>Log a warning via MetaLog + IDiagnostics and continue executing locally.</summary>
+        /// <summary>Log a warning via MetaLog + IDesyncDiagnostics and run as an Optimistic call: the body
+        /// runs locally at once and the call is sent to the server.</summary>
         Warn = 1,
 
-        /// <summary>Silently continue executing locally. Use only when you accept the risk.</summary>
+        /// <summary>The same without the log line. Use only when you accept the risk.</summary>
         Silent = 2
     }
 
@@ -559,9 +562,9 @@ namespace SharedMeta.Core
         /// <summary>
         /// RPC method alias (defaults to method name). When multiple <c>[MetaMethod]</c>
         /// declarations share the same <see cref="Alias"/>, they must differ in
-        /// <see cref="Version"/>; the framework dispatches by <c>(Alias, MethodVersion)</c>
-        /// tuple and routes legacy clients (MethodVersion == 0) to the lowest-versioned
-        /// implementation under that alias.
+        /// <see cref="Version"/>. A client whose version is declared runs exactly that one. Any other
+        /// client gets the highest version with the same arguments, executed on the server and sent
+        /// to it as a patch.
         /// </summary>
         public string Alias { get; set; } = "";
 
@@ -871,12 +874,11 @@ namespace SharedMeta.Core
     /// </para>
     /// <list type="bullet">
     /// <item>From inside any <c>[MetaServiceImpl]</c>: declare the interface as a dependency and
-    /// the generator emits <c>GetI{Iface}Async()</c>, which resolves <see cref="ConfigType"/>
-    /// via <see cref="SharedMeta.Server.Core.IMetaConfigProvider{TConfig}"/> and constructs the
-    /// impl. Server-only — same constraint as multi-config sibling resolution, because config
-    /// materialization is async DI-backed and cannot run during client-side synchronous replay.
-    /// Only callable from methods running <c>Mode = Server</c> / <c>ServerReplace</c> /
-    /// <c>ServerPatch</c>.</item>
+    /// the generator emits <c>GetI{Iface}Async()</c>. It has a real body only in an assembly that
+    /// references SharedMeta.Server.Core and defines <c>SHAREDMETA_SERVER</c>, and only for
+    /// <c>Mode = ServerPatch</c> / <c>ServerReplace</c>; elsewhere it throws. In an ordinary shared
+    /// project declare the config with <see cref="ServiceConfigAttribute"/> on the calling service and
+    /// create the impl with it: <c>new Thing { Config = ... }</c>.</item>
     /// <item>Directly from <c>MetaClient</c>, without subscribing to any entity: the generator
     /// emits a <c>client.GetI{Iface}Async()</c> extension that resolves the config version via a
     /// lightweight non-entity RPC, then materializes it through the registered

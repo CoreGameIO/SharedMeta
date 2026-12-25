@@ -26,15 +26,7 @@ namespace SharedMeta.Core.Transport
     // ════════════════════════════════════════════════════════════════════════════
 
     /// <summary>
-    /// Full description of what a client build knows about the server protocol.
-    /// Sent in <see cref="RegisterClientSignatureRequest"/> when the server doesn't
-    /// recognize the client's <see cref="SignatureHash"/>. The generator emits a
-    /// constant <c>MetaClientSignature</c> populated from compile-time discovery
-    /// of every <c>[MetaMethod]</c> the client's <c>[MetaService]</c> interfaces
-    /// declare.
-    /// </summary>
-    /// <summary>
-    /// 0.24.0+ Process-wide default client signature, kept off <see cref="MetaClientSignature"/>
+    /// Process-wide default client signature, kept off <see cref="MetaClientSignature"/>
     /// itself so reflection-based JSON serializers (BestHTTP LitJson enumerates public static
     /// properties) don't recurse into a self-referential static when serializing the signature.
     /// The generator publishes the assembly's compile-time
@@ -70,6 +62,14 @@ namespace SharedMeta.Core.Transport
         }
     }
 
+    /// <summary>
+    /// Full description of what a client build knows about the server protocol.
+    /// Sent in <see cref="RegisterClientSignatureRequest"/> when the server doesn't
+    /// recognize the client's <see cref="SignatureHash"/>. The generator emits a
+    /// constant <c>MetaClientSignature</c> populated from compile-time discovery
+    /// of every <c>[MetaMethod]</c> the client's <c>[MetaService]</c> interfaces
+    /// declare.
+    /// </summary>
     [MemoryPackable, MessagePackObject, GenerateSerializer]
     public partial class MetaClientSignature
     {
@@ -228,8 +228,8 @@ namespace SharedMeta.Core.Transport
 
         /// <summary>
         /// <c>[MetaMethod(Version = N)]</c>. Zero for legacy/unversioned method
-        /// declarations — they route through the lowest-versioned server impl
-        /// under the alias.
+        /// declarations. Matched like any other version: exactly, else to the highest version
+        /// with the same arguments, as a server patch.
         /// </summary>
         [Id(2), Key(2), MemoryPackOrder(2)] public int Version { get; set; }
 

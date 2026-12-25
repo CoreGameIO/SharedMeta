@@ -262,4 +262,27 @@ public class PatchMechanismTests
         Assert.Single(copy.Operations);
         Assert.Equal("b", copy.Operations[0].CallerId);
     }
+
+    /// <summary>
+    /// After raw use of the state every field travels as it is at the end. Handing out the raw list
+    /// of one of them must not tie that field to the list it held then.
+    /// </summary>
+    [Fact]
+    public void ListReplacedAfterRawUse_TravelsWithItsLastContents()
+    {
+        var original = new CounterState();
+        original.Operations.Add(new CounterOperation { CallerId = "old" });
+        var copy = _serializer.Unpack<CounterState>(_serializer.Pack(original))!;
+        var root = new PatchNode { FieldId = -1 };
+        var wrapper = new CounterStatePatchWrapper(original, root, _serializer);
+
+        wrapper.MarkWholeForRawUse();
+        List<CounterOperation> raw = wrapper.Operations!;
+        raw.Add(new CounterOperation { CallerId = "older" });
+        wrapper.Operations = new List<CounterOperation> { new() { CallerId = "new" } };
+
+        root.Prune();
+        CounterStatePatchApplier.Apply(copy, PatchCodec.Decode(PatchCodec.Encode(root)), _serializer);
+        Assert.Equal(new[] { "new" }, copy.Operations.Select(o => o.CallerId));
+    }
 }

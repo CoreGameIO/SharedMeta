@@ -42,14 +42,11 @@ namespace SharedMeta.Server.Core.Grains
 
         public async Task StoreReportAsync(DeepDesyncReport report)
         {
-            _state.State.Reports.Add(report);
-            // Trim to MaxReports — keep most recent
-            if (_state.State.Reports.Count > MaxReports)
-            {
-                var excess = _state.State.Reports.Count - MaxReports;
-                _state.State.Reports.RemoveRange(0, excess);
-            }
-            await _state.WriteStateAsync();
+            var previous = _state.State.Reports;
+            // Keep the most recent ones.
+            var next = previous.Skip(previous.Count + 1 - MaxReports).ToList();
+            next.Add(report);
+            await StoreAsync(next);
         }
 
         public Task<List<DeepDesyncReport>> GetRecentAsync(int max)
@@ -63,8 +60,14 @@ namespace SharedMeta.Server.Core.Grains
         {
             // Clears history only — AnalysisEnabled survives, so wiping a player's reports
             // does not silently switch their analysis off mid-investigation.
-            _state.State.Reports.Clear();
-            await _state.WriteStateAsync();
+            await StoreAsync(new List<DeepDesyncReport>());
+        }
+
+        private Task StoreAsync(List<DeepDesyncReport> reports)
+        {
+            var previous = _state.State.Reports;
+            _state.State.Reports = reports;
+            return _state.WriteOrUndoAsync(this, () => _state.State.Reports = previous);
         }
 
         public Task<bool> IsAnalysisEnabledAsync() => Task.FromResult(_state.State.AnalysisEnabled);
@@ -74,7 +77,7 @@ namespace SharedMeta.Server.Core.Grains
             if (_state.State.AnalysisEnabled == enabled) return;
 
             _state.State.AnalysisEnabled = enabled;
-            await _state.WriteStateAsync();
+            await _state.WriteOrUndoAsync(this, () => _state.State.AnalysisEnabled = !enabled);
         }
     }
 }

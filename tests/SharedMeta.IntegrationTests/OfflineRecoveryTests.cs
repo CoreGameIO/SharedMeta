@@ -314,8 +314,12 @@ public class OfflineRecoveryTests : IDisposable
         using var s2 = new FileOfflineStorage(dir);
         var conn = new Conn(server) { DropAtRequestId = 70 };
         await using var client = Client(conn, player, s2, listener);
+        using var meter = ReconnectAuthRecoveryTests.ListenToTransitions(out var transitions);
+        ReconnectAuthRecoveryTests.CountTransitionsHere.Value = true;
         await client.ConnectAsync();
         Assert.False(client.IsSessionConnected);
+        Assert.True(client.IsWaitingForNetwork);
+        Assert.Equal("waiting_for_network", transitions.Last().To);
         Assert.True(Pending(client) > 0);
 
         conn.Online = true;
@@ -890,6 +894,8 @@ public class OfflineRecoveryTests : IDisposable
         conn.HangNextRpc = true;
         await api.RecordProgressAsync(1);
         Assert.True(await Until(() => !conn.HangNextRpc));
+        await client.SaveOfflineCheckpointsAsync();
+        Assert.Single(storage.LoadAllCheckpoints(player));
         await LoseSession(client);
         conn.Drop();
 
@@ -901,6 +907,7 @@ public class OfflineRecoveryTests : IDisposable
         Assert.Equal(1, listener.Dropped);
         Assert.Equal(0, conn.Rpcs);
         Assert.Empty(storage.LoadWalEntries(player));
+        Assert.Empty(storage.LoadAllCheckpoints(player));
     }
 
     [Fact(Timeout = 30_000)]

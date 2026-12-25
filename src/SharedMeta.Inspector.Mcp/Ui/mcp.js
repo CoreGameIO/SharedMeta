@@ -100,7 +100,7 @@ export class McpClient {
     return result?.tools || [];
   }
 
-  // Typed convenience wrappers for all 17 Inspector MCP tools
+  // Typed convenience wrappers for the Inspector MCP tools
   status() { return this.callTool('inspector_status'); }
   listMethods() { return this.callTool('list_methods'); }
   getCaptureConfig() { return this.callTool('get_capture_config'); }
@@ -111,6 +111,7 @@ export class McpClient {
     if (cfg.methodLevels !== undefined) args.methodLevels = cfg.methodLevels;
     if (cfg.sampleRate !== undefined) args.sampleRate = cfg.sampleRate;
     if (cfg.broadcastPerSubscriber !== undefined) args.broadcastPerSubscriber = cfg.broadcastPerSubscriber;
+    if (cfg.failures !== undefined) args.failures = cfg.failures;
     if (cfg.globalTtlMinutes !== undefined && cfg.globalTtlMinutes !== null) args.globalTtlMinutes = cfg.globalTtlMinutes;
     return this.callTool('set_capture_config', args);
   }
@@ -119,6 +120,8 @@ export class McpClient {
   watchPlayer(playerId, level = 'ArgsResult') { return this.callTool('watch_player', { playerId, level }); }
   unwatchPlayer(playerId) { return this.callTool('unwatch_player', { playerId }); }
   recentCalls(filter = {}) { return this.callTool('recent_calls', filter); }
+  listFailures(filter = {}) { return this.callTool('list_failures', filter); }
+  getFailureChain(callId, includePayloads = true) { return this.callTool('get_failure_chain', { callId, includePayloads }); }
   getCall(callId, includePayloads = true) { return this.callTool('get_call', { callId, includePayloads }); }
   entityTimeline(params) { return this.callTool('entity_timeline', params); }
   entityGraph(params) { return this.callTool('entity_graph', params); }

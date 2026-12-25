@@ -55,7 +55,7 @@ public sealed class InspectorRuntime : IAsyncDisposable
         _sinks.Add(_failureSink);
         if (!string.IsNullOrEmpty(Options.JsonlPath)) _sinks.Add(new JsonlFileSink(Options.JsonlPath!));
         _seen = new SeenEntities(Options.SeenEntitiesCapacity);
-        _rules = new CaptureRules(Options.Capture.Clone(), null);
+        _rules = new CaptureRules(AdoptLocked(Options.Capture.Clone()), null);
         // Wait, not DropWrite: capture points only TryWrite, which then refuses when full (and is
         // counted as a drop), while FlushAsync can wait for room. DropWrite reports success.
         _queue = Channel.CreateBounded<RawEvent>(new BoundedChannelOptions(Math.Max(16, Options.QueueCapacity))
@@ -306,8 +306,8 @@ public sealed class InspectorRuntime : IAsyncDisposable
 
     public void SetCaptureSettings(InspectorCaptureSettings settings)
     {
-        var copy = NormalizeCaptureSettings(settings.Clone());
-        lock (_settingsLock) _rules = new CaptureRules(copy, Signature);
+        lock (_settingsLock)
+            _rules = new CaptureRules(AdoptLocked(settings.Clone()), Signature);
         WakeTtlLoop();
     }
 
@@ -322,7 +322,7 @@ public sealed class InspectorRuntime : IAsyncDisposable
         var next = await control.UpdateAsync(s =>
         {
             change(s);
-            NormalizeCaptureSettings(s);
+            lock (_settingsLock) CapLocked(s);
         }, cancellationToken).ConfigureAwait(false);
         SetCaptureSettings(next);
         return next.Clone();
@@ -336,28 +336,78 @@ public sealed class InspectorRuntime : IAsyncDisposable
         {
             var next = _rules.Settings.Clone();
             change(next);
-            NormalizeCaptureSettings(next);
-            _rules = new CaptureRules(next, Signature);
+            // A change made here says nothing about the capture that is still on in the shared settings.
+            var (capped, sharedLeft) = (_capped, _sharedLeft);
+            _rules = new CaptureRules(AdoptLocked(next), Signature);
+            if (sharedLeft && next.Level == InspectorLevel.Off) (_capped, _sharedLeft) = (capped, true);
             snapshot = next.Clone();
         }
         WakeTtlLoop();
         return snapshot;
     }
 
-    private InspectorCaptureSettings NormalizeCaptureSettings(InspectorCaptureSettings settings)
+    /// <summary>
+    /// A global capture as it was asked for, and its end under the cap of this process. The shared
+    /// settings come again with every change of anything in them, a watch added elsewhere included, and
+    /// keep the deadline asked for: without this record each of them would start the cap anew.
+    /// </summary>
+    private sealed record GlobalCapture(DateTime? Asked, DateTime Ends)
     {
-        if (settings.Level == InspectorLevel.Off)
+        // Without a deadline: a process that has no cap shared it, or somebody took the timer away.
+        public bool IsSame(DateTime? deadline) => deadline == null || deadline == Asked || deadline == Ends;
+    }
+
+    private GlobalCapture? _capped;
+    // The capture is over here, and the shared settings are still to be told. Under _settingsLock.
+    private bool _sharedLeft;
+
+    private bool HasCap => Options.MaxGlobalCaptureDuration > TimeSpan.Zero;
+
+    /// <summary>Puts the end of the global capture under the cap. Changes <paramref name="settings"/>.</summary>
+    private void CapLocked(InspectorCaptureSettings settings)
+    {
+        if (settings.Level != InspectorLevel.Off && HasCap)
         {
-            settings.GlobalLevelExpiresAtUtc = null;
-            return settings;
+            var now = DateTime.UtcNow;
+            var asked = settings.GlobalLevelExpiresAtUtc;
+            var latest = now + Options.MaxGlobalCaptureDuration!.Value;
+            var ends = _capped is { } known && known.IsSame(asked) ? known.Ends
+                : asked == null || asked > latest ? latest : asked.Value;
+            settings.GlobalLevelExpiresAtUtc = ends;
+            // Over here already, whatever the shared settings still say.
+            if (ends <= now) settings.Level = InspectorLevel.Off;
         }
-        if (Options.MaxGlobalCaptureDuration is { } cap && cap > TimeSpan.Zero)
-        {
-            var maxDeadline = DateTime.UtcNow + cap;
-            if (settings.GlobalLevelExpiresAtUtc == null || settings.GlobalLevelExpiresAtUtc > maxDeadline)
-                settings.GlobalLevelExpiresAtUtc = maxDeadline;
-        }
+        if (settings.Level == InspectorLevel.Off) settings.GlobalLevelExpiresAtUtc = null;
+    }
+
+    private InspectorCaptureSettings AdoptLocked(InspectorCaptureSettings settings)
+    {
+        var asked = settings.GlobalLevelExpiresAtUtc;
+        if (settings.Level == InspectorLevel.Off) (_capped, _sharedLeft) = (null, false);
+        bool on = settings.Level != InspectorLevel.Off;
+        CapLocked(settings);
+        // The settings came between the end of the capture and the timer, which finds nothing to end now.
+        if (on && settings.Level == InspectorLevel.Off) _sharedLeft = Control != null;
+        if (settings.GlobalLevelExpiresAtUtc is { } ends && HasCap && _capped?.IsSame(asked) != true)
+            _capped = new GlobalCapture(asked, ends);
         return settings;
+    }
+
+    // The record stays while the shared settings may still be on.
+    /// <returns>False when the capture was ended or raised again meanwhile.</returns>
+    private bool EndHere()
+    {
+        lock (_settingsLock)
+        {
+            var next = _rules.Settings.Clone();
+            if (next.Level == InspectorLevel.Off) return false;
+            TurnOffExpired(next);
+            if (next.Level != InspectorLevel.Off) return false;
+            var capped = _capped;
+            _rules = new CaptureRules(AdoptLocked(next), Signature);
+            if (Control != null) (_capped, _sharedLeft) = (capped, true);
+            return true;
+        }
     }
 
     private void WakeTtlLoop()
@@ -377,31 +427,38 @@ public sealed class InspectorRuntime : IAsyncDisposable
         {
             try
             {
-                var settings = _rules.Settings;
-                if (settings.Level == InspectorLevel.Off || settings.GlobalLevelExpiresAtUtc == null)
+                InspectorCaptureSettings settings;
+                bool sharedLeft;
+                lock (_settingsLock)
                 {
-                    await _ttlWake.WaitAsync(ct).ConfigureAwait(false);
-                    continue;
+                    settings = _rules.Settings;
+                    if (settings.Level != InspectorLevel.Off) _sharedLeft = false; // raised again meanwhile
+                    sharedLeft = _sharedLeft;
                 }
-
-                var remaining = settings.GlobalLevelExpiresAtUtc.Value - DateTime.UtcNow;
-                if (remaining > TimeSpan.Zero)
+                if (!sharedLeft)
                 {
-                    var wait = remaining > TimeSpan.FromMinutes(1) ? TimeSpan.FromMinutes(1) : remaining;
-                    await _ttlWake.WaitAsync(wait, ct).ConfigureAwait(false);
-                    continue;
-                }
-
-                var now = DateTime.UtcNow;
-                await UpdateCaptureSettingsAsync(s =>
-                {
-                    if (s.Level != InspectorLevel.Off && s.GlobalLevelExpiresAtUtc != null && s.GlobalLevelExpiresAtUtc <= now)
+                    if (settings.Level == InspectorLevel.Off)
                     {
-                        s.Level = InspectorLevel.Off;
-                        s.GlobalLevelExpiresAtUtc = null;
+                        await _ttlWake.WaitAsync(ct).ConfigureAwait(false);
+                        continue;
                     }
-                }, ct).ConfigureAwait(false);
-                _logger.LogInformation("Inspector global capture level expired and reverted to Off.");
+                    if (settings.GlobalLevelExpiresAtUtc is not { } deadline)
+                    {
+                        await _ttlWake.WaitAsync(ct).ConfigureAwait(false);
+                        continue;
+                    }
+                    var remaining = deadline - DateTime.UtcNow;
+                    if (remaining > TimeSpan.Zero)
+                    {
+                        var wait = remaining > TimeSpan.FromMinutes(1) ? TimeSpan.FromMinutes(1) : remaining;
+                        await _ttlWake.WaitAsync(wait, ct).ConfigureAwait(false);
+                        continue;
+                    }
+                    // Here first: the bound holds also while the shared settings cannot be reached.
+                    if (!EndHere() || Control != null) continue;
+                }
+                bool off = !sharedLeft || await EndSharedAsync(ct).ConfigureAwait(false);
+                if (off) _logger.LogInformation("Inspector global capture level expired and reverted to Off.");
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
@@ -414,6 +471,34 @@ public sealed class InspectorRuntime : IAsyncDisposable
                 catch (OperationCanceledException) { return; }
             }
         }
+    }
+
+    /// <returns>False when the capture was raised again elsewhere.</returns>
+    private async Task<bool> EndSharedAsync(CancellationToken ct)
+    {
+        lock (_settingsLock) _sharedLeft = false;
+        try
+        {
+            return (await UpdateCaptureSettingsAsync(TurnOffExpired, ct).ConfigureAwait(false)).Level == InspectorLevel.Off;
+        }
+        catch
+        {
+            // Turned off by somebody else meanwhile: nothing is left to tell.
+            lock (_settingsLock) _sharedLeft = _capped != null;
+            throw;
+        }
+    }
+
+    private void TurnOffExpired(InspectorCaptureSettings s)
+    {
+        if (s.Level == InspectorLevel.Off) return;
+        // A later deadline of another capture: somebody raised the level again. Of the same one: the cap
+        // of this process has ended it earlier.
+        bool endedHere;
+        lock (_settingsLock) endedHere = _capped is { } known && known.IsSame(s.GlobalLevelExpiresAtUtc) && known.Ends <= DateTime.UtcNow;
+        if (!endedHere && !(s.GlobalLevelExpiresAtUtc <= DateTime.UtcNow)) return;
+        s.Level = InspectorLevel.Off;
+        s.GlobalLevelExpiresAtUtc = null;
     }
 
     // ── capture side (grain turns) ─────────────────────────────────────────────

@@ -62,6 +62,9 @@ internal sealed class CaptureRules
     /// <summary>Player watches can only be resolved once the caller is known (in Begin).</summary>
     public bool HasPlayerWatches { get; }
 
+    /// <summary>Level of <c>[MetaInit]</c>, which no rule can name.</summary>
+    public InspectorLevel InitLevel => _unknownMethodLevel;
+
     public InspectorLevel MethodLevel(ushort methodId)
         => methodId < _byMethodId.Length ? _byMethodId[methodId] : _unknownMethodLevel;
 
@@ -82,16 +85,26 @@ internal sealed class CaptureRules
     /// Level of one event: the method level (sampled), raised by entity and player watches, which
     /// are never sampled.
     /// </summary>
-    public InspectorLevel Resolve(InspectorLevel methodLevel, string? entityId, string? playerId, string? otherEntityId = null)
+    public InspectorLevel Resolve(InspectorLevel methodLevel, string? callId, string? entityId, string? playerId, string? otherEntityId = null)
     {
-        var level = methodLevel != InspectorLevel.Off && Sampled() ? methodLevel : InspectorLevel.Off;
+        var level = methodLevel != InspectorLevel.Off && Sampled(callId) ? methodLevel : InspectorLevel.Off;
         level = Max(level, EntityLevel(entityId));
         level = Max(level, EntityLevel(otherEntityId));
         level = Max(level, PlayerLevel(playerId));
         return level;
     }
 
-    private bool Sampled() => _sampleThreshold == uint.MaxValue || (uint)Random.Shared.NextInt64(uint.MaxValue) < _sampleThreshold;
+    // By the id, so that a call is kept or left out whole: its triggers, broadcasts and reply are
+    // judged at other places, on other silos too. string.GetHashCode differs between processes.
+    private bool Sampled(string? callId)
+    {
+        if (_sampleThreshold == uint.MaxValue) return true;
+        if (string.IsNullOrEmpty(callId)) return (uint)Random.Shared.NextInt64(uint.MaxValue) < _sampleThreshold;
+        ulong hash = 14695981039346656037;
+        foreach (var c in callId) hash = (hash ^ c) * 1099511628211;
+        hash = (hash ^ (hash >> 33)) * 0xff51afd7ed558ccd;
+        return (uint)(hash >> 32) < _sampleThreshold;
+    }
 
     public static InspectorLevel Max(InspectorLevel a, InspectorLevel b) => a >= b ? a : b;
 

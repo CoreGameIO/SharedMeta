@@ -6,6 +6,7 @@ using SharedMeta.Server.Core.Grains;
 using SharedMeta.Test.Meta1;
 using SharedMeta.Test.Meta1.Client;
 using Xunit;
+using Ids = SharedMeta.Test.Meta1.Generated.GameMethodIds;
 
 namespace SharedMeta.IntegrationTests;
 
@@ -132,6 +133,73 @@ public class ServiceConfigMigrationTests
         Assert.Equal(major, view.Major);
         Assert.Equal(minor, view.Minor);
         Assert.Equal(schema, view.Value);
+    }
+
+    /// <summary>
+    /// A caller that names no version (the version gate allows it) runs as the subscriber's build
+    /// would, whichever channel it uses.
+    /// </summary>
+    [Fact(Timeout = 60_000)]
+    public async Task CallerWithoutAVersion_RunsUnderTheOwnersVersion_OnEveryChannel()
+    {
+        var entityId = UniqueId("scm-noversion-");
+        await using var owner = await SubscribedAsync(entityId, "0.5.0");
+        var grain = _fixture.GrainFactory.GetGrain<IEntityGrain<ServiceConfigMigrationState>>(entityId);
+        RpcCall Call(ushort methodId, ReadOnlyMemory<byte> payload = default)
+            => new() { MethodId = methodId, CallerId = entityId, Payload = payload.ToArray(), ServerTimeTicks = DateTime.UtcNow.Ticks };
+
+        var query = await grain.HandleQueryAsync(Call(Ids.IServiceConfigMigrationService_GetValue_v0));
+        Assert.True(query.Success, query.Error);
+        Assert.Equal(0, _fixture.Serializer.Unpack<int>(query.ResultBytes!));
+
+        var rpc = await grain.HandleCallAsync(Call(Ids.IServiceConfigMigrationService_GetConfigBranch_v0));
+        Assert.False(rpc.HasError, rpc.Error);
+
+        var probe = Guid.NewGuid().ToString("N");
+        await grain.HandleSignalAsync(Call(Ids.IServiceConfigMigrationService_NoteConfigBranch_v0, _fixture.Serializer.Pack(probe)));
+        Assert.Equal("0.5 for 0.5.0", await SeenAsync(probe));
+
+        // Nothing above migrated the entity.
+        var after = await grain.HandleQueryAsync(Call(Ids.IServiceConfigMigrationService_GetValue_v0));
+        Assert.Equal(0, _fixture.Serializer.Unpack<int>(after.ResultBytes!));
+    }
+
+    [Fact(Timeout = 60_000)]
+    public async Task NoMigrateSignal_RunsUnderTheSchemaFloorBranch()
+    {
+        var entityId = UniqueId("scm-signalfloor-");
+        await using (await SubscribedAsync(entityId, "1.0.0")) { }
+        var probe = Guid.NewGuid().ToString("N");
+
+        await _fixture.GrainFactory.GetGrain<IEntityGrain<ServiceConfigMigrationState>>(entityId).HandleSignalAsync(new RpcCall
+        {
+            MethodId = Ids.IServiceConfigMigrationService_NoteFloorBranch_v0,
+            CallerId = entityId,
+            CallerClientVersion = "2.0.0",
+            Payload = _fixture.Serializer.Pack(probe).ToArray(),
+        });
+
+        Assert.Equal("1.3", await SeenAsync(probe));
+    }
+
+    // A signal is one-way: the call returns before the body has run.
+    private static async Task<string?> SeenAsync(string probe)
+    {
+        for (var i = 0; i < 200; i++)
+        {
+            if (ServiceConfigMigrationService.SeenBySignal.TryGetValue(probe, out var seen)) return seen;
+            await Task.Delay(25);
+        }
+        return null;
+    }
+
+    private async Task<TestClientSetup> SubscribedAsync(string playerId, string version)
+    {
+        var owner = new TestClientSetup(CreateServer(), playerId, clientAppVersion: version);
+        RegisterClientProvider(owner);
+        await owner.ConnectAsync();
+        await owner.CreateResolver().GetServiceAsync<ServiceConfigMigrationServiceApiClient>(playerId);
+        return owner;
     }
 
     /// <summary>

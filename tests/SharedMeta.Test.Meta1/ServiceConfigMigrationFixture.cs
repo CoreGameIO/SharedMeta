@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Threading.Tasks;
 using MemoryPack;
@@ -51,6 +52,18 @@ namespace SharedMeta.Test.Meta1
         [MetaMethod(Alias = "GetFloorConfigMajor", Mode = ExecutionMode.Server), NoMigrate]
         Task<int> GetFloorConfigMajor();
 
+        /// <summary>The branch an ordinary call runs under.</summary>
+        [MetaMethod(Alias = "GetConfigBranch", Mode = ExecutionMode.Server)]
+        Task<string> GetConfigBranch();
+
+        /// <summary>Leaves the branch and the caller's version a signal sees in <see cref="ServiceConfigMigrationService.SeenBySignal"/>.</summary>
+        [MetaMethod(Alias = "NoteConfigBranch", Mode = ExecutionMode.Signal)]
+        void NoteConfigBranch(string probe);
+
+        /// <summary>[NoMigrate]: leaves the branch there.</summary>
+        [MetaMethod(Alias = "NoteFloorBranch", Mode = ExecutionMode.Signal), NoMigrate]
+        void NoteFloorBranch(string probe);
+
         /// <summary>[NoMigrate] query: the config it ran under and the schema it left untouched.</summary>
         [MetaMethod(Alias = "GetFloorView", Mode = ExecutionMode.Query), NoMigrate]
         FloorView GetFloorView();
@@ -74,6 +87,15 @@ namespace SharedMeta.Test.Meta1
         public Task<int> GetFloorConfigMajor() => Task.FromResult(Config.Major);
 
         public FloorView GetFloorView() => new FloorView { Major = Config.Major, Minor = Config.Minor, Value = S.Value };
+
+        public static readonly ConcurrentDictionary<string, string> SeenBySignal = new();
+
+        public Task<string> GetConfigBranch() => Task.FromResult(Config.Major + "." + Config.Minor);
+
+        public void NoteConfigBranch(string probe)
+            => SeenBySignal[probe] = $"{Config.Major}.{Config.Minor} for {Context.CallerClientVersion}";
+
+        public void NoteFloorBranch(string probe) => SeenBySignal[probe] = Config.Major + "." + Config.Minor;
 
         [MetaInit]
         public Task<int> Init(int version)

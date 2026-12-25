@@ -128,13 +128,12 @@ builder.Host.UseOrleans(siloBuilder =>
         });
 });
 
-// SignalR — extended timeouts for game connections (server sends pings every 15 min,
-// disconnects after 30 min of no response; defaults are 15s/30s which cause spurious drops)
 builder.Services.AddSignalR(hubOptions =>
 {
     hubOptions.EnableDetailedErrors = true;
+    // A client stopped at a breakpoint stays connected. KeepAliveInterval keeps its default: a
+    // client gives up on a server it hears nothing from for 30 seconds.
     hubOptions.ClientTimeoutInterval = TimeSpan.FromMinutes(30);
-    hubOptions.KeepAliveInterval = TimeSpan.FromMinutes(15);
 }).AddMetaMessagePackProtocol()
   .AddMetaSignalRTelemetry();
 

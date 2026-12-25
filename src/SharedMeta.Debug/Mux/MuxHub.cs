@@ -79,11 +79,6 @@ namespace SharedMeta.Debug.Mux
             });
         }
 
-        private IMetaConnectionHandler? TryGetHandler(int sessionTag)
-        {
-            return GetSessions().TryGetValue(sessionTag, out var h) ? h : null;
-        }
-
         public Task<SessionConnectResponse> SessionConnect(int sessionTag, SessionConnectRequest request)
         {
             if (_transportOptions?.RequireAuthentication == true)
@@ -114,11 +109,11 @@ namespace SharedMeta.Debug.Mux
             var entries = request.Entries;
             // The hub filter counts this as one invocation; the batch size says how many calls it carried.
             SharedMeta.Server.Core.Telemetry.TransportTelemetry.RecordBatch(nameof(BatchRpcCall), entries.Count);
-            var tasks = new Task<SessionResponse>[entries.Count];
+            var tasks = new Task<SessionResponse?>[entries.Count];
             for (int i = 0; i < entries.Count; i++)
             {
                 var entry = entries[i];
-                tasks[i] = GetOrCreateHandler(entry.SessionTag).RpcCallAsync(entry.Request);
+                tasks[i] = CallOrNullAsync(entry);
             }
             await Task.WhenAll(tasks).ConfigureAwait(false);
             var response = new BatchRpcResponse { Results = new System.Collections.Generic.List<BatchRpcResult>(entries.Count) };
@@ -127,10 +122,24 @@ namespace SharedMeta.Debug.Mux
                 response.Results.Add(new BatchRpcResult
                 {
                     CorrelationId = entries[i].CorrelationId,
-                    Response = tasks[i].Result,
+                    Response = tasks[i].Result!,
                 });
             }
             return response;
+        }
+
+        // The other entries are calls of other players, done by the time this one fails.
+        private async Task<SessionResponse?> CallOrNullAsync(BatchRpcEntry entry)
+        {
+            try
+            {
+                return await GetOrCreateHandler(entry.SessionTag).RpcCallAsync(entry.Request).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "[MuxHub] A call of a batch failed (tag={Tag}, method={MethodId})", entry.SessionTag, entry.Request?.MethodId);
+                return null;
+            }
         }
 
         public Task<QueryCallResponse> QueryCall(int sessionTag, QueryCallRequest request)
@@ -143,17 +152,22 @@ namespace SharedMeta.Debug.Mux
             => GetOrCreateHandler(sessionTag).AcknowledgeSequenceAsync(request);
 
         public Task<ConfigDownloadUrlResponse> GetConfigDownloadUrl(int sessionTag, ConfigDownloadUrlRequest request)
-            => Task.FromResult(_configUrlResolver.Answer(request));
+            => Task.FromResult(_configUrlResolver.Answer(request, _logger));
 
         public Task<ResolveStatelessConfigVersionResponse> ResolveStatelessConfigVersion(int sessionTag, ResolveStatelessConfigVersionRequest request)
-            => Task.FromResult(_configVersionSource.Answer(request));
+            => Task.FromResult(_configVersionSource.Answer(request, _logger));
 
         public async Task GracefulDisconnect(int sessionTag)
         {
             var sessions = GetSessions();
             if (sessions.TryRemove(sessionTag, out var handler))
             {
-                try { await handler.GracefulDisconnectAsync(); }
+                try
+                {
+                    await handler.GracefulDisconnectAsync();
+                    // The channel stays open, so nobody else will say that this player's connection is over.
+                    await handler.OnDisconnectedAsync();
+                }
                 finally { handler.Dispose(); }
             }
         }
@@ -170,15 +184,17 @@ namespace SharedMeta.Debug.Mux
             // riding it. Each handler runs its own OnDisconnectedAsync first so Orleans
             // observer leases get released cleanly before disposal.
             var sessions = GetSessions();
+            var tornDown = 0;
             foreach (var kv in sessions)
             {
+                tornDown++;
                 try { await kv.Value.OnDisconnectedAsync(); }
                 catch (Exception ex) { _logger.LogWarning(ex, "[MuxHub] OnDisconnectedAsync(tag={Tag}) failed", kv.Key); }
                 finally { kv.Value.Dispose(); }
             }
             sessions.Clear();
             Context.Items.Remove(SessionsKey);
-            _logger.LogDebug("[MuxHub] disconnected: {ConnectionId} (tornDown={Count})", Context.ConnectionId, sessions.Count);
+            _logger.LogDebug("[MuxHub] disconnected: {ConnectionId} (tornDown={Count})", Context.ConnectionId, tornDown);
             await base.OnDisconnectedAsync(exception);
         }
     }

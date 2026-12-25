@@ -149,8 +149,8 @@ The **Capture** tab (`inspector_status`, `get_capture_config`, `set_capture_conf
 
 - **Capture Levels:** `Off` → `Ids` (metadata only) → `Args` (+ wire args) → `ArgsResult` (+ return value) → `Full` (+ entity state snapshot after each call, required for `entity_state_at` and State Diff).
 - **Focused Watches (recommended):** watch specific `entityId`s or `playerId`s at `Full` without affecting the rest of the server. Watches are never sampled.
-- **Per-Method Overrides:** target `"IService.Method"`, `"IService.*"`, or `"*"` with optional `sampleRate` (`0..1`).
-- **Global Auto-Revert TTL:** when raising the global capture level above `Off` on a shared server, a warning banner appears and an automatic TTL timer (default `15 min`, configurable or capped server-side via `InspectorOptions.MaxGlobalCaptureDuration`) automatically reverts the global level back to `Off` while keeping focused watches intact.
+- **Per-Method Overrides:** target `"IService.Method"`, `"IService.*"`, or `"*"` with optional `sampleRate` (`0..1`). A sampled call is kept whole: its triggers, broadcasts, reply and the calls it makes.
+- **Global Auto-Revert TTL:** when raising the global capture level above `Off` on a shared server, a warning banner appears and an automatic TTL timer (default `15 min`, configurable or capped server-side via `InspectorOptions.MaxGlobalCaptureDuration`) automatically reverts the global level back to `Off` while keeping focused watches intact. The cap also covers the level the host starts with and a level raised by another inspector that has no cap; to go on longer, set a new TTL.
 
 ### Failure Capture & Failure Chains
 
@@ -318,7 +318,7 @@ All CLI flags can also be configured via environment variables prefixed with `SH
 | `--path-base` | `SHAREDMETA_INSPECTOR_PATH_BASE` | *(none)* | Reverse-proxy subpath prefix (e.g. `/staging/inspector`) |
 | `--max-global-minutes` | `SHAREDMETA_INSPECTOR_MAX_GLOBAL_MINUTES` | `0` *(no cap)* | Server-enforced upper bound on global capture TTL |
 
-> **Note:** Standalone inspectors do not host Orleans grains, so `get_entity_state` and `invoke_method` remain available only on silo-hosted inspectors. `list_methods`, timelines, graphs, state history, and watches work identically on both.
+> **Note:** Standalone inspectors do not host Orleans grains, so `get_entity_state`, `list_sessions` and `invoke_method` remain available only on silo-hosted inspectors. `list_methods`, timelines, graphs, state history, and watches work identically on both.
 
 ---
 
@@ -365,6 +365,6 @@ app.MapSharedMetaInspectorUi("/inspector", "/mcp").RequireAuthorization("DevAdmi
 | Package | Purpose |
 |---|---|
 | `CoreGame.SharedMeta.Inspector` | Silo runtime, `[MetaCallTapProvider]` marker, outgoing grain call filter, transport observer, ring buffer store, `InspectorService`, JSON redaction, global capture TTL. |
-| `CoreGame.SharedMeta.Inspector.Mcp` | Streamable HTTP MCP endpoint (`MapSharedMetaInspectorMcp`, 17 tools) and embedded TimeMachine Web Viewer (`MapSharedMetaInspectorUi`). |
+| `CoreGame.SharedMeta.Inspector.Mcp` | Streamable HTTP MCP endpoint (`MapSharedMetaInspectorMcp`) and embedded TimeMachine Web Viewer (`MapSharedMetaInspectorUi`). |
 | `CoreGame.SharedMeta.Inspector.Nats` | NATS JetStream event sink/source/history and NATS KV shared capture settings + method schema sync. |
 | `CoreGame.SharedMeta.Inspector.Service` | Standalone `sharedmeta-inspector` dotnet global tool serving the Web Viewer and MCP over a NATS JetStream cluster. |

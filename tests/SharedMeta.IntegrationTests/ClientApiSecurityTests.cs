@@ -1,10 +1,14 @@
+using SharedMeta.Core;
 using SharedMeta.Core.Transport;
 using SharedMeta.Debug.InProcess;
 using SharedMeta.IntegrationTests.Infrastructure;
+using SharedMeta.Server.Core.Grains;
 using SharedMeta.Test.Meta1;
 using SharedMeta.Test.Meta1.Client;
+using SharedMeta.Test.Meta1.Server;
 using Xunit;
 using Xunit.Abstractions;
+using Ids = global::SharedMeta.Test.Meta1.Generated.GameMethodIds;
 
 namespace SharedMeta.IntegrationTests;
 
@@ -81,6 +85,136 @@ public class ClientApiSecurityTests
         // State must be unchanged — the forged call never reached the impl.
         Assert.Equal(7, counter.State.Sum);
     }
+
+    /// <summary>
+    /// The Query channel skips the subscription, the sequence and the broadcast, so it may run only
+    /// what the server declares as Query. The state here declares no Query method at all.
+    /// </summary>
+    [Fact(Timeout = 30_000)]
+    public async Task ForgedQuery_OnStateWithoutQueryMethods_IsRefused_AndChangesNothing()
+    {
+        var owner = $"sec_vault_{Guid.NewGuid():N}";
+        var server = new InProcessServer(_fixture.CreateHandlerFactory());
+        await using var attacker = new TestClientSetup(server, $"sec_attacker_{Guid.NewGuid():N}");
+        await attacker.ConnectAsync();
+
+        var response = await attacker.Connection.QueryCallAsync(new QueryCallRequest
+        {
+            EntityId = owner,
+            MethodId = Ids.IPrivateVaultService_Deposit_v0,
+            Payload = attacker.Serializer.Pack(-100),
+        });
+
+        Assert.False(response.Success);
+        Assert.Contains("not a query method", response.Error);
+
+        await using var victim = new TestClientSetup(server, owner);
+        await victim.ConnectAsync();
+        var vault = await victim.CreateResolver().GetServiceAsync<PrivateVaultServiceApiClient>(owner);
+        Assert.Equal(0, vault.State.Coins);
+    }
+
+    /// <summary>The same with the connection handler out of the way: the entity refuses on its own.</summary>
+    [Theory(Timeout = 30_000)]
+    [MemberData(nameof(NotQueries))]
+    public async Task Entity_RefusesQueryCall_OfAnythingButAQuery(string stateType, ushort methodId)
+    {
+        var grain = Entity(stateType, $"sec_q_{Guid.NewGuid():N}");
+
+        var response = await grain.HandleQueryAsync(Call(methodId));
+
+        Assert.False(response.Success);
+        Assert.Contains("not a query method", response.Error);
+    }
+
+    public static TheoryData<string, ushort> NotQueries => new()
+    {
+        { typeof(PrivateVaultState).FullName!, Ids.IPrivateVaultService_Deposit_v0 },
+        { typeof(CounterState).FullName!, Ids.ICounterService_Reset_v0 },
+        { typeof(CounterState).FullName!, Ids.ICounterService_NotifyHeartbeat_v0 },
+        { typeof(PartyState).FullName!, Ids.IPartyService_HeroCount_v0 },
+    };
+
+    /// <summary>
+    /// A Query, Signal or LocalQuery id sent as an ordinary RPC would skip the checks of its own
+    /// channel ([RequirePermission] of a Query among them) and run as a recorded, broadcast call.
+    /// </summary>
+    [Theory(Timeout = 30_000)]
+    [InlineData(Ids.ICounterService_PeekSum_v0)]
+    [InlineData(Ids.ICounterService_NotifyHeartbeat_v0)]
+    [InlineData(Ids.IPartyService_HeroCount_v0)]
+    public async Task ForgedRpc_OfAnotherChannelsMethod_IsRefused_AndStallsNobody(ushort methodId)
+    {
+        var entityId = $"sec_rpc_{Guid.NewGuid():N}";
+        var server = new InProcessServer(_fixture.CreateHandlerFactory());
+        await using var client = new TestClientSetup(server, "alice");
+        await client.ConnectAsync();
+        var counter = await client.CreateResolver().GetServiceAsync<CounterServiceApiClient>(entityId);
+        await using var observer = new TestClientSetup(server, "bob");
+        await observer.ConnectAsync();
+        var observed = await observer.CreateResolver().GetServiceAsync<CounterServiceApiClient>(entityId);
+        await counter.AddValueAsync(7, 1);
+
+        Task<SessionResponse> SendAsync(long requestId, ushort id, ReadOnlyMemory<byte> payload) => client.Connection.RpcCallAsync(new RpcCallRequest
+        {
+            EntityId = entityId,
+            StateTypeId = TestStateTypeIds.Of<CounterState>(),
+            RequestId = requestId,
+            MethodId = id,
+            Payload = payload,
+            ServerTimeTicks = DateTime.UtcNow.Ticks,
+        });
+        var response = await SendAsync(2, methodId, client.Serializer.Pack(ForgedTicks));
+
+        var error = response.Error ?? response.Operations.FirstOrDefault(op => op.RequestId == 2).ErrorMessage;
+        Assert.NotNull(error);
+        Assert.Contains("not callable", error);
+        await observed.AddValueAsync(1, 1).WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(8, observed.State.Sum);
+        var next = await SendAsync(3, Ids.ICounterService_Reset_v0, default);
+        Assert.Null(next.Error);
+        Assert.Null(Assert.Single(next.Operations, op => op.RequestId == 3).ErrorMessage);
+        Assert.DoesNotContain(CounterService.HeartbeatLog, h => h.Ticks == ForgedTicks);
+    }
+
+    private const long ForgedTicks = 987654321;
+
+    [Theory(Timeout = 30_000)]
+    [MemberData(nameof(NotRpcs))]
+    public async Task Entity_RefusesClientRpc_OfAnotherChannelsMethod_WithoutUsingASequenceNumber(
+        string stateType, ushort ownMethodId, ushort methodId)
+    {
+        var grain = Entity(stateType, $"sec_e_{Guid.NewGuid():N}");
+        // Whether it succeeds does not matter: a call that ran takes a number either way.
+        var before = await grain.HandleCallAsync(Call(ownMethodId));
+        Assert.Equal(1, before.EntitySequenceNumber);
+
+        var refused = await grain.HandleCallAsync(Call(methodId));
+        var after = await grain.HandleCallAsync(Call(ownMethodId));
+
+        Assert.Contains("not callable", refused.Error);
+        Assert.Equal(1, refused.EntitySequenceNumber);
+        Assert.Equal(2, after.EntitySequenceNumber);
+    }
+
+    public static TheoryData<string, ushort, ushort> NotRpcs => new()
+    {
+        { typeof(CounterState).FullName!, Ids.ICounterService_Reset_v0, Ids.ICounterService_PeekSum_v0 },
+        { typeof(CounterState).FullName!, Ids.ICounterService_Reset_v0, Ids.ICounterService_NotifyHeartbeat_v0 },
+        { typeof(CounterState).FullName!, Ids.ICounterService_Reset_v0, Ids.IPartyService_HeroCount_v0 },
+        { typeof(PrivateVaultState).FullName!, Ids.IPrivateVaultService_Deposit_v0, Ids.ICounterService_PeekSum_v0 },
+    };
+
+    private IEntityGrainBase Entity(string stateType, string entityId)
+        => new GeneratedEntityGrainResolver().GetEntityGrain(_fixture.GrainFactory, stateType, entityId)!;
+
+    private static RpcCall Call(ushort methodId) => new()
+    {
+        MethodId = methodId,
+        Payload = Array.Empty<byte>(),
+        CallerId = "mallory",
+        ServerTimeTicks = DateTime.UtcNow.Ticks,
+    };
 
     /// <summary>
     /// Cross-entity invocation of the same protected method must still succeed.

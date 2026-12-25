@@ -80,7 +80,7 @@ namespace SharedMeta.Transport.BestHttp
         protected override async Task<TResponse?> SendAsync<TResponse>(PollingRequest request, CancellationToken ct) where TResponse : class
         {
             var json = await PostRawAsync(request.Path, request.ConnectionId, request.Body,
-                request.IsPoll ? _options.PollTimeoutSeconds : _options.RequestTimeoutSeconds, request.AcceptsUnauthorized);
+                request.IsPoll ? _options.PollTimeoutSeconds : _options.RequestTimeoutSeconds, request.AcceptsUnauthorized, ct);
             return JsonConvert.DeserializeObject<TResponse>(json, JsonSettings);
         }
 
@@ -92,9 +92,9 @@ namespace SharedMeta.Transport.BestHttp
         /// <inheritdoc cref="PostAsync{T}"/>
         protected Task<string> PostRawAsync(string path, object? body, int timeoutSeconds = 0,
             bool allowUnauthorized = false)
-            => PostRawAsync(path, ConnectionId, body, timeoutSeconds > 0 ? timeoutSeconds : _options.RequestTimeoutSeconds, allowUnauthorized);
+            => PostRawAsync(path, ConnectionId, body, timeoutSeconds > 0 ? timeoutSeconds : _options.RequestTimeoutSeconds, allowUnauthorized, CancellationToken.None);
 
-        private async Task<string> PostRawAsync(string path, string connectionId, object? body, int timeoutSeconds, bool allowUnauthorized)
+        private async Task<string> PostRawAsync(string path, string connectionId, object? body, int timeoutSeconds, bool allowUnauthorized, CancellationToken ct)
         {
             // Asked for every request: the provider returns a currently valid token, and refreshes it
             // when the last one has expired.
@@ -107,7 +107,7 @@ namespace SharedMeta.Transport.BestHttp
             {
                 if (resp == null)
                     answer.TrySetException(new System.IO.IOException($"HTTP request failed: no response (request state: {req.State})"));
-                else if (resp.StatusCode == 410)
+                else if (IsGone(resp.StatusCode))
                     answer.TrySetException(new GoneException());
                 else if (resp.IsSuccess || (allowUnauthorized && resp.StatusCode == 401))
                     answer.TrySetResult(resp.DataAsText ?? "");
@@ -125,8 +125,11 @@ namespace SharedMeta.Transport.BestHttp
             if (!string.IsNullOrEmpty(token))
                 request.SetHeader("Authorization", "Bearer " + token);
 
+            ct.ThrowIfCancellationRequested();
             HTTPManager.SendRequest(request);
-            return await answer.Task;
+            // Without it the server would hold the poll of a closed connection to its end.
+            using (ct.Register(request.Abort))
+                return await answer.Task;
         }
     }
 }

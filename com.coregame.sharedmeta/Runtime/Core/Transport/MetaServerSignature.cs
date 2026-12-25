@@ -320,9 +320,9 @@ namespace SharedMeta.Core.Transport
         public string[] RequiredPermissions { get; init; } = System.Array.Empty<string>();
 
         /// <summary>
-        /// Declared <c>[MetaMethod(Mode = …)]</c>. Telemetry tag only — dispatch never reads it.
-        /// Not folded into the server signature hash (the mode is already part of the client's
-        /// compiled surface; telemetry must not invalidate cached annotations).
+        /// Declared <c>[MetaMethod(Mode = …)]</c>. Decides which of the RPC, Query and Signal
+        /// channels a client may use for the method; also a telemetry tag. Not folded into the
+        /// server signature hash: the annotations cached under it do not depend on the mode.
         /// </summary>
         public SharedMeta.Core.ExecutionMode Mode { get; init; }
 

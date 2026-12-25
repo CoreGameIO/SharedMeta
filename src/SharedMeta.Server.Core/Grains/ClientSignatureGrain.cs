@@ -56,9 +56,10 @@ namespace SharedMeta.Server.Core.Grains
             {
                 return;
             }
+            var (populated, previous) = (_state.State.Populated, _state.State.Signature);
             _state.State.Populated = true;
             _state.State.Signature = signature;
-            await _state.WriteStateAsync();
+            await _state.WriteOrUndoAsync(this, () => (_state.State.Populated, _state.State.Signature) = (populated, previous));
         }
 
         public Task<MetaClientSignature?> GetSignatureAsync()

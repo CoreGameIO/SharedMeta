@@ -118,9 +118,7 @@ namespace SharedMeta.Generator.Generators
             var asyncTails = new StringBuilder();
 
             // Generate dispatch method signature - returns DispatchResult for trigger support.
-            // 'methodVersion' selects between coexisting [MetaMethod(Alias = X, Version = N)]
-            // declarations sharing an alias. Callers pass 0 for legacy/unversioned dispatch, which
-            // resolves to the lowest declared Version under the alias.
+            // Every [MetaMethod(Alias = X, Version = N)] has a method id of its own.
             // Non-async ValueTask entry. Sync-completed service methods skip the async
             // state-machine box entirely (`<Dispatch>d__0` was ~12 MB/s of allocation at 25K RPS).
             // Tasks that actually suspend fall through to a per-method `Await_{alias}_v{version}`
@@ -134,10 +132,10 @@ namespace SharedMeta.Generator.Generators
             // Jump table on ushort lowers to a computed branch (much faster than string-pair match).
             // LocalQuery methods never reach the server — the client runs them synchronously over
             // local state with no RPC. Exclude them from the dispatch switch so there's no dead case
-            // (DispatchCall excludes them too, so nothing routes here). Signals have their own
-            // dispatcher class and are likewise not regular RPC targets in this switch.
+            // (DispatchCall excludes them too, so nothing routes here). Signals have a dispatcher
+            // class of their own.
             var flatMethods = methods
-                .Where(m => !IsLocalQueryMethod(m, compilation))
+                .Where(m => !IsLocalQueryMethod(m, compilation) && !IsSignalMethod(m, compilation))
                 .Select(m => new { Method = m, Info = ReadMetaMethodInfo(m, compilation) })
                 .ToList();
 
@@ -407,30 +405,18 @@ namespace SharedMeta.Generator.Generators
                         // so the dispatcher can emit the GameMethodIds constant directly. Default
                         // alias = C# method name, default version = 0 (matches the convention
                         // used everywhere else for method-id resolution).
-                        var triggerAlias = member.Name;
-                        var triggerVersion = 0;
                         // [Trigger] on an impl method: the alias and version live on the interface
                         // method it implements, not on the impl.
                         var metaMethodSource = FindImplementedInterfaceMethod(typeSymbol, member, implementedInterface) ?? member;
                         var metaMethodAttr = metaMethodSource.GetAttributes().FirstOrDefault(a =>
                             a.AttributeClass?.Name == "MetaMethodAttribute" ||
                             a.AttributeClass?.ToDisplayString() == "SharedMeta.Core.MetaMethodAttribute");
-                        if (metaMethodAttr != null)
-                        {
-                            foreach (var na in metaMethodAttr.NamedArguments)
-                            {
-                                if (na.Key == "Alias" && na.Value.Value is string aliasOverride && !string.IsNullOrEmpty(aliasOverride))
-                                    triggerAlias = aliasOverride;
-                                else if (na.Key == "Version" && na.Value.Value is int versionOverride)
-                                    triggerVersion = versionOverride;
-                            }
-                        }
 
                         var triggerInfo = new TriggerInfo
                         {
                             TriggerMethodName = member.Name,
-                            TriggerMethodAlias = triggerAlias,
-                            TriggerMethodVersion = triggerVersion,
+                            TriggerMethodAlias = MetaMethodFacts.Alias(metaMethodAttr, member.Name),
+                            TriggerMethodVersion = MetaMethodFacts.Version(metaMethodAttr),
                             IsAwaitable = member.ReturnType.Name is "Task" or "ValueTask",
                         };
 
@@ -796,7 +782,11 @@ namespace SharedMeta.Generator.Generators
         /// </summary>
         private static MetaMethodInfo ReadMetaMethodInfo(MethodDeclarationSyntax method, Compilation? compilation)
         {
-            var info = new MetaMethodInfo { Alias = method.Identifier.Text };
+            var info = new MetaMethodInfo
+            {
+                Alias = MetaMethodFacts.Alias(method, compilation),
+                Version = MetaMethodFacts.Version(method, compilation),
+            };
 
             // Covers the explicit flag AND structurally server-only modes; the gate below must
             // fire for both, otherwise a forged client packet reaches the method body.
@@ -807,8 +797,6 @@ namespace SharedMeta.Generator.Generators
             var data = MetaMethodFacts.MetaMethodData(method, compilation);
             if (data != null)
             {
-                if (MetaMethodFacts.NamedValue(data, "Alias") is string alias && alias.Length > 0) info.Alias = alias;
-                if (MetaMethodFacts.NamedValue(data, "Version") is int version) info.Version = version;
                 info.ForcePersist = MetaMethodFacts.NamedValue(data, "ForcePersist") is true;
                 info.DeepStateCheck = (MetaMethodFacts.NamedInt(data, "DeepStateCheck") ?? 0) & 3;
                 return info;
@@ -824,14 +812,6 @@ namespace SharedMeta.Generator.Generators
                 var name = arg.NameEquals.Name.Identifier.Text;
                 switch (name)
                 {
-                    case "Alias":
-                        if (arg.Expression is LiteralExpressionSyntax aliasLit)
-                            info.Alias = aliasLit.Token.ValueText;
-                        break;
-                    case "Version":
-                        if (arg.Expression is LiteralExpressionSyntax verLit && int.TryParse(verLit.Token.ValueText, out var v))
-                            info.Version = v;
-                        break;
                     case "ForcePersist":
                         if (arg.Expression is LiteralExpressionSyntax fpLit)
                             info.ForcePersist = fpLit.Token.ValueText == "true";

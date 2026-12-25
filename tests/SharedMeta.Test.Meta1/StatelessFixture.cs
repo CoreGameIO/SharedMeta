@@ -13,7 +13,8 @@ namespace SharedMeta.Test.Meta1
     // ════════════════════════════════════════════════════════════════════════════
 
     [MetaConfig]
-    public class PricingConfig
+    [MemoryPackable]
+    public partial class PricingConfig
     {
         public int BaseCost { get; set; } = 42;
     }

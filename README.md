@@ -139,7 +139,13 @@ var builder = WebApplication.CreateBuilder(args);
 builder.Host.UseOrleans(silo =>
 {
     silo.UseLocalhostClustering();
-    silo.AddFileGrainStorage("Default", o => o.RootDirectory = "./data");
+    silo.AddFileGrainStorage("Default", o =>
+    {
+        o.RootDirectory = "./data";
+        // Saves states through IMetaSerializer. The default, the Orleans serializer, needs
+        // [GenerateSerializer] and [Id(n)] on every state.
+        o.UseOrleansSerializer = false;
+    });
     silo.ConfigureServices(services =>
     {
         services.AddSingleton<IMetaSerializer>(new MemoryPackMetaSerializer());
@@ -191,7 +197,7 @@ bool owned = api.HasItemSync("sword_01");       // Synchronous read over local s
 - **Compile-time code generation** — `SharedMeta.Generator` produces service dispatchers, typed `*ApiClient` / `*QueryApi` / `*ServerApi` proxies, DI registration (`ConfigureMeta`, `MetaRefs`), `PatchWrapper` / `PatchApplier`, and reactive state trackers. No reflection or runtime IL emit.
 - **Deterministic PRNG & synced clock** — `Context.Random` (xoshiro128** shared stream) and `[NamedRandom("Combat")]` (isolated per-mechanic streams) advance identically on client and server with scroll-delta validation; `Context.ServerRandom` records server rolls for replay; `Context.ServerTimeTicks` provides synchronized UTC ticks.
 - **Fine-grained ServerPatch** — list ops, dictionary entries by key, hash set items and array elements; `[PatchAdapter]` for types the generator cannot wrap, and build warnings wherever a patch would be coarse (`SMPATCH001`–`003`) or logic depends on dictionary iteration order (`SMORDER001`–`003`).
-- **Three-layer desync detection** — checks return values, PRNG scroll deltas, and optional field-level **Patch CRC** (`[MetaServiceImpl(..., DeepDesync = true)]`) with `PatchSchema` JSON diff formatting.
+- **Layered desync detection** — checks return values, PRNG scroll deltas, results of nested cross-entity calls, and optional field-level **Patch CRC** (`[MetaServiceImpl(..., DeepDesync = true)]`) with `PatchSchema` JSON diff formatting.
 - **Push-based reactive UI** — mark private backing fields with `[Tracked]` to generate public tracking properties and `Tracked{State}.OnChanged` notifications on the client with zero server overhead.
 - **Cross-entity calls, triggers & contracts** — call other entities from shared code via declared dependencies, attach automatic post-call `[Trigger(On = ..., Condition = ...)]` hooks, and receive server-pushed callbacks via `[MetaServiceContract]`.
 - **Config versioning & schema migration** — bind one or multiple independently-versioned configs via `[ServiceConfig(typeof(TConfig), "Name")]`, declare `[MetaConfigStructureBoundary]` to auto-downgrade legacy clients to `ServerPatch`, and migrate persisted state lazily with `[MetaStateVersion]` + `[MetaInit]` or `IStateLoadedHook`.
@@ -231,7 +237,7 @@ The UPM package includes `Orleans.Stubs` (so shared code compiles in Unity witho
 
 ### .NET (NuGet)
 
-Client packages have no Orleans or ASP.NET Core dependencies (works with Godot `Godot.NET.Sdk`, console apps, tests, etc.). `Core`, `Client`, and `Serialization.MemoryPack` target `netstandard2.1` / `net8.0` / `net10.0` / `net11.0`; transports and `Serialization.MessagePack` target `net8.0` / `net10.0` / `net11.0`:
+Client packages have no Orleans or ASP.NET Core dependencies (works with Godot `Godot.NET.Sdk`, console apps, tests, etc.). `Core`, `Client`, `Serialization.MemoryPack` and `Serialization.MessagePack` target `netstandard2.1` / `net8.0` / `net10.0` / `net11.0`; transports target `net8.0` / `net10.0` / `net11.0`:
 
 ```bash
 # Shared & Client
@@ -309,7 +315,7 @@ claude mcp add --transport http sharedmeta http://localhost:5100/mcp
 ```
 
 - **Web Viewer (`/inspector/`):** swimlane TimeMachine timeline with automatic state diffs, interactive entity dependency graph, live event stream & Call Span Tree waterfall, live entity state explorer, method invoke playground, deep links, and offline JSON snapshot export/import.
-- **MCP (`/mcp`):** 17 tools covering capture watches, `entity_timeline`, `entity_graph`, `entity_state_at`, `get_call`, `get_entity_state`, and opt-in `invoke_method`.
+- **MCP (`/mcp`):** tools covering capture watches, `entity_timeline`, `entity_graph`, `entity_state_at`, `get_call`, `get_entity_state`, and opt-in `invoke_method`.
 - **Multi-silo clusters:** attach `CoreGame.SharedMeta.Inspector.Nats` for cluster-wide NATS JetStream history, shared watches/TTL, and the standalone `sharedmeta-inspector` tool.
 
 See the full **[Inspector, MCP & TimeMachine Guide (`docs/INSPECTOR.md`)](docs/INSPECTOR.md)** for screenshots, MCP prompts, NATS setup, and shared dev-server deployment.
@@ -332,15 +338,15 @@ Download the pre-built archive from [`SharedLibs/RiderPlugin/dist/`](https://git
 | `src/SharedMeta.Client/` | `MetaClient`, `ClientDispatcher`, `MetaServiceResolver`, config caching, token management |
 | `src/SharedMeta.Generator/` | Roslyn incremental source generator |
 | `src/SharedMeta.Server/` | Server-side `MetaContext` and cross-entity recording |
-| `src/SharedMeta.Server.Core/` | `IMetaProvider<TState>`, `MetaProviderBase`, `FileGrainStorage`, config providers, session management |
-| `src/SharedMeta.Orleans/` | `EntityGrain<TState>`, `SessionManagerGrain`, `LobbyGrain`, Orleans clustering/DI integration |
+| `src/SharedMeta.Server.Core/` | `EntityGrain<TState>`, `SessionManagerGrain`, `IMetaProvider<TState>`, `MetaProviderBase`, `FileGrainStorage`, transport handler |
+| `src/SharedMeta.Orleans/` | `LobbyGrain`, config registry and its grains, `BroadcastingConfigProvider`, their DI registration |
 | `src/SharedMeta.Transport.*` | `SignalR`, `SignalR.Client`, `SignalR.MessagePack`, `HttpPolling`, `HttpPolling.Client` |
 | `src/SharedMeta.Serialization.*` | `MemoryPack` and `MessagePack` `IMetaSerializer` implementations |
 | `src/SharedMeta.Auth*` | JWT auth grains/endpoints + `Google`, `Apple`, and `Steam` external validators |
 | `src/SharedMeta.Inspector*` | Runtime Inspector, TimeMachine store, Streamable HTTP MCP + embedded Web Viewer, NATS JetStream broker, standalone `sharedmeta-inspector` tool |
 | `src/SharedMeta.Debug/` | `InProcess` test transport and `Mux` load-testing transport |
 | `src/Orleans.Stubs/` | No-op Orleans/serialization attributes for client-only builds |
-| `examples/` | `CardGame_TheFool`, `Expedition`, `Unity/Expedition`, `ClanWars` |
+| `examples/` | `CardGame_TheFool`, `Expedition`, `Unity/Expedition`, `ClanWars`, `VibeCodeTycoon` |
 | `tests/` | Unit, integration, serializer, and patch fuzz tests |
 | `docs/` | [Framework Guide](docs/GUIDE.md), [Inspector & MCP Guide](docs/INSPECTOR.md), and [Architecture Decisions](docs/ARCHITECTURE.md) |
 

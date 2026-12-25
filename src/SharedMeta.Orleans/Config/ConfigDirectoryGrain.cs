@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Runtime.ExceptionServices;
 using System.Threading.Tasks;
 using MemoryPack;
 using MessagePack;
@@ -13,8 +14,7 @@ namespace SharedMeta.Orleans.Config
 {
     /// <summary>
     /// Persisted state: the set of currently published versions for one configType. Observer
-    /// references are intentionally NOT in this state — they're cluster-runtime data and
-    /// don't survive silo restarts.
+    /// references are intentionally NOT in this state: a reference dies with its silo.
     /// </summary>
     [MemoryPackable(GenerateType.VersionTolerant), MessagePackObject, GenerateSerializer]
     public partial class ConfigDirectoryGrainState
@@ -24,20 +24,23 @@ namespace SharedMeta.Orleans.Config
 
     /// <summary>
     /// Grain implementation of <see cref="IConfigDirectoryGrain"/>. Holds the version set
-    /// in persistent state; observer fan-out and dead-reference cleanup are in-memory.
+    /// in persistent state and the observers in memory.
     ///
-    /// <para><b>Observer cleanup.</b> Orleans observer references can fail to invoke when the
-    /// target silo went away. We catch per-observer exceptions during fan-out and remove the
-    /// offending reference from the in-memory list. Surviving observers see the notification.
-    /// This is the standard Orleans observer pattern (mirrors how SignalR / SessionManager
-    /// handle subscribed clients).</para>
+    /// <para><b>Observer cleanup.</b> The callbacks are one-way, so a call to a silo that is gone
+    /// reports nothing. An observer that has not subscribed again for <see cref="ObserverLease"/>
+    /// is taken for dead and forgotten.</para>
     /// </summary>
     public class ConfigDirectoryGrain : Grain, IConfigDirectoryGrain
     {
         private readonly IPersistentState<ConfigDirectoryGrainState> _state;
         private readonly ILogger<ConfigDirectoryGrain> _logger;
-        // In-memory observer list. Order doesn't matter; we use HashSet so re-subscribe is a no-op.
-        private readonly HashSet<IConfigUpdateObserver> _observers = new();
+        // With the time of the last subscription.
+        private readonly Dictionary<IConfigUpdateObserver, DateTimeOffset> _observers = new();
+
+        /// <summary>How long an observer is told about changes after its last <see cref="SubscribeAsync"/>.</summary>
+        internal static readonly TimeSpan ObserverLease = TimeSpan.FromMinutes(5);
+
+        internal TimeProvider Clock { get; init; } = TimeProvider.System;
 
         public ConfigDirectoryGrain(
             [PersistentState("ConfigDirectory", "Default")] IPersistentState<ConfigDirectoryGrainState> state,
@@ -54,7 +57,7 @@ namespace SharedMeta.Orleans.Config
         {
             var added = _state.State.Versions.Add(version);
             if (added)
-                await _state.WriteStateAsync();
+                await WriteAsync(undo: () => _state.State.Versions.Remove(version), isStored: () => _state.State.Versions.Contains(version));
             // Republish (added == false) still fans out — subscribers invalidate the cached
             // bytes and refetch on next read.
             await FanOutAsync(o => o.OnConfigPublished(version), "OnConfigPublished", version);
@@ -64,13 +67,39 @@ namespace SharedMeta.Orleans.Config
         {
             var removed = _state.State.Versions.Remove(version);
             if (!removed) return; // idempotent — nothing to broadcast
-            await _state.WriteStateAsync();
+            await WriteAsync(undo: () => _state.State.Versions.Add(version), isStored: () => !_state.State.Versions.Contains(version));
             await FanOutAsync(o => o.OnConfigUnpublished(version), "OnConfigUnpublished", version);
+        }
+
+        // Reads what is stored instead of starting a new activation, which would have no observers: the
+        // repeated publish, and any republish until they subscribe again, would reach no silo. A write that
+        // turns out to be stored has succeeded: repeated, an unpublish would find nothing to announce.
+        private async Task WriteAsync(Action undo, Func<bool> isStored)
+        {
+            try
+            {
+                await _state.WriteStateAsync();
+            }
+            catch (Exception failure)
+            {
+                undo();
+                try
+                {
+                    await _state.ReadStateAsync();
+                }
+                catch
+                {
+                    DeactivateOnIdle();
+                    ExceptionDispatchInfo.Throw(failure);
+                }
+                if (!isStored()) throw;
+            }
         }
 
         public Task<MetaConfigVersion[]> SubscribeAsync(IConfigUpdateObserver observer)
         {
-            _observers.Add(observer); // HashSet → idempotent re-register
+            ForgetSilentObservers();
+            _observers[observer] = Clock.GetUtcNow();
             return Task.FromResult(SortedSnapshot());
         }
 
@@ -87,21 +116,27 @@ namespace SharedMeta.Orleans.Config
                 .OrderBy(v => v.Major).ThenBy(v => v.Minor).ThenBy(v => v.Patch)
                 .ToArray();
 
+        private void ForgetSilentObservers()
+        {
+            var oldest = Clock.GetUtcNow() - ObserverLease;
+            foreach (var silent in _observers.Where(o => o.Value < oldest).Select(o => o.Key).ToList())
+                _observers.Remove(silent);
+        }
+
         /// <summary>
-        /// Fire <paramref name="notify"/> on every observer, collecting dead refs (those whose
-        /// invocation threw) and removing them at the end. We don't fail the entire publish
-        /// when one observer is dead — silently pruning is the documented behaviour.
+        /// Fire <paramref name="notify"/> on every observer. One that cannot be called at all is
+        /// removed; the publish itself does not fail because of it.
         /// </summary>
         private async Task FanOutAsync(
             Func<IConfigUpdateObserver, Task> notify, string callbackName, MetaConfigVersion version)
         {
-            if (_observers.Count == 0) return;
+            ForgetSilentObservers();
             List<IConfigUpdateObserver>? dead = null;
             // Snapshot the current observer list — notify callbacks can take time and we
             // don't want to hold the iterator while concurrent subscribe/unsubscribe runs
             // (single-threaded grain semantics mean we can't actually race here, but copying
             // is cheap and protects against future changes to grain reentrancy).
-            var snapshot = _observers.ToArray();
+            var snapshot = _observers.Keys.ToArray();
             foreach (var observer in snapshot)
             {
                 try { await notify(observer); }

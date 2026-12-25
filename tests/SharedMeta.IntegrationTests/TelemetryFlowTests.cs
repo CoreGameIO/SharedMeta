@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Diagnostics.Metrics;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 using SharedMeta.Core;
 using SharedMeta.Core.Diagnostics;
@@ -8,7 +9,10 @@ using SharedMeta.Debug.InProcess;
 using SharedMeta.IntegrationTests.Infrastructure;
 using SharedMeta.Server.Core.Session;
 using SharedMeta.Server.Core.Telemetry;
+using SharedMeta.Server.Core.Transport;
 using SharedMeta.Test.Meta1;
+using SharedMeta.Transport.HttpPolling;
+using SharedMeta.Transport.SignalR;
 using Xunit;
 
 namespace SharedMeta.IntegrationTests;
@@ -176,5 +180,48 @@ public class TelemetryFlowTests
 
         Assert.Equal(new[] { MetaSessionEndReason.Superseded }, recorder.EndsOfSession(firstSession));
         await first.DisposeAsync();
+    }
+
+    private IMetaConnectionHandlerFactory HandlersWith(SessionRecorder recorder)
+        => _fixture.CreateHandlerFactory(telemetry: new SharedMetaTelemetry(
+            new FixedMonitor(new MetaTelemetryOptions()), new IMetaServerObserver[] { recorder }, null));
+
+    [Theory(Timeout = 30_000)]
+    [InlineData(MetaSessionEndReason.InactivityTimeout)]
+    [InlineData(MetaSessionEndReason.ServerClose)]
+    [InlineData(MetaSessionEndReason.TransportDrop)]
+    public async Task PollingSession_EndsWithTheCauseTheManagerKnows(MetaSessionEndReason expected)
+    {
+        var recorder = new SessionRecorder();
+        using var manager = new HttpPollingConnectionManager(HandlersWith(recorder), _fixture.LoggerFactory, TimeSpan.Zero);
+        var player = $"tel-end-p-{Guid.NewGuid():N}";
+        var state = manager.GetOrCreateConnection("conn-" + player, null)!;
+        Assert.True((await state.Handler.SessionConnectAsync(new SessionConnectRequest { PlayerId = player })).Success);
+
+        switch (expected)
+        {
+            case MetaSessionEndReason.InactivityTimeout: await Task.Delay(50); manager.CleanupInactive(null); break;
+            case MetaSessionEndReason.ServerClose: await manager.DisconnectAllAsync(); break;
+            default: await manager.RemoveConnectionAsync(state.ConnectionId); break;
+        }
+
+        await WaitUntil(() => recorder.EndsOf(player).Count > 0);
+        Assert.Equal(new[] { expected }, recorder.EndsOf(player));
+    }
+
+    [Fact(Timeout = 30_000)]
+    public async Task SignalRSession_OfAStoppingServer_EndsAsServerClose()
+    {
+        var recorder = new SessionRecorder();
+        var player = $"tel-end-h-{Guid.NewGuid():N}";
+        var host = await WireHost.StartAsync(_fixture, services: s => s.AddSingleton<IMetaConnectionHandlerFactory>(HandlersWith(recorder)));
+        using var connection = new SignalRConnection(host.BaseUrl + "/meta-hub");
+        await connection.ConnectAsync();
+        Assert.True((await connection.SessionConnectAsync(player)).Success);
+
+        await host.DisposeAsync();
+
+        await WaitUntil(() => recorder.EndsOf(player).Count > 0);
+        Assert.Equal(new[] { MetaSessionEndReason.ServerClose }, recorder.EndsOf(player));
     }
 }

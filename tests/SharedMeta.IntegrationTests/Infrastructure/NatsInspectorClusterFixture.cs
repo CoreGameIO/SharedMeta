@@ -29,7 +29,8 @@ public sealed class NatsFactAttribute : FactAttribute
 {
     public NatsFactAttribute()
     {
-        if (!NatsInspectorClusterFixture.NatsAvailable)
+        // Whoever names a server wants the tests to run: without it they fail.
+        if (!NatsInspectorClusterFixture.NatsAvailable && !NatsInspectorClusterFixture.NatsRequired)
             Skip = $"No NATS server at {NatsInspectorClusterFixture.NatsUrl} ({NatsInspectorClusterFixture.ProbeFailure}); set SHAREDMETA_TEST_NATS or run nats -js.";
     }
 }
@@ -42,6 +43,7 @@ public sealed class NatsInspectorClusterFixture : IAsyncLifetime
 {
     // 127.0.0.1, not localhost: with WSL mirrored networking a published port can hang on ::1.
     public static readonly string NatsUrl = Environment.GetEnvironmentVariable("SHAREDMETA_TEST_NATS") ?? "nats://127.0.0.1:4222";
+    internal static readonly bool NatsRequired = Environment.GetEnvironmentVariable("SHAREDMETA_TEST_NATS") != null;
     internal static string? ProbeFailure;
     public static readonly bool NatsAvailable = Probe(NatsUrl);
 
@@ -64,7 +66,11 @@ public sealed class NatsInspectorClusterFixture : IAsyncLifetime
 
     public async Task InitializeAsync()
     {
-        if (!NatsAvailable) return;
+        if (!NatsAvailable)
+        {
+            if (NatsRequired) throw new InvalidOperationException($"No NATS server at {NatsUrl}, which SHAREDMETA_TEST_NATS names: {ProbeFailure}");
+            return;
+        }
         var builder = new TestClusterBuilder { Options = { InitialSilosCount = 2 } };
         builder.AddSiloBuilderConfigurator<SiloConfigurator>();
         Cluster = builder.Build();

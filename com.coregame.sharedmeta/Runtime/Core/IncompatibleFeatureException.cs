@@ -68,8 +68,8 @@ namespace SharedMeta.Core
         /// <summary>
         /// Minimum config version (Major.Minor.Patch) the client must support to access the
         /// feature. Empty when the requirement isn't expressible as a config version
-        /// (e.g. a method with <c>BreakingSignature = true</c> needs the client to be on a
-        /// build that includes the new signature, not strictly a config version).
+        /// (e.g. a method whose <c>MinCompatibleVersion</c> was raised needs a newer client build,
+        /// not a config version).
         /// </summary>
         [Id(2), Key(2), MemoryPackOrder(2)] public string MinRequiredVersion { get; set; } = "";
 

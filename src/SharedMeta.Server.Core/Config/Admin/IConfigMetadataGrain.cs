@@ -8,7 +8,7 @@ namespace SharedMeta.Server.Core.Config.Admin
     /// <see cref="System.Type.FullName"/>). Lives alongside <see cref="IConfigRegistry"/>
     /// — registry stores bytes, this grain stores who/when/why/origin per published version.
     /// <para>
-    /// Wired automatically by <c>services.AddSharedMetaConfigAdmin()</c>. Admin tools read
+    /// Wired automatically by <c>services.ConfigureConfigs(...)</c>. Admin tools read
     /// through this grain (or via <see cref="IConfigAdminGrain"/>); the registry itself
     /// never sees the audit fields, so a project that doesn't want audit can skip
     /// the admin wiring and use <see cref="IConfigRegistry"/> directly.

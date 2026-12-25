@@ -453,6 +453,34 @@ public class AsyncOnlyConfigProvider<TConfig> : IMetaConfigProvider<TConfig> whe
             ? cached
             : throw new InvalidOperationException($"no cached config for {version}");
 
+    /// <summary>
+    /// Offered as the latest version until its first read, which fails: published with bytes that are
+    /// not the config, and not looked at by this silo yet. No read of it ever succeeds.
+    /// </summary>
+    public MetaConfigVersion? OfferUnreadable
+    {
+        get => _offerUnreadable;
+        set
+        {
+            if (value is { } version) _unreadable[version] = 0;
+            _offerUnreadable = value;
+        }
+    }
+
+    private MetaConfigVersion? _offerUnreadable;
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<MetaConfigVersion, byte> _unreadable = new();
+
+    public MetaConfigVersion ResolveForClient(string? clientAppVersion, MetaConfigVersionResolver? resolver)
+        => OfferUnreadable ?? new MetaConfigVersion(1, 0, 0);
+
     public Task<TConfig> GetConfigAsync(MetaConfigVersion version)
-        => Task.FromResult(_cache.GetOrAdd(version, _ => _create(Volatile.Read(ref _value))));
+    {
+        if (_unreadable.ContainsKey(version))
+        {
+            OfferUnreadable = null;
+            Interlocked.Increment(ref _generation);
+            throw new InvalidOperationException($"v{version} cannot be read");
+        }
+        return Task.FromResult(_cache.GetOrAdd(version, _ => _create(Volatile.Read(ref _value))));
+    }
 }

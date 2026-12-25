@@ -19,10 +19,8 @@ namespace SharedMeta.IntegrationTests;
 /// <para>
 /// Path 1 (sibling-style <c>GetI{Iface}Async()</c> from another [MetaServiceImpl], see
 /// <see cref="SharedMeta.Test.Meta1.StatelessConsumerService"/>) is exercised at compile time
-/// only here: its <c>#if SHAREDMETA_SERVER</c> branch only has a real body when the declaring
-/// assembly itself defines that symbol — the same constraint the existing multi-config sibling
-/// feature already has (see <c>SiblingExecutionTests.SiblingMultiConfig_SiblingSeesItsOwnTypedConfig</c>),
-/// so it isn't re-tested for real execution here.
+/// only here: it has a real body only when the declaring assembly references the server packages
+/// and defines <c>SHAREDMETA_SERVER</c>.
 /// </para>
 /// </summary>
 public class StatelessMetaServiceTests

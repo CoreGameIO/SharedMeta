@@ -81,7 +81,7 @@ namespace SharedMeta.Client.Network
         {
             // Here and not in the main thread's turn: it only takes CPU time.
             var body = request.Body == null ? null : Encoding.UTF8.GetBytes(JsonConvert.SerializeObject(request.Body, JsonSettings));
-            var json = await OnMainThread(() => PostAsync(request, body));
+            var json = await OnMainThread(() => PostAsync(request, body, ct));
             return JsonConvert.DeserializeObject<TResponse>(json, JsonSettings);
         }
 
@@ -99,13 +99,22 @@ namespace SharedMeta.Client.Network
             return sent.Task;
         }
 
-        private async Task<string> PostAsync(PollingRequest request, byte[]? body)
+        // Without it the server would hold the poll of a closed connection to its end.
+        private void AbortOnMainThread(UnityWebRequest web, Task done)
+        {
+            void Abort() { if (!done.IsCompleted) web.Abort(); }
+            if (_mainThread == null || SynchronizationContext.Current == _mainThread) Abort();
+            else _mainThread.Post(_ => Abort(), null);
+        }
+
+        private async Task<string> PostAsync(PollingRequest request, byte[]? body, CancellationToken ct)
         {
             // Asked for every request: the provider returns a currently valid token, and refreshes it
             // when the last one has expired.
             var token = _options.AccessTokenProvider != null
                 ? await _options.AccessTokenProvider()
                 : _options.AccessToken;
+            ct.ThrowIfCancellationRequested();
 
             using var web = new UnityWebRequest(_options.ServerUrl.TrimEnd('/') + request.Path, UnityWebRequest.kHttpVerbPOST)
             {
@@ -123,9 +132,11 @@ namespace SharedMeta.Client.Network
 
             var done = new TaskCompletionSource<bool>();
             web.SendWebRequest().completed += _ => done.TrySetResult(true);
-            await done.Task;
+            using (ct.Register(() => AbortOnMainThread(web, done.Task)))
+                await done.Task;
 
-            if (web.responseCode == 410) throw new GoneException();
+            ct.ThrowIfCancellationRequested();
+            if (IsGone((int)web.responseCode)) throw new GoneException();
             // For Unity a 401 is a ProtocolError, but its body can still be read.
             if (web.result != UnityWebRequest.Result.Success && !(request.AcceptsUnauthorized && web.responseCode == 401))
                 throw new System.IO.IOException($"HTTP {web.responseCode}: {web.error}");

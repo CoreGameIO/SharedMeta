@@ -1,3 +1,4 @@
+using System;
 using System.Threading.Tasks;
 using MemoryPack;
 using MessagePack;
@@ -5,6 +6,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Orleans;
 using Orleans.Runtime;
+using SharedMeta.Core;
 
 namespace SharedMeta.Server.Core.Grains
 {
@@ -36,10 +38,20 @@ namespace SharedMeta.Server.Core.Grains
 
         public async Task SetAsync(string version, string changedBy)
         {
+            // Read as an app version everywhere, so a suffix is fine; text that reads as no version
+            // would ask every config for 0.0.0.
+            if (!MetaConfigVersion.TryParseLenient(version, out _))
+                throw new ArgumentException($"'{version}' is not a client version (expected Major.Minor.Patch).", nameof(version));
+
             var prev = _state.State.Version;
+            var prevChangedBy = _state.State.ChangedBy;
             _state.State.Version = version;
             _state.State.ChangedBy = changedBy;
-            await _state.WriteStateAsync();
+            await _state.WriteOrUndoAsync(this, () =>
+            {
+                _state.State.Version = prev;
+                _state.State.ChangedBy = prevChangedBy;
+            });
             _logger.LogInformation(
                 "CurrentClientVersion: '{Prev}' → '{New}' by {By}",
                 prev ?? "(unset)", version, changedBy);

@@ -1,4 +1,7 @@
+using Orleans.Core.Internal;
+using Orleans.Runtime;
 using SharedMeta.Core;
+using SharedMeta.Core.Packets;
 using SharedMeta.Debug.InProcess;
 using SharedMeta.IntegrationTests.Infrastructure;
 using SharedMeta.Server.Core.Grains;
@@ -6,6 +9,7 @@ using SharedMeta.Test.Meta1;
 using SharedMeta.Test.Meta1.Client;
 using SharedMeta.Test.Server;
 using Xunit;
+using Ids = SharedMeta.Test.Meta1.Generated.GameMethodIds;
 
 namespace SharedMeta.IntegrationTests;
 
@@ -187,5 +191,52 @@ public class MigrationTests
             await client.ConnectAsync();
             Assert.Equal(3, await GetQueryApi(client, playerId).GetValueAsync());
         }
+    }
+
+    /// <summary>
+    /// The store failed at the migration. The entity is at the floor in memory by then, so the
+    /// administrator's second try finds nothing to migrate; it still has to be written.
+    /// </summary>
+    [Fact(Timeout = 60_000)]
+    public async Task ForceMigrateToFloor_RepeatedAfterAFailedWrite_StoresTheMigratedState()
+    {
+        var playerId = UniqueId("mig-force-fail-");
+        var grain = _fixture.GrainFactory.GetGrain<IEntityGrain<MigrationTestState>>(playerId);
+        Assert.Equal(1, await ValueAsync(grain, "1.0.0"));
+        var writes = CountingGrainStorage.WriteCount(grain.GetGrainId(), "entity");
+
+        CountingGrainStorage.FailWrites(grain.GetGrainId(), times: 1);
+        await Assert.ThrowsAnyAsync<Exception>(() => grain.ForceMigrateToFloorAsync("3.0.0"));
+        Assert.Equal(ForceMigrateOutcome.AlreadyAtFloor, await grain.ForceMigrateToFloorAsync("3.0.0"));
+
+        Assert.Equal(writes + 1, CountingGrainStorage.WriteCount(grain.GetGrainId(), "entity"));
+    }
+
+    /// <summary>Nobody tries again after the failed write: the entity writes itself when it is deactivated.</summary>
+    [Fact(Timeout = 60_000)]
+    public async Task ForceMigrateToFloor_WhoseWriteFailed_IsStoredOnDeactivation()
+    {
+        var playerId = UniqueId("mig-force-idle-");
+        var grain = _fixture.GrainFactory.GetGrain<IEntityGrain<MigrationTestState>>(playerId);
+        Assert.Equal(1, await ValueAsync(grain, "1.0.0"));
+
+        CountingGrainStorage.FailWrites(grain.GetGrainId(), times: 1);
+        await Assert.ThrowsAnyAsync<Exception>(() => grain.ForceMigrateToFloorAsync("3.0.0"));
+        await grain.Cast<IGrainManagementExtension>().DeactivateOnIdle();
+        await Task.Delay(200);
+
+        Assert.Equal(3, await ValueAsync(grain, "1.0.0"));
+    }
+
+    private async Task<int> ValueAsync(IEntityGrain<MigrationTestState> grain, string version)
+    {
+        var response = await grain.HandleQueryAsync(new RpcCall
+        {
+            MethodId = Ids.IMigrationTestService_GetValue_v0,
+            CallerId = grain.GetPrimaryKeyString(),
+            CallerClientVersion = version,
+        });
+        Assert.True(response.Success, response.Error);
+        return _fixture.Serializer.Unpack<int>(response.ResultBytes!);
     }
 }

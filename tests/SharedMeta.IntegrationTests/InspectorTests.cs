@@ -123,6 +123,69 @@ public class InspectorTests
         Assert.DoesNotContain(mermaid.Split('\n'), line => line.Contains("->>") && line.Split(':')[0].Contains('"'));
     }
 
+    /// <summary>To Mermaid a '#' begins a comment and a ';' ends the statement.</summary>
+    [Fact]
+    public void TimelineDiagram_KeepsWhatMermaidWouldCutOff()
+    {
+        var diagram = Inspector.TimelineMermaid("S:a#1", new[]
+        {
+            new MetaInspectorEvent { Kind = InspectorEventKinds.CallCompleted, CallKind = "rpc", CallerId = "p;1", Method = "Buy", EntitySequence = 12, SubOrder = 1 },
+        });
+        Assert.Contains("S:a#35;1", diagram);
+        Assert.Contains("player p#59;1", diagram);
+        Assert.Contains(": #35;12.1 Buy", diagram);
+    }
+
+    /// <summary>[MetaInit] has no name to match, so of the method rules only "*" can cover it.</summary>
+    [Theory(Timeout = 60_000)]
+    [InlineData(InspectorLevel.Off, InspectorLevel.Ids, true)]
+    [InlineData(InspectorLevel.Ids, InspectorLevel.Off, false)]
+    public async Task RuleForAllMethods_CoversInit(InspectorLevel level, InspectorLevel all, bool captured)
+    {
+        var entityId = $"insp_init_{Guid.NewGuid():N}";
+        await _fixture.ResetAsync(s => { s.Level = level; s.MethodLevels["*"] = all; s.MethodLevels["IForcePatchFixtureService.Bump"] = InspectorLevel.Ids; });
+        try
+        {
+            await using var client = new TestClientSetup(new InProcessServer(_fixture.CreateHandlerFactory()), $"init-{Guid.NewGuid():N}");
+            await client.ConnectAsync();
+            await client.CreateResolver().GetServiceAsync<CounterServiceApiClient>(entityId);
+            await Flush();
+
+            var events = Inspector.Timeline(Key<CounterState>(entityId), null, null, 0, includePayloads: false);
+            Assert.Equal(captured, events.Any(e => e.CallKind == "init"));
+        }
+        finally { await _fixture.ResetAsync(_ => { }); }
+    }
+
+    /// <summary>Half of a call is worse than none: its missing reply looks like a lost one.</summary>
+    [Fact(Timeout = 60_000)]
+    public async Task SampledCalls_AreKeptWhole()
+    {
+        var entityId = $"insp_sample_{Guid.NewGuid():N}";
+        await _fixture.ResetAsync(s => { s.Level = InspectorLevel.Ids; s.SampleRate = 0.5; });
+        try
+        {
+            var server = new InProcessServer(_fixture.CreateHandlerFactory());
+            await using var alice = new TestClientSetup(server, $"alice-{Guid.NewGuid():N}");
+            await using var bob = new TestClientSetup(server, $"bob-{Guid.NewGuid():N}");
+            await alice.ConnectAsync();
+            await bob.ConnectAsync();
+            var api = await alice.CreateResolver().GetServiceAsync<CounterServiceApiClient>(entityId);
+            await bob.CreateResolver().GetServiceAsync<CounterServiceApiClient>(entityId);
+            for (int i = 0; i < 60; i++) await api.AddValueAsync(1, 1);
+            await Flush();
+
+            var events = Inspector.Timeline(Key<CounterState>(entityId), null, null, 0, includePayloads: false);
+            List<string?> CallsOf(string kind) => events.Where(e => e.Kind == kind && (e.Method == "Add" || kind == InspectorEventKinds.BroadcastSent))
+                .Select(e => e.CallId).OrderBy(id => id, StringComparer.Ordinal).ToList();
+            var kept = CallsOf(InspectorEventKinds.CallCompleted);
+            Assert.InRange(kept.Count, 8, 52);
+            Assert.Equal(kept, CallsOf(InspectorEventKinds.ClientResponded));
+            Assert.Equal(kept, CallsOf(InspectorEventKinds.BroadcastSent));
+        }
+        finally { await _fixture.ResetAsync(_ => { }); }
+    }
+
     [Fact(Timeout = 60_000)]
     public async Task WatchedSender_AlsoCapturesWhatTheTargetDidForIt()
     {

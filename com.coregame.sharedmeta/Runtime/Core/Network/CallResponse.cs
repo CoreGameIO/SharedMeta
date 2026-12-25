@@ -62,9 +62,9 @@ namespace SharedMeta.Core.Network
         public List<ConfigVersionEntry>? ExecutedConfigVersions { get; set; }
 
         /// <summary>0.26.6+ Server-stamped <see cref="PayloadDebug"/> from <c>MetaOperation.Debug</c>.
-        /// Carries entity-seq info, and (when a method is annotated
+        /// When a method is annotated
         /// <c>[MetaMethod(DeepStateCheck = SnapshotTiming.X)]</c> and the server detected a CRC
-        /// mismatch) <see cref="PayloadDebug.DesyncStateBytes"/> + <see cref="PayloadDebug.DesyncTiming"/>.
+        /// mismatch: <see cref="PayloadDebug.DesyncStateBytes"/> + <see cref="PayloadDebug.DesyncTiming"/>.
         /// </summary>
         public PayloadDebug? Debug { get; set; }
 
@@ -129,9 +129,9 @@ namespace SharedMeta.Core.Network
         public List<ConfigVersionEntry>? ExecutedConfigVersions { get; set; }
 
         /// <summary>0.26.6+ Server-stamped <see cref="PayloadDebug"/> from <c>MetaOperation.Debug</c>.
-        /// Carries entity-seq info, and (when a method is annotated
+        /// When a method is annotated
         /// <c>[MetaMethod(DeepStateCheck = SnapshotTiming.X)]</c> and the server detected a CRC
-        /// mismatch) <see cref="PayloadDebug.DesyncStateBytes"/> + <see cref="PayloadDebug.DesyncTiming"/>.
+        /// mismatch: <see cref="PayloadDebug.DesyncStateBytes"/> + <see cref="PayloadDebug.DesyncTiming"/>.
         /// </summary>
         public PayloadDebug? Debug { get; set; }
 
@@ -202,7 +202,7 @@ namespace SharedMeta.Core.Network
 
         /// <summary>
         /// 0.26.6+ Server-stamped <see cref="PayloadDebug"/> from <c>MetaOperation.Debug</c>.
-        /// Carries <see cref="PayloadDebug.Info"/> (e.g. <c>"seq=N"</c>) plus, when a method
+        /// When a method
         /// is annotated <c>[MetaMethod(DeepStateCheck = SnapshotTiming.X)]</c> and the server
         /// detected a CRC mismatch, <see cref="PayloadDebug.DesyncStateBytes"/> +
         /// <see cref="PayloadDebug.DesyncTiming"/>.

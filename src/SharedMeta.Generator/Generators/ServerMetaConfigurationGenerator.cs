@@ -15,7 +15,10 @@ namespace SharedMeta.Generator.Generators
         public string InterfaceFullName { get; set; } = "";
         public string ImplClassName { get; set; } = "";
         public string ImplClassFullName { get; set; } = "";
+        /// <summary>Name for generated classes: the short one, or one made of the full name when it is not unique.</summary>
         public string StateTypeName { get; set; } = "";
+        /// <summary>Several states have this short name, so it finds none of them.</summary>
+        public bool SharesStateTypeName { get; set; }
         public string StateTypeFullName { get; set; } = "";
         public string Namespace { get; set; } = "";
         /// <summary>Namespace of the service interface — where its <c>{Base}ServerApi</c> is emitted.</summary>
@@ -29,7 +32,11 @@ namespace SharedMeta.Generator.Generators
         public List<string> ServerDependencies { get; set; } = new();
         public List<MethodSignatureInfo> MethodSignatures { get; set; } = new();
         public int AccessPolicy { get; set; } // 0=Open, 1=Authorized, 2=OwnerOnly
-        public bool HasIsAuthorizedMethod { get; set; }
+        /// <summary>
+        /// The type that declares the impl's usable <c>IsAuthorized(string)</c> — the impl itself or
+        /// a base class. Null when there is none.
+        /// </summary>
+        public string? IsAuthorizedDeclaredIn { get; set; }
         public string? MetaInitMethodName { get; set; }
         /// <summary>
         /// Number of parameters on the <c>[MetaInit]</c> method.
@@ -213,14 +220,7 @@ namespace SharedMeta.Generator.Generators
                 }
             }
 
-            // Check if impl class has IsAuthorized(string) method (for Authorized policy)
-            info.HasIsAuthorizedMethod = symbol.GetMembers()
-                .OfType<IMethodSymbol>()
-                .Any(m => m.Name == "IsAuthorized"
-                       && m.Parameters.Length == 1
-                       && m.Parameters[0].Type.SpecialType == SpecialType.System_String
-                       && (m.ReturnType.SpecialType == SpecialType.System_Boolean
-                           || m.ReturnType.ToDisplayString() == "bool"));
+            info.IsAuthorizedDeclaredIn = FindIsAuthorized(symbol)?.ContainingType.ToDisplayString();
 
             // [MetaInit]: one per service, Task<int> Init(int version) or Init(int version, int target).
             // Anything else would surface as a raw compile error inside the generated provider.
@@ -383,15 +383,7 @@ namespace SharedMeta.Generator.Generators
                 var metaMethodAttr = member.GetAttributes().FirstOrDefault(a =>
                     a.AttributeClass?.ToDisplayString() == "SharedMeta.Core.MetaMethodAttribute");
 
-                var methodAlias = member.Name;
-                if (metaMethodAttr != null)
-                {
-                    var aliasArg = metaMethodAttr.NamedArguments.FirstOrDefault(a => a.Key == "Alias");
-                    if (!aliasArg.Value.IsNull && aliasArg.Value.Value is string alias && !string.IsNullOrEmpty(alias))
-                    {
-                        methodAlias = alias;
-                    }
-                }
+                var methodAlias = MetaMethodFacts.Alias(metaMethodAttr, member.Name);
 
                 // Read Query, Signal (both new Mode-based and legacy bool forms) and OpenAccess.
                 // Canonical form is Mode = ExecutionMode.Query | Signal; legacy bools are kept for
@@ -403,21 +395,12 @@ namespace SharedMeta.Generator.Generators
                 string? declaredMode = null;
                 if (metaMethodAttr != null)
                 {
-                    // Legacy bool form.
-                    var queryArg = metaMethodAttr.NamedArguments.FirstOrDefault(a => a.Key == "Query");
-                    bool legacyQuery = !queryArg.Value.IsNull && queryArg.Value.Value is true;
-
-                    var signalArg = metaMethodAttr.NamedArguments.FirstOrDefault(a => a.Key == "Signal");
-                    bool legacySignal = !signalArg.Value.IsNull && signalArg.Value.Value is true;
-
-                    // Canonical Mode form, read by enum member name.
-                    declaredMode = SharedMeta.Generator.Utilities.MetaMethodFacts.ModeName(metaMethodAttr);
+                    // The same reading as the server signature's: the two decide together which
+                    // channel a client may call the method through.
+                    declaredMode = MetaMethodFacts.DeclaredModeName(metaMethodAttr);
                     isLocalQuery = declaredMode == "LocalQuery";
-                    bool modeIsQuery = declaredMode == "Query";
-                    bool modeIsSignal = declaredMode == "Signal";
-
-                    isQuery = legacyQuery || modeIsQuery;
-                    isSignal = legacySignal || modeIsSignal;
+                    isQuery = declaredMode == "Query";
+                    isSignal = declaredMode == "Signal";
 
                     var openAccessArg = metaMethodAttr.NamedArguments.FirstOrDefault(a => a.Key == "OpenAccess");
                     isOpenAccess = !openAccessArg.Value.IsNull && openAccessArg.Value.Value is true;
@@ -425,24 +408,14 @@ namespace SharedMeta.Generator.Generators
 
                 // GenerateClientApi defaults to true; only false explicitly opts out of client RPC.
                 bool generateClientApi = true;
-                int methodVersion = 0;
+                // Must match the GameMethodIds constant names, I{Svc}_{Alias}_v{Version}.
+                int methodVersion = MetaMethodFacts.Version(metaMethodAttr);
                 if (metaMethodAttr != null)
                 {
                     var genApiArg = metaMethodAttr.NamedArguments.FirstOrDefault(a => a.Key == "GenerateClientApi");
                     if (!genApiArg.Value.IsNull && genApiArg.Value.Value is false)
                         generateClientApi = false;
-
-                    // [MetaMethod(Version = N)] — must match what GameServiceDiscoveryGenerator
-                    // bakes into the GameMethodIds constant name (I{Svc}_{Alias}_v{Version}).
-                    // Omitting it left Version=0 here, so DispatchCall / signal / migration switches
-                    // emitted "_v0" constants that don't exist once a method declares Version != 0.
-                    var versionArg = metaMethodAttr.NamedArguments.FirstOrDefault(a => a.Key == "Version");
-                    if (!versionArg.Value.IsNull && versionArg.Value.Value is int v)
-                        methodVersion = v;
                 }
-
-                var signatureString = SignatureHashGenerator.BuildSignatureString(info.InterfaceName, methodAlias, member);
-                var signatureHash = SignatureHashGenerator.ComputeFnv1aHash(signatureString);
 
                 // Per-method migration policy:
                 //   [NoMigrate]            → SkipMigration = true
@@ -463,8 +436,6 @@ namespace SharedMeta.Generator.Generators
                     ServiceName = info.InterfaceName,
                     MethodAlias = methodAlias,
                     Version = methodVersion,
-                    SignatureString = signatureString,
-                    SignatureHash = signatureHash,
                     IsQuery = isQuery,
                     IsOpenAccess = isOpenAccess,
                     IsSignal = isSignal,
@@ -482,10 +453,71 @@ namespace SharedMeta.Generator.Generators
         }
 
         /// <summary>
-        /// Emit one <c>#error</c> directive per misconfigured impl class. Called from both output
-        /// paths (with and without the <c>#if SHAREDMETA_SERVER</c> wrapper) so the diagnostic is
-        /// always visible regardless of how the generator runs.
-        /// Directives are placed before any <c>using</c> / <c>namespace</c> / <c>#if</c> so Roslyn
+        /// <c>public bool IsAuthorized(string)</c> as the generated access check calls it: on an
+        /// instance of the impl, so an inherited one counts.
+        /// </summary>
+        private static IMethodSymbol? FindIsAuthorized(INamedTypeSymbol impl)
+        {
+            for (INamedTypeSymbol? type = impl; type != null; type = type.BaseType)
+            {
+                var method = type.GetMembers("IsAuthorized").OfType<IMethodSymbol>().FirstOrDefault(m =>
+                    m.DeclaredAccessibility == Accessibility.Public && !m.IsStatic && !m.IsGenericMethod
+                    && m.Parameters.Length == 1
+                    && m.Parameters[0].Type.SpecialType == SpecialType.System_String
+                    && m.Parameters[0].RefKind == RefKind.None
+                    && m.ReturnType.SpecialType == SpecialType.System_Boolean);
+                if (method != null) return method;
+            }
+            return null;
+        }
+
+        /// <summary>
+        /// An <c>Authorized</c> state is closed to everybody without <c>IsAuthorized</c>, and only one
+        /// is asked: a second, stricter rule would silently not apply. Checked where all services of
+        /// the state are visible, in the server project.
+        /// </summary>
+        private static void EmitAuthorizationErrors(StringBuilder sb, Dictionary<string, List<ServiceImplInfo>> byStateType)
+        {
+            foreach (var state in byStateType)
+            {
+                if (state.Value.Max(s => s.AccessPolicy) != AuthorizedPolicy) continue;
+
+                var rules = state.Value.Where(s => s.IsAuthorizedDeclaredIn != null)
+                    .GroupBy(s => s.IsAuthorizedDeclaredIn)
+                    .Select(g => g.First())
+                    .ToList();
+                if (rules.Count == 0)
+                {
+                    var impls = string.Join(", ", state.Value.Select(s => $"'{s.ImplClassFullName}'"));
+                    sb.AppendLine($"#error SharedMeta: '{state.Key}' has AccessPolicy = EntityAccessPolicy.Authorized, but no service of the state defines 'public bool IsAuthorized(string playerId)', so nobody could subscribe. Define it in one of {impls}.");
+                }
+                else if (rules.Count > 1)
+                {
+                    var impls = string.Join(", ", rules.Select(s => $"'{s.ImplClassFullName}'"));
+                    sb.AppendLine($"#error SharedMeta: '{state.Key}' has AccessPolicy = EntityAccessPolicy.Authorized and several different IsAuthorized methods ({impls}). Access is decided once per state, so only one of them would be asked. Keep one.");
+                }
+            }
+        }
+
+        private const int AuthorizedPolicy = 1;
+
+        /// <summary>
+        /// A file with an <c>#error</c> for an impl class whose attributes contradict each other, or
+        /// null. For the project that declares the class, which need not be the server project.
+        /// </summary>
+        public static string? DeclarationError(INamedTypeSymbol impl, Compilation compilation)
+        {
+            var info = Analyze(impl, compilation);
+            if (info is not { HasInvalidServerMetaServiceCombo: true }) return null;
+            var sb = new StringBuilder();
+            sb.AppendLine("// <auto-generated/>");
+            EmitServerMetaServiceComboErrors(sb, new List<ServiceImplInfo> { info });
+            return sb.ToString();
+        }
+
+        /// <summary>
+        /// Emit one <c>#error</c> directive per misconfigured impl class.
+        /// Directives are placed before any <c>using</c> / <c>namespace</c> so Roslyn
         /// surfaces them reliably as CS1029 with the author's message, naming both the impl class
         /// and the interface that carries the conflicting attributes.
         /// </summary>
@@ -500,7 +532,6 @@ namespace SharedMeta.Generator.Generators
 
         /// <summary>
         /// Generate all server-side configuration code for Server projects.
-        /// This version does NOT use #if SHAREDMETA_SERVER since it runs directly in the Server project.
         /// </summary>
         /// <param name="discoveryNamespaces">Namespaces of the GameServiceDiscoveryBase of every service
         /// assembly (an interface namespace, not an impl's); their server signatures are merged.
@@ -525,6 +556,19 @@ namespace SharedMeta.Generator.Generators
                 .GroupBy(s => s.StateTypeFullName)
                 .ToDictionary(g => g.Key, g => g.ToList());
 
+            var classNames = new HashSet<string>(byStateType.Values.Select(s => s[0].StateTypeName));
+            foreach (var sameName in byStateType.Values.GroupBy(s => s[0].StateTypeName).Where(g => g.Count() > 1).ToList())
+                foreach (var state in sameName.OrderBy(s => s[0].StateTypeFullName, System.StringComparer.Ordinal))
+                {
+                    var unique = state[0].StateTypeFullName.Replace("global::", "").Replace('.', '_');
+                    while (!classNames.Add(unique)) unique += "_";
+                    foreach (var service in state)
+                    {
+                        service.StateTypeName = unique;
+                        service.SharesStateTypeName = true;
+                    }
+                }
+
             // Collect all unique server dependencies
             var allServerDeps = services
                 .SelectMany(s => s.ServerDependencies)
@@ -535,6 +579,7 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("// <auto-generated/>");
             sb.AppendLine("// Server-side meta configuration - generated directly in Server project.");
             EmitServerMetaServiceComboErrors(sb, invalidServices);
+            EmitAuthorizationErrors(sb, byStateType);
             sb.AppendLine("#nullable enable");
             sb.AppendLine("using System;");
             sb.AppendLine("using System.Collections.Generic;");
@@ -601,107 +646,6 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine();
 
             sb.AppendLine("}");
-            return sb.ToString();
-        }
-
-        /// <summary>
-        /// Generate all server-side configuration code.
-        /// Uses #if SHAREDMETA_SERVER wrapper (legacy mode for Shared project generation).
-        /// </summary>
-        public static string? Generate(string rootNamespace, IEnumerable<ServiceImplInfo> serviceImpls, bool hasOrleansConfig = true,
-            IReadOnlyList<string>? discoveryNamespaces = null, IReadOnlyList<string>? statelessConfigTypes = null)
-        {
-            var allServices = serviceImpls.Where(s => s != null).ToList();
-            if (allServices.Count == 0) return null;
-            var stateless = statelessConfigTypes ?? System.Array.Empty<string>();
-
-            // Misconfigured entries are surfaced as #error directives at file top and excluded
-            // from the rest of the generation (see GenerateForServerProject for the matching split).
-            var invalidServices = allServices.Where(s => s.HasInvalidServerMetaServiceCombo).ToList();
-            var services = allServices.Where(s => !s.HasInvalidServerMetaServiceCombo).ToList();
-
-            // Group by state type
-            var byStateType = services
-                .GroupBy(s => s.StateTypeFullName)
-                .ToDictionary(g => g.Key, g => g.ToList());
-
-            // Collect all unique server dependencies
-            var allServerDeps = services
-                .SelectMany(s => s.ServerDependencies)
-                .Distinct()
-                .ToList();
-
-            var sb = new StringBuilder();
-            sb.AppendLine("// <auto-generated/>");
-            sb.AppendLine("// Server-side meta configuration - only compiled when SHAREDMETA_SERVER is defined.");
-            sb.AppendLine("// Add <DefineConstants>SHAREDMETA_SERVER</DefineConstants> to your server project.");
-            EmitServerMetaServiceComboErrors(sb, invalidServices);
-            sb.AppendLine("#if SHAREDMETA_SERVER");
-            sb.AppendLine("#nullable enable");
-            sb.AppendLine("using System;");
-            sb.AppendLine("using System.Collections.Generic;");
-            sb.AppendLine("using System.Linq;");
-            sb.AppendLine("using System.Threading.Tasks;");
-            sb.AppendLine("using Microsoft.Extensions.DependencyInjection;");
-            sb.AppendLine("using SharedMeta.Core;");
-            sb.AppendLine("using SharedMeta.Core.Transport;");
-            sb.AppendLine("using SharedMeta.Server;");
-            sb.AppendLine("using SharedMeta.Server.Core;");
-            sb.AppendLine("using SharedMeta.Server.Core.Grains;");
-            sb.AppendLine();
-
-            // Collect all unique namespaces
-            // Interfaces, dispatchers ({iface ns}.Server) and impls are referenced by short name.
-            var namespaces = services
-                .SelectMany(s => new[] { s.Namespace, s.InterfaceNamespace })
-                .Distinct()
-                .OrderBy(n => n)
-                .ToList();
-            foreach (var ns in namespaces)
-            {
-                sb.AppendLine($"using {ns};");
-            }
-            // Add Server namespace for dispatchers
-            foreach (var ns in namespaces.Where(n => !n.EndsWith(".Server")))
-            {
-                sb.AppendLine($"using {ns}.Server;");
-            }
-
-            sb.AppendLine();
-            sb.AppendLine($"namespace {rootNamespace}.Server");
-            sb.AppendLine("{");
-
-            // MetaProvider for each state type
-            foreach (var kvp in byStateType)
-            {
-                GenerateMetaProvider(sb, kvp.Key, kvp.Value, allServerDeps);
-                sb.AppendLine();
-                GenerateMetaProviderFactory(sb, kvp.Key, kvp.Value.First().StateTypeName);
-                sb.AppendLine();
-            }
-
-            // 3. Generate EntityGrainResolver
-            GenerateEntityGrainResolver(sb, byStateType);
-            sb.AppendLine();
-
-            // 3b. Generate ConfigDownloadUrlResolver
-            GenerateConfigDownloadUrlResolver(sb, byStateType, stateless);
-            sb.AppendLine();
-
-            // 3c. Generate IConfigByteSource (0.26.2+): non-generic byte source paired with
-            //     app.MapMetaConfigDownload() (no generic) — auto-routes by config type name.
-            GenerateConfigByteSource(sb, byStateType, stateless);
-            sb.AppendLine();
-
-            // 3d. Generate the [MetaServiceContract] → service binding, when any service has one
-            GenerateContractApis(sb, services);
-
-            // 4. Generate ConfigureMeta extension method
-            GenerateConfigureMetaExtension(sb, byStateType, allServerDeps, DiscoveryOrRoot(discoveryNamespaces, rootNamespace), hasOrleansConfig, false, stateless);
-            sb.AppendLine();
-
-            sb.AppendLine("}");
-            sb.AppendLine("#endif // SHAREDMETA_SERVER");
             return sb.ToString();
         }
 
@@ -913,9 +857,7 @@ namespace SharedMeta.Generator.Generators
                 // discarded silently: the field stayed null, GetCachedServiceConfigVersionsForClient
                 // skipped it and returned default(0,0,0) for that slot with no visible error anywhere
                 // — a config-version resolution failure that looked identical to a legitimate
-                // unmatched [MetaConfigVersion] rule. Logging here (Logger is set at
-                // MetaProviderBase.cs:163, before OnInitialize() runs at line 190) surfaces the
-                // real cause instead.
+                // unmatched [MetaConfigVersion] rule. Logging here surfaces the real cause instead.
                 foreach (var sec in secondaryProviders)
                 {
                     sb.AppendLine($"                try {{ _configProvider_{sec.Ident} = ServiceResolver(typeof(SharedMeta.Server.Core.IMetaConfigProvider<{sec.ConfigType}>)) as SharedMeta.Server.Core.IMetaConfigProvider<{sec.ConfigType}>; }}");
@@ -1175,7 +1117,7 @@ namespace SharedMeta.Generator.Generators
             foreach (var service in services)
             {
                 var baseName = GetBaseName(service.InterfaceName);
-                // Queries route through DispatchCall (MetaProviderBase.HandleQueryAsync calls
+                // Queries route through DispatchCall (MetaProviderBase.RunQueryAsync calls
                 // DispatchCall(call.MethodId, ...)), so they must have cases here. Signals are
                 // routed by the separate {Service}SignalDispatcher (see DispatchSignal override)
                 // and stay out of the main DispatchCall switch. LocalQuery methods never reach the
@@ -1211,9 +1153,9 @@ namespace SharedMeta.Generator.Generators
                 sb.AppendLine();
 
                 // For Authorized: generate CheckAccessAsync that calls service.IsAuthorized(playerId)
-                if (maxPolicy == 1) // Authorized
+                if (maxPolicy == AuthorizedPolicy)
                 {
-                    var authService = services.FirstOrDefault(s => s.HasIsAuthorizedMethod);
+                    var authService = services.FirstOrDefault(s => s.IsAuthorizedDeclaredIn != null);
                     if (authService != null)
                     {
                         var authBaseName = GetBaseName(authService.InterfaceName);
@@ -1234,7 +1176,6 @@ namespace SharedMeta.Generator.Generators
                 }
             }
 
-            // CreatePatchWrapper override for ServerPatch mode
             sb.AppendLine();
             sb.AppendLine("        protected override object? CreatePatchWrapper(SharedMeta.Core.Patch.PatchNode root)");
             sb.AppendLine("        {");
@@ -1319,10 +1260,10 @@ namespace SharedMeta.Generator.Generators
                 sb.AppendLine();
             }
 
-            // HandleQueryAsync override — emitted only when at least one query method exists.
-            // Inline-validates: (1) is-a-query-method, (2) access-policy ladder (only when
-            // AccessPolicy != Open). The GenerateClientApi=false gate per query method lives
-            // inside the per-case dispatcher switch and is reached after delegation to base.
+            // HandleQueryAsync override — emitted only when at least one query method exists; the
+            // base refuses every call. Inline-validates: (1) is-a-query-method, (2) access-policy
+            // ladder (only when AccessPolicy != Open). The GenerateClientApi=false gate per query
+            // method lives inside the per-case dispatcher switch.
             if (allQueryMethods.Count > 0)
             {
                 sb.AppendLine("        public override async System.Threading.Tasks.ValueTask<QueryCallResponse> HandleQueryAsync(RpcCall call)");
@@ -1381,7 +1322,7 @@ namespace SharedMeta.Generator.Generators
                     sb.AppendLine();
                 }
 
-                sb.AppendLine("            return await base.HandleQueryAsync(call);");
+                sb.AppendLine("            return await RunQueryAsync(call, fromEntity: false);");
                 sb.AppendLine("        }");
                 sb.AppendLine();
 
@@ -2363,7 +2304,7 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("                {");
             sb.AppendLine("                    var opts = sp.GetService<SharedMeta.Server.Core.Transport.MetaTransportOptions>();");
             sb.AppendLine("                    var grainFactory = sp.GetService<Orleans.IGrainFactory>();");
-            sb.AppendLine("                    return new SharedMeta.Server.Core.Transport.ClientVersionPolicy(opts?.ServerVersion, opts?.MinClientVersion, opts?.MaxClientVersion, grainFactory);");
+            sb.AppendLine("                    return new SharedMeta.Server.Core.Transport.ClientVersionPolicy(opts?.ServerVersion, opts?.MinClientVersion, opts?.MaxClientVersion, grainFactory, sp.GetService<Microsoft.Extensions.Logging.ILogger<SharedMeta.Server.Core.Transport.ClientVersionPolicy>>());");
             sb.AppendLine("                });");
             sb.AppendLine("            }");
             sb.AppendLine();
@@ -2444,8 +2385,10 @@ namespace SharedMeta.Generator.Generators
             foreach (var kvp in byStateType)
             {
                 var stateTypeFullName = kvp.Key;
-                var stateTypeName = kvp.Value.First().StateTypeName;
-                sb.AppendLine($"                \"{stateTypeName}\" or \"{stateTypeFullName}\"");
+                var state = kvp.Value.First();
+                sb.AppendLine(state.SharesStateTypeName
+                    ? $"                \"{stateTypeFullName}\""
+                    : $"                \"{state.StateTypeName}\" or \"{stateTypeFullName}\"");
                 sb.AppendLine($"                    => grainFactory.GetGrain<IEntityGrain<{stateTypeFullName}>>(entityId),");
             }
 

@@ -24,7 +24,7 @@ public enum PersistenceMode
 /// <summary>
 /// Configuration for EntityGrain persistence behavior.
 /// Methods marked with [MetaMethod(ForcePersist = true)] always persist regardless of this policy.
-/// Subscribe/Unsubscribe, errors, and deactivation always persist regardless of this policy.
+/// So does deactivation. Subscribing and unsubscribing write the record of subscribers, not the state.
 /// </summary>
 public class PersistencePolicy
 {
