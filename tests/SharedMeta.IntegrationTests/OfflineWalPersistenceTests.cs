@@ -239,7 +239,8 @@ public class OfflineWalStorageTests : IDisposable
         storage.AppendWalEntry("p", Entry(1));
         storage.LoadWalEntries("p");
         var (journal, _) = NewJournal(storage, () => "p");
-        using (new FileStream(WalFile(), FileMode.Open, FileAccess.Read, FileShare.Delete))
+        // Only None keeps readers out on Linux too: any other value takes a shared lock there.
+        using (new FileStream(WalFile(), FileMode.Open, FileAccess.Read, FileShare.None))
         {
             Assert.ThrowsAny<IOException>(() => journal.Load(default!));
             Assert.Empty(journal.ReadUnsent("p"));
@@ -817,7 +818,7 @@ public class OfflineWalPersistenceTests : IDisposable
             // but the response is dropped before reaching client1 -> WAL still holds CallCounter=1.
             conn1.SwallowRpcRepliesAfterServerExecution = true;
             await api1.RecordProgressAsync(42);
-            await WaitUntilAsync(async () => (await ReadBaseStateAsync(entityId)).CompletedBuilds == 42);
+            await WaitForBaseStateAsync(entityId, state => state.CompletedBuilds == 42);
 
             // WAL still has entry #1 because client1 never got the reply.
             Assert.Single(storage1.LoadWalEntries(playerId));
@@ -1447,7 +1448,7 @@ public class OfflineWalPersistenceTests : IDisposable
         Assert.Single(storage.LoadWalEntries(playerId));
         conn.NetworkAvailable = true;
         Assert.True(await client.TryReconnectNowAsync());
-        await WaitUntilAsync(async () => (await ReadBaseStateAsync(entityId)).EventLog.SequenceEqual(new[] { "prog:5", "prog:9" }));
+        await WaitForBaseStateAsync(entityId, state => state.EventLog.SequenceEqual(new[] { "prog:5", "prog:9" }));
     }
 
     // Asked for by the game itself, resending works without offline play, as before.
@@ -2669,10 +2670,20 @@ public class OfflineWalPersistenceTests : IDisposable
 
     private async Task<OfflineBaseState> ReadBaseStateAsync(string entityId)
     {
-        var bytes = await _fixture.GrainFactory.GetGrain<IEntityGrain<OfflineBaseState>>(entityId).GetEntityStateAsync();
-        Assert.NotNull(bytes);
-        return _fixture.Serializer.Unpack<OfflineBaseState>(bytes!)!;
+        var state = await TryReadBaseStateAsync(entityId);
+        Assert.NotNull(state);
+        return state!;
     }
+
+    // Null until the first call has changed the entity.
+    private async Task<OfflineBaseState?> TryReadBaseStateAsync(string entityId)
+    {
+        var bytes = await _fixture.GrainFactory.GetGrain<IEntityGrain<OfflineBaseState>>(entityId).GetEntityStateAsync();
+        return bytes == null ? null : _fixture.Serializer.Unpack<OfflineBaseState>(bytes);
+    }
+
+    private Task WaitForBaseStateAsync(string entityId, Func<OfflineBaseState, bool> condition)
+        => WaitUntilAsync(async () => await TryReadBaseStateAsync(entityId) is { } state && condition(state));
 
     private static async Task WaitUntilAsync(Func<bool> predicate, int timeoutMs = 5000)
     {
