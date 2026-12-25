@@ -360,11 +360,24 @@ public class TestServiceConfigMigrationConfigProvider : IMetaConfigProvider<Serv
     public static readonly MetaConfigVersion[] Published =
         { new(0, 5, 0), new(1, 0, 0), new(1, 3, 0), new(2, 0, 0) };
 
-    public ServiceConfigMigrationConfig GetConfig(MetaConfigVersion version) => new ServiceConfigMigrationConfig
-    {
-        Major = version.Major,
-        Minor = version.Minor,
-    };
+    /// <summary>Branch that has been unpublished: resolving a client to it fails, as in the registry-backed provider.</summary>
+    public static (int Major, int Minor)? Unpublished;
+
+    /// <summary>Version that still resolves but is gone, as for a rule that names an exact patch.</summary>
+    public static MetaConfigVersion? Missing;
+
+    public MetaConfigVersion ResolveLatestMatching(int major, int minor)
+        => Unpublished == (major, minor)
+            ? throw new InvalidOperationException($"no published version in branch {major}.{minor}")
+            : new MetaConfigVersion(major, minor, 0);
+
+    public ServiceConfigMigrationConfig GetConfig(MetaConfigVersion version) => version == Missing
+        ? throw new InvalidOperationException($"version {version} is not published")
+        : new ServiceConfigMigrationConfig
+        {
+            Major = version.Major,
+            Minor = version.Minor,
+        };
 
     public bool TryResolveLatestBelow(MetaConfigVersion bound, out MetaConfigVersion version)
     {

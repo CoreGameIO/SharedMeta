@@ -52,6 +52,13 @@ public partial class EntityGrainState<TState> where TState : class, ISharedState
 public partial class EntitySubscribersState
 {
     [Id(0), Key(0), MemoryPackOrder(0)] public Dictionary<string, PersistedSubscriberInfo> Subscribers { get; set; } = new();
+
+    /// <summary>
+    /// App version of the subscriber who left last. While nobody is subscribed, a call that names no
+    /// version runs under it, so the server does not migrate the entity of an offline player past
+    /// what their build reads. Null when nobody has left yet, and on records from before the field.
+    /// </summary>
+    [Id(1), Key(1), MemoryPackOrder(1)] public string? LastSubscriberVersion { get; set; }
 }
 
 /// <summary>

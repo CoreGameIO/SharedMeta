@@ -858,7 +858,7 @@ public partial class Clan : ISharedState { … }
 
 The pin is *runtime grain state*, not persisted. The last subscriber leaving (or deactivation) drops it; the next first-subscriber re-establishes from scratch (Shared session "next day" naturally picks up newer configs and migrates state forward via `[MetaStateVersion]`).
 
-**Cold calls into a Private entity** (no pin) resolve under the caller's version; a server-originated one under the owner's, else `IConfigVersionResolver.CurrentClientVersion`; with none available the call fails naming the missing resolver.
+**Cold calls into a Private or Shared entity** (no pin) resolve under the caller's version; a server-originated one under the owner's (of the player who left last, kept in the subscriber record; skipped when that build could not subscribe any more), else `IConfigVersionResolver.CurrentClientVersion`; with none available the call fails naming the missing resolver.
 
 **Admin force-migrate (0.21.0+):** drop support for an old config branch by sweeping entity IDs (from your player DB / storage) and calling `entityGrain.ForceMigrateToFloorAsync("3.0.0")` on each. Runs the full `[MetaStateVersion]` migration ladder up to the floor's required schema, every step under the floor version's configs, and persists; returns `ForceMigrateOutcome`. An entity with live subscribers is skipped (`SkippedActiveSubscribers`) — retry later, or pass `evenWithSubscribers: true` when the old schema must not stay live (an exploit): their subscriptions are then revoked, and each client re-subscribes — getting the migrated state with the new schema's configs, or a refusal when a `Breaking` step excludes its version.
 

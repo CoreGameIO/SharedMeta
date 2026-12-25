@@ -146,18 +146,15 @@ namespace SharedMeta.Server.Core.Grains
             _logger.EntityGrainActivated(typeof(TState).Name, _entityId);
             MetricEvents.Grain.Activated(typeof(TState).Name);
 
-            var subscribers = Subscribers;
-            _logger.EntityStateLoaded(typeof(TState).Name, _entityId, subscribers.Count, state.EntitySequenceNumber);
+            _logger.EntityStateLoaded(typeof(TState).Name, _entityId, Subscribers.Count, state.EntitySequenceNumber);
 
             // Prune expired subscribers. LastActiveUtc is refreshed on graceful deactivation, so this
             // removes entries left behind by a crash, not live subscribers of an idle entity.
             var cutoff = DateTime.UtcNow - _options.SubscriberTtl;
-            var expired = subscribers.Where(kv => kv.Value.LastActiveUtc < cutoff).Select(kv => kv.Key).ToList();
+            var expired = Subscribers.Where(kv => kv.Value.LastActiveUtc < cutoff).Select(kv => kv.Key).ToList();
             if (expired.Count > 0)
             {
-                foreach (var playerId in expired)
-                    subscribers.Remove(playerId);
-
+                RemoveSubscriberRecords(expired);
                 _logger.ExpiredSubscribersPruned(_entityId, expired.Count);
                 await WriteSubscribersAsync();
             }
@@ -222,6 +219,7 @@ namespace SharedMeta.Server.Core.Grains
         private async Task RestoreSubscribersAsync()
         {
             var dropped = false;
+            var lowestVersion = LowestSubscriberVersion();
             foreach (var (playerId, subscriber) in Subscribers.ToList())
             {
                 try
@@ -245,7 +243,10 @@ namespace SharedMeta.Server.Core.Grains
                     _logger.LogWarning(ex, "[EntityGrain] Dropped persisted subscriber {PlayerId} of {EntityId}: its config could not be resolved", playerId, _entityId);
                 }
             }
-            if (dropped) await WriteSubscribersAsync();
+            if (!dropped) return;
+            // Dropped one by one, only the last of them would be remembered.
+            if (Subscribers.Count == 0) _subscribersState.State.LastSubscriberVersion = lowestVersion;
+            await WriteSubscribersAsync();
         }
 
         public override async Task OnDeactivateAsync(DeactivationReason reason, CancellationToken cancellationToken)
@@ -550,15 +551,21 @@ namespace SharedMeta.Server.Core.Grains
                 // The store lost or replaced the record (e.g. a flushed Redis), so our ETag is
                 // stale. Re-read for a fresh ETag, then write this activation's set back over it.
                 var live = new Dictionary<string, PersistedSubscriberInfo>(Subscribers);
+                var lastVersion = _subscribersState.State.LastSubscriberVersion;
+                void PutBack()
+                {
+                    _subscribersState.State.Subscribers = live;
+                    _subscribersState.State.LastSubscriberVersion = lastVersion;
+                }
                 try
                 {
                     await _subscribersState.ReadStateAsync();
-                    _subscribersState.State.Subscribers = live;
+                    PutBack();
                     await _subscribersState.WriteStateAsync();
                 }
                 catch (Exception ex)
                 {
-                    _subscribersState.State.Subscribers = live;
+                    PutBack();
                     _logger.LogWarning(ex, "[EntityGrain] Subscriber record write failed after ETag refresh: entity={EntityId}", _entityId);
                 }
             }
@@ -848,9 +855,19 @@ namespace SharedMeta.Server.Core.Grains
         // Everything RegisterSubscriberAsync wrote for the player; does not persist.
         private void DropSubscriber(string playerId)
         {
-            Subscribers.Remove(playerId);
+            RemoveSubscriberRecords([playerId]);
             if (_subscriberRefs.Remove(playerId)) MetricEvents.Subscriber.Removed(typeof(TState).Name);
             _forcePatch.Remove(playerId);
+        }
+
+        // Every removal goes through here: the version the entity ran under must outlive its last subscriber.
+        private void RemoveSubscriberRecords(IReadOnlyCollection<string> playerIds)
+        {
+            if (Subscribers.Count == 0) return;
+            var version = playerIds.Count < Subscribers.Count ? null : LowestSubscriberVersion();
+            foreach (var playerId in playerIds) Subscribers.Remove(playerId);
+            // Null for a client that named none: it ran under the server's version, and so will the calls.
+            if (Subscribers.Count == 0) _subscribersState.State.LastSubscriberVersion = version;
         }
 
         // Pin lives only while there are active subscribers. When the last leaves, drop pins so
@@ -946,7 +963,7 @@ namespace SharedMeta.Server.Core.Grains
             try
             {
                 bool requirePatchForFanOut = ShouldForcePatchForFanOut(call.MethodId, callServiceName);
-                SupplyOwnerVersionIfMissing(call);
+                await SupplyOwnerVersionIfMissingAsync(call);
 
                 // isClientOriginated: true → provider rejects [MetaMethod(GenerateClientApi=false)]
                 // methods. Cross-entity peers land at HandleCallFromEntityAsync below with false.
@@ -1147,7 +1164,7 @@ namespace SharedMeta.Server.Core.Grains
                 // are reachable here.
                 bool requirePatchForFanOut = ShouldForcePatchForFanOut(call.MethodId, callServiceName);
 
-                SupplyOwnerVersionIfMissing(call);
+                await SupplyOwnerVersionIfMissingAsync(call);
 
                 var providerResult = await _provider.HandleCallAsync(
                     call,
@@ -1275,7 +1292,7 @@ namespace SharedMeta.Server.Core.Grains
             using var __m = RpcMeasurement.StartQuery(tags, __t.Activity);
             try
             {
-                SupplyOwnerVersionIfMissing(call);
+                await SupplyOwnerVersionIfMissingAsync(call);
                 var response = await _provider.HandleQueryAsync(call);
                 if (response.Error != null)
                 {
@@ -1305,7 +1322,6 @@ namespace SharedMeta.Server.Core.Grains
         public async ValueTask<QueryCallResponse> HandleQueryFromEntityAsync(RpcCall call)
         {
             using var __frame = CrossEntityCallScope.Enter(call.CallChain, SelfChainKey);
-            SupplyOwnerVersionIfMissing(call);
 
             var tags = TagsOf(call.MethodId);
             using var __t = StartHop(SharedMetaActivities.SpanEntityQuery,
@@ -1323,6 +1339,7 @@ namespace SharedMeta.Server.Core.Grains
             _running = RunningFrom(call, insideIdempotent);
             try
             {
+                await SupplyOwnerVersionIfMissingAsync(call);
                 var response = await _provider.HandleQueryFromEntityAsync(call);
                 if (response.Error != null)
                 {
@@ -1362,7 +1379,7 @@ namespace SharedMeta.Server.Core.Grains
             try
             {
                 if (_activeProviderBase != null) _activeProviderBase.SignalErrorKind = null;
-                SupplyOwnerVersionIfMissing(call);
+                await SupplyOwnerVersionIfMissingAsync(call);
                 await _provider.HandleSignalAsync(call);
                 if (_activeProviderBase?.SignalErrorKind is { } failed) __m.MarkError(failed);
             }
@@ -1426,7 +1443,9 @@ namespace SharedMeta.Server.Core.Grains
             // code cannot run the new schema is refused there.
             var evicted = new List<(string PlayerId, ISessionManagerReference Session)>(_subscriberRefs.Count);
             foreach (var (playerId, session) in _subscriberRefs) evicted.Add((playerId, session));
-            foreach (var playerId in Subscribers.Keys.ToList()) DropSubscriber(playerId);
+            // Together, so that the lowest of their versions is the one remembered.
+            RemoveSubscriberRecords(Subscribers.Keys.ToList());
+            foreach (var (playerId, _) in evicted) DropSubscriber(playerId);
             ClearPinsWhenUnsubscribed();
 
             PersistRandomBytes();
@@ -1510,27 +1529,60 @@ namespace SharedMeta.Server.Core.Grains
         }
 
         // Found per call, not once at activation: the subscribers change as players come and go.
-        private void SupplyOwnerVersionIfMissing(RpcCall call)
+        private ValueTask SupplyOwnerVersionIfMissingAsync(RpcCall call)
         {
-            if (_activeProviderBase != null && string.IsNullOrEmpty(call.CallerClientVersion))
-                _activeProviderBase.OwnerClientVersion = ResolveOwnerClientVersion();
+            _versionTravels = true;
+            return _activeProviderBase == null || !string.IsNullOrEmpty(call.CallerClientVersion)
+                ? default
+                : SupplyOwnerVersionAsync(_activeProviderBase);
         }
 
+        // Whether the entities this call reaches run under its version too. A version found here with
+        // no player present says nothing about them: each finds its own.
+        private bool _versionTravels = true;
+
+        private async ValueTask SupplyOwnerVersionAsync(MetaProviderBase<TState> provider)
+        {
+            // A Global entity runs under the server's version, whoever is subscribed.
+            var version = provider.Scope == EntityScope.Global ? null : LowestSubscriberVersion();
+            _versionTravels = version != null;
+            if (version == null && provider.Scope != EntityScope.Global && Subscribers.Count == 0
+                && _subscribersState.State.LastSubscriberVersion is { Length: > 0 } last && await CouldSubscribeAgainAsync(provider, last))
+                version = last;
+            provider.OwnerClientVersion = version ?? _configVersionResolver?.CurrentClientVersion;
+        }
+
+        // A build that could not open this entity any more has nothing to protect, and its configs may
+        // be gone or not fit the state.
+        private async ValueTask<bool> CouldSubscribeAgainAsync(MetaProviderBase<TState> provider, string clientVersion)
+        {
+            try
+            {
+                if (!provider.IsClientConfigCompatible(clientVersion, out _)) return false;
+                provider.ComputeSchemaCapForClient(clientVersion);
+                await provider.WarmConfigCachesAsync(clientVersion);
+                return true;
+            }
+            // How providers say that there is no such config. Any other failure (a store out of reach)
+            // fails the call: a migration done under the server's version could not be undone.
+            catch (InvalidOperationException ex)
+            {
+                // Asked again on every such call.
+                if (!_unresolvableVersionReported)
+                    _logger.LogWarning(ex, "[EntityGrain] {EntityId} was last used by client version {ClientVersion}, whose config cannot be resolved: running under the server's version", _entityId, clientVersion);
+                _unresolvableVersionReported = true;
+                return false;
+            }
+        }
+
+        private bool _unresolvableVersionReported;
+
         /// <summary>
-        /// App version of the client this entity belongs to, from its persisted subscribers.
-        /// Null when it has never had one.
+        /// Running under the oldest client's branch is the only choice that cannot drive state past
+        /// what one of several subscribers can read. Callers needing a different branch pass an
+        /// explicit version to the server API.
         /// </summary>
-        /// <remarks>
-        /// Known only while the player is subscribed, across reactivations of this grain too. The
-        /// record goes when the player leaves, so for an offline player the answer is null and the
-        /// call runs under the server's current version.
-        /// <para>
-        /// With several subscribers on a shared entity, the LOWEST version wins: running under the
-        /// oldest client's branch is the only choice that cannot drive state past what one of them
-        /// can read. Callers needing a different branch pass an explicit version to the server API.
-        /// </para>
-        /// </remarks>
-        private string? ResolveOwnerClientVersion()
+        private string? LowestSubscriberVersion()
         {
             string? lowest = null;
             var lowestVersion = default(MetaConfigVersion);
@@ -1658,9 +1710,9 @@ namespace SharedMeta.Server.Core.Grains
                 MethodId = methodId,
                 Payload = argsBytes,
                 ServerTimeTicks = serverTimeTicks,
-                // The target picks its config and schema by the same version. Without a client behind the
-                // call (a timer, a background job) that is the server's.
-                CallerClientVersion = caller?.CallerClientVersion ?? _configVersionResolver?.CurrentClientVersion,
+                // The target picks its config and schema by the same version. Left out without a client
+                // behind the call (a timer, a background job): the target knows its own player's.
+                CallerClientVersion = _versionTravels ? caller?.CallerClientVersion : null,
                 CallerId = caller?.CallerId,
                 TraceParent = MetaCallContext.Current?.Trace.ToTraceParent(),
                 CallChain = callChain,

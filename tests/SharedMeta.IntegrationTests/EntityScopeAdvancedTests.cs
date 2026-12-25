@@ -357,7 +357,7 @@ public class EntityScopeAdvancedTests
     //  T4 / T6 / T7 / T8 / T9 — covered by inspection or skipped due to infrastructure cost:
     //
     //  T4 Cross-entity 2-hop: the propagation contract is `MetaContextAccessor.Current
-    //    ?.CallerClientVersion ?? _configVersionResolver?.CurrentClientVersion` — each hop
+    //    ?.CallerClientVersion`, and the target supplies a missing one — each hop
     //    re-reads from the same MetaContext, so 2-hop is structurally identical to 1-hop
     //    (already covered by Private_CrossEntityCallFromHigherVersionClient_DoesNotMigrateTarget).
     //    The only multi-hop-specific risk would be context-stack issues; those are covered
@@ -386,8 +386,8 @@ public class EntityScopeAdvancedTests
     //    Behaviour is well-defined; a dedicated test would just re-document the contract.
     //
     //  T9 Server-internal nested async loses MetaContext: EntityGrain.EntityCallHandler
-    //    explicitly falls back to IConfigVersionResolver.CurrentClientVersion when
-    //    MetaContextAccessor.Current is null. The fallback path is exercised at the
+    //    sends no version when MetaContextAccessor.Current is null, and the target falls back
+    //    to its last player's version, then to IConfigVersionResolver.CurrentClientVersion. The fallback path is exercised at the
     //    framework level by any code path that crosses an async boundary without
     //    AsyncLocal context flow. A dedicated test would need a server-side timer or
     //    background-task harness; the fallback logic itself is one-line and inspectable.

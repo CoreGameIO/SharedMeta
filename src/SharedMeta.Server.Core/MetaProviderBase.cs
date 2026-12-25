@@ -1834,16 +1834,18 @@ public abstract class MetaProviderBase<TState> : IMetaProvider<TState>, SharedMe
 
     /// <summary>
     /// App version of the client this entity belongs to, supplied by <c>EntityGrain</c> from its
-    /// persisted subscribers. Stands in for the caller's version on calls that carry none:
-    /// server-originated ones and those of a client that did not name its version.
+    /// subscriber record: of those subscribed or, with nobody there, of the one who left last.
+    /// Stands in for the caller's version on calls that carry none: server-originated ones and
+    /// those of a client that did not name its version.
     /// </summary>
     /// <remarks>
     /// Acting on a player's entity under the server's own current version would run logic that
     /// player's build may not have, and could advance state migration past what their client can
     /// read — so the owner's version is the honest anchor. Every config the call resolves comes
     /// from this one version, which is what keeps a multi-config entity internally consistent.
-    /// Null when the entity has no subscriber at the moment; resolution then falls back to the
-    /// server default.
+    /// The server's current version when the entity never had a subscriber, when the build that left
+    /// last could not open it any more, and always for a <see cref="EntityScope.Global"/> entity.
+    /// Null only when the server has no current version.
     /// </remarks>
     public string? OwnerClientVersion { get; set; }
 

@@ -1,3 +1,5 @@
+using Orleans;
+using Orleans.Core.Internal;
 using SharedMeta.Client;
 using SharedMeta.Core;
 using SharedMeta.Debug.InProcess;
@@ -5,6 +7,8 @@ using SharedMeta.IntegrationTests.Infrastructure;
 using SharedMeta.Server.Core.Grains;
 using SharedMeta.Test.Meta1;
 using SharedMeta.Test.Meta1.Client;
+using SharedMeta.Test.Meta1.Server;
+using SharedMeta.Test.Server;
 using Xunit;
 using Ids = SharedMeta.Test.Meta1.Generated.GameMethodIds;
 
@@ -162,6 +166,181 @@ public class ServiceConfigMigrationTests
         // Nothing above migrated the entity.
         var after = await grain.HandleQueryAsync(Call(Ids.IServiceConfigMigrationService_GetValue_v0));
         Assert.Equal(0, _fixture.Serializer.Unpack<int>(after.ResultBytes!));
+    }
+
+    /// <summary>
+    /// The server acts on the entity of an offline player as that player's build would: under the
+    /// server's own 1.0 the call would migrate the state past what a 0.5 build reads.
+    /// </summary>
+    [Theory(Timeout = 60_000)]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ServerCall_ForAPlayerWhoLeft_RunsUnderTheirVersion(bool reactivated)
+    {
+        var entityId = UniqueId("scm-left-");
+        await VisitAsync(entityId, "0.5.0");
+        if (reactivated) await DeactivateAsync(entityId);
+
+        Assert.Equal("0.5", await ServerApi(entityId).GetConfigBranchAsync());
+        Assert.Equal(0, await StoredValueAsync(entityId));
+    }
+
+    [Fact(Timeout = 60_000)]
+    public async Task ServerCall_ForAPlayerWhoUpdatedAndLeft_RunsUnderTheNewVersion()
+    {
+        var entityId = UniqueId("scm-updated-");
+        await VisitAsync(entityId, "0.5.0");
+        await VisitAsync(entityId, "1.3.0");
+
+        Assert.Equal("1.3", await ServerApi(entityId).GetConfigBranchAsync());
+    }
+
+    /// <summary>The silo crashed with the player subscribed: the entry left behind expires, its version does not.</summary>
+    [Fact(Timeout = 60_000)]
+    public async Task ServerCall_AfterTheSubscriberExpired_RunsUnderTheirVersion()
+    {
+        var entityId = UniqueId("scm-expired-");
+        await using var owner = await SubscribedAsync(entityId, "0.5.0");
+        using (_fixture.UseSubscriberTtl(TimeSpan.FromMilliseconds(-1)))
+        {
+            await DeactivateAsync(entityId);
+            Assert.Equal("0.5", await ServerApi(entityId).GetConfigBranchAsync());
+        }
+    }
+
+    /// <summary>The store lost the record while the player was there: the entity writes it again, with the version.</summary>
+    [Fact(Timeout = 60_000)]
+    public async Task ServerCall_WhenTheRecordWasLostUnderThePlayer_RunsUnderTheirVersion()
+    {
+        var entityId = UniqueId("scm-lostrecord-");
+        await using var owner = await SubscribedAsync(entityId, "0.5.0");
+        var grain = _fixture.GrainFactory.GetGrain<IEntityGrain<ServiceConfigMigrationState>>(entityId);
+        LosableSubscriptionStorage.LoseUnderActivation(grain.GetGrainId());
+        await grain.UnsubscribeAsync(entityId);
+        await DeactivateAsync(entityId);
+
+        Assert.Equal("0.5", await ServerApi(entityId).GetConfigBranchAsync());
+    }
+
+    /// <summary>A call another entity makes without a client behind it.</summary>
+    [Fact(Timeout = 60_000)]
+    public async Task ServerCallThroughAnotherEntity_ForAPlayerWhoLeft_RunsUnderTheirVersion()
+    {
+        var entityId = UniqueId("scm-hop-");
+        await VisitAsync(entityId, "0.5.0");
+
+        Assert.Equal("0.5", await ServerApi(UniqueId("scm-hopper-")).AskConfigBranchAsync(entityId));
+        Assert.Equal(0, await StoredValueAsync(entityId));
+    }
+
+    /// <summary>
+    /// The state has moved past a Breaking step, so the build that left cannot open it any more and
+    /// its configs do not fit the state.
+    /// </summary>
+    [Fact(Timeout = 60_000)]
+    public async Task ServerCall_WhenTheBuildThatLeftCannotReadTheState_RunsUnderTheServersVersion()
+    {
+        var entityId = UniqueId("scm-left-breaking-");
+        await VisitAsync(entityId, "0.5.0");
+        var grain = _fixture.GrainFactory.GetGrain<IEntityGrain<ServiceConfigMigrationState>>(entityId);
+        Assert.Equal(ForceMigrateOutcome.Migrated, await grain.ForceMigrateToFloorAsync("2.0.0"));
+
+        var resolver = TestServerConfiguration.ConfigVersionResolver;
+        var before = resolver.CurrentClientVersion;
+        resolver.CurrentClientVersion = "2.0.0";
+        try
+        {
+            Assert.Equal("2.0", await ServerApi(entityId).GetConfigBranchAsync());
+        }
+        finally { resolver.CurrentClientVersion = before; }
+    }
+
+    /// <summary>
+    /// The entity in between has a last player of its own, on a newer build. That version says
+    /// nothing about the receiver.
+    /// </summary>
+    [Fact(Timeout = 60_000)]
+    public async Task ServerCallThroughTheEntityOfAnotherOfflinePlayer_RunsUnderTheReceiversVersion()
+    {
+        var between = UniqueId("scm-between-");
+        var receiver = UniqueId("scm-receiver-");
+        await VisitAsync(between, "1.3.0");
+        await VisitAsync(receiver, "0.5.0");
+
+        Assert.Equal("0.5", await ServerApi(between).AskConfigBranchAsync(receiver));
+        Assert.Equal(0, await StoredValueAsync(receiver));
+    }
+
+    /// <summary>A client that names no version runs under the server's, and so do the calls after it has left.</summary>
+    [Fact(Timeout = 60_000)]
+    public async Task ServerCall_WhenTheLastPlayerNamedNoVersion_RunsUnderTheServersVersion()
+    {
+        var entityId = UniqueId("scm-left-unnamed-");
+        await VisitAsync(entityId, "0.5.0");
+        await VisitAsync(entityId, "");
+
+        Assert.Equal("1.0", await ServerApi(entityId).GetConfigBranchAsync());
+    }
+
+    /// <summary>Service code sees the version its configs were resolved for.</summary>
+    [Fact(Timeout = 60_000)]
+    public async Task CallWithoutAVersion_OnAnEntityWithoutPlayers_TellsTheServersVersion()
+    {
+        var entityId = UniqueId("scm-nobody-");
+        var probe = Guid.NewGuid().ToString("N");
+        await _fixture.GrainFactory.GetGrain<IEntityGrain<ServiceConfigMigrationState>>(entityId).HandleSignalAsync(new RpcCall
+        {
+            MethodId = Ids.IServiceConfigMigrationService_NoteConfigBranch_v0,
+            CallerId = entityId,
+            Payload = _fixture.Serializer.Pack(probe).ToArray(),
+        });
+
+        Assert.Equal("1.0 for 1.0.0", await SeenAsync(probe));
+    }
+
+    [Theory(Timeout = 60_000)]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ServerCall_WhenTheConfigOfTheBuildThatLeftIsGone_RunsUnderTheServersVersion(bool wholeBranch)
+    {
+        var entityId = UniqueId("scm-left-unpublished-");
+        await VisitAsync(entityId, "0.7.0");
+        if (wholeBranch) TestServiceConfigMigrationConfigProvider.Unpublished = (0, 7);
+        else TestServiceConfigMigrationConfigProvider.Missing = new MetaConfigVersion(0, 7, 0);
+        try
+        {
+            // A new activation: the resolved versions are cached per activation.
+            await DeactivateAsync(entityId);
+            Assert.Equal("1.0", await ServerApi(entityId).GetConfigBranchAsync());
+        }
+        finally
+        {
+            TestServiceConfigMigrationConfigProvider.Unpublished = null;
+            TestServiceConfigMigrationConfigProvider.Missing = null;
+        }
+    }
+
+    private ServiceConfigMigrationServiceServerApi ServerApi(string entityId)
+        => _fixture.GrainFactory.GetServerApi<IServiceConfigMigrationService>(entityId);
+
+    private async Task VisitAsync(string playerId, string version)
+    {
+        await using (await SubscribedAsync(playerId, version)) { }
+        await _fixture.GrainFactory.GetGrain<IEntityGrain<ServiceConfigMigrationState>>(playerId).UnsubscribeAsync(playerId);
+    }
+
+    private async Task<int> StoredValueAsync(string entityId)
+    {
+        var bytes = await _fixture.GrainFactory.GetGrain<IEntityGrain<ServiceConfigMigrationState>>(entityId).GetEntityStateAsync();
+        return _fixture.Serializer.Unpack<ServiceConfigMigrationState>(bytes!)!.Value;
+    }
+
+    private async Task DeactivateAsync(string entityId)
+    {
+        await _fixture.GrainFactory.GetGrain<IEntityGrain<ServiceConfigMigrationState>>(entityId)
+            .Cast<IGrainManagementExtension>().DeactivateOnIdle();
+        // DeactivateOnIdle schedules; let the activation go before the next call lands.
+        await Task.Delay(200);
     }
 
     [Fact(Timeout = 60_000)]

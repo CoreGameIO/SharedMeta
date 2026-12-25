@@ -82,6 +82,10 @@ public class TestClusterFixture : IAsyncLifetime
     public IDisposable UseOfflineReplayWindow(TimeSpan window)
         => new OptionScope<EntityGrainOptions, TimeSpan>(SiloConfigurator.EntityOptions, o => o.OfflineReplayWindow, (o, v) => o.OfflineReplayWindow = v, window);
 
+    /// <summary>How long a new activation keeps a subscriber that was last active before, until disposed.</summary>
+    public IDisposable UseSubscriberTtl(TimeSpan ttl)
+        => new OptionScope<EntityGrainOptions, TimeSpan>(SiloConfigurator.EntityOptions, o => o.SubscriberTtl, (o, v) => o.SubscriberTtl = v, ttl);
+
     /// <summary>Marks kept by an entity until disposed.</summary>
     public IDisposable UseIdempotencyMaxCallers(int count)
         => new OptionScope<EntityGrainOptions, int>(SiloConfigurator.EntityOptions, o => o.IdempotencyMaxCallers, (o, v) => o.IdempotencyMaxCallers = v, count);

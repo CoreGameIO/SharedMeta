@@ -19,6 +19,11 @@ public sealed class LosableSubscriptionStorage : IGrainStorage
     /// <summary>The grain's next read of its subscriber record comes back empty.</summary>
     public static void Lose(GrainId grainId) => Lost[grainId] = true;
 
+    private static readonly ConcurrentDictionary<GrainId, bool> LostUnderActivation = new();
+
+    /// <summary>The grain's next write finds its record gone, as after a flush of the store.</summary>
+    public static void LoseUnderActivation(GrainId grainId) => LostUnderActivation[grainId] = true;
+
     public async Task ReadStateAsync<T>(string stateName, GrainId grainId, IGrainState<T> grainState)
     {
         if (!Lost.TryRemove(grainId, out _))
@@ -39,8 +44,17 @@ public sealed class LosableSubscriptionStorage : IGrainStorage
         grainState.RecordExists = false;
     }
 
-    public Task WriteStateAsync<T>(string stateName, GrainId grainId, IGrainState<T> grainState)
-        => _inner.WriteStateAsync(stateName, grainId, grainState);
+    public async Task WriteStateAsync<T>(string stateName, GrainId grainId, IGrainState<T> grainState)
+    {
+        if (LostUnderActivation.TryRemove(grainId, out _))
+        {
+            var existing = new GrainState<T>();
+            await _inner.ReadStateAsync(stateName, grainId, existing);
+            await _inner.ClearStateAsync(stateName, grainId, existing);
+            throw new InconsistentStateException("The record is gone.");
+        }
+        await _inner.WriteStateAsync(stateName, grainId, grainState);
+    }
 
     public Task ClearStateAsync<T>(string stateName, GrainId grainId, IGrainState<T> grainState)
         => _inner.ClearStateAsync(stateName, grainId, grainState);

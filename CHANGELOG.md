@@ -70,6 +70,8 @@ Rebuild Shared and Server projects.
 - Standalone inspector: `list_sessions` says that it needs a silo instead of returning an empty list; the command line wins over environment variables.
 - Inspector viewer: failed calls with their chain across entities, and the capture level for them.
 - `PatchableList<T>.RemoveAll` returns the number of removed elements, as `List<T>` does.
+- A server call (`GetServerApi`, a call without a client through another entity) on the entity of a player who has left ran under the server's client version and could migrate the state past what the player's build reads. It runs under the version of the player who left last, kept in the subscriber record (`EntitySubscribersState.LastSubscriberVersion`, a new optional field).
+- `Context.CallerClientVersion` was `null` in a server call on an entity without players, and on a Global entity the version of some subscriber. It is the server's client version there.
 - The directory of config versions kept calling silos that were gone. An observer that has not repeated `SubscribeAsync` for 5 minutes is now forgotten; `BroadcastingConfigProvider` repeats it every minute.
 - A config version that has gone from the registry was still offered as the latest patch if the notice about it was lost.
 - A service call made from a state event handler reached the server before the call that raised the event, and the triggers of that call could run with the wrong context: desync.

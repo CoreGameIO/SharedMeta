@@ -56,6 +56,10 @@ namespace SharedMeta.Test.Meta1
         [MetaMethod(Alias = "GetConfigBranch", Mode = ExecutionMode.Server)]
         Task<string> GetConfigBranch();
 
+        /// <summary>Has this entity ask <paramref name="other"/> for its <see cref="GetConfigBranch"/>.</summary>
+        [MetaMethod(Alias = "AskConfigBranch", Mode = ExecutionMode.Server)]
+        Task<string> AskConfigBranch(string other);
+
         /// <summary>Leaves the branch and the caller's version a signal sees in <see cref="ServiceConfigMigrationService.SeenBySignal"/>.</summary>
         [MetaMethod(Alias = "NoteConfigBranch", Mode = ExecutionMode.Signal)]
         void NoteConfigBranch(string probe);
@@ -77,7 +81,7 @@ namespace SharedMeta.Test.Meta1
         [MemoryPackOrder(2)] public int Value { get; set; }
     }
 
-    [MetaServiceImpl(typeof(IServiceConfigMigrationService), typeof(ServiceConfigMigrationState))]
+    [MetaServiceImpl(typeof(IServiceConfigMigrationService), typeof(ServiceConfigMigrationState), typeof(IServiceConfigMigrationService))]
     public partial class ServiceConfigMigrationService : IServiceConfigMigrationService
     {
         private ServiceConfigMigrationState S => State;
@@ -91,6 +95,9 @@ namespace SharedMeta.Test.Meta1
         public static readonly ConcurrentDictionary<string, string> SeenBySignal = new();
 
         public Task<string> GetConfigBranch() => Task.FromResult(Config.Major + "." + Config.Minor);
+
+        public async Task<string> AskConfigBranch(string other)
+            => await GetIServiceConfigMigrationService(other).GetConfigBranchAsync();
 
         public void NoteConfigBranch(string probe)
             => SeenBySignal[probe] = $"{Config.Major}.{Config.Minor} for {Context.CallerClientVersion}";

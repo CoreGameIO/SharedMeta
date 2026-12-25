@@ -752,7 +752,12 @@ public partial class Clan : ISharedState { … }
 
 The pin is *runtime grain state*, not persisted on `EntityGrainState`. It is dropped when the last subscriber leaves (and with the activation) — the next first-subscriber re-establishes it from scratch, naturally picking up newer configs and migrating state forward via `[MetaStateVersion]` thresholds.
 
-**Cold calls into a Private entity** (no active subscriber, no pin) resolve under the caller's version; a server-originated one under `IConfigVersionResolver.CurrentClientVersion`. The version of a player who has left is not remembered: to act on the entity of an offline player with an older build, pass the version to the server API explicitly, or the call can migrate the state past what that build reads. With none of these available the call fails with an error naming the missing resolver.
+**Cold calls into a Private or Shared entity** (no active subscriber, no pin) resolve under the caller's version; a server-originated one under the version of the player who left last, so that it does not migrate the state past what their build reads. `IConfigVersionResolver.CurrentClientVersion` is used when nobody has been subscribed yet, or when that build could not open the entity any more (its config is not published, or the state has passed a `Breaking` step). A config provider reports a missing version with an `InvalidOperationException`; any other failure of it fails the call. With none of these available the call fails with an error naming the missing resolver.
+
+- Another version can be passed to the server API explicitly: `GetServerApi<IService>(entityId, "2.0.0")`.
+- `Context.CallerClientVersion` is the version found this way. On calls to other entities each of them finds its own.
+- A call made by a client, or on an entity with players subscribed, takes its version along to other entities: a gift from a player on a newer build runs under **that** build and can migrate the entity of an offline receiver.
+- The version is kept in the [subscriber record](#subscriber-store) (since 0.57.0). An entity whose record was written before, or was lost, has none until its player comes back.
 
 **Why `Optimistic` is unsafe on `[EntityScope(Global)]`:** the server normalizes to `CurrentClientVersion` for dispatch, so a client on a different config version runs its local-first optimistic pass under a different config branch than the server — a method that reads config desyncs. Use `Server` / `ServerPatch` / `ServerReplace` / `Query` / `Signal` / `LocalQuery` on Global entities.
 
@@ -3886,6 +3891,11 @@ affected player is detected with one dictionary lookup and repaired:
 
 A player who only watches the entity and never calls it is not detected: after such a loss they
 stop receiving broadcasts until their next call or reconnect.
+
+The record also keeps the app version of the subscriber who left last, for
+[calls the server makes](#entity-scope-entityscope) while nobody is there. Lost with the record, it is known again
+after the player's next visit; until then such calls run under the server's current version. Use a
+durable store if you act on entities of offline players and support several client versions.
 
 `EntityGrainOptions.SubscriberTtl` prunes entries left behind by a crash. Graceful deactivation
 stamps every subscriber as active, so an entity idle long enough to be collected does not drop its
