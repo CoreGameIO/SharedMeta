@@ -1,0 +1,53 @@
+#if UNITY_2018_1_OR_NEWER
+using System;
+using System.Threading.Tasks;
+using SharedMeta.Core;
+using UnityEngine;
+
+namespace SharedMeta.Client
+{
+    /// <summary>
+    /// 0.26.7+ Sugar around <see cref="DownloadingConfigProvider{TConfig}"/> registration.
+    /// Wraps the four-line "build URL resolver from the MetaClient, plumb downloader + serializer,
+    /// register on the resolver" boilerplate in one typed call. Lives in
+    /// <c>SharedMeta.Client.Config</c> asmdef alongside <see cref="UnityConfigDownloader"/> so
+    /// Unity projects get a parameterless default — no matter which meta transport they use.
+    /// </summary>
+    public static class DownloadingConfigProviderExtensions
+    {
+        /// <summary>
+        /// Register a <see cref="DownloadingConfigProvider{TConfig}"/> on this client's resolver
+        /// for the given <typeparamref name="TConfig"/>. URL resolver delegates to
+        /// <c>IConnection.GetConfigDownloadUrlAsync(configTypeName, version)</c>;
+        /// downloader defaults to <see cref="UnityConfigDownloader.DownloadAsync"/>.
+        /// <para>
+        /// Call before subscribing to an entity that needs the config; no provider is registered
+        /// by default. A later registration for the same type replaces this one.
+        /// </para>
+        /// </summary>
+        /// <param name="client">MetaClient hosting the connection used for URL resolution.</param>
+        /// <param name="downloader">Byte-fetcher. Default <c>null</c> → <see cref="UnityConfigDownloader.DownloadAsync"/>.</param>
+        /// <param name="urlResolver"></param>
+        /// <param name="cache">Optional cross-session cache. <c>new FileConfigCache&lt;TConfig&gt;(path, serializer)</c> is a common choice.</param>
+        public static void UnityRegisterDownloadingConfigProvider<TConfig>(
+            this MetaClient client
+            , Func<string, Task<byte[]>>? downloader = null
+            , ConfigProvider.UrlResolverDelegate? urlResolver = null
+            , IClientMetaConfigCache<TConfig>? cache = null)
+            where TConfig : class
+        {
+            if (client == null)
+                throw new ArgumentNullException(nameof(client));
+
+            downloader ??= UnityConfigDownloader.DownloadAsync;
+
+            client.RegisterDownloadingConfigProvider(
+                downloader: downloader
+                , urlResolver : urlResolver
+                , cache: cache
+                , configCacheDir: System.IO.Path.Combine(Application.persistentDataPath, "configcache")
+            );
+        }
+    }
+}
+#endif
