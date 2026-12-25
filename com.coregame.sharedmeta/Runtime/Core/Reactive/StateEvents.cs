@@ -8,14 +8,16 @@ namespace SharedMeta.Core.Reactive
     /// <summary>
     /// Delivery of events about changed states. While the client puts its copies together again (a
     /// snapshot from the server, then the calls it does not contain), a handler would see a copy with
-    /// a part of the player's calls missing, and a call it makes would run before older ones. The
-    /// events wait until the copies are complete.
+    /// a part of the player's calls missing, and a call it makes would run before older ones. The same
+    /// goes for a call that has run and is not sent yet. The events wait until the work is complete.
     /// </summary>
     /// <remarks>Belongs to one thread: the held work must not await.</remarks>
     [EditorBrowsable(EditorBrowsableState.Never)]
     public static class StateEvents
     {
         [ThreadStatic] private static List<(object? Source, Action Raise)>? _held;
+        // Every optimistic call holds events, so the list is used again.
+        [ThreadStatic] private static List<(object? Source, Action Raise)>? _spare;
 
         public static bool AreHeld => _held != null;
 
@@ -40,21 +42,34 @@ namespace SharedMeta.Core.Reactive
         /// <summary>Runs <paramref name="work"/>, then raises what it held back.</summary>
         public static void Hold(Action work)
         {
-            if (_held != null)
+            using (Hold()) work();
+        }
+
+        /// <summary>
+        /// Holds events back until the result is disposed. Inside another hold it does nothing: the
+        /// outer one raises them.
+        /// </summary>
+        public static Scope Hold()
+        {
+            if (_held != null) return default;
+            _held = _spare ?? new List<(object? Source, Action Raise)>();
+            _spare = null;
+            return new Scope(_held);
+        }
+
+        public struct Scope : IDisposable
+        {
+            private List<(object? Source, Action Raise)>? _own;
+
+            internal Scope(List<(object? Source, Action Raise)> own) => _own = own;
+
+            public void Dispose()
             {
-                work();
-                return;
-            }
-            var held = new List<(object? Source, Action Raise)>();
-            _held = held;
-            try
-            {
-                work();
-            }
-            finally
-            {
+                var own = _own;
+                if (own == null) return;
+                _own = null;
                 _held = null;
-                foreach (var (_, raise) in held)
+                foreach (var (_, raise) in own)
                 {
                     try { raise(); }
                     catch (Exception ex)
@@ -62,6 +77,8 @@ namespace SharedMeta.Core.Reactive
                         MetaLog.Error($"[StateEvents] A state handler threw: {ex.Message}", ex);
                     }
                 }
+                own.Clear();
+                _spare = own;
             }
         }
     }

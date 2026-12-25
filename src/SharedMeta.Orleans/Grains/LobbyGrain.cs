@@ -201,10 +201,13 @@ namespace SharedMeta.Orleans.Grains
             }
         }
 
-        /// <summary>Runs only while someone waits with a limit; keeps the grain active meanwhile.</summary>
+        /// <summary>
+        /// Runs while anyone waits, with a limit or without: it is also what keeps the grain, and the
+        /// queue in its memory, from being collected as idle.
+        /// </summary>
         private void UpdateTimer()
         {
-            bool needed = _waitingPlayers.Any(p => p.MaxWaitSeconds > 0);
+            bool needed = _waitingPlayers.Count > 0;
             if (needed && _timeoutTimer == null)
             {
                 _timeoutTimer = this.RegisterGrainTimer(ProcessTimeoutsAsync, new GrainTimerCreationOptions

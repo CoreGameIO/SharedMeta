@@ -24,8 +24,9 @@ namespace SharedMeta.Auth
         Task<AuthLinkResult> LinkAsync(string playerId);
 
         /// <summary>
-        /// Unlink this auth key. Clears the PlayerId mapping.
-        /// Only succeeds if currently linked to the given playerId.
+        /// Unlink this auth key. Clears the PlayerId mapping and revokes the refresh sessions opened
+        /// with the key. Only succeeds if currently linked to the given playerId. Does not check that
+        /// the player has another key left. After an error, repeat the call.
         /// </summary>
         Task<bool> UnlinkAsync(string playerId);
 
@@ -35,7 +36,7 @@ namespace SharedMeta.Auth
         Task<string?> GetPlayerIdAsync();
 
         /// <summary>
-        /// Force-unlink this auth key regardless of remaining key count.
+        /// <see cref="UnlinkAsync"/> for a caller that does not know the player.
         /// Used for device reset scenarios where the player wants to start fresh.
         /// Returns the PlayerId that was unlinked, or null if not linked.
         /// </summary>

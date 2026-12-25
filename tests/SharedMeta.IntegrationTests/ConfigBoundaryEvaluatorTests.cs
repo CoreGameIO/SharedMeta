@@ -121,6 +121,17 @@ public class ConfigBoundaryEvaluatorTests
     }
 
     [Fact]
+    public void TriggeredBoundary_IsDescribedWithItsReason()
+    {
+        var boundary = new ConfigBoundaryEntry { ConfigTypeFullName = "Cfg", MinConfigVersion = "2.0", Reason = "Difficulty was split" };
+        SharedMeta.Server.Core.Session.ConfigBoundaryEvaluator.ComputeAffectedServices(
+            new[] { boundary, Boundary("Cfg", "1.5"), Boundary("Cfg", "3.0") }, new[] { ServerMethod("IService", "Cfg") },
+            At(V(2, 0)), At(V(1, 0)), out var triggered);
+
+        Assert.Equal("Cfg >= 2.0 (Difficulty was split); Cfg >= 1.5", SharedMeta.Server.Core.Session.ConfigBoundaryEvaluator.Describe(triggered));
+    }
+
+    [Fact]
     public void EntityAndClientBothOnNewConfig_NoForcePatch()
     {
         var result = Compute(new[] { Boundary("Cfg", "2.0") }, new[] { ServerMethod("IService", "Cfg") },

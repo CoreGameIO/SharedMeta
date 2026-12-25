@@ -8,10 +8,40 @@ on:
     inputs:
       version:
         description: 'Package version (e.g. 0.1.0)'
-        required: false
+        required: true
 
 jobs:
+  # The upm branch is what every installed project updates from.
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+            11.0.x
+          dotnet-quality: 'preview'
+
+      # Without a server the tests of the NATS inspector skip themselves.
+      - name: Start NATS
+        run: docker run -d --name nats -p 4222:4222 nats:2 -js
+
+      - name: Build
+        run: dotnet build SharedMeta.slnx -c Release --no-incremental --nologo
+
+      - name: Run tests
+        timeout-minutes: 10
+        env:
+          SHAREDMETA_TEST_NATS: nats://127.0.0.1:4222
+        run: dotnet test SharedMeta.slnx -c Release --no-build --nologo
+
   publish:
+    needs: test
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -26,13 +56,13 @@ jobs:
 
       - name: Determine version
         id: version
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
         run: |
-          if [ -n "${{ github.event.inputs.version }}" ]; then
-            VERSION="${{ github.event.inputs.version }}"
-          elif [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            VERSION="${GITHUB_REF#refs/tags/v}"
-          else
-            VERSION="0.0.0-dev"
+          VERSION="${INPUT_VERSION:-${GITHUB_REF#refs/tags/v}}"
+          if ! echo "$VERSION" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.]+)?$'; then
+            echo "::error::Invalid version string: '$VERSION'"
+            exit 1
           fi
           echo "version=$VERSION" >> $GITHUB_OUTPUT
           echo "Version: $VERSION"

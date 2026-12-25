@@ -45,16 +45,20 @@ namespace SharedMeta.Auth.Apple
     {
         private readonly AppleAuthOptions _options;
         private readonly HttpClient _http;
-        private readonly JwtSecurityTokenHandler _tokenHandler = new();
+        // By default the handler renames "sub" and "email" to the long claim types of .NET.
+        private readonly JwtSecurityTokenHandler _tokenHandler = new() { MapInboundClaims = false };
 
         private const string AppleIssuer = "https://appleid.apple.com";
         private const string AppleKeysUrl = "https://appleid.apple.com/auth/keys";
 
-        // Cached keys with expiry
-        private IList<JsonWebKey>? _cachedKeys;
-        private DateTime _cacheExpiry = DateTime.MinValue;
+        private sealed record KeySet(IList<JsonWebKey> Keys, DateTime ValidUntil);
+
+        private volatile KeySet? _cached;
+        // Guarded by the lock.
+        private DateTime _nextLookForUnknownKey = DateTime.MinValue;
         private readonly SemaphoreSlim _cacheLock = new(1, 1);
         private static readonly TimeSpan CacheDuration = TimeSpan.FromHours(6);
+        private static readonly TimeSpan UnknownKeyInterval = TimeSpan.FromMinutes(1);
 
         public string Platform => "apple";
 
@@ -71,7 +75,17 @@ namespace SharedMeta.Auth.Apple
             if (string.IsNullOrEmpty(platformToken))
                 throw new ExternalAuthException("Identity token is empty");
 
-            var keys = await GetAppleKeysAsync();
+            string? keyId;
+            try
+            {
+                keyId = _tokenHandler.ReadJwtToken(platformToken).Header.Kid;
+            }
+            catch (Exception ex) when (ex is SecurityTokenException or ArgumentException)
+            {
+                throw new ExternalAuthException($"Apple token is not a JWT: {ex.Message}", ex);
+            }
+
+            var keys = await GetAppleKeysAsync(keyId);
 
             var validationParams = new TokenValidationParameters
             {
@@ -98,60 +112,74 @@ namespace SharedMeta.Auth.Apple
                     DisplayName = email
                 };
             }
-            catch (SecurityTokenException ex)
+            catch (Exception ex) when (ex is SecurityTokenException or ArgumentException)
             {
                 throw new ExternalAuthException($"Apple token validation failed: {ex.Message}", ex);
             }
         }
 
-        private async Task<IList<JsonWebKey>> GetAppleKeysAsync()
+        /// <summary>
+        /// The published keys, from the cache while it is valid. Apple can start to sign with a new key
+        /// at any time, so a token that names an unknown one asks again; not more often than
+        /// <see cref="UnknownKeyInterval"/>, because anybody can send such a token.
+        /// </summary>
+        private async Task<IList<JsonWebKey>> GetAppleKeysAsync(string? keyId)
         {
-            if (_cachedKeys != null && DateTime.UtcNow < _cacheExpiry)
-                return _cachedKeys;
+            if (_cached is { } cached && IsValid(cached) && Has(cached, keyId))
+                return cached.Keys;
 
             await _cacheLock.WaitAsync();
             try
             {
-                // Double-check after acquiring lock
-                if (_cachedKeys != null && DateTime.UtcNow < _cacheExpiry)
-                    return _cachedKeys;
-
-                HttpResponseMessage response;
-                try
+                var known = _cached;
+                if (known != null && IsValid(known))
                 {
-                    response = await _http.GetAsync(AppleKeysUrl);
-                    response.EnsureSuccessStatusCode();
-                }
-                catch (Exception ex)
-                {
-                    throw new ExternalAuthException("Failed to fetch Apple JWKS keys", ex);
+                    if (Has(known, keyId) || DateTime.UtcNow < _nextLookForUnknownKey)
+                        return known.Keys;
+                    _nextLookForUnknownKey = DateTime.UtcNow + UnknownKeyInterval;
                 }
 
-                var jwks = await response.Content.ReadFromJsonAsync<AppleJwks>();
-                if (jwks?.Keys == null || jwks.Keys.Count == 0)
-                    throw new ExternalAuthException("Apple JWKS response has no keys");
-
-                _cachedKeys = jwks.Keys.Select(k =>
-                {
-                    var jwk = new JsonWebKey
-                    {
-                        Kty = k.Kty,
-                        Kid = k.Kid,
-                        Use = k.Use,
-                        Alg = k.Alg,
-                        N = k.N,
-                        E = k.E,
-                    };
-                    return jwk;
-                }).ToList();
-                _cacheExpiry = DateTime.UtcNow + CacheDuration;
-
-                return _cachedKeys;
+                var fresh = new KeySet(await FetchAppleKeysAsync(), DateTime.UtcNow + CacheDuration);
+                _cached = fresh;
+                return fresh.Keys;
             }
             finally
             {
                 _cacheLock.Release();
             }
+        }
+
+        private static bool IsValid(KeySet set) => DateTime.UtcNow < set.ValidUntil;
+
+        private static bool Has(KeySet set, string? keyId)
+            => string.IsNullOrEmpty(keyId) || set.Keys.Any(k => k.Kid == keyId);
+
+        private async Task<IList<JsonWebKey>> FetchAppleKeysAsync()
+        {
+            AppleJwks? jwks;
+            try
+            {
+                using var response = await _http.GetAsync(AppleKeysUrl);
+                response.EnsureSuccessStatusCode();
+                jwks = await response.Content.ReadFromJsonAsync<AppleJwks>();
+            }
+            catch (Exception ex)
+            {
+                throw new ExternalAuthException("Failed to fetch Apple JWKS keys", ex);
+            }
+
+            if (jwks?.Keys == null || jwks.Keys.Count == 0)
+                throw new ExternalAuthException("Apple JWKS response has no keys");
+
+            return jwks.Keys.Select(k => new JsonWebKey
+            {
+                Kty = k.Kty,
+                Kid = k.Kid,
+                Use = k.Use,
+                Alg = k.Alg,
+                N = k.N,
+                E = k.E,
+            }).ToList();
         }
 
         private class AppleJwks

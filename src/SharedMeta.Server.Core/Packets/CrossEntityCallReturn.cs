@@ -13,8 +13,8 @@ namespace SharedMeta.Server.Core.Grains
     [GenerateSerializer, Immutable]
     public struct CrossEntityCallReturn
     {
-        /// <summary>Target entity's sequence number after this operation. Used by the source
-        /// grain to populate <c>CrossEntityCallInfo.EntitySequenceNumber</c> for client replay.</summary>
+        /// <summary>Target entity's sequence number after this operation. The source
+        /// grain reports it to the session, which skips the target's own broadcast of this call.</summary>
         [Id(0)] public long EntitySequenceNumber { get; set; }
 
         /// <summary>Method return value. Backed by a GC byte[] (class-level <c>[Immutable]</c>

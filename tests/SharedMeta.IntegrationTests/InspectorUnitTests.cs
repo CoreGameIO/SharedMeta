@@ -96,6 +96,148 @@ public class InspectorUnitTests
         Assert.True(gate.ObservesCalls);
     }
 
+    private static async Task<bool> TurnsOffAsync(InspectorRuntime runtime, Action? meanwhile = null)
+    {
+        for (int i = 0; i < 100 && runtime.GetCaptureSettings().Level != InspectorLevel.Off; i++)
+        {
+            meanwhile?.Invoke();
+            await Task.Delay(30);
+        }
+        return runtime.GetCaptureSettings().Level == InspectorLevel.Off;
+    }
+
+    private static InspectorOptions Capped(InspectorLevel level = InspectorLevel.Off) => new()
+    {
+        Capture = new InspectorCaptureSettings { Level = level },
+        MaxGlobalCaptureDuration = TimeSpan.FromMilliseconds(300),
+    };
+
+    [Fact(Timeout = 30_000)]
+    public async Task CaptureCap_HoldsForTheConfiguredLevel()
+    {
+        await using var runtime = new InspectorRuntime(Capped(InspectorLevel.Full));
+        Assert.True(await TurnsOffAsync(runtime));
+    }
+
+    /// <summary>A process without a cap raised the level: the shared settings carry no deadline.</summary>
+    [Fact(Timeout = 30_000)]
+    public async Task CaptureCap_IsNotExtendedBySharedSettingsWithoutADeadline()
+    {
+        await using var runtime = new InspectorRuntime(Capped());
+        var shared = new SharedSettings { Settings = { Level = InspectorLevel.Full } };
+        runtime.UseControlChannel(shared);
+
+        runtime.SetCaptureSettings(shared.Settings);
+        // Every change of the shared settings arrives here, a watch added elsewhere included.
+        Assert.True(await TurnsOffAsync(runtime, () => { if (shared.Updates == 0) runtime.SetCaptureSettings(shared.Settings); }));
+        // Off here first, then for everybody.
+        for (int i = 0; i < 100 && shared.Updates == 0; i++) await Task.Delay(20);
+        Assert.Equal(InspectorLevel.Off, shared.Settings.Level);
+        Assert.Equal(1, shared.Updates);
+    }
+
+    /// <summary>The shared settings come again after the cap has passed and before its timer has woken up.</summary>
+    [Fact(Timeout = 30_000)]
+    public async Task CaptureCap_EndsTheSharedCaptureAlsoWhenTheSettingsArriveAtItsEnd()
+    {
+        for (int round = 0; round < 20; round++)
+        {
+            await using var runtime = new InspectorRuntime(new InspectorOptions { MaxGlobalCaptureDuration = TimeSpan.FromMilliseconds(30) });
+            var shared = new SharedSettings { Settings = { Level = InspectorLevel.Full } };
+            runtime.UseControlChannel(shared);
+            var raised = shared.Settings;
+            await Task.Run(() =>
+            {
+                do runtime.SetCaptureSettings(raised);
+                while (runtime.GetCaptureSettings().Level != InspectorLevel.Off);
+            });
+            for (int i = 0; i < 100 && shared.Updates == 0; i++) await Task.Delay(10);
+            Assert.Equal(InspectorLevel.Off, shared.Settings.Level);
+        }
+    }
+
+    /// <summary>The level was raised with a deadline of its own, later than the cap of this process allows.</summary>
+    [Fact(Timeout = 30_000)]
+    public async Task CaptureCap_IsNotExtendedByALaterSharedDeadline()
+    {
+        await using var runtime = new InspectorRuntime(Capped());
+        var asked = DateTime.UtcNow.AddMinutes(15);
+        var shared = new SharedSettings { Settings = { Level = InspectorLevel.Full, GlobalLevelExpiresAtUtc = asked } };
+        runtime.UseControlChannel(shared);
+        runtime.SetCaptureSettings(shared.Settings);
+        var ends = runtime.GetCaptureSettings().GlobalLevelExpiresAtUtc;
+        Assert.True(ends < asked);
+
+        // A watch added elsewhere brings the same capture again.
+        await Task.Delay(50);
+        runtime.SetCaptureSettings(shared.Settings);
+        Assert.Equal(ends, runtime.GetCaptureSettings().GlobalLevelExpiresAtUtc);
+
+        Assert.True(await TurnsOffAsync(runtime));
+        for (int i = 0; i < 100 && shared.Updates == 0; i++) await Task.Delay(20);
+        Assert.Equal(InspectorLevel.Off, shared.Settings.Level);
+        await Task.Delay(100);
+        Assert.Equal(InspectorLevel.Off, runtime.GetCaptureSettings().Level);
+
+        // Raised again, it runs again.
+        runtime.SetCaptureSettings(new InspectorCaptureSettings { Level = InspectorLevel.Full });
+        Assert.Equal(InspectorLevel.Full, runtime.GetCaptureSettings().Level);
+    }
+
+    [Fact(Timeout = 30_000)]
+    public async Task CaptureCap_HoldsWhileTheSharedSettingsCannotBeWritten()
+    {
+        await using var runtime = new InspectorRuntime(Capped());
+        var shared = new SharedSettings { Settings = { Level = InspectorLevel.Full, GlobalLevelExpiresAtUtc = DateTime.UtcNow.AddMinutes(15) }, Unreachable = true };
+        runtime.UseControlChannel(shared);
+        runtime.SetCaptureSettings(shared.Settings);
+
+        Assert.True(await TurnsOffAsync(runtime));
+        Assert.Equal(InspectorLevel.Full, shared.Settings.Level);
+        runtime.UpdateCaptureSettings(s => s.BroadcastPerSubscriber = true);
+
+        shared.Unreachable = false;
+        for (int i = 0; i < 200 && shared.Settings.Level != InspectorLevel.Off; i++) await Task.Delay(30);
+        Assert.Equal(InspectorLevel.Off, shared.Settings.Level);
+    }
+
+    /// <summary>A silo that hears of the renewal late must not end the capture for everybody.</summary>
+    [Fact(Timeout = 30_000)]
+    public async Task CaptureCap_LeavesACaptureRenewedElsewhere()
+    {
+        await using var runtime = new InspectorRuntime(Capped());
+        var shared = new SharedSettings
+        {
+            Settings = { Level = InspectorLevel.Full, GlobalLevelExpiresAtUtc = DateTime.UtcNow.AddMilliseconds(100) },
+        };
+        runtime.UseControlChannel(shared);
+        runtime.SetCaptureSettings(shared.Settings);
+        shared.Settings.GlobalLevelExpiresAtUtc = DateTime.UtcNow.AddMinutes(5);
+
+        for (int i = 0; i < 100 && shared.Updates == 0; i++) await Task.Delay(20);
+        Assert.Equal(1, shared.Updates);
+        Assert.Equal(InspectorLevel.Full, shared.Settings.Level);
+    }
+
+    private sealed class SharedSettings : IInspectorControlChannel
+    {
+        public InspectorCaptureSettings Settings = new();
+        public volatile bool Unreachable;
+        public volatile int Updates;
+
+        public Task<InspectorCaptureSettings> UpdateAsync(Action<InspectorCaptureSettings> change, CancellationToken cancellationToken)
+        {
+            if (Unreachable) throw new IOException("the broker is away");
+            var next = Settings.Clone();
+            change(next);
+            Settings = next;
+            Updates++;
+            return Task.FromResult(next.Clone());
+        }
+
+        public Task WatchAsync(Action<InspectorCaptureSettings> apply, CancellationToken cancellationToken) => Task.CompletedTask;
+    }
+
     [Fact]
     public void Path_SelectsIntoState()
     {

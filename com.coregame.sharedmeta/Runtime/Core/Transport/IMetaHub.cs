@@ -94,7 +94,7 @@ namespace SharedMeta.Core.Transport
         /// <summary>
         /// Receive a broadcast (state change) from the server.
         /// Uses same SessionResponse structure as direct RPC responses.
-        /// For broadcasts, SessionSequenceNumber = -1.
+        /// Both carry the next sequence number of the session.
         /// </summary>
         Task ReceiveBroadcast(SessionResponse message);
 

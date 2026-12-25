@@ -52,6 +52,13 @@ public partial class EntityGrainState<TState> where TState : class, ISharedState
 public partial class EntitySubscribersState
 {
     [Id(0), Key(0), MemoryPackOrder(0)] public Dictionary<string, PersistedSubscriberInfo> Subscribers { get; set; } = new();
+
+    /// <summary>
+    /// Client version the entity ran under when somebody was last subscribed. With nobody there an
+    /// entity without an owner goes on running under it, and after a reactivation its subscribers do.
+    /// Null when nobody has subscribed yet, for a Global entity, and on records from before the field.
+    /// </summary>
+    [Id(1), Key(1), MemoryPackOrder(1)] public string? RunningVersion { get; set; }
 }
 
 /// <summary>

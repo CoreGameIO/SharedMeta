@@ -21,6 +21,8 @@ public sealed class CountingGrainStorage : IGrainStorage
     {
         public int Skip;
         public int Remaining;
+        public string StateName = "entity";
+        public bool Stored;
     }
 
     public CountingGrainStorage(IGrainStorage inner) => _inner = inner;
@@ -34,12 +36,13 @@ public sealed class CountingGrainStorage : IGrainStorage
     public static void FailReads(string keyFragment) => FailingReadKeys[keyFragment] = 0;
 
     /// <summary>
-    /// The grain's entity state writes throw <see cref="IOException"/>: after <paramref name="skip"/>
+    /// The grain's writes of that state throw <see cref="IOException"/>: after <paramref name="skip"/>
     /// successful ones, <paramref name="times"/> in a row, or until <see cref="StopFailingWrites"/>.
+    /// With <paramref name="stored"/> the store takes the write and only the answer is lost.
     /// Deactivate the grain while they fail and it comes back as after a crash before the write.
     /// </summary>
-    public static void FailWrites(GrainId grainId, int skip = 0, int times = int.MaxValue)
-        => FailingWrites[grainId] = new WriteFailure { Skip = skip, Remaining = times };
+    public static void FailWrites(GrainId grainId, int skip = 0, int times = int.MaxValue, string stateName = "entity", bool stored = false)
+        => FailingWrites[grainId] = new WriteFailure { Skip = skip, Remaining = times, StateName = stateName, Stored = stored };
 
     /// <summary>
     /// The grain's entity state writes fail as if someone else had written the record: with a conflict,
@@ -68,13 +71,14 @@ public sealed class CountingGrainStorage : IGrainStorage
 
     public async Task WriteStateAsync<T>(string stateName, GrainId grainId, IGrainState<T> grainState)
     {
-        if (stateName == "entity" && FailingWrites.TryGetValue(grainId, out var failure))
+        if (FailingWrites.TryGetValue(grainId, out var failure) && failure.StateName == stateName)
         {
             // A grain writes one state at a time.
             if (failure.Skip > 0) failure.Skip--;
             else if (failure.Remaining > 0)
             {
                 failure.Remaining--;
+                if (failure.Stored) await _inner.WriteStateAsync(stateName, grainId, grainState);
                 throw new IOException($"Injected storage write failure for {grainId}");
             }
         }

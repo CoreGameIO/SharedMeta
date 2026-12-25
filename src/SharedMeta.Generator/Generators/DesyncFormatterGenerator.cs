@@ -155,19 +155,7 @@ namespace SharedMeta.Generator.Generators
         {
             var attr = method.GetAttributes()
                 .FirstOrDefault(a => a.AttributeClass?.ToDisplayString() == MetaMethodAttribute);
-            if (attr == null) return false;
-
-            foreach (var named in attr.NamedArguments)
-            {
-                if (named.Key == "Query" && !named.Value.IsNull && named.Value.Value is true)
-                    return true;
-                if (named.Key == "Mode" && !named.Value.IsNull && named.Value.Value is int mode)
-                {
-                    var name = EnumMemberName(named.Value.Type, mode);
-                    if (name == "Query" || name == "LocalQuery") return true;
-                }
-            }
-            return false;
+            return Utilities.MetaMethodFacts.DeclaredModeName(attr) is "Query" or "LocalQuery";
         }
 
         private static ITypeSymbol? UnwrapTask(ITypeSymbol returnType)

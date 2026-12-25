@@ -39,19 +39,9 @@ namespace SharedMeta.Client.Network
         public SharedMeta.Core.PlayerPermissions? Permissions => _dispatcher.Permissions;
 
         /// <summary>
-        /// 0.22.0+ session-scoped capabilities, sourced from the parent <see cref="IClientDispatcher"/>.
-        /// The dispatcher populates these after <c>SessionConnectAsync</c> completes (phase-1) or
-        /// after <c>RegisterClientSignatureAsync</c> resolves (phase-2). Generated <c>*ApiClient</c>
-        /// consults this object before going on the wire. Null = negotiation disabled / pending.
-        /// <para>
-        /// Setter is honored for test scaffolding (a unit test can inject a fake capabilities
-        /// object directly on the adapter) but in production the value flows from the dispatcher.
-        /// </para>
-        /// </summary>
-        /// <summary>
-        /// 0.24.0+ Annotated signature view of the session capabilities. Setter-override pattern
-        /// so unit tests can inject directly while production flow inherits from the parent
-        /// dispatcher.
+        /// The client signature as the server annotated it. Generated <c>*ApiClient</c> consults it
+        /// before going on the wire. Null while negotiation is disabled or pending. Comes from the
+        /// dispatcher; the setter is for unit tests.
         /// </summary>
         public ClientSignatureAnnotated? Annotated
         {
@@ -61,11 +51,8 @@ namespace SharedMeta.Client.Network
         private ClientSignatureAnnotated? _annotatedOverride;
 
         /// <summary>
-        /// 0.22.0+ Per-entity capability overlay. Stored on the per-entity adapter so generated
-        /// <c>*ApiClient</c> consults it at the gate alongside session-level
-        /// <see cref="Capabilities"/>. <c>ClientDispatcher.SubscribeAsync</c> sets this from
-        /// <c>SubscribeResponse.AugmentedCapabilities</c> when the server returned a non-null
-        /// overlay; otherwise stays null (no per-entity restrictions for this session).
+        /// Restrictions of this entity on top of <see cref="Annotated"/>, from the answer to the
+        /// subscribe. Null when there are none.
         /// </summary>
         public EntityAugmentedCapabilities? EntityCapabilities { get; set; }
 
@@ -219,10 +206,8 @@ namespace SharedMeta.Client.Network
                 RaiseStateResync(op);
                 return;
             }
-            // Translate server's global method index → client's local index via the
-            // per-signature ServerToClientMethodIds map sent in ClientCapabilities. When the
-            // server emits a method the client doesn't know (e.g. server-only), the sentinel
-            // ushort.MaxValue propagates and generated dispatch ignores it.
+            // A method this build does not know (e.g. a server-only one) becomes ushort.MaxValue,
+            // which generated dispatch ignores.
             ushort clientMethodId = TranslateIncomingMethodId(op.MethodId);
 
             // Snapshot both handler lists first. `?.Invoke(new NetworkBroadcast { ... })`
@@ -420,11 +405,6 @@ namespace SharedMeta.Client.Network
         {
             ThrowIfDisposed(methodId);
 
-            // 0.24.0+ RpcCall no longer carries ServiceName/MethodName/MethodVersion — only
-            // MethodId addresses the dispatch. ServiceName/methodName/methodVersion are still
-            // accepted here for signature symmetry with older generated callers and used by
-            // ClientDispatcher to keep RpcCallRequest's diagnostic fields populated; they
-            // do not travel inside RpcCall anymore.
             var call = new RpcCall
             {
                 MethodId = methodId,

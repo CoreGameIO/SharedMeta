@@ -16,8 +16,8 @@ namespace SharedMeta.Core
     ///   Patch — content version: config value change that can be delivered at runtime
     ///           without restarting the server or requiring a client update.
     ///
-    /// Serialized as VersionTolerant so old two-field data (Major.Minor, Patch=0) is read
-    /// back safely after the framework upgrade that introduced Patch.
+    /// The serialized form is fixed at three numbers: a further field would break stored data and
+    /// clients already released.
     /// </summary>
     [MemoryPackable, MessagePackObject, GenerateSerializer]
     public partial struct MetaConfigVersion : IComparable<MetaConfigVersion>, IComparable, IEquatable<MetaConfigVersion>

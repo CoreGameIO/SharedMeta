@@ -29,7 +29,7 @@ namespace SharedMeta.Debug.InProcess
             if (_failureSettings.ShouldDisconnect())
             {
                 _logger.SimulatingDisconnect(_connection.ConnectionId);
-                _connection.SimulateDisconnect();
+                _connection.Drop(this);
                 return;
             }
 

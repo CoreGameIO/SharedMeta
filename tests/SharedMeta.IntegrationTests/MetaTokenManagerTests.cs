@@ -149,6 +149,33 @@ public class MetaTokenManagerTests
     }
 
     [Fact(Timeout = 30_000)]
+    public async Task AutoRefresh_RenewsAsEarlyAsConfigured()
+    {
+        // Good for another 10 minutes, due since 10 minutes ago.
+        var storage = new MemoryTokenStorage(new CachedToken(
+            "access-valid", "p1", DateTime.UtcNow.AddMinutes(10), "refresh-1", DateTime.UtcNow.AddDays(30)));
+        using var mgr = new MetaTokenManager(Auth, "dev-1", storage, proactiveSkew: TimeSpan.FromMinutes(20));
+        mgr.StartAutoRefresh();
+
+        while (storage.Saved?.Token != "access-from-refresh") await Task.Delay(100);
+        Assert.Equal("access-from-refresh", await mgr.GetTokenAsync());
+    }
+
+    [Fact(Timeout = 30_000)]
+    public async Task AutoRefresh_TokenShorterThanTheSkew_IsNotRenewedAllTheTime()
+    {
+        // The provider issues tokens for 30 minutes.
+        var storage = new MemoryTokenStorage(new CachedToken(
+            "access-valid", "p1", DateTime.UtcNow.AddMinutes(10), "refresh-1", DateTime.UtcNow.AddDays(30)));
+        using var mgr = new MetaTokenManager(Auth, "dev-1", storage, proactiveSkew: TimeSpan.FromHours(2));
+        mgr.StartAutoRefresh();
+
+        while (_provider.RefreshCalls == 0) await Task.Delay(100);
+        await Task.Delay(TimeSpan.FromSeconds(8));
+        Assert.Equal(1, _provider.RefreshCalls);
+    }
+
+    [Fact(Timeout = 30_000)]
     public async Task CustomLogin_NoToken_UsesCustomLoginNotDevice()
     {
         var storage = new MemoryTokenStorage(null); // nothing stored → forces a full login

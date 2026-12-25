@@ -12,9 +12,6 @@ internal static partial class Log
     [LoggerMessage(EventId = 1002, EventName = "SessionDeactivating", Level = LogLevel.Debug, Message = "Deactivating for player: {PlayerId}")]
     public static partial void SessionDeactivating(this ILogger logger, string playerId);
 
-    [LoggerMessage(EventId = 1003, EventName = "ErrorUnsubscribingOnDeactivate", Level = LogLevel.Error, Message = "Error unsubscribing from {EntityId} during deactivation")]
-    public static partial void ErrorUnsubscribingOnDeactivate(this ILogger logger, Exception ex, string entityId);
-
     [LoggerMessage(EventId = 1004, EventName = "NewSessionStarted", Level = LogLevel.Debug, Message = "New session started for {PlayerId}: {SessionId}")]
     public static partial void NewSessionStarted(this ILogger logger, string playerId, Guid sessionId);
 
@@ -57,9 +54,6 @@ internal static partial class Log
     [LoggerMessage(EventId = 1017, EventName = "ErrorCallingEntity", Level = LogLevel.Error, Message = "Error calling entity {EntityId}")]
     public static partial void ErrorCallingEntity(this ILogger logger, Exception ex, string entityId);
 
-    [LoggerMessage(EventId = 1018, EventName = "FastPath", Level = LogLevel.Trace, Message = "FAST PATH: player={PlayerId}, sessionSeq={SessionSeq}, totalOps={TotalOps}, knownSeq={KnownSeq}")]
-    public static partial void FastPath(this ILogger logger, string playerId, long sessionSeq, int totalOps, long knownSeq);
-
     [LoggerMessage(EventId = 1019, EventName = "DeferredPath", Level = LogLevel.Trace, Message = "DEFERRED PATH: player={PlayerId}, requestId={RequestId}, entitySeq={EntitySeq}, knownSeq={KnownSeq}, precedingCount={PrecedingCount}")]
     public static partial void DeferredPath(this ILogger logger, string playerId, long requestId, long entitySeq, long knownSeq, int precedingCount);
 
@@ -77,9 +71,6 @@ internal static partial class Log
 
     [LoggerMessage(EventId = 1024, EventName = "FlushBatch", Level = LogLevel.Trace, Message = "FlushOutgoingBatch: player={PlayerId}, sessionSeq={SessionSeq}, count={Count}")]
     public static partial void FlushBatch(this ILogger logger, string playerId, long sessionSeq, int count);
-
-    [LoggerMessage(EventId = 1025, EventName = "DeferredResolved", Level = LogLevel.Trace, Message = "Resolved deferred response for requestId {RequestId}")]
-    public static partial void DeferredResolved(this ILogger logger, long requestId);
 
     [LoggerMessage(EventId = 1026, EventName = "EntityDeactivated", Level = LogLevel.Debug, Message = "Entity {EntityId} deactivated, removed subscription")]
     public static partial void EntityDeactivated(this ILogger logger, string entityId);
@@ -113,6 +104,9 @@ internal static partial class Log
     [LoggerMessage(EventId = 2003, EventName = "EntityAccessDenied", Level = LogLevel.Warning, Message = "{EntityId}: access denied for {PlayerId} (policy={Policy})")]
     public static partial void EntityAccessDenied(this ILogger logger, string entityId, string playerId, string policy);
 
+    [LoggerMessage(EventId = 2014, EventName = "ConfigBoundaryApplies", Level = LogLevel.Debug, Message = "{EntityId}: {PlayerId} gets patches of {Services} instead of replays, its config is behind {Boundary}")]
+    public static partial void ConfigBoundaryApplies(this ILogger logger, string entityId, string playerId, string services, string boundary);
+
     [LoggerMessage(EventId = 2004, EventName = "PlayerSubscribed", Level = LogLevel.Debug, Message = "{EntityId}: {PlayerId} subscribed")]
     public static partial void PlayerSubscribed(this ILogger logger, string entityId, string playerId);
 
@@ -124,9 +118,6 @@ internal static partial class Log
 
     [LoggerMessage(EventId = 2007, EventName = "ErrorHandlingCrossEntityCall", Level = LogLevel.Error, Message = "Error handling cross-entity call")]
     public static partial void ErrorHandlingCrossEntityCall(this ILogger logger, Exception ex);
-
-    [LoggerMessage(EventId = 2008, EventName = "ErrorHandlingExternalEvent", Level = LogLevel.Error, Message = "Error handling external event")]
-    public static partial void ErrorHandlingExternalEvent(this ILogger logger, Exception ex);
 
     [LoggerMessage(EventId = 2009, EventName = "DistributingBroadcasts", Level = LogLevel.Trace, Message = "DistributeBroadcasts: entity={EntityId}, entitySeq={EntitySeq}, broadcastCount={BroadcastCount}, subscribers={Subscribers}, exclude={Exclude}")]
     public static partial void DistributingBroadcasts(this ILogger logger, string entityId, long entitySeq, int broadcastCount, int subscribers, string exclude);
@@ -232,9 +223,6 @@ internal static partial class Log
 
     [LoggerMessage(EventId = 2501, EventName = "ProviderCallError", Level = LogLevel.Error, Message = "Error in methodId={MethodId}")]
     public static partial void ProviderCallError(this ILogger logger, Exception ex, ushort methodId);
-
-    [LoggerMessage(EventId = 2502, EventName = "ProviderEventError", Level = LogLevel.Error, Message = "Event error in {SubscriberInterface}.{MethodName}")]
-    public static partial void ProviderEventError(this ILogger logger, Exception ex, string subscriberInterface, string methodName);
 
     [LoggerMessage(EventId = 2503, EventName = "CallTapError", Level = LogLevel.Warning, Message = "Call tap failed in {Stage} for methodId={MethodId}; the call itself is unaffected")]
     public static partial void CallTapError(this ILogger logger, Exception ex, string stage, ushort methodId);

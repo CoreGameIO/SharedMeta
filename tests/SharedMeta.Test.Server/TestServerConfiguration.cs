@@ -87,6 +87,7 @@ public static class TestServerConfiguration
         // 0.33.0 Phase B: [ServiceConfig] schema-floor migration parity fixture.
         services.AddSingleton<IMetaConfigProvider<ServiceConfigMigrationConfig>>(new TestServiceConfigMigrationConfigProvider());
         services.AddSingleton<IMetaConfigProvider<SharedMigrationConfig>>(new TestSharedMigrationConfigProvider());
+        services.AddSingleton<IMetaConfigProvider<SeasonConfig>>(new TestSeasonConfigProvider());
         services.AddSingleton<IMetaConfigProvider<BoundaryConfig>>(new TestBoundaryConfigProvider());
         services.AddSingleton<IMetaConfigProvider<AsyncFloorConfig>>(AsyncFloorProvider);
         services.AddSingleton<IMetaConfigProvider<ExecutedReplayConfig>>(new TestExecutedReplayConfigProvider());
@@ -324,7 +325,27 @@ public class TestSymmetricFixtureShopConfigProvider : IMetaConfigProvider<Symmet
 /// </summary>
 public class TestSymmetricFixtureVaultConfigProvider : IMetaConfigProvider<SymmetricFixtureVaultConfig>
 {
-    public SymmetricFixtureVaultConfig GetConfig(MetaConfigVersion version) => new() { Major = version.Major };
+    /// <summary>The release has not been published for this config yet: its version cannot be resolved.</summary>
+    public static bool Unpublished
+    {
+        get => _unpublished;
+        set
+        {
+            _unpublished = value;
+            Interlocked.Increment(ref _generation);
+        }
+    }
+
+    private static bool _unpublished;
+    private static int _generation;
+
+    public int PublishGeneration => Volatile.Read(ref _generation);
+
+    public SymmetricFixtureVaultConfig GetConfig(MetaConfigVersion version)
+        => Unpublished ? throw new InvalidOperationException("The vault config is not published.") : new() { Major = version.Major };
+
+    MetaConfigVersion IMetaConfigProvider<SymmetricFixtureVaultConfig>.ResolveForClient(string? clientAppVersion, MetaConfigVersionResolver? resolver)
+        => Unpublished ? throw new InvalidOperationException("No published version of the vault config.") : new MetaConfigVersion(1, 0, 0);
 }
 
 /// <summary>
@@ -360,17 +381,35 @@ public class TestServiceConfigMigrationConfigProvider : IMetaConfigProvider<Serv
     public static readonly MetaConfigVersion[] Published =
         { new(0, 5, 0), new(1, 0, 0), new(1, 3, 0), new(2, 0, 0) };
 
-    public ServiceConfigMigrationConfig GetConfig(MetaConfigVersion version) => new ServiceConfigMigrationConfig
-    {
-        Major = version.Major,
-        Minor = version.Minor,
-    };
+    /// <summary>Branch that has been unpublished: resolving a client to it fails, as in the registry-backed provider.</summary>
+    public static (int Major, int Minor)? Unpublished;
+
+    /// <summary>Version that still resolves but is gone, as for a rule that names an exact patch.</summary>
+    public static MetaConfigVersion? Missing;
+
+    public MetaConfigVersion ResolveLatestMatching(int major, int minor)
+        => Unpublished == (major, minor)
+            ? throw new InvalidOperationException($"no published version in branch {major}.{minor}")
+            : new MetaConfigVersion(major, minor, 0);
+
+    public ServiceConfigMigrationConfig GetConfig(MetaConfigVersion version) => version == Missing
+        ? throw new InvalidOperationException($"version {version} is not published")
+        : new ServiceConfigMigrationConfig
+        {
+            Major = version.Major,
+            Minor = version.Minor,
+        };
 
     public bool TryResolveLatestBelow(MetaConfigVersion bound, out MetaConfigVersion version)
     {
         version = Published.Where(v => v < bound).DefaultIfEmpty().Max();
         return version != default;
     }
+}
+
+public class TestSeasonConfigProvider : IMetaConfigProvider<SeasonConfig>
+{
+    public SeasonConfig GetConfig(MetaConfigVersion version) => new SeasonConfig { Major = version.Major, Minor = version.Minor };
 }
 
 public class TestBoundaryConfigProvider : IMetaConfigProvider<BoundaryConfig>
@@ -453,6 +492,34 @@ public class AsyncOnlyConfigProvider<TConfig> : IMetaConfigProvider<TConfig> whe
             ? cached
             : throw new InvalidOperationException($"no cached config for {version}");
 
+    /// <summary>
+    /// Offered as the latest version until its first read, which fails: published with bytes that are
+    /// not the config, and not looked at by this silo yet. No read of it ever succeeds.
+    /// </summary>
+    public MetaConfigVersion? OfferUnreadable
+    {
+        get => _offerUnreadable;
+        set
+        {
+            if (value is { } version) _unreadable[version] = 0;
+            _offerUnreadable = value;
+        }
+    }
+
+    private MetaConfigVersion? _offerUnreadable;
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<MetaConfigVersion, byte> _unreadable = new();
+
+    public MetaConfigVersion ResolveForClient(string? clientAppVersion, MetaConfigVersionResolver? resolver)
+        => OfferUnreadable ?? new MetaConfigVersion(1, 0, 0);
+
     public Task<TConfig> GetConfigAsync(MetaConfigVersion version)
-        => Task.FromResult(_cache.GetOrAdd(version, _ => _create(Volatile.Read(ref _value))));
+    {
+        if (_unreadable.ContainsKey(version))
+        {
+            OfferUnreadable = null;
+            Interlocked.Increment(ref _generation);
+            throw new InvalidOperationException($"v{version} cannot be read");
+        }
+        return Task.FromResult(_cache.GetOrAdd(version, _ => _create(Volatile.Read(ref _value))));
+    }
 }

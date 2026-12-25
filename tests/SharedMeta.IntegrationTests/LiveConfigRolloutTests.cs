@@ -1,8 +1,14 @@
+using Orleans.Core.Internal;
 using SharedMeta.Client;
+using SharedMeta.Core;
+using SharedMeta.Core.Transport;
 using SharedMeta.Debug.InProcess;
 using SharedMeta.IntegrationTests.Infrastructure;
+using SharedMeta.Server.Core.Grains;
+using SharedMeta.Server.Core.Session;
 using SharedMeta.Test.Meta1;
 using SharedMeta.Test.Meta1.Client;
+using SharedMeta.Test.Meta1.Generated;
 using Xunit;
 
 namespace SharedMeta.IntegrationTests;
@@ -133,5 +139,71 @@ public class LiveConfigRolloutTests
         primary.Publish(7);
         Assert.Equal(705, await query.PeekAsync());
         Assert.Equal(705, await api.RecordAsync());
+    }
+
+    /// <summary>
+    /// The first subscriber pins the entity to the latest version, and only reading it shows that it is
+    /// not the config. The entity must not stay pinned to it.
+    /// </summary>
+    [Fact(Timeout = 30_000)]
+    public async Task FirstSubscriber_LatestVersionTurnsOutUnreadable_EntityRunsOnTheNextBest()
+    {
+        var primary = SharedMeta.Test.Server.TestServerConfiguration.AsyncRolloutPrimaryProvider;
+        primary.Publish(10);
+        SharedMeta.Test.Server.TestServerConfiguration.AsyncRolloutExtraProvider.Publish(1);
+        primary.OfferUnreadable = new SharedMeta.Core.MetaConfigVersion(1, 0, 9);
+
+        await using var client = new TestClientSetup(new InProcessServer(_fixture.CreateHandlerFactory()), clientAppVersion: "1.0.0");
+        client.MetaClient.Resolver.RegisterConfigProvider(
+            new StaticConfigProvider<AsyncRolloutPrimaryConfig>(new AsyncRolloutPrimaryConfig()));
+        client.MetaClient.Resolver.RegisterConfigProvider(
+            new StaticConfigProvider<AsyncRolloutExtraConfig>(new AsyncRolloutExtraConfig()));
+        await client.ConnectAsync();
+        var api = await client.CreateResolver().GetServiceAsync<AsyncRolloutServiceApiClient>($"async_rollout_{Guid.NewGuid():N}");
+
+        Assert.Null(primary.OfferUnreadable);
+        Assert.Equal(1001, await api.RecordAsync());
+    }
+
+    /// <summary>
+    /// The same with a player the entity knows already: restored by an activation, or continuing its
+    /// subscription without a snapshot.
+    /// </summary>
+    [Theory(Timeout = 30_000)]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ReturningSubscriber_LatestVersionTurnsOutUnreadable_EntityRunsOnTheNextBest(bool restored)
+    {
+        var primary = SharedMeta.Test.Server.TestServerConfiguration.AsyncRolloutPrimaryProvider;
+        primary.Publish(10);
+        SharedMeta.Test.Server.TestServerConfiguration.AsyncRolloutExtraProvider.Publish(1);
+        var player = $"returning_{Guid.NewGuid():N}";
+        var entity = _fixture.GrainFactory.GetGrain<IEntityGrain<AsyncRolloutState>>($"async_rollout_{Guid.NewGuid():N}");
+        var session = _fixture.GrainFactory.GetGrain<ISessionManagerReference>(player);
+        var sequence = (await entity.SubscribeAsync(player, session, "1.0.0")).CurrentSequenceNumber;
+        if (!restored) await entity.UnsubscribeAsync(player);
+
+        primary.OfferUnreadable = new SharedMeta.Core.MetaConfigVersion(1, 0, 9);
+        if (restored)
+        {
+            await entity.Cast<IGrainManagementExtension>().DeactivateOnIdle();
+            await Task.Delay(200);
+        }
+        else
+        {
+            var reclaimed = await entity.ReclaimSubscriptionAsync(player, session, sequence, "1.0.0");
+            Assert.Equal(SubscriptionStatus.Continued, reclaimed.Status);
+        }
+
+        var answer = await entity.HandleCallAsync(new RpcCall
+        {
+            MethodId = GameMethodIds.IAsyncRolloutService_Record_v0,
+            CallerId = player,
+            CallerClientVersion = "1.0.0",
+        });
+
+        Assert.Null(primary.OfferUnreadable);
+        Assert.Null(answer.Error);
+        Assert.Equal(1001, _fixture.Serializer.Unpack<AsyncRolloutState>((await entity.GetEntityStateAsync())!)!.Last);
     }
 }

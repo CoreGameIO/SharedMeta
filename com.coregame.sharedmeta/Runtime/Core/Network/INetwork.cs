@@ -44,8 +44,7 @@ namespace SharedMeta.Core.Network
         /// Consumed by generated <c>*ApiClient</c> through
         /// <c>CapabilitiesGate.IsRejected(annotated, methodId)</c> /
         /// <c>CapabilitiesGate.IsForcedServerPatch(annotated, methodId)</c> — O(1) array lookup
-        /// per call. Replaces <see cref="Capabilities"/>; both populated during the
-        /// 0.24.0 migration window, the legacy one removed in the next minor.
+        /// per call.
         /// </summary>
         SharedMeta.Core.Transport.ClientSignatureAnnotated? Annotated { get; set; }
 
@@ -53,7 +52,7 @@ namespace SharedMeta.Core.Network
         /// 0.22.0+: Per-entity capability overlay supplied by the server's
         /// <c>SubscribeResponse.AugmentedCapabilities</c>. Stored on the per-entity adapter
         /// (one INetwork per entity). Generated <c>*ApiClient</c> checks this alongside
-        /// session-level <see cref="Capabilities"/> at the gate — service-level rejection or
+        /// session-level <see cref="Annotated"/> at the gate — service-level rejection or
         /// force-ServerPatch can be triggered on a single entity even when the rest of the
         /// session is unrestricted (typical case: <c>[MetaConfigStructureBoundary]</c> hit
         /// for this entity's resolved config version).
@@ -90,15 +89,18 @@ namespace SharedMeta.Core.Network
 
         /// <summary>
         /// Call a method that returns a value.
-        /// <para><c>methodVersion</c> = <c>[MetaMethod(Version=N)]</c>, stamped on
-        /// <c>RpcCall.MethodVersion</c>. <c>methodId</c> (0.24.0+) = client's global method
+        /// <para><c>methodId</c> = client's global method
         /// index from <c>GameMethodIds</c>, stamped on <c>RpcCall.MethodId</c> — the server
         /// translates it to its own server-side index via the signature mapping.</para>
         /// </summary>
         Task<CallResponse<T>> CallAsync<T>(ushort methodId, ReadOnlyMemory<byte> args, bool isCrossOptimistic = false, long serverTimeTicks = 0, PayloadDebug? debug = null, RpcCallFlags flags = RpcCallFlags.None);
 
+        /// <summary>
+        /// The same with a token. By default it only keeps an already cancelled call from being sent;
+        /// an implementation that can stop waiting for the answer overrides it.
+        /// </summary>
         Task<CallResponse<T>> CallAsync<T>(ushort methodId, ReadOnlyMemory<byte> args, bool isCrossOptimistic, long serverTimeTicks, PayloadDebug? debug, RpcCallFlags flags, CancellationToken cancellationToken)
-            => CallAsync<T>(methodId, args, isCrossOptimistic, serverTimeTicks, debug, flags);
+            => cancellationToken.IsCancellationRequested ? Task.FromCanceled<CallResponse<T>>(cancellationToken) : CallAsync<T>(methodId, args, isCrossOptimistic, serverTimeTicks, debug, flags);
 
         /// <summary>
         /// Call a void method. See <see cref="CallAsync{T}"/> for the parameter contract.
@@ -109,8 +111,9 @@ namespace SharedMeta.Core.Network
         /// </summary>
         Task<VoidCallResponse> CallVoidAsync(ushort methodId, ReadOnlyMemory<byte> args, bool isCrossOptimistic = false, long serverTimeTicks = 0, PayloadDebug? debug = null, RpcCallFlags flags = RpcCallFlags.None);
 
+        /// <inheritdoc cref="CallAsync{T}(ushort, ReadOnlyMemory{byte}, bool, long, PayloadDebug?, RpcCallFlags, CancellationToken)"/>
         Task<VoidCallResponse> CallVoidAsync(ushort methodId, ReadOnlyMemory<byte> args, bool isCrossOptimistic, long serverTimeTicks, PayloadDebug? debug, RpcCallFlags flags, CancellationToken cancellationToken)
-            => CallVoidAsync(methodId, args, isCrossOptimistic, serverTimeTicks, debug, flags);
+            => cancellationToken.IsCancellationRequested ? Task.FromCanceled<VoidCallResponse>(cancellationToken) : CallVoidAsync(methodId, args, isCrossOptimistic, serverTimeTicks, debug, flags);
 
         /// <summary>
         /// Call a method and get raw bytes result (for serializer-specific deserialization).
@@ -118,8 +121,9 @@ namespace SharedMeta.Core.Network
         /// </summary>
         Task<ByteCallResponse> CallBytesAsync(ushort methodId, ReadOnlyMemory<byte> args, bool isCrossOptimistic = false, long serverTimeTicks = 0, PayloadDebug? debug = null, RpcCallFlags flags = RpcCallFlags.None);
 
+        /// <inheritdoc cref="CallAsync{T}(ushort, ReadOnlyMemory{byte}, bool, long, PayloadDebug?, RpcCallFlags, CancellationToken)"/>
         Task<ByteCallResponse> CallBytesAsync(ushort methodId, ReadOnlyMemory<byte> args, bool isCrossOptimistic, long serverTimeTicks, PayloadDebug? debug, RpcCallFlags flags, CancellationToken cancellationToken)
-            => CallBytesAsync(methodId, args, isCrossOptimistic, serverTimeTicks, debug, flags);
+            => cancellationToken.IsCancellationRequested ? Task.FromCanceled<ByteCallResponse>(cancellationToken) : CallBytesAsync(methodId, args, isCrossOptimistic, serverTimeTicks, debug, flags);
 
         /// <summary>
         /// Sends a call that already ran locally on several entities. <paramref name="crossCalls"/>:

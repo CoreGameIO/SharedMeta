@@ -9,7 +9,7 @@ using SharedMeta.Generator.Utilities;
 namespace SharedMeta.Generator.Generators
 {
     /// <summary>
-    /// Generates QueryApi classes for services with [MetaMethod(Query = true)] methods.
+    /// Generates QueryApi classes for services with <c>Mode = ExecutionMode.Query</c> methods.
     /// Produces two classes:
     /// - {Service}QueryApi — factory, created once with IConnection + IMetaSerializer
     /// - {Service}EntityQueryApi — per-entity proxy with typed query methods
@@ -39,27 +39,13 @@ namespace SharedMeta.Generator.Generators
                     a.AttributeClass?.ToDisplayString() == "SharedMeta.Core.MetaMethodAttribute");
                 if (metaMethodAttr == null) continue;
 
-                // Accept both legacy [MetaMethod(Query = true)] and canonical [MetaMethod(Mode = ExecutionMode.Query)].
-                var queryArg = metaMethodAttr.NamedArguments.FirstOrDefault(a => a.Key == "Query");
-                bool legacyQuery = !queryArg.Value.IsNull && queryArg.Value.Value is true;
-                bool modeIsQuery = SharedMeta.Generator.Utilities.MetaMethodFacts.ModeName(metaMethodAttr) == "Query";
-                if (!legacyQuery && !modeIsQuery) continue;
-
-                var aliasArg = metaMethodAttr.NamedArguments.FirstOrDefault(a => a.Key == "Alias");
-                var methodAlias = (!aliasArg.Value.IsNull && aliasArg.Value.Value is string alias && !string.IsNullOrEmpty(alias))
-                    ? alias
-                    : member.Name;
-
-                // [MetaMethod(Version = N)] stamped onto QueryCallRequest.MethodVersion
-                // for (MethodName, Version) dispatch on the server query dispatcher.
-                var versionArg = metaMethodAttr.NamedArguments.FirstOrDefault(a => a.Key == "Version");
-                int methodVersion = (!versionArg.Value.IsNull && versionArg.Value.Value is int vv) ? vv : 0;
+                if (SharedMeta.Generator.Utilities.MetaMethodFacts.DeclaredModeName(metaMethodAttr) != "Query") continue;
 
                 queryMethods.Add(new QueryMethodInfo
                 {
                     Name = member.Name,
-                    Alias = methodAlias,
-                    Version = methodVersion,
+                    Alias = SharedMeta.Generator.Utilities.MetaMethodFacts.Alias(metaMethodAttr, member.Name),
+                    Version = SharedMeta.Generator.Utilities.MetaMethodFacts.Version(metaMethodAttr),
                     ReturnType = member.ReturnType,
                     Parameters = member.Parameters
                 });
@@ -165,10 +151,10 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine($"        [global::SharedMeta.Core.GeneratedFromMetaMethod(typeof(global::{namespaceName}.{interfaceName}), \"{method.Name}\")]");
             // This proxy holds neither the entity's state nor its configs, so a transformer that
             // needs either cannot box here. A compile error where it is called, not a throw on
-            // every call; the subscribed ApiClient sends the same query and has both.
+            // every call.
             var contextual = transforms.FirstOrDefault(t => t.StateType != null || t.ConfigType != null);
             if (contextual != null)
-                sb.AppendLine($"        [System.Obsolete(\"{method.Name}: parameter '{contextual.Name}' uses transformer {TransformScope.Display(contextual.TransformerType)}, which needs the entity's state or config — this query proxy has neither. Call it through the subscribed ApiClient.\", true)]");
+                sb.AppendLine($"        [System.Obsolete(\"{method.Name}: parameter '{contextual.Name}' uses transformer {TransformScope.Display(contextual.TransformerType)}, which needs the entity's state or config — this query proxy has neither. Mark the parameter [SkipTransform], or read it over a subscription with Mode = ExecutionMode.LocalQuery.\", true)]");
             sb.AppendLine($"        public async {asyncReturnType} {method.Name}Async({paramList})");
             sb.AppendLine("        {");
             sb.AppendLine($"            using var __call = global::SharedMeta.Core.Diagnostics.MetaCallScope.Begin(ServiceName, \"{method.Alias}\", global::SharedMeta.Core.Diagnostics.MetaCallOps.Query, _entityId, global::SharedMeta.Core.Diagnostics.MetaCallModes.Query);");

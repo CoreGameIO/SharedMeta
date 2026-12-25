@@ -85,11 +85,7 @@ await host.StartAsync();
 Console.WriteLine("Silo started.");
 
 // --- Create InProcessServer ---
-var grainFactory = host.Services.GetRequiredService<IGrainFactory>();
-var entityGrainResolver = host.Services.GetRequiredService<IEntityGrainResolver>();
-var loggerFactory = host.Services.GetRequiredService<ILoggerFactory>();
-var handlerFactory = new MetaConnectionHandlerFactory(grainFactory, entityGrainResolver, loggerFactory);
-var inProcessServer = new InProcessServer(handlerFactory);
+var inProcessServer = new InProcessServer(host.Services.GetRequiredService<IMetaConnectionHandlerFactory>());
 
 // --- Create 3 clients ---
 var playerNames = new[] { "Alice", "Bob", "Charlie" };
@@ -237,15 +233,17 @@ for (int gameNum = 0; gameNum < gameCount; gameNum++)
         }
         else if (state.Phase == GamePhase.Defending)
         {
-            // Wait for defender to see Defending phase with unbeaten cards,
-            // OR accept that the round already advanced (trigger fired)
+            // Wait for defender to see this attack. Its copy may still be the one from before the attack
+            // (Attacking, empty table) or from the previous round (an unbeaten card for another defender).
             var defenderState = await WaitForCondition(resolvers[defenderClientIdx], gameEntityId,
-                s => (s.Phase == GamePhase.Defending && s.Table.Any(p => p.DefenseCard == null))
-                     || s.Phase == GamePhase.GameOver
-                     || (s.Phase == GamePhase.Attacking && s.Table.Count == 0),
+                s => (s.Phase == GamePhase.Defending
+                      && s.CurrentAttackerId == attackerId
+                      && s.CurrentDefenderId == defenderId
+                      && s.Table.Any(p => p.DefenseCard == null))
+                     || s.Phase == GamePhase.GameOver,
                 $"defender client {defenderClientIdx} to sync", clients);
 
-            // If trigger already advanced the round or game ended, resync
+            // The game may have ended meanwhile
             if (defenderState.Phase != GamePhase.Defending
                 || !defenderState.Table.Any(p => p.DefenseCard == null))
             {

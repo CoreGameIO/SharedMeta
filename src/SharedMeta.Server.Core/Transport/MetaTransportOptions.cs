@@ -58,15 +58,14 @@ namespace SharedMeta.Server.Core.Transport
 
         /// <summary>
         /// Current server application version in "major.minor.patch" format (e.g. "1.2.3").
-        /// Sent to clients in every SessionConnectResponse when set.
-        /// Required for version checking to work — used to enforce major version compatibility.
+        /// Sent to clients in every SessionConnectResponse when set. It bounds nobody: which clients
+        /// connect is decided by <see cref="MinClientVersion"/> and <see cref="MaxClientVersion"/>.
         /// </summary>
         public string? ServerVersion { get; set; }
 
         /// <summary>
         /// Minimum client version the server will accept, in "major.minor.patch" format (e.g. "1.2.0").
-        /// When set along with <see cref="ServerVersion"/>, clients that send a version below this
-        /// or with a different major are rejected with a descriptive error.
+        /// Clients that send a version below this are rejected with a descriptive error.
         /// Clients that do not send a version at all are allowed through (backward compatibility).
         /// </summary>
         public string? MinClientVersion { get; set; }
@@ -75,7 +74,8 @@ namespace SharedMeta.Server.Core.Transport
         /// Maximum client version this server supports, in "major.minor.patch" format (e.g. "2.3.*").
         /// Clients newer than this (e.g. a client built against the next server version while this
         /// server is still on the old version) are rejected with "client too new for this server."
-        /// Use <c>*</c> for the patch component (e.g. "2.3.*") to allow any patch of that minor.
+        /// Use <c>*</c> for the patch (e.g. "2.3.*") to allow any patch of that minor, or for the minor
+        /// (e.g. "2.*") to allow the whole major.
         /// Null = no upper bound.
         /// </summary>
         public string? MaxClientVersion { get; set; }

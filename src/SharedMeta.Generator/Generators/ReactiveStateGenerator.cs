@@ -89,7 +89,7 @@ namespace SharedMeta.Generator.Generators
                 }
 
                 // Get serialization key from [Key(n)] / [MemoryPackOrder(n)] / [Id(n)]
-                int? serKey = GetSerializationKey(member);
+                int? serKey = StatePatchGenerator.OrdinalOf(member);
                 if (serKey == null)
                 {
                     info.Errors.Add($"{where} has no [Key(n)], [MemoryPackOrder(n)] or [Id(n)]; a tracked field must be serialized.");
@@ -145,34 +145,6 @@ namespace SharedMeta.Generator.Generators
             return field.GetAttributes().Any(a =>
                 a.AttributeClass?.Name == "TrackedAttribute" &&
                 a.AttributeClass.ContainingNamespace.ToDisplayString() == "SharedMeta.Core");
-        }
-
-        private static int? GetSerializationKey(IFieldSymbol field)
-        {
-            foreach (var attr in field.GetAttributes())
-            {
-                var name = attr.AttributeClass?.Name;
-                var ns = attr.AttributeClass?.ContainingNamespace.ToDisplayString();
-
-                // [Key(n)] from MessagePack
-                if (name == "KeyAttribute" && ns == "MessagePack" &&
-                    attr.ConstructorArguments.Length > 0 &&
-                    attr.ConstructorArguments[0].Value is int keyVal)
-                    return keyVal;
-
-                // [MemoryPackOrder(n)]
-                if (name == "MemoryPackOrderAttribute" && ns == "MemoryPack" &&
-                    attr.ConstructorArguments.Length > 0 &&
-                    attr.ConstructorArguments[0].Value is int orderVal)
-                    return orderVal;
-
-                // [Id(n)] from Orleans
-                if (name == "IdAttribute" && ns == "Orleans" &&
-                    attr.ConstructorArguments.Length > 0 &&
-                    attr.ConstructorArguments[0].Value is int idVal)
-                    return idVal;
-            }
-            return null;
         }
 
         // ============================

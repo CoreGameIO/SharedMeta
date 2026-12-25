@@ -1,9 +1,11 @@
 using System;
+using System.Collections.Generic;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading.Tasks;
 using Orleans;
 using Orleans.Runtime;
+using SharedMeta.Server.Core.Grains;
 
 namespace SharedMeta.Auth
 {
@@ -31,16 +33,16 @@ namespace SharedMeta.Auth
             var secret = RefreshTokens.NewSecret();
             var raw = RefreshTokens.Compose(playerId, familyId, secret);
 
-            _state.State.Sessions.Add(new RefreshSession
+            var session = new RefreshSession
             {
                 FamilyId = familyId,
                 CurrentTokenHash = RefreshTokens.Hash(raw),
                 AuthKey = authKey,
                 IssuedAt = DateTime.UtcNow,
                 ExpiresAt = DateTime.UtcNow + lifetime,
-            });
-
-            await _state.WriteStateAsync();
+            };
+            _state.State.Sessions.Add(session);
+            await _state.WriteOrUndoAsync(this, () => _state.State.Sessions.Remove(session));
             return raw;
         }
 
@@ -60,20 +62,12 @@ namespace SharedMeta.Auth
                 return new RefreshRotateResult { Outcome = RefreshOutcome.Invalid };
             }
 
-            if (session.ExpiresAt <= DateTime.UtcNow)
-            {
-                _state.State.Sessions.Remove(session);
-                await _state.WriteStateAsync();
-                return new RefreshRotateResult { Outcome = RefreshOutcome.Invalid };
-            }
-
             var presentedHash = RefreshTokens.Hash(presentedToken);
             if (!RefreshTokens.HashEquals(presentedHash, session.CurrentTokenHash))
             {
                 // The family exists but the presented token isn't the current one → a previously
                 // rotated (used) token was replayed. Treat as compromise: revoke the whole family.
-                _state.State.Sessions.Remove(session);
-                await _state.WriteStateAsync();
+                await RemoveAsync(s => s == session);
                 return new RefreshRotateResult { Outcome = RefreshOutcome.Reused };
             }
 
@@ -83,7 +77,9 @@ namespace SharedMeta.Auth
             var newSecret = RefreshTokens.NewSecret();
             var newRaw = RefreshTokens.Compose(playerId, familyId, newSecret);
             session.CurrentTokenHash = RefreshTokens.Hash(newRaw);
-            await _state.WriteStateAsync();
+            // The client never got the new token: kept in memory, its hash would make the token the
+            // client still holds look stolen.
+            await _state.WriteOrUndoAsync(this, () => session.CurrentTokenHash = presentedHash);
 
             return new RefreshRotateResult
             {
@@ -94,25 +90,17 @@ namespace SharedMeta.Auth
             };
         }
 
-        public async Task RevokeFamilyAsync(string familyId)
-        {
-            if (_state.State.Sessions.RemoveAll(s => s.FamilyId == familyId) > 0)
-                await _state.WriteStateAsync();
-        }
+        public Task RevokeFamilyAsync(string familyId) => RemoveAsync(s => s.FamilyId == familyId);
 
-        public async Task RevokeByAuthKeyAsync(string authKey)
-        {
-            if (_state.State.Sessions.RemoveAll(s => s.AuthKey == authKey) > 0)
-                await _state.WriteStateAsync();
-        }
+        public Task RevokeByAuthKeyAsync(string authKey) => RemoveAsync(s => s.AuthKey == authKey);
 
-        public async Task RevokeAllAsync()
+        public Task RevokeAllAsync() => RemoveAsync(_ => true);
+
+        private async Task RemoveAsync(Predicate<RefreshSession> match)
         {
-            if (_state.State.Sessions.Count > 0)
-            {
-                _state.State.Sessions.Clear();
-                await _state.WriteStateAsync();
-            }
+            var before = new List<RefreshSession>(_state.State.Sessions);
+            if (_state.State.Sessions.RemoveAll(match) > 0)
+                await _state.WriteOrUndoAsync(this, () => _state.State.Sessions = before);
         }
 
         private void PruneExpired()

@@ -33,8 +33,8 @@ public class EntityGrainOptions
 
     /// <summary>
     /// Seed factory for fresh random streams. Invoked once per stream when an entity activates
-    /// without persisted random bytes (first activation, or a [NamedRandom] slot that shifted
-    /// position). Arguments: <c>(entityId, streamName)</c> where <c>streamName</c> is one of
+    /// without persisted random bytes (first activation, or a [NamedRandom] added after the
+    /// existing ones). Arguments: <c>(entityId, streamName)</c> where <c>streamName</c> is one of
     /// <c>"server"</c> / <c>"optimistic"</c> / a <c>[NamedRandom]</c> name.
     /// <para>
     /// Default (null) → deterministic <c>"{entityId}:{streamName}"</c> seed. Set to mix in

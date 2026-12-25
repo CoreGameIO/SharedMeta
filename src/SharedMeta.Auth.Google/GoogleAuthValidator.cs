@@ -1,6 +1,7 @@
 using System;
 using System.Net.Http;
 using System.Net.Http.Json;
+using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Threading.Tasks;
 
@@ -83,7 +84,15 @@ namespace SharedMeta.Auth.Google
                 throw new ExternalAuthException($"Google token exchange failed ({response.StatusCode}): {error}");
             }
 
-            var tokenResponse = await response.Content.ReadFromJsonAsync<GoogleTokenResponse>();
+            GoogleTokenResponse? tokenResponse;
+            try
+            {
+                tokenResponse = await response.Content.ReadFromJsonAsync<GoogleTokenResponse>();
+            }
+            catch (Exception ex)
+            {
+                throw new ExternalAuthException("Google returned an unreadable answer", ex);
+            }
             if (tokenResponse == null || string.IsNullOrEmpty(tokenResponse.IdToken))
                 throw new ExternalAuthException("Google returned no id_token");
 
@@ -114,18 +123,19 @@ namespace SharedMeta.Auth.Google
             }
             payload = payload.Replace('-', '+').Replace('_', '/');
 
-            var bytes = Convert.FromBase64String(payload);
-            var json = System.Text.Encoding.UTF8.GetString(bytes);
-
-            // Simple extraction — avoid System.Text.Json dependency for just one field
-            var subIdx = json.IndexOf("\"sub\"", StringComparison.Ordinal);
-            if (subIdx < 0) return null;
-            var colonIdx = json.IndexOf(':', subIdx);
-            if (colonIdx < 0) return null;
-            var quoteStart = json.IndexOf('"', colonIdx + 1);
-            if (quoteStart < 0) return null;
-            var quoteEnd = json.IndexOf('"', quoteStart + 1);
-            return quoteEnd < 0 ? null : json.Substring(quoteStart + 1, quoteEnd - quoteStart - 1);
+            try
+            {
+                using var claims = JsonDocument.Parse(Convert.FromBase64String(payload));
+                return claims.RootElement.ValueKind == JsonValueKind.Object
+                       && claims.RootElement.TryGetProperty("sub", out var sub)
+                       && sub.ValueKind == JsonValueKind.String
+                    ? sub.GetString()
+                    : null;
+            }
+            catch (Exception ex) when (ex is FormatException or JsonException)
+            {
+                throw new ExternalAuthException("Google id_token is not readable", ex);
+            }
         }
 
         private class GoogleTokenResponse

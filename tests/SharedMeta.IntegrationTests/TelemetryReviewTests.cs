@@ -2,13 +2,18 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Diagnostics.Metrics;
 using Microsoft.Extensions.Options;
+using Orleans.Core.Internal;
 using SharedMeta.Client.Telemetry;
 using SharedMeta.Core.Diagnostics;
+using SharedMeta.Core.Transport;
 using SharedMeta.Debug.InProcess;
 using SharedMeta.IntegrationTests.Infrastructure;
+using SharedMeta.Server.Core.Grains;
 using SharedMeta.Server.Core.Telemetry;
 using SharedMeta.Test.Meta1.Client;
+using SharedMeta.Test.Meta1;
 using Xunit;
+using Ids = global::SharedMeta.Test.Meta1.Generated.GameMethodIds;
 
 namespace SharedMeta.IntegrationTests;
 
@@ -56,20 +61,23 @@ public class TelemetryReviewTests
     {
         private readonly MeterListener _listener = new();
         public readonly ConcurrentQueue<(string Instrument, string? Method, string? Result)> Items = new();
+        public readonly ConcurrentQueue<(string Instrument, string? ErrorKind)> Errors = new();
 
         public Points(string service)
         {
             _listener.InstrumentPublished = (i, l) => { if (i.Meter.Name == SharedMetaMeters.MeterName) l.EnableMeasurementEvents(i); };
             void Add(Instrument i, ReadOnlySpan<KeyValuePair<string, object?>> tags)
             {
-                string? s = null, m = null, r = null;
+                string? s = null, m = null, r = null, e = null;
                 foreach (var t in tags)
                 {
                     if (t.Key == "service") s = t.Value as string;
                     else if (t.Key == "method") m = t.Value as string;
                     else if (t.Key == "result") r = t.Value as string;
+                    else if (t.Key == "error_kind") e = t.Value as string;
                 }
                 if (s == service) Items.Enqueue((i.Name, m, r));
+                if (s == service && e != null) Errors.Enqueue((i.Name, e));
             }
             _listener.SetMeasurementEventCallback<double>((i, _, tags, _) => Add(i, tags));
             _listener.SetMeasurementEventCallback<long>((i, _, tags, _) => Add(i, tags));
@@ -105,6 +113,91 @@ public class TelemetryReviewTests
         var call = Assert.Single(observer.Calls, c => c.Method == "AddThenThrow");
         Assert.Equal(MetaCallResults.Error, call.Result);
         Assert.Equal(MetaCallErrorKinds.ProviderError, call.ErrorKind);
+    }
+
+    [Fact(Timeout = 30_000)]
+    public async Task CallWithoutThePermission_HasItsOwnErrorKind()
+    {
+        using var points = new Points("ICounterService");
+        var server = new InProcessServer(_fixture.CreateHandlerFactory());
+        await using var client = new TestClientSetup(server, "tel-perm-" + Guid.NewGuid().ToString("N")[..6]);
+        await client.ConnectAsync();
+        var entity = $"tel_perm_{Guid.NewGuid():N}";
+        await client.CreateResolver().GetServiceAsync<CounterServiceApiClient>(entity);
+
+        // Past the client's own check.
+        var response = await client.Connection.RpcCallAsync(new RpcCallRequest
+        {
+            EntityId = entity,
+            StateTypeId = TestStateTypeIds.Of<CounterState>(),
+            RequestId = 1,
+            MethodId = Ids.ICounterService_CheatSetSum_v0,
+            Payload = client.MetaClient.Serializer.Pack(9999),
+            ServerTimeTicks = DateTime.UtcNow.Ticks,
+        });
+
+        Assert.Contains("permission", response.Error ?? response.Operations.First(o => o.RequestId == 1).ErrorMessage!, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains(points.Errors, e => e == ("sharedmeta.entity.rpc.duration", MetaCallErrorKinds.PermissionDenied));
+    }
+
+    /// <summary>
+    /// A client built for another server version is refused in all three entries, and all three have to
+    /// show it.
+    /// </summary>
+    [Fact(Timeout = 30_000)]
+    public async Task RefusedQueryAndSignal_AreCountedAndReported_LikeARefusedCall()
+    {
+        var refused = new ConcurrentQueue<(string? Service, string? Reason)>();
+        using var listener = new MeterListener();
+        listener.InstrumentPublished = (i, l) => { if (i.Name == "sharedmeta.compat.method_rejected.count") l.EnableMeasurementEvents(i); };
+        listener.SetMeasurementEventCallback<long>((_, _, tags, _) =>
+        {
+            string? service = null, reason = null;
+            foreach (var t in tags)
+            {
+                if (t.Key == "service") service = t.Value as string;
+                else if (t.Key == "reason") reason = t.Value as string;
+            }
+            refused.Enqueue((service, reason));
+        });
+        listener.Start();
+
+        var observer = new ServerCalls();
+        var server = new InProcessServer(_fixture.CreateHandlerFactory(telemetry: Telemetry(observer)));
+        var player = "tel-ref-" + Guid.NewGuid().ToString("N")[..6];
+        await using var client = new TestClientSetup(server, player);
+        await client.ConnectAsync();
+
+        var entity = $"tel_ref_{Guid.NewGuid():N}";
+        await client.Connection.QueryCallAsync(new QueryCallRequest { EntityId = entity, MethodId = Ids.IPrivateVaultService_Deposit_v0 });
+        await client.Connection.SignalCallAsync(new SignalCallRequest { EntityId = entity, MethodId = Ids.IPrivateVaultService_Deposit_v0 });
+        await client.Connection.QueryCallAsync(new QueryCallRequest { EntityId = entity, MethodId = 60_000 });
+
+        Assert.Equal(2, refused.Count(r => r == ("IPrivateVaultService", "not_callable")));
+        Assert.Contains(refused, r => r.Reason == "out_of_range");
+        var calls = observer.Calls.Where(c => c.EntityId == entity).ToList();
+        Assert.Equal(new[] { MetaCallOps.Query, MetaCallOps.Signal, MetaCallOps.Query }, calls.Select(c => c.Op));
+        Assert.All(calls, c => Assert.Equal((MetaCallResults.Rejected, MetaCallErrorKinds.Rejected), (c.Result, c.ErrorKind)));
+        Assert.All(calls, c => Assert.Equal(player, c.PlayerId));
+    }
+
+    /// <summary>A server fault during the handshake is not a client that was turned away.</summary>
+    [Fact(Timeout = 30_000)]
+    public async Task ConnectThatThrows_IsAnError_NotARefusal()
+    {
+        var results = new ConcurrentQueue<string?>();
+        using var listener = new MeterListener();
+        listener.InstrumentPublished = (i, l) => { if (i.Name == "sharedmeta.session.connect.duration") l.EnableMeasurementEvents(i); };
+        listener.SetMeasurementEventCallback<double>((_, _, tags, _) => { foreach (var t in tags) if (t.Key == "result") results.Enqueue(t.Value as string); });
+        listener.Start();
+
+        var player = "tel-con-" + Guid.NewGuid().ToString("N")[..6];
+        await using var client = new TestClientSetup(new InProcessServer(_fixture.CreateHandlerFactory()), player);
+        var session = _fixture.GrainFactory.GetGrain<SharedMeta.Server.Core.Session.ISessionManager>(player).GetGrainId();
+        using (LostAnswerFilter.Before(session, nameof(SharedMeta.Server.Core.Session.ISessionManager.ConnectAsync), _ => throw new InvalidOperationException("Injected")))
+            await Assert.ThrowsAnyAsync<Exception>(() => client.ConnectAsync());
+
+        Assert.Contains("error", results);
     }
 
     [Theory(Timeout = 30_000)]
@@ -169,5 +262,93 @@ public class TelemetryReviewTests
         Assert.Equal("PeekSum", q.Method);
         Assert.Equal(32, q.CallId.Length);
         Assert.Contains(clientCalls.Calls, c => c.Op == MetaCallOps.Signal && c.Method == "NotifyHeartbeat");
+    }
+
+    /// <summary>Collects the tags of one instrument.</summary>
+    private sealed class Recorded : IDisposable
+    {
+        private readonly MeterListener _listener = new();
+        public readonly ConcurrentQueue<Dictionary<string, object?>> Items = new();
+
+        public Recorded(string instrument)
+        {
+            _listener.InstrumentPublished = (i, l) => { if (i.Meter.Name == SharedMetaMeters.MeterName && i.Name == instrument) l.EnableMeasurementEvents(i); };
+            void Add(ReadOnlySpan<KeyValuePair<string, object?>> tags)
+            {
+                var item = new Dictionary<string, object?>();
+                foreach (var t in tags) item[t.Key] = t.Value;
+                Items.Enqueue(item);
+            }
+            _listener.SetMeasurementEventCallback<double>((_, _, tags, _) => Add(tags));
+            _listener.SetMeasurementEventCallback<long>((_, _, tags, _) => Add(tags));
+            _listener.Start();
+        }
+
+        public int Count(string tag, string value) => Items.Count(i => i.TryGetValue(tag, out var v) && Equals(v, value));
+
+        public async Task<bool> SoonAsync(string tag, string value)
+        {
+            for (int i = 0; i < 250 && Count(tag, value) == 0; i++) await Task.Delay(20);
+            return Count(tag, value) > 0;
+        }
+
+        public void Dispose() => _listener.Dispose();
+    }
+
+    /// <summary>The provider swallows what goes wrong in a signal; the metric is the only place where it shows.</summary>
+    [Theory(Timeout = 30_000)]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task SignalThatFailedOrWasRefused_IsCountedAsAnError(bool refused)
+    {
+        using var signals = new Recorded("sharedmeta.entity.signal.count");
+        var grain = _fixture.GrainFactory.GetGrain<SharedMeta.Server.Core.Grains.IEntityGrain<CounterState>>($"tel_sig_{Guid.NewGuid():N}");
+        SharedMeta.Core.RpcCall Signal(ushort methodId, byte[] payload)
+            => new() { MethodId = methodId, Payload = payload, CallerId = "eve", ServerTimeTicks = DateTime.UtcNow.Ticks };
+
+        await grain.HandleSignalAsync(refused
+            ? Signal(Ids.ICounterService_Reset_v0, Array.Empty<byte>())
+            : Signal(Ids.ICounterService_NotifyHeartbeat_v0, new byte[] { 1 }));
+        Assert.True(await signals.SoonAsync("result", MetaCallResults.Error));
+        Assert.Equal(0, signals.Count("result", MetaCallResults.Success));
+
+        // The next one is judged on its own.
+        await grain.HandleSignalAsync(Signal(Ids.ICounterService_NotifyHeartbeat_v0, _fixture.Serializer.Pack(5L).ToArray()));
+        Assert.True(await signals.SoonAsync("result", MetaCallResults.Success));
+        Assert.Equal(1, signals.Count("result", MetaCallResults.Error));
+    }
+
+    [Fact(Timeout = 30_000)]
+    public async Task StateWrittenAtDeactivation_IsMeasured()
+    {
+        using var policy = _fixture.UsePersistencePolicy(PersistencePolicy.OnDeactivationOnly());
+        using var writes = new Recorded("sharedmeta.persistence.write.duration");
+        var grain = _fixture.GrainFactory.GetGrain<SharedMeta.Server.Core.Grains.IEntityGrain<CounterState>>($"tel_write_{Guid.NewGuid():N}");
+        var call = new SharedMeta.Core.RpcCall
+        {
+            MethodId = Ids.ICounterService_Reset_v0, Payload = Array.Empty<byte>(), CallerId = "p", ServerTimeTicks = DateTime.UtcNow.Ticks,
+        };
+        await grain.HandleCallAsync(call); // creates the entity, which is written at once
+        await grain.HandleCallAsync(call);
+        Assert.Equal(1, writes.Count("state_type", nameof(CounterState)));
+
+        await grain.Cast<IGrainManagementExtension>().DeactivateOnIdle();
+
+        for (int i = 0; i < 250 && writes.Count("state_type", nameof(CounterState)) < 2; i++) await Task.Delay(20);
+        Assert.Equal(2, writes.Count("state_type", nameof(CounterState)));
+    }
+
+    [Fact(Timeout = 30_000)]
+    public async Task ClientSignatureLookup_CountsHitsAndMisses()
+    {
+        var signature = GameServiceDiscoveryBase.ClientSignature;
+        await new SharedMeta.Server.Core.Session.ClientSignatureRegistry(_fixture.GrainFactory).RegisterAsync(signature);
+        var registry = new SharedMeta.Server.Core.Session.ClientSignatureRegistry(_fixture.GrainFactory);
+        using var lookups = new Recorded("sharedmeta.compat.signature_cache.lookup");
+
+        Assert.NotNull(await registry.TryGetAnnotatedAsync(signature.SignatureHash));
+        Assert.Equal((0, 1), (lookups.Count("result", "hit"), lookups.Count("result", "miss")));
+        Assert.NotNull(await registry.TryGetAnnotatedAsync(signature.SignatureHash));
+        Assert.Equal((1, 1), (lookups.Count("result", "hit"), lookups.Count("result", "miss")));
     }
 }

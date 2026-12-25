@@ -107,6 +107,13 @@ namespace SharedMeta.Generator.Generators
             return methods.Where(m => !IsMode(m, "Query") && !IsMode(m, "LocalQuery") && !IsMode(m, "Signal")).ToList();
         }
 
+        private const string ForcedMigrationDoc =
+            "        /// <param name=\"allowForcedMigration\">\n" +
+            "        /// A method with [MinStateVersion(N)] is refused on an entity whose players have not updated to a\n" +
+            "        /// client that reaches schema N. True migrates the entity to the server's current version instead;\n" +
+            "        /// players on an older build are shut out of it when the step is Breaking.\n" +
+            "        /// </param>";
+
         private static void EmitApiClass(
             StringBuilder sb, INamedTypeSymbol symbol, INamedTypeSymbol stateType, List<IMethodSymbol> methods,
             string baseName, string interfaceName, string namespaceName, DetectedSerializer serializer, Compilation compilation)
@@ -123,6 +130,7 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("        private readonly IEntityGrainBase _grain;");
             sb.AppendLine("        private readonly string _entityId;");
             sb.AppendLine("        private readonly string? _callerClientVersion;");
+            sb.AppendLine("        private readonly ServerCallOptions _options;");
             if (serializer != DetectedSerializer.MemoryPack)
                 sb.AppendLine("        private readonly IMetaSerializer _serializer;");
             sb.AppendLine();
@@ -132,13 +140,16 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("        /// resolve it — pass a value only to deliberately act as a specific client build,");
             sb.AppendLine("        /// e.g. driving a staged migration ahead of the owning player's version.");
             sb.AppendLine("        /// </param>");
+            sb.AppendLine(ForcedMigrationDoc);
             sb.Append($"        public {baseName}ServerApi(Orleans.IGrainFactory grainFactory, string entityId");
             sb.Append(serializer != DetectedSerializer.MemoryPack ? ", IMetaSerializer serializer" : "");
-            sb.AppendLine(", string? callerClientVersion = null)");
+            sb.AppendLine(", string? callerClientVersion = null, bool allowForcedMigration = false)");
             sb.AppendLine("        {");
             sb.AppendLine($"            _grain = grainFactory.GetGrain<IEntityGrain<{stateFqn}>>(entityId);");
             sb.AppendLine("            _entityId = entityId;");
             sb.AppendLine("            _callerClientVersion = callerClientVersion;");
+            sb.AppendLine("            _options = (string.IsNullOrEmpty(callerClientVersion) ? ServerCallOptions.None : ServerCallOptions.ExplicitVersion)");
+            sb.AppendLine("                | (allowForcedMigration ? ServerCallOptions.AllowForcedMigration : ServerCallOptions.None);");
             if (serializer != DetectedSerializer.MemoryPack)
                 sb.AppendLine("            _serializer = serializer;");
             sb.AppendLine("        }");
@@ -191,6 +202,7 @@ namespace SharedMeta.Generator.Generators
                 sb.AppendLine("                Payload = __argsBytes,");
                 sb.AppendLine("                ServerTimeTicks = DateTime.UtcNow.Ticks,");
                 sb.AppendLine("                CallerClientVersion = _callerClientVersion,");
+                sb.AppendLine("                Options = _options,");
                 sb.AppendLine("                TraceParent = global::SharedMeta.Core.Diagnostics.MetaCallContext.Current?.Trace.ToTraceParent(),");
                 sb.AppendLine("            });");
                 sb.AppendLine("        }");
@@ -229,6 +241,7 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("                Payload = __argsBytes,");
             sb.AppendLine("                ServerTimeTicks = DateTime.UtcNow.Ticks,");
             sb.AppendLine("                CallerClientVersion = _callerClientVersion,");
+            sb.AppendLine("                Options = _options,");
             sb.AppendLine("                TraceParent = global::SharedMeta.Core.Diagnostics.MetaCallContext.Current?.Trace.ToTraceParent(),");
             sb.AppendLine("                CallChain = __callChain,");
             sb.AppendLine("            });");
@@ -315,11 +328,12 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("        /// against and how far state migration may advance. Leave null to let the entity resolve");
             sb.AppendLine("        /// it; pass a value only to deliberately act as a specific client build.");
             sb.AppendLine("        /// </param>");
+            sb.AppendLine(ForcedMigrationDoc);
             var serializerParam = needsSerializer ? "IMetaSerializer serializer, " : "";
             var serializerArg = needsSerializer ? "serializer, " : "";
-            sb.AppendLine($"        public static {baseName}ServerApi GetServerApi<TService>(this Orleans.IGrainFactory grainFactory, string entityId, {serializerParam}string? callerClientVersion = null)");
+            sb.AppendLine($"        public static {baseName}ServerApi GetServerApi<TService>(this Orleans.IGrainFactory grainFactory, string entityId, {serializerParam}string? callerClientVersion = null, bool allowForcedMigration = false)");
             sb.AppendLine($"            where TService : global::{namespaceName}.{interfaceName}");
-            sb.AppendLine($"            => new {baseName}ServerApi(grainFactory, entityId, {serializerArg}callerClientVersion);");
+            sb.AppendLine($"            => new {baseName}ServerApi(grainFactory, entityId, {serializerArg}callerClientVersion, allowForcedMigration);");
             sb.AppendLine();
 
             // Same accessor over the DI handle. Identical shape whichever serializer the service's
@@ -327,29 +341,17 @@ namespace SharedMeta.Generator.Generators
             // from the call site.
             var factoryArg = needsSerializer ? "factory.Serializer, " : "";
             sb.AppendLine($"        /// <summary>Typed server-side API for {interfaceName}, with the serializer taken from DI.</summary>");
-            sb.AppendLine($"        public static {baseName}ServerApi GetServerApi<TService>(this global::SharedMeta.Server.Core.IMetaServerApiFactory factory, string entityId, string? callerClientVersion = null)");
+            sb.AppendLine($"        public static {baseName}ServerApi GetServerApi<TService>(this global::SharedMeta.Server.Core.IMetaServerApiFactory factory, string entityId, string? callerClientVersion = null, bool allowForcedMigration = false)");
             sb.AppendLine($"            where TService : global::{namespaceName}.{interfaceName}");
-            sb.AppendLine($"            => new {baseName}ServerApi(factory.GrainFactory, entityId, {factoryArg}callerClientVersion);");
+            sb.AppendLine($"            => new {baseName}ServerApi(factory.GrainFactory, entityId, {factoryArg}callerClientVersion, allowForcedMigration);");
             sb.AppendLine("    }");
         }
 
         internal static (string alias, int version) ReadAliasAndVersion(IMethodSymbol method)
         {
-            var alias = method.Name;
-            var version = 0;
             var attr = method.GetAttributes().FirstOrDefault(a =>
                 a.AttributeClass?.ToDisplayString() == "SharedMeta.Core.MetaMethodAttribute");
-            if (attr == null) return (alias, version);
-
-            var aliasArg = attr.NamedArguments.FirstOrDefault(a => a.Key == "Alias");
-            if (!aliasArg.Value.IsNull && aliasArg.Value.Value is string a2 && !string.IsNullOrEmpty(a2))
-                alias = a2;
-
-            var versionArg = attr.NamedArguments.FirstOrDefault(a => a.Key == "Version");
-            if (!versionArg.Value.IsNull && versionArg.Value.Value is int v)
-                version = v;
-
-            return (alias, version);
+            return (Utilities.MetaMethodFacts.Alias(attr, method.Name), Utilities.MetaMethodFacts.Version(attr));
         }
 
         /// <summary>Declared mode check; the obsolete <c>Query</c> / <c>Signal</c> flags count.</summary>

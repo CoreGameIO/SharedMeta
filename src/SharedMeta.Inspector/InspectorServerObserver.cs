@@ -18,7 +18,7 @@ internal sealed class InspectorServerObserver : IMetaServerObserver, IMetaCallOb
     public void OnCallCompleted(in MetaCallInfo call)
     {
         var rules = _runtime.Rules;
-        var level = rules.Resolve(rules.MethodLevel(call.Service, call.Method), call.EntityId, call.PlayerId);
+        var level = rules.Resolve(rules.MethodLevel(call.Service, call.Method), call.CallId, call.EntityId, call.PlayerId);
         if (level == InspectorLevel.Off) return;
 
         _runtime.Enqueue(new RawEvent

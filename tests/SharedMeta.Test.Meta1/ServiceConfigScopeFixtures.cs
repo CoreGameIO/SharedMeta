@@ -41,6 +41,10 @@ namespace SharedMeta.Test.Meta1
         [MetaMethod(Mode = ExecutionMode.Server)]
         Task RecordConfig();
 
+        /// <summary>Records the config, saves the state in the middle of the call and fails.</summary>
+        [MetaMethod(Mode = ExecutionMode.Server)]
+        Task RecordConfigAndFail();
+
         [MetaMethod(Mode = ExecutionMode.Query)]
         ConfigSnapshot GetLastConfig();
     }
@@ -49,6 +53,13 @@ namespace SharedMeta.Test.Meta1
     public partial class ServiceConfigSharedScopeService : IServiceConfigSharedScopeService
     {
         private ServiceConfigSharedScopeState S => State;
+
+        public async Task RecordConfigAndFail()
+        {
+            await RecordConfig();
+            await Context.SaveStateAsync();
+            throw new System.InvalidOperationException("Failed after the state was saved");
+        }
 
         public Task RecordConfig()
         {

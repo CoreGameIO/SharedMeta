@@ -67,9 +67,10 @@ namespace SharedMeta.Client
 
         /// <summary>
         /// Raised after a connection's API clients have been disposed and the connection dropped —
-        /// by <see cref="DisconnectAsync(string)"/>, its per-state overload, or the
-        /// <see cref="ClearAllConnections"/> that a supersede restart performs. Arguments are the
-        /// entity id and the connection's state type.
+        /// by <see cref="DisconnectAsync(string)"/>, its per-state overload, the
+        /// <see cref="ClearAllConnections"/> that a session restart performs, or because the server
+        /// does not serve the entity any more. Arguments are the entity id and the connection's state
+        /// type.
         /// <para>
         /// Nothing re-subscribes on its own after a supersede restart, so this is the signal game
         /// code needs to restore its entities (and to show that the entity is unavailable while it
@@ -274,11 +275,6 @@ namespace SharedMeta.Client
         private static Func<MetaConfigVersion, Task<object?>> BuildInvoker<TConfig>(IClientMetaConfigProvider<TConfig> provider) where TConfig : class
         {
             return async version => await provider.GetConfigAsync(version).ConfigureAwait(false);
-        }
-
-        private MetaServiceConfig? LookupConfigByServiceName(string serviceName)
-        {
-            lock (_lock) return _configsByServiceName.TryGetValue(serviceName, out var c) ? c : null;
         }
 
         private MetaServiceConfig? LookupConfigByMethodId(ushort methodId)
@@ -1301,13 +1297,12 @@ namespace SharedMeta.Client
                     // crossed while the client was away force-patches or rejects services now.
                     connection.Network.EntityCapabilities = v.AugmentedCapabilities;
 
-                    if (v.Status == Core.Transport.SubscriptionStatus.Continued)
-                        continue; // server confirmed our state view; nothing else to apply
-
-                    if (v.StateBytes is not { Length: > 0 })
+                    // Our state may be confirmed while the entity runs under another version by now.
+                    var continued = v.Status == Core.Transport.SubscriptionStatus.Continued;
+                    if (!continued && v.StateBytes is not { Length: > 0 })
                         continue; // Refreshed without bytes — malformed, skip
 
-                    refreshed.Add((connection, v));
+                    if (!continued) refreshed.Add((connection, v));
                     var refresh = RefreshConfigs(connection, v.ConfigVersions);
                     if (refresh != null) configRefreshes.Add(refresh);
                 }
@@ -1512,6 +1507,27 @@ namespace SharedMeta.Client
                     }
                 }
             });
+        }
+
+        /// <summary>
+        /// The connection to an entity the server has stopped serving, as an action that drops it unless
+        /// another one has replaced it. There is no subscription left to end.
+        /// </summary>
+        internal Action? FindConnectionToDrop(string entityId, string stateTypeName)
+        {
+            EntityConnection? found;
+            lock (_lock)
+                found = GetConnectionsForEntity(entityId).Find(c => StateKey(c.StateType) == stateTypeName);
+            if (found == null) return null;
+            return () =>
+            {
+                lock (_lock)
+                {
+                    if (!TryGetConnection(entityId, found.StateType, out var current) || !ReferenceEquals(current, found)) return;
+                    RemoveConnection(entityId, found.StateType, out _);
+                }
+                DisposeAndAnnounce(new List<EntityConnection> { found });
+            };
         }
 
         /// <summary>

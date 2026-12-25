@@ -131,9 +131,7 @@ namespace SharedMeta.Serialization.MessagePack
 
         public T Unpack<T>(ReadOnlySpan<byte> data)
         {
-            // MessagePack-CSharp's primary entry takes ReadOnlyMemory; pin via ToArray-less
-            // wrapper. Note: this still allocates a small ReadOnlySequence under the hood
-            // inside MessagePackSerializer, but no byte[] copy of the data itself.
+            // MessagePack reads from memory, which a span cannot give: the data is copied.
             return MessagePackSerializer.Deserialize<T>(new ReadOnlySequence<byte>(data.ToArray()), Options)!;
         }
 

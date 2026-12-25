@@ -25,27 +25,27 @@ namespace SharedMeta.Orleans.Config
     /// <see cref="IConfigDirectoryGrain"/> as a <see cref="IConfigUpdateObserver"/>, seeds
     /// the known-versions list from the directory's snapshot, and unmarks the "not yet
     /// initialized" guard. <see cref="DisposeAsync"/> unsubscribes — call it on silo shutdown
-    /// so the directory grain doesn't accumulate dead observer refs (it would prune them
-    /// lazily on next fan-out anyway, but explicit unsubscribe is cheaper).</para>
+    /// so the directory grain stops calling this silo at once, not when the subscription
+    /// runs out.</para>
     ///
     /// <para><b>Concurrency model.</b> Read-heavy workload — every entity activation calls
     /// <see cref="GetConfigAsync"/> / <see cref="ResolveForClient"/> once or more per call.
     /// Writes are rare (publish/unpublish events arrive from the directory grain at
-    /// human-administered cadence). The implementation is lock-free for reads: the cache is
-    /// a <see cref="ConcurrentDictionary{TKey,TValue}"/>; the known-versions snapshot is
-    /// stored as an immutable <see cref="ImmutableSortedSet{T}"/> swapped via
-    /// <c>Interlocked.CompareExchange</c>. Readers grab the latest snapshot with
-    /// <c>Volatile.Read</c> and never block each other, nor block writers — and writers
-    /// (observer callbacks, lazy fetches) use a CAS loop so concurrent mutations linearize
-    /// without taking a mutex.</para>
+    /// human-administered cadence). Reads take no lock: the cache is a
+    /// <see cref="ConcurrentDictionary{TKey,TValue}"/> and the known versions are an immutable set
+    /// that is replaced as a whole. What a publish, an unpublish and a first read write is changed
+    /// together under one lock, never held across an <c>await</c>, so that a slow read cannot bring
+    /// back what a later notice has replaced.</para>
     ///
     /// <para><b>Multi-silo.</b> Every silo in the cluster runs its own provider per
     /// <typeparamref name="TConfig"/> and registers as a separate observer. The directory
     /// grain fans out to all of them on publish/unpublish. Orleans observer references are
-    /// in-memory only on the directory grain — silo restarts re-register on
-    /// <see cref="InitializeAsync"/>. Observer callbacks are at-most-once (best effort);
-    /// the cache-miss path always falls back to <see cref="IConfigRegistry.GetAsync"/>
-    /// so a dropped notification cannot cause stale serving — at worst the cache is colder.</para>
+    /// in-memory only on the directory grain, so the subscription is repeated every
+    /// <see cref="RenewInterval"/>. Observer callbacks are at-most-once (best effort). A lost
+    /// notice about a new or a withdrawn version is made up for by the next renewal. A lost
+    /// notice about a republish is not: this silo goes on serving the bytes it has cached for
+    /// that version until the version is published again. Publish a changed config as a new
+    /// version.</para>
     ///
     /// <para><b>0.21.0:</b> The pre-0.21.0 <c>CurrentVersion</c> property and
     /// <c>SetCurrentVersion</c> mutator have been removed. The framework no longer reads a
@@ -64,18 +64,12 @@ namespace SharedMeta.Orleans.Config
         private readonly ILogger _logger;
         private readonly MetaConfigVersionResolver? _clientResolver;
 
-        // Cache of materialized configs. ConcurrentDictionary gives lock-free reads and
-        // fine-grained per-bucket writes — concurrent GetConfigAsync calls don't serialize
-        // on a single mutex, only on cache misses for the same key (and even then they
-        // produce idempotent duplicate fetches, no corruption).
+        // Replaced and read without the lock, changed only under it.
         private readonly ConcurrentDictionary<MetaConfigVersion, TConfig> _cache = new();
-
-        // Known versions snapshot — immutable, swapped atomically via Interlocked.CompareExchange.
-        // Readers do Volatile.Read and never take a lock; writers (observer callbacks, lazy
-        // fetches) run a tiny CAS loop via Mutate.
         private ImmutableSortedSet<MetaConfigVersion> _knownVersions =
             ImmutableSortedSet<MetaConfigVersion>.Empty.WithComparer(MetaConfigVersionComparer.Instance);
 
+        private readonly object _writeLock = new();
 
         // 0 = not initialized, 1 = initialized. CAS via Interlocked.CompareExchange in
         // InitializeAsync — preserves idempotency without taking a lock.
@@ -89,8 +83,14 @@ namespace SharedMeta.Orleans.Config
         // grain that already cached the instance never called back in to notice.
         private int _publishGeneration;
 
+        // The latest notice about each version. What was asked for before it came must not be written after.
         private long _refreshSeq;
-        private readonly ConcurrentDictionary<MetaConfigVersion, long> _latestRefresh = new();
+        private readonly Dictionary<MetaConfigVersion, long> _latestRefresh = new();
+
+        // Published versions whose bytes this silo cannot turn into the config. Kept out of the known
+        // set, so "latest patch" passes over them, and remembered, so the renewal does not take them
+        // for new ones every minute.
+        private readonly HashSet<MetaConfigVersion> _unreadable = new();
 
         /// <inheritdoc />
         public int PublishGeneration => Volatile.Read(ref _publishGeneration);
@@ -123,13 +123,12 @@ namespace SharedMeta.Orleans.Config
                 _observerReference ??= _grains.CreateObjectReference<IConfigUpdateObserver>(this);
                 var snapshot = await Directory.SubscribeAsync(_observerReference);
 
-                // Seed known versions atomically. Snapshot is small (single-digit element count
-                // in typical product use), so we build the new state inline.
-                Mutate(known =>
+                lock (_writeLock)
                 {
-                    foreach (var v in snapshot) known = known.Add(v);
-                    return known;
-                });
+                    foreach (var v in snapshot)
+                        // A notice about it came after the list was made, or a first read has failed.
+                        if (!_latestRefresh.ContainsKey(v) && !_unreadable.Contains(v)) AddKnownLocked(v);
+                }
 
                 _logger.LogInformation(
                     "[BroadcastingConfigProvider:{Type}] initialized with {Count} known version(s)",
@@ -158,21 +157,33 @@ namespace SharedMeta.Orleans.Config
         /// cache, so the grain idles, deactivates and forgets every subscriber — after which no
         /// publish reaches this silo. Re-subscribing (idempotent) brings it back; diffing the
         /// version list catches publishes and unpublishes missed in between. A republish of an
-        /// existing version during the gap is not visible in the list and is picked up on the next
-        /// publish or cache miss.
+        /// existing version during the gap is not visible in the list: the old bytes stay cached
+        /// until that version is published again.
         /// </summary>
-        private async Task RenewSubscriptionAsync()
+        internal async Task RenewSubscriptionAsync()
         {
             if (_observerReference == null || Interlocked.Exchange(ref _renewing, 1) == 1) return;
             try
             {
+                long asked;
+                lock (_writeLock) asked = _refreshSeq;
                 var snapshot = await Directory.SubscribeAsync(_observerReference);
-                var known = Volatile.Read(ref _knownVersions);
-                foreach (var v in snapshot)
-                    if (!known.Contains(v)) await OnConfigPublished(v);
-                var current = new HashSet<MetaConfigVersion>(snapshot);
-                foreach (var v in known)
-                    if (!current.Contains(v)) await OnConfigUnpublished(v);
+                // A notice that came meanwhile may be newer than the list.
+                bool Heard(MetaConfigVersion v) => _latestRefresh.GetValueOrDefault(v) > asked;
+                List<MetaConfigVersion> published;
+                lock (_writeLock)
+                {
+                    bool Have(MetaConfigVersion v) => _knownVersions.Contains(v) || _unreadable.Contains(v);
+                    published = snapshot.Where(v => !Have(v) && !Heard(v)).ToList();
+                }
+                foreach (var v in published) await RefreshAsync(v, asked);
+                // Last, so that a replacement is there before the version it replaces goes. Compared only
+                // now: the reads above took time, and notices went on arriving.
+                lock (_writeLock)
+                {
+                    foreach (var v in _knownVersions.Concat(_unreadable).Where(v => !snapshot.Contains(v) && !Heard(v)).ToList())
+                        WithdrawLocked(v);
+                }
             }
             catch (Exception ex)
             {
@@ -195,8 +206,7 @@ namespace SharedMeta.Orleans.Config
             }
             catch (Exception ex)
             {
-                // Cluster might already be tearing down — swallow, the grain will prune dead
-                // refs lazily anyway.
+                // Cluster might already be tearing down. The subscription runs out by itself.
                 _logger.LogDebug(ex, "[BroadcastingConfigProvider:{Type}] unsubscribe failed on dispose", typeof(TConfig).Name);
             }
             try { _grains.DeleteObjectReference<IConfigUpdateObserver>(_observerReference); }
@@ -206,59 +216,99 @@ namespace SharedMeta.Orleans.Config
 
         // ── IConfigUpdateObserver ──────────────────────────────────────────────────────
 
-        public async Task OnConfigPublished(MetaConfigVersion version)
+        public Task OnConfigPublished(MetaConfigVersion version) => RefreshAsync(version, unlessHeardAfter: null);
+
+        private async Task RefreshAsync(MetaConfigVersion version, long? unlessHeardAfter)
         {
             // Swap the fresh instance in BEFORE the version becomes resolvable and grains are told
             // to drop their caches. Dropping the entry instead left a hole that the sync GetConfig
             // cannot fill: every entity resolving to this version failed each call until something
             // on the silo happened to await GetConfigAsync for it. Safe to await here — the callback
             // is [OneWay], so the directory grain's fan-out never waits on this fetch.
-            var seq = Interlocked.Increment(ref _refreshSeq);
-            _latestRefresh[version] = seq;
-            bool published = true;
+            long seq;
+            lock (_writeLock)
+            {
+                if (_latestRefresh.GetValueOrDefault(version) > unlessHeardAfter) return;
+                seq = _latestRefresh[version] = ++_refreshSeq;
+            }
+            byte[]? bytes = null;
+            bool fetched = false;
             try
             {
-                var bytes = await _registry.GetAsync(typeof(TConfig), version);
-                if (bytes == null)
-                {
-                    _cache.TryRemove(version, out _);
-                    published = false;   // gone again by the time we looked
-                }
-                else
-                {
-                    var config = _serializer.Unpack<TConfig>(bytes);
-                    // Overlapping republishes of one version: only the newest refresh may write,
-                    // otherwise a slow older fetch would pin stale bytes until the next publish.
-                    if (IsLatest(version, seq))
-                        _cache[version] = config;
-                }
+                bytes = await _registry.GetAsync(typeof(TConfig), version);
+                fetched = true;
             }
             catch (Exception ex)
             {
                 // Fall back to invalidation: the async paths refetch on miss.
-                _cache.TryRemove(version, out _);
                 _logger.LogWarning(ex,
                     "[BroadcastingConfigProvider:{Type}] refresh of v{Version} on publish failed — entry invalidated",
                     typeof(TConfig).Name, version);
             }
-            // An unpublish that overtook this refresh is newer: the version stays unknown.
-            if (published && IsLatest(version, seq))
-                Mutate(known => known.Add(version));
+
+            TConfig? config = null;
+            Exception? unreadable = null;
+            if (bytes != null)
+            {
+                try { config = Unpack(version, bytes); }
+                catch (Exception ex) { unreadable = ex; }
+            }
+
+            // Overlapping republishes of one version: only the newest refresh may write, otherwise a
+            // slow older fetch would pin stale bytes until the next publish. An unpublish that
+            // overtook this refresh is newer too: the version stays unknown.
+            lock (_writeLock)
+            {
+                if (_latestRefresh[version] == seq)
+                {
+                    if (unreadable != null) MarkUnreadableLocked(version, unreadable);
+                    else
+                    {
+                        _unreadable.Remove(version);
+                        if (config != null) _cache[version] = config;
+                        else _cache.TryRemove(version, out _);
+                        if (config != null || !fetched) AddKnownLocked(version);
+                        else ForgetLocked(version); // gone again by the time we looked
+                    }
+                }
+                Interlocked.Increment(ref _publishGeneration);
+            }
+        }
+
+        private TConfig Unpack(MetaConfigVersion version, byte[] bytes)
+            => _serializer.Unpack<TConfig>(bytes)
+               ?? throw new InvalidOperationException($"[BroadcastingConfigProvider:{typeof(TConfig).Name}] the bytes of v{version} hold no config.");
+
+        private void MarkUnreadableLocked(MetaConfigVersion version, Exception ex)
+        {
+            _unreadable.Add(version);
+            ForgetLocked(version);
+            _logger.LogError(ex,
+                "[BroadcastingConfigProvider:{Type}] v{Version} is published but cannot be read as this config — it is not offered as the latest patch until it is republished",
+                typeof(TConfig).Name, version);
+        }
+
+        private void AddKnownLocked(MetaConfigVersion version) => Volatile.Write(ref _knownVersions, _knownVersions.Add(version));
+
+        private void ForgetLocked(MetaConfigVersion version)
+        {
+            _cache.TryRemove(version, out _);
+            Volatile.Write(ref _knownVersions, _knownVersions.Remove(version));
+            // Entities that resolved to it have to choose again.
             Interlocked.Increment(ref _publishGeneration);
         }
 
-        private bool IsLatest(MetaConfigVersion version, long seq)
-            => _latestRefresh.TryGetValue(version, out var latest) && latest == seq;
-
         public Task OnConfigUnpublished(MetaConfigVersion version)
         {
-            // Supersedes any in-flight publish refresh of this version: its write would otherwise
-            // put the unpublished bytes back.
-            _latestRefresh[version] = Interlocked.Increment(ref _refreshSeq);
-            _cache.TryRemove(version, out _);
-            Mutate(known => known.Remove(version));
-            Interlocked.Increment(ref _publishGeneration);
+            lock (_writeLock) WithdrawLocked(version);
             return Task.CompletedTask;
+        }
+
+        private void WithdrawLocked(MetaConfigVersion version)
+        {
+            _latestRefresh[version] = ++_refreshSeq;
+            _unreadable.Remove(version);
+            ForgetLocked(version);
         }
 
         // ── IMetaConfigProvider<TConfig> ───────────────────────────────────────────────
@@ -282,23 +332,36 @@ namespace SharedMeta.Orleans.Config
         {
             if (_cache.TryGetValue(version, out var cached)) return cached;
 
+            long refresh;
+            lock (_writeLock) refresh = _latestRefresh.GetValueOrDefault(version);
             var bytes = await _registry.GetAsync(typeof(TConfig), version)
                 ?? throw new InvalidOperationException(
                     $"[BroadcastingConfigProvider:{typeof(TConfig).Name}] version {version} is not published in the registry. " +
                     $"Available versions: {AvailableVersionsForDiagnostics()}");
 
-            var config = _serializer.Unpack<TConfig>(bytes);
+            TConfig config;
+            try
+            {
+                config = Unpack(version, bytes);
+            }
+            catch (Exception ex)
+            {
+                // The initial version list comes without the bytes, so this can be the first look at them.
+                lock (_writeLock)
+                    if (_latestRefresh.GetValueOrDefault(version) == refresh) MarkUnreadableLocked(version, ex);
+                throw;
+            }
 
-            // Race-tolerant: another caller may have populated the same key. ConcurrentDictionary
-            // TryAdd / GetOrAdd both return the existing entry on collision, but we only need
-            // the final cached value to be deterministic — _serializer.Unpack on the same
-            // bytes produces an equivalent object, so either winner is fine.
-            var stored = _cache.GetOrAdd(version, config);
-            // Reflect the version in the known set even if the observer hasn't fired yet —
-            // covers cold-start where the provider fetched bytes before its observer
-            // subscription delivered the notification.
-            Mutate(known => known.Contains(version) ? known : known.Add(version));
-            return stored;
+            lock (_writeLock)
+            {
+                // Published again or withdrawn meanwhile: these bytes serve this call and are not kept.
+                if (_latestRefresh.GetValueOrDefault(version) != refresh)
+                    return _cache.TryGetValue(version, out var newer) ? newer : config;
+                _unreadable.Remove(version);
+                // Its notice may still be on the way.
+                AddKnownLocked(version);
+                return _cache.GetOrAdd(version, config);
+            }
         }
 
         /// <summary>
@@ -363,34 +426,18 @@ namespace SharedMeta.Orleans.Config
                 : new MetaConfigVersion(request.Major, request.Minor, request.PatchMin);
         }
 
-        // ── CAS plumbing ───────────────────────────────────────────────────────────────
-
-        /// <summary>
-        /// Apply <paramref name="mutator"/> to the immutable known-versions set via a CAS
-        /// loop until it commits without contention. Tail recursion not needed — the loop is
-        /// bounded by concurrent writer count (in practice ≤ 1 in steady state; bursts on init).
-        /// </summary>
-        private void Mutate(Func<ImmutableSortedSet<MetaConfigVersion>, ImmutableSortedSet<MetaConfigVersion>> mutator)
-        {
-            ImmutableSortedSet<MetaConfigVersion> current, updated;
-            do
-            {
-                current = Volatile.Read(ref _knownVersions);
-                updated = mutator(current);
-                if (ReferenceEquals(current, updated)) return; // no-op mutator (e.g. duplicate add)
-            }
-            while (Interlocked.CompareExchange(ref _knownVersions, updated, current) != current);
-        }
-
         private string AvailableVersionsForDiagnostics()
         {
             var known = Volatile.Read(ref _knownVersions);
+            string unreadable;
+            lock (_writeLock)
+                unreadable = _unreadable.Count == 0 ? "" : $"; published but unreadable: {string.Join(", ", _unreadable.OrderBy(v => v, MetaConfigVersionComparer.Instance))}";
             if (known.Count == 0)
-                return Volatile.Read(ref _initialized) == 0
+                return (Volatile.Read(ref _initialized) == 0
                     ? "(none — this provider was never initialized: register the config bootstrap " +
                       "(services.ConfigureConfigs(...)) or call IServiceProvider.WarmUpConfigProvidersAsync at startup)"
-                    : "(none)";
-            return string.Join(", ", known.Select(v => $"{v.Major}.{v.Minor}.{v.Patch}"));
+                    : "(none)") + unreadable;
+            return string.Join(", ", known.Select(v => $"{v.Major}.{v.Minor}.{v.Patch}")) + unreadable;
         }
 
         private sealed class MetaConfigVersionComparer : IComparer<MetaConfigVersion>

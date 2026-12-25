@@ -126,12 +126,12 @@ builder.Services.AddSingleton<HttpPollingConnectionManager>(sp =>
         sp.GetRequiredService<IMetaConnectionHandlerFactory>(),
         sp.GetRequiredService<ILoggerFactory>()));
 #else
-// SignalR — extended timeouts for game connections
 builder.Services.AddSignalR(hubOptions =>
 {
     hubOptions.EnableDetailedErrors = true;
+    // A client stopped at a breakpoint stays connected. KeepAliveInterval keeps its default: a
+    // client gives up on a server it hears nothing from for 30 seconds.
     hubOptions.ClientTimeoutInterval = TimeSpan.FromMinutes(30);
-    hubOptions.KeepAliveInterval = TimeSpan.FromMinutes(15);
 }).AddMetaMessagePackProtocol();
 #endif
 

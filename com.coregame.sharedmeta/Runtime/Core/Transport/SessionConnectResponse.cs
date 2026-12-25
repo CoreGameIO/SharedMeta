@@ -95,8 +95,7 @@ namespace SharedMeta.Core.Transport
         /// 0.24.0+ Per-claim subscription verdicts produced by the server on Resume —
         /// answers for each <see cref="SessionConnectRequest.ClaimedSubscriptions"/> entry.
         /// <para>
-        /// Replaces the older <see cref="ResubscribedEntities"/> field (server-driven
-        /// resubscribe from persisted state). Subscriptions are now owned by the client:
+        /// Subscriptions are owned by the client:
         /// the client claims, the server verifies against entity grains and reports
         /// <c>Continued</c> (no state shipped, client keeps current view),
         /// <c>Refreshed</c> (gap detected — fresh state attached), or
@@ -272,9 +271,8 @@ namespace SharedMeta.Core.Transport
         /// attached; the client replaces its local view.</summary>
         Refreshed = 1,
         /// <summary>Subscription could not be re-established (entity unavailable, permission
-        /// denied, configuration mismatch). Client surfaces this to the game via
-        /// <c>IMetaSubscriptionRecoveryHandler</c>; the game decides whether to retry,
-        /// drop the entity, or fail the session.</summary>
+        /// denied, configuration mismatch). The client drops the entity and tells the game through
+        /// <c>MetaClient.ConnectionInvalidated</c>.</summary>
         Failed = 2,
     }
 

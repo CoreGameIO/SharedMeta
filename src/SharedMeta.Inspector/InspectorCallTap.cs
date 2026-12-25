@@ -151,7 +151,7 @@ internal sealed class InspectorCallTap : IMetaCallTap, IMetaFailureTap, IServerS
         return rules.HasPlayerWatches
                || (rules.HasEntityWatches && kind is MetaDispatchKind.CrossEntity or MetaDispatchKind.Query)
                || rules.EntityLevel(entityId) != InspectorLevel.Off
-               || (kind == MetaDispatchKind.Init ? rules.AnyMethodLevel : rules.MethodLevel(methodId) != InspectorLevel.Off);
+               || (kind == MetaDispatchKind.Init ? rules.InitLevel : rules.MethodLevel(methodId)) != InspectorLevel.Off;
     }
 
     public object? Begin(in MetaTapCall call)
@@ -159,11 +159,11 @@ internal sealed class InspectorCallTap : IMetaCallTap, IMetaFailureTap, IServerS
         var rules = _runtime.Rules;
         var target = call.Target;
         var methodLevel = call.Kind == MetaDispatchKind.Init
-            ? (rules.AnyMethodLevel ? rules.Settings.Level : InspectorLevel.Off)
+            ? rules.InitLevel
             : rules.MethodLevel(call.MethodId);
         bool fromEntity = call.Kind is MetaDispatchKind.CrossEntity or MetaDispatchKind.Query;
         var callerEntity = fromEntity ? RequestContext.Get(CallerEntityKey) as string : null;
-        var level = rules.Resolve(methodLevel, target.EntityId, call.CallerId, EntityIdOf(callerEntity));
+        var level = rules.Resolve(methodLevel, call.CallContext?.CallId, target.EntityId, call.CallerId, EntityIdOf(callerEntity));
         if (level == InspectorLevel.Off) return null;
 
         var es = target.TapState as EntityState;

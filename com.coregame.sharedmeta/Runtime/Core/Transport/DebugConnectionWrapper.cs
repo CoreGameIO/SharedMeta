@@ -71,6 +71,13 @@ namespace SharedMeta.Core.Transport
         // When true, suppress inner connection events (during SimulateTemporaryDisconnectAsync)
         private volatile bool _suppressInnerEvents;
 
+        // The end of the real connection after a simulated drop; null while there was none.
+        private volatile Task? _drop;
+
+        private bool Muted => _suppressInnerEvents || _drop != null;
+
+        // After a drop the real connection may take a moment to close; nothing gets through it meanwhile.
+        private IConnection Live => _drop == null ? _inner : throw new InvalidOperationException("Not connected");
 
         /// <summary>Network simulation settings. Mutable at runtime.</summary>
         public DebugConnectionSettings Settings { get; }
@@ -81,19 +88,19 @@ namespace SharedMeta.Core.Transport
             Settings = settings ?? new DebugConnectionSettings();
 
             // Forward all events from inner connection (unless suppressed during simulated reconnect)
-            _inner.OnBatch += response => { if (!_suppressInnerEvents) OnBatch?.Invoke(response); };
-            _inner.OnNotice += notice => { if (!_suppressInnerEvents) OnNotice?.Invoke(notice); };
-            _inner.OnSessionTerminated += reason => { if (!_suppressInnerEvents) OnSessionTerminated?.Invoke(reason); };
-            _inner.OnRequireSessionReconnect += reason => { if (!_suppressInnerEvents) OnRequireSessionReconnect?.Invoke(reason); };
-            _inner.OnDisconnected += reason => { if (!_suppressInnerEvents) OnDisconnected?.Invoke(reason); };
-            _inner.OnReconnecting += () => { if (!_suppressInnerEvents) OnReconnecting?.Invoke(); };
-            _inner.OnReconnected += () => { if (!_suppressInnerEvents) OnReconnected?.Invoke(); };
+            _inner.OnBatch += response => { if (!Muted) OnBatch?.Invoke(response); };
+            _inner.OnNotice += notice => { if (!Muted) OnNotice?.Invoke(notice); };
+            _inner.OnSessionTerminated += reason => { if (!Muted) OnSessionTerminated?.Invoke(reason); };
+            _inner.OnRequireSessionReconnect += reason => { if (!Muted) OnRequireSessionReconnect?.Invoke(reason); };
+            _inner.OnDisconnected += reason => { if (!Muted) OnDisconnected?.Invoke(reason); };
+            _inner.OnReconnecting += () => { if (!Muted) OnReconnecting?.Invoke(); };
+            _inner.OnReconnected += () => { if (!Muted) OnReconnected?.Invoke(); };
         }
 
         // --- IConnection properties ---
 
         public string ConnectionId => _inner.ConnectionId;
-        public bool IsConnected => _inner.IsConnected;
+        public bool IsConnected => _drop == null && _inner.IsConnected;
 
         // --- IConnection events ---
 
@@ -107,27 +114,36 @@ namespace SharedMeta.Core.Transport
 
         // --- Pass-through methods (no simulation) ---
 
-        public Task ConnectAsync() => _inner.ConnectAsync();
-        public Task DisconnectAsync() => _inner.DisconnectAsync();
-        public Task GracefulDisconnectAsync() => _inner.GracefulDisconnectAsync();
+        public async Task ConnectAsync()
+        {
+            if (_drop is { } drop)
+            {
+                await drop;
+                _drop = null;
+            }
+            await _inner.ConnectAsync();
+        }
+
+        public Task DisconnectAsync() => _drop ?? _inner.DisconnectAsync();
+        public Task GracefulDisconnectAsync() => _drop ?? _inner.GracefulDisconnectAsync();
 
         public Task<ConnectionSessionConnectResult> SessionConnectAsync(string playerId, Guid? sessionId = null, long lastAcknowledgedSequence = 0, string? clientAppVersion = null, ulong clientSignatureHash = 0, SessionConnectMode mode = SessionConnectMode.StartNew, long lastCompletedRequestId = 0, List<SubscriptionClaim>? claimedSubscriptions = null)
-            => _inner.SessionConnectAsync(playerId, sessionId, lastAcknowledgedSequence, clientAppVersion, clientSignatureHash, mode, lastCompletedRequestId, claimedSubscriptions);
+            => Live.SessionConnectAsync(playerId, sessionId, lastAcknowledgedSequence, clientAppVersion, clientSignatureHash, mode, lastCompletedRequestId, claimedSubscriptions);
 
         public Task<ConnectionSessionConnectResult> SessionConnectAsync(string playerId, Guid? sessionId, long lastAcknowledgedSequence, string? clientAppVersion, ulong clientSignatureHash, SessionConnectMode mode, long lastCompletedRequestId, List<SubscriptionClaim>? claimedSubscriptions, Guid clientInstanceId)
-            => _inner.SessionConnectAsync(playerId, sessionId, lastAcknowledgedSequence, clientAppVersion, clientSignatureHash, mode, lastCompletedRequestId, claimedSubscriptions, clientInstanceId);
+            => Live.SessionConnectAsync(playerId, sessionId, lastAcknowledgedSequence, clientAppVersion, clientSignatureHash, mode, lastCompletedRequestId, claimedSubscriptions, clientInstanceId);
 
         public Task<RegisterClientSignatureResponse> RegisterClientSignatureAsync(Guid sessionId, MetaClientSignature signature)
-            => _inner.RegisterClientSignatureAsync(sessionId, signature);
+            => Live.RegisterClientSignatureAsync(sessionId, signature);
 
         public Task<ConnectionSubscribeResult> SubscribeAsync(string entityId, ushort stateTypeId)
-            => _inner.SubscribeAsync(entityId, stateTypeId);
+            => Live.SubscribeAsync(entityId, stateTypeId);
 
-        public Task<bool> UnsubscribeAsync(string entityId, ushort stateTypeId) => _inner.UnsubscribeAsync(entityId, stateTypeId);
-        public Task AcknowledgeSequenceAsync(long sequenceNumber) => _inner.AcknowledgeSequenceAsync(sequenceNumber);
-        public Task<bool> SetDebugOptionsAsync(DebugOptionsRequest request) => _inner.SetDebugOptionsAsync(request);
-        public Task<DesyncReportResponse> SendDesyncReportAsync(DesyncReportRequest request) => _inner.SendDesyncReportAsync(request);
-        public Task<string?> GetConfigDownloadUrlAsync(string configTypeName, MetaConfigVersion version) => _inner.GetConfigDownloadUrlAsync(configTypeName, version);
+        public Task<bool> UnsubscribeAsync(string entityId, ushort stateTypeId) => Live.UnsubscribeAsync(entityId, stateTypeId);
+        public Task AcknowledgeSequenceAsync(long sequenceNumber) => Live.AcknowledgeSequenceAsync(sequenceNumber);
+        public Task<bool> SetDebugOptionsAsync(DebugOptionsRequest request) => Live.SetDebugOptionsAsync(request);
+        public Task<DesyncReportResponse> SendDesyncReportAsync(DesyncReportRequest request) => Live.SendDesyncReportAsync(request);
+        public Task<string?> GetConfigDownloadUrlAsync(string configTypeName, MetaConfigVersion version) => Live.GetConfigDownloadUrlAsync(configTypeName, version);
 
         // --- Simulated methods ---
 
@@ -173,21 +189,21 @@ namespace SharedMeta.Core.Transport
         {
             if (Settings.Enabled)
                 await SimulateRequestAsync($"request {request.RequestId}");
-            return await _inner.RpcCallAsync(request);
+            return await Live.RpcCallAsync(request);
         }
 
         public async Task<QueryCallResponse> QueryCallAsync(QueryCallRequest request)
         {
             if (Settings.Enabled)
                 await SimulateRequestAsync("query");
-            return await _inner.QueryCallAsync(request);
+            return await Live.QueryCallAsync(request);
         }
 
         public async Task<ResolveStatelessConfigVersionResponse> ResolveStatelessConfigVersionAsync(string configTypeName, string clientAppVersion)
         {
             if (Settings.Enabled)
                 await SimulateRequestAsync("stateless config resolve");
-            return await _inner.ResolveStatelessConfigVersionAsync(configTypeName, clientAppVersion);
+            return await Live.ResolveStatelessConfigVersionAsync(configTypeName, clientAppVersion);
         }
 
         public async Task SignalCallAsync(SignalCallRequest request)
@@ -202,19 +218,34 @@ namespace SharedMeta.Core.Transport
                 }
                 await AddLatencyAsync("signal");
             }
-            await _inner.SignalCallAsync(request);
+            await Live.SignalCallAsync(request);
         }
 
         // --- Debug controls ---
 
         /// <summary>
-        /// Simulate a permanent connection drop. Fires <see cref="OnDisconnected"/>.
+        /// Simulate a permanent connection drop: closes the real connection, so the server ends its side
+        /// too, and fires <see cref="OnDisconnected"/>. <see cref="ConnectAsync"/> opens a new one.
         /// Use <see cref="SimulateTemporaryDisconnectAsync"/> for metro-style reconnect testing.
         /// </summary>
         public void SimulateDisconnect()
         {
             MetaLog.Debug("[DebugConnection] Simulating permanent disconnect");
+            var closed = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            lock (_rng)
+            {
+                if (_drop != null) return;
+                _drop = closed.Task;
+            }
+            _ = CloseInnerAsync(closed);
             OnDisconnected?.Invoke(TransportDisconnectReason.NetworkError);
+        }
+
+        private async Task CloseInnerAsync(TaskCompletionSource<bool> closed)
+        {
+            try { await _inner.DisconnectAsync().ConfigureAwait(false); }
+            catch (Exception ex) { MetaLog.Debug($"[DebugConnection] Closing the dropped connection failed (ok): {ex.Message}"); }
+            closed.SetResult(true);
         }
 
         /// <summary>

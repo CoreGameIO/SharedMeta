@@ -192,6 +192,7 @@
               <select id="st-kind" class="input input-sm">
                 <option value="">All kinds</option>
                 <option value="call_completed">call_completed</option>
+                <option value="call_failed">call_failed</option>
                 <option value="call_sent">call_sent</option>
                 <option value="broadcast_sent">broadcast_sent</option>
                 <option value="client_responded">client_responded</option>
@@ -209,6 +210,7 @@
                 <option value="nested">nested</option>
                 <option value="query">query</option>
                 <option value="signal">signal</option>
+                <option value="notification">notification</option>
                 <option value="init">init</option>
                 <option value="server_service">server_service</option>
               </select>
@@ -439,6 +441,16 @@
                     <input type="checkbox" id="cap-broadcast-sub" />
                     <span>Record one broadcast event per subscriber (instead of folding per operation)</span>
                   </label>
+                </div>
+
+                <div class="form-row form-row-inline">
+                  <label for="cap-failures">Failed Calls</label>
+                  <select id="cap-failures" class="input input-sm" title="Recorded whatever the level above says; costs nothing while calls succeed">
+                    <option value="Full">Full: + state at the failure</option>
+                    <option value="Args">Args: + arguments</option>
+                    <option value="Ids">Ids: call + exception</option>
+                    <option value="Off">Off</option>
+                  </select>
                 </div>
 
                 <div class="form-row">

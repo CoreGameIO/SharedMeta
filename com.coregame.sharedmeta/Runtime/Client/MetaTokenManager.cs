@@ -33,6 +33,10 @@ namespace SharedMeta.Client
         private CancellationTokenSource? _autoRefreshCts;
         private volatile bool _forceReacquire;
 
+        // A token whose life is shorter than the skew is due for renewal the moment it arrives.
+        // Half of its life has to pass first, or the loop would ask for a new one every few seconds.
+        private DateTime _notRenewedBefore = DateTime.MinValue;
+
         // Last token already reported by the shape check — keeps a reconnect loop from repeating the
         // same warning. Best-effort only; a race costs one duplicate log line.
         private string? _shapeWarnedFor;
@@ -239,6 +243,8 @@ namespace SharedMeta.Client
 
             // Adopt the new token first; persistence is best-effort so a storage failure (e.g. a
             // platform that throws off the main thread) never discards a freshly acquired token.
+            var now = DateTime.UtcNow;
+            _notRenewedBefore = token.ExpiresAt > now ? now + TimeSpan.FromTicks((token.ExpiresAt - now).Ticks / 2) : now;
             _current = token;
             _forceReacquire = false; // freshly acquired — clear any pending invalidation
             _rejectedToken = null;
@@ -273,17 +279,22 @@ namespace SharedMeta.Client
             {
                 try
                 {
-                    var current = _current;
+                    CachedToken? current;
+                    DateTime notBefore;
+                    await _gate.WaitAsync(ct).ConfigureAwait(false);
+                    try { (current, notBefore) = (_current, _notRenewedBefore); }
+                    finally { _gate.Release(); }
                     // Time until we should renew: (expiry - skew) from now. Clamp so a missing/expired
                     // token retries soon rather than spinning.
                     var renewAt = (current?.ExpiresAt ?? DateTime.UtcNow) - _proactiveSkew;
+                    if (renewAt < notBefore) renewAt = notBefore;
                     var wait = renewAt - DateTime.UtcNow;
                     if (wait < TimeSpan.FromSeconds(5)) wait = TimeSpan.FromSeconds(5);
 
                     await Task.Delay(wait, ct).ConfigureAwait(false);
-                    await GetTokenAsync(ct).ConfigureAwait(false);
+                    await RenewAsync(current, ct).ConfigureAwait(false);
                 }
-                catch (OperationCanceledException)
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
                 {
                     return;
                 }
@@ -293,6 +304,22 @@ namespace SharedMeta.Client
                     try { await Task.Delay(TimeSpan.FromSeconds(30), ct).ConfigureAwait(false); }
                     catch (OperationCanceledException) { return; }
                 }
+            }
+        }
+
+        // Not through GetTokenAsync: it hands out a cached token until five minutes before its end,
+        // whatever the skew. A token renewed by someone else meanwhile is left alone.
+        private async Task RenewAsync(CachedToken? due, CancellationToken cancellation)
+        {
+            await _gate.WaitAsync(cancellation).ConfigureAwait(false);
+            try
+            {
+                if (ReferenceEquals(_current, due))
+                    await RefreshLockedAsync(due, cancellation).ConfigureAwait(false);
+            }
+            finally
+            {
+                _gate.Release();
             }
         }
 

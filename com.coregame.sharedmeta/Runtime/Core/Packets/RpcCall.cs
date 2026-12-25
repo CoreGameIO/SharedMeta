@@ -13,10 +13,10 @@ namespace SharedMeta.Core
     public partial class RpcCall
     {
         /// <summary>
-        /// 0.24.0+ Method identifier. Client→server hops carry the client's global index
+        /// Method identifier. Client→server hops carry the client's global index
         /// (translated to server's by <c>MetaConnectionHandler</c> via the per-signature
         /// clientToServer map). Server↔server (cross-entity) hops carry the server's global
-        /// index directly. Coexists with ServiceName/MethodName/MethodVersion during migration.
+        /// index directly.
         /// </summary>
         [Id(0), Key(0)] public ushort MethodId { get; set; }
 
@@ -116,5 +116,28 @@ namespace SharedMeta.Core
         /// target answer a repeat without running it. Server-set; null everywhere else.
         /// </summary>
         [Id(14), Key(14)] public string? CrossCallPath { get; set; }
+
+        /// <summary>What server code allowed for its own call. Never set on a call of a client or of another entity.</summary>
+        [Id(15), Key(15)] public ServerCallOptions Options { get; set; }
+    }
+
+    /// <summary>Options of a call made by server code (<c>GetServerApi</c>).</summary>
+    [Flags]
+    public enum ServerCallOptions : byte
+    {
+        None = 0,
+
+        /// <summary>
+        /// <see cref="RpcCall.CallerClientVersion"/> was chosen by the calling code: the entity runs the
+        /// call under it, whatever its own version is, unless somebody is subscribed.
+        /// </summary>
+        ExplicitVersion = 1,
+
+        /// <summary>
+        /// When the method needs a newer state schema (<see cref="MinStateVersionAttribute"/>) than the
+        /// entity's version reaches, the entity migrates to the server's current version, though its
+        /// players have not updated.
+        /// </summary>
+        AllowForcedMigration = 2,
     }
 }

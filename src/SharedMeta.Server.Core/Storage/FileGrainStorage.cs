@@ -85,8 +85,7 @@ namespace SharedMeta.Server.Core.Storage
                 if (!File.Exists(filePath))
                 {
                     WarnIfLegacyFile(stateName, grainId);
-                    grainState.RecordExists = false;
-                    grainState.ETag = null;
+                    SetNoRecord(grainState);
                     return;
                 }
 
@@ -171,13 +170,23 @@ namespace SharedMeta.Server.Core.Storage
                         stateName, grainId, filePath);
                 }
 
-                grainState.RecordExists = false;
-                grainState.ETag = null;
+                SetNoRecord(grainState);
             }
             finally
             {
                 semaphore.Release();
             }
+        }
+
+        // Orleans leaves this to the provider: a grain that goes on after clearing its state must not see,
+        // and store again, the old values.
+        private static void SetNoRecord<T>(IGrainState<T> grainState)
+        {
+            grainState.State = typeof(T).IsValueType || typeof(T).GetConstructor(Type.EmptyTypes) != null
+                ? Activator.CreateInstance<T>()
+                : default!;
+            grainState.RecordExists = false;
+            grainState.ETag = null;
         }
 
         /// <summary>

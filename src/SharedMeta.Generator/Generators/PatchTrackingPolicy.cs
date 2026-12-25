@@ -64,8 +64,7 @@ namespace SharedMeta.Generator.Generators
                 int version = 0, minCompat = 0;
                 if (mm != null)
                 {
-                    var versionArg = mm.NamedArguments.FirstOrDefault(a => a.Key == "Version");
-                    if (!versionArg.Value.IsNull && versionArg.Value.Value is int v) version = v;
+                    version = Utilities.MetaMethodFacts.Version(mm);
                     var minArg = mm.NamedArguments.FirstOrDefault(a => a.Key == "MinCompatibleVersion");
                     if (!minArg.Value.IsNull && minArg.Value.Value is int mc) minCompat = mc;
                 }

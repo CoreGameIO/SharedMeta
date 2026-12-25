@@ -88,11 +88,13 @@ namespace SharedMeta.Core
         /// </summary>
         public IReadOnlyList<object> ForExecuted(IReadOnlyList<ConfigVersionEntry>? executed)
         {
+            List<PlannedFetch>? toStart = null;
+            IReadOnlyList<object> result;
             lock (_gate)
             {
                 if (executed == null || executed.Count == 0) return _instances;
 
-                object[]? result = null;
+                object[]? replaced = null;
                 for (int i = 0; i < _entries.Length; i++)
                 {
                     var entry = _entries[i];
@@ -102,18 +104,20 @@ namespace SharedMeta.Core
                     var key = (entry.Type, version.Value);
                     if (_byVersion.TryGetValue(key, out var exact))
                     {
-                        result ??= (object[])_instances.Clone();
-                        result[i] = exact;
+                        replaced ??= (object[])_instances.Clone();
+                        replaced[i] = exact;
                         continue;
                     }
-                    StartFetch(key);
+                    if (_fetch != null) PlanFetch(key, ref toStart);
                     if (_reported.Add(key))
                         MetaLog.Warning(
                             $"[Config] {entry.Type.Name} {version.Value} (executed on the server) is not materialized; " +
                             $"replaying under {entry.Version}.");
                 }
-                return result ?? _instances;
+                result = replaced ?? _instances;
             }
+            Start(toStart);
+            return result;
         }
 
         /// <summary>
@@ -125,6 +129,7 @@ namespace SharedMeta.Core
         {
             if (executed == null || executed.Count == 0 || _fetch == null) return null;
             List<Task>? pending = null;
+            List<PlannedFetch>? toStart = null;
             lock (_gate)
             {
                 foreach (var entry in _entries)
@@ -132,11 +137,10 @@ namespace SharedMeta.Core
                     var version = ConfigTypeKey.Find(executed, entry.Type);
                     if (version == null || version.Value == entry.Version) continue;
                     var key = (entry.Type, version.Value);
-                    if (_byVersion.ContainsKey(key)) continue;
-                    var fetch = StartFetch(key);
-                    if (fetch != null) (pending ??= new List<Task>()).Add(fetch);
+                    if (!_byVersion.ContainsKey(key)) (pending ??= new List<Task>()).Add(PlanFetch(key, ref toStart));
                 }
             }
+            Start(toStart);
             if (pending == null) return null;
             return pending.Count == 1 ? pending[0] : Task.WhenAll(pending);
         }
@@ -148,45 +152,63 @@ namespace SharedMeta.Core
             return instances;
         }
 
-        // Caller holds _gate. Returns the fetch's settlement (never faults), or null when it could
-        // not even start.
-        private Task? StartFetch((Type Type, MetaConfigVersion Version) key)
+        private readonly struct PlannedFetch
         {
-            if (_fetch == null) return null;
+            public PlannedFetch((Type, MetaConfigVersion) key, TaskCompletionSource<bool> settled)
+            {
+                Key = key;
+                Settled = settled;
+            }
+
+            public (Type Type, MetaConfigVersion Version) Key { get; }
+            public TaskCompletionSource<bool> Settled { get; }
+        }
+
+        // Caller holds _gate, and starts the fetch only after releasing it: the fetch takes the
+        // resolver's lock, and the resolver asks this set for its versions under that lock.
+        private Task PlanFetch((Type, MetaConfigVersion) key, ref List<PlannedFetch>? toStart)
+        {
             if (_inFlight.TryGetValue(key, out var running)) return running;
-            Task<object?> fetch;
+            var planned = new PlannedFetch(key, new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously));
+            _inFlight[key] = planned.Settled.Task;
+            (toStart ??= new List<PlannedFetch>()).Add(planned);
+            return planned.Settled.Task;
+        }
+
+        private void Start(List<PlannedFetch>? planned)
+        {
+            if (planned == null) return;
+            foreach (var fetch in planned) _ = FetchAsync(fetch);
+        }
+
+        private async Task FetchAsync(PlannedFetch planned)
+        {
+            var key = planned.Key;
+            object? instance = null;
+            Exception? error = null;
             try
             {
-                fetch = _fetch(key.Type, key.Version);
+                instance = await _fetch!(key.Type, key.Version).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
-                FetchFailedLocked(key, ex);
-                return null;
+                error = ex;
             }
-            // The continuation needs _gate, which the caller holds, so it records the instance
-            // only after _inFlight has the entry.
-            var settled = fetch.ContinueWith(t =>
-            {
-                lock (_gate)
-                {
-                    _inFlight.Remove(key);
-                    if (t.Status == TaskStatus.RanToCompletion && t.Result != null) _byVersion[key] = t.Result;
-                    else FetchFailedLocked(key, t.Exception?.GetBaseException());
-                }
-            }, TaskScheduler.Default);
-            _inFlight[key] = settled;
-            return settled;
-        }
 
-        // A failed fetch is retried on the next replay that needs the version — and warned about
-        // again then, instead of the first warning having silenced it for good.
-        private void FetchFailedLocked((Type Type, MetaConfigVersion Version) key, Exception? error)
-        {
-            _reported.Remove(key);
-            var message = $"[Config] {key.Type.Name} {key.Version} could not be fetched for replay: {error?.Message ?? "no instance returned"}";
-            if (error != null) MetaLog.Error(message, error);
-            else MetaLog.Error(message);
+            lock (_gate)
+            {
+                _inFlight.Remove(key);
+                if (instance != null) _byVersion[key] = instance;
+                // Retried on the next replay that needs the version, and warned about again then.
+                else _reported.Remove(key);
+            }
+            planned.Settled.SetResult(true);
+            if (instance == null)
+            {
+                var message = $"[Config] {key.Type.Name} {key.Version} could not be fetched for replay: {error?.Message ?? "no instance returned"}";
+                if (error != null) MetaLog.Error(message, error);
+                else MetaLog.Error(message);
+            }
         }
     }
 

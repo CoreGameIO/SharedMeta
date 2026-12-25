@@ -87,8 +87,8 @@ namespace SharedMeta.Server.Core.Telemetry
                     new KeyValuePair<string, object?>("kind", kind));
 
             /// <summary>
-            /// RPC refused by the handler's capability gate. <paramref name="reason"/>:
-            /// <c>out_of_range | not_callable | rejected | not_negotiated</c>.
+            /// RPC, Query or Signal refused by the handler before dispatch. <paramref name="reason"/>:
+            /// <c>not_negotiated | signature_unknown | out_of_range | not_callable | rejected</c>.
             /// </summary>
             public static void MethodRejected(MethodTags tags, string reason)
                 => SharedMetaMeters.MethodRejected.Add(1, tags.ServiceTag, tags.MethodTag,

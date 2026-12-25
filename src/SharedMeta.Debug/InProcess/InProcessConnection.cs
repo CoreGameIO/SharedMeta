@@ -31,7 +31,10 @@ namespace SharedMeta.Debug.InProcess
         }
 
         protected override IMetaHub RequireHub()
-            => _isConnected ? _hub : throw new InvalidOperationException("Not connected");
+        {
+            if (_isConnected && _server.FailureSettings.ShouldDisconnect()) _ = DropAsync();
+            return _isConnected ? _hub : throw new InvalidOperationException("Not connected");
+        }
 
         public override Task ConnectAsync()
         {
@@ -91,13 +94,23 @@ namespace SharedMeta.Debug.InProcess
             if (Receives(sender)) RaiseSessionTerminated(reason);
         }
 
-        /// <summary>Simulates a connection drop.</summary>
-        internal void SimulateDisconnect()
+        /// <summary>
+        /// The connection breaks: the server ends its side as well. The event comes after the server has
+        /// let go of it, so a client that connects again right in the handler keeps the new one.
+        /// </summary>
+        internal Task DropAsync()
         {
-            if (!_isConnected) return;
+            if (!_isConnected) return Task.CompletedTask;
 
             _isConnected = false;
+            var ended = _server.OnClientDisconnectedAsync(_connectionId);
             RaiseDisconnected(TransportDisconnectReason.NetworkError);
+            return ended;
+        }
+
+        internal void Drop(InProcessBroadcastSender sender)
+        {
+            if (Receives(sender)) _ = DropAsync();
         }
     }
 }

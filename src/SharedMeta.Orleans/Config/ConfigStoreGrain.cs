@@ -3,6 +3,7 @@ using MemoryPack;
 using MessagePack;
 using Orleans;
 using Orleans.Runtime;
+using SharedMeta.Server.Core.Grains;
 
 namespace SharedMeta.Orleans.Config
 {
@@ -36,16 +37,15 @@ namespace SharedMeta.Orleans.Config
 
         public Task<byte[]?> GetAsync() => Task.FromResult(_state.State.Bytes);
 
-        public async Task SetAsync(byte[] bytes)
-        {
-            _state.State.Bytes = bytes;
-            await _state.WriteStateAsync();
-        }
+        public Task SetAsync(byte[] bytes) => StoreAsync(bytes);
 
-        public async Task ClearAsync()
+        public Task ClearAsync() => StoreAsync(null);
+
+        private Task StoreAsync(byte[]? bytes)
         {
-            _state.State.Bytes = null;
-            await _state.WriteStateAsync();
+            var previous = _state.State.Bytes;
+            _state.State.Bytes = bytes;
+            return _state.WriteOrUndoAsync(this, () => _state.State.Bytes = previous);
         }
     }
 }

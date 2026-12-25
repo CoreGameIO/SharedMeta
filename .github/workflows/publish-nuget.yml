@@ -8,7 +8,7 @@ on:
     inputs:
       version:
         description: 'Package version (e.g. 0.2.0 or 0.2.0-preview.1)'
-        required: false
+        required: true
 
 jobs:
   publish:
@@ -33,14 +33,10 @@ jobs:
 
       - name: Determine version
         id: version
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
         run: |
-          if [ -n "${{ github.event.inputs.version }}" ]; then
-            VERSION="${{ github.event.inputs.version }}"
-          elif [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            VERSION="${GITHUB_REF#refs/tags/v}"
-          else
-            VERSION="0.0.1-dev"
-          fi
+          VERSION="${INPUT_VERSION:-${GITHUB_REF#refs/tags/v}}"
           # Validate semver format (with optional pre-release suffix)
           if ! echo "$VERSION" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.]+)?$'; then
             echo "::error::Invalid version string: '$VERSION'"
@@ -49,6 +45,10 @@ jobs:
           echo "version=$VERSION" >> $GITHUB_OUTPUT
           echo "Version: $VERSION"
 
+      # Without a server the tests of the NATS inspector skip themselves.
+      - name: Start NATS
+        run: docker run -d --name nats -p 4222:4222 nats:2 -js
+
       # --no-incremental matches pack-nugets.sh: pack runs with --no-build, so a generator pass
       # skipped on some TFM would ship DLLs without generated code under a green build.
       - name: Build
@@ -56,6 +56,8 @@ jobs:
 
       - name: Run tests
         timeout-minutes: 10
+        env:
+          SHAREDMETA_TEST_NATS: nats://127.0.0.1:4222
         run: dotnet test SharedMeta.slnx -c Release --no-build --nologo
 
       - name: Pack

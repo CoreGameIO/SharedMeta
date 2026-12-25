@@ -46,38 +46,31 @@ namespace SharedMeta.Core
     public enum EntityScope
     {
         /// <summary>
-        /// Single-owner entity — typically the player's profile or a player-owned activity
-        /// (e.g. solo expedition). Only the owner subscribes; other players may issue calls
-        /// (e.g. send a gift) without subscribing.
+        /// Belongs to one player — the profile, a solo expedition, a farm that friends may visit. Who may
+        /// subscribe is decided by the <see cref="EntityAccessPolicy"/>.
         ///
-        /// Config-version pin is established on the owner's subscribe and lives in grain
-        /// memory for the active session. State migrates forward via <c>[MetaStateVersion]</c>
-        /// thresholds when the subscriber's resolved config requires a higher schema.
-        /// When the grain deactivates (no active subscribers + idle TTL) the pin is dropped;
-        /// next activation re-establishes it from the next subscribe.
-        ///
-        /// Cold calls into a deactivated Private entity (no active subscriber) fall back to
-        /// project policy via <c>IConfigVersionResolver</c>.
+        /// The entity runs under the client version of its owner, whoever calls or visits it, and under
+        /// the server's current version once the owner's is no longer allowed. The owner is the player with
+        /// the entity's id; a service implementation names another one with
+        /// <c>public string? GetOwnerPlayerId()</c>.
         /// </summary>
         Private = 0,
 
         /// <summary>
-        /// Multi-player session entity — e.g. a PvP match, a co-op raid, an ephemeral party.
-        /// The first subscriber establishes the config-version pin for the duration of the
-        /// active session; every call runs under it. Joiners on any version are admitted:
-        /// configs evolve additively, and where a <c>[MetaConfigStructureBoundary]</c> lies
-        /// between a joiner's version and the pin, that joiner takes the affected services as
-        /// server patches instead of replaying them. The admissible client range is enforced
-        /// at the transport (<c>MinClientVersion</c> / <c>MaxClientVersion</c>).
+        /// Belongs to several players — a clan, a chat, a PvP match, a party. While somebody is
+        /// subscribed it runs under the lowest allowed client version among them, and moves on when nobody
+        /// holds that version any more. With nobody subscribed it keeps the version it last ran under while
+        /// that one is allowed. It does not go past the server's current version.
         ///
-        /// When all subscribers leave and the grain deactivates, the pin is dropped. The next
-        /// session naturally picks up newer versions and migrates state via
-        /// <c>[MetaStateVersion]</c> thresholds.
+        /// Joiners on any version are admitted unless a <c>Breaking</c> schema step excludes them: where a
+        /// <c>[MetaConfigStructureBoundary]</c> lies between a joiner's version and the entity's, that joiner
+        /// takes the affected services as server patches instead of replaying them.
         /// </summary>
         Shared = 1,
 
         /// <summary>
-        /// Global / shared-world entity — e.g. a clan, a leaderboard, a global PvP arena.
+        /// Shared-world entity — e.g. a leaderboard, a world event. It does not wait for its clients: a
+        /// <c>Breaking</c> step shuts out everybody who has not updated as soon as the server moves on.
         /// No per-session pin; the entity always operates under the versions resolved from
         /// <c>IConfigVersionResolver.CurrentClientVersion</c>; a subscriber is rejected only when
         /// a <c>Breaking</c> schema step needs a config branch it cannot resolve. After a rollout,
@@ -134,8 +127,9 @@ namespace SharedMeta.Core
     /// random streams within one entity (e.g. "Combat" vs "Loot") so advancing one does not affect another.
     /// </para>
     /// <para>
-    /// Reordering or adding/removing attributes is a code change: positional storage means renamed or shifted
-    /// entries are re-seeded from the default derivation. The existing entity's unrelated randoms keep advancing.
+    /// Add new attributes at the end. Streams are stored by position, without names: in entities already
+    /// saved, a reorder swaps the streams, and an attribute inserted or removed above others shifts them
+    /// all, so a stream continues another one's sequence and its own <see cref="Seed"/> is not used.
     /// </para>
     /// </summary>
     [AttributeUsage(AttributeTargets.Class, AllowMultiple = true)]
@@ -198,8 +192,9 @@ namespace SharedMeta.Core
         /// bound to this config.</summary>
         public string MinConfigVersion { get; }
 
-        /// <summary>Optional developer-facing explanation of what broke and why. Surfaced
-        /// in diagnostic logs and dev tooling but never shown to end users.</summary>
+        /// <summary>Optional developer-facing explanation of what broke and why. Written to the
+        /// server log when a client is force-patched or refused because of this boundary; never
+        /// sent to the client.</summary>
         public string Reason { get; set; } = "";
 
         public MetaConfigStructureBoundaryAttribute(string minConfigVersion)
@@ -415,11 +410,11 @@ namespace SharedMeta.Core
         /// broadcasts its own subscribers), but no result is recorded into the replay payload
         /// and no exception is propagated back to the source.
         /// <para>
-        /// Constraints (validated by the generator with <c>#error</c>):
+        /// Constraints (checked by the build):
         /// <list type="bullet">
         /// <item>Return type must be <c>void</c>, <c>Task</c> or <c>ValueTask</c> — no value.</item>
         /// <item>Implicit <c>GenerateClientApi = false</c> — clients never originate notifications.</item>
-        /// <item>Cannot combine with <c>Sync</c>, <c>SkipServerOnFalse</c>, <c>ForcePersist</c>.</item>
+        /// <item>Cannot combine with <c>Sync</c> or <c>SkipServerOnFalse</c>, which concern the client's method.</item>
         /// <item>Cannot be overridden at runtime — structural trait.</item>
         /// </list>
         /// </para>
@@ -463,10 +458,11 @@ namespace SharedMeta.Core
         /// <summary>Throw InvalidOperationException. Default — catches misuse immediately.</summary>
         Throw = 0,
 
-        /// <summary>Log a warning via MetaLog + IDiagnostics and continue executing locally.</summary>
+        /// <summary>Log a warning via MetaLog + IDesyncDiagnostics and run as an Optimistic call: the body
+        /// runs locally at once and the call is sent to the server.</summary>
         Warn = 1,
 
-        /// <summary>Silently continue executing locally. Use only when you accept the risk.</summary>
+        /// <summary>The same without the log line. Use only when you accept the risk.</summary>
         Silent = 2
     }
 
@@ -559,9 +555,9 @@ namespace SharedMeta.Core
         /// <summary>
         /// RPC method alias (defaults to method name). When multiple <c>[MetaMethod]</c>
         /// declarations share the same <see cref="Alias"/>, they must differ in
-        /// <see cref="Version"/>; the framework dispatches by <c>(Alias, MethodVersion)</c>
-        /// tuple and routes legacy clients (MethodVersion == 0) to the lowest-versioned
-        /// implementation under that alias.
+        /// <see cref="Version"/>. A client whose version is declared runs exactly that one. Any other
+        /// client gets the highest version with the same arguments, executed on the server and sent
+        /// to it as a patch.
         /// </summary>
         public string Alias { get; set; } = "";
 
@@ -778,14 +774,15 @@ namespace SharedMeta.Core
     }
 
     /// <summary>
-    /// Caps lazy schema migration for this method. If the entity's state schema is below
-    /// <see cref="StateVersion"/>, the framework migrates only up to <see cref="StateVersion"/>
-    /// before dispatching — never beyond. If the schema is already at or above
-    /// <see cref="StateVersion"/>, no migration runs (the method may still observe a higher schema).
+    /// The method never runs on a state schema below <see cref="StateVersion"/>. Put it on a method that
+    /// came with a schema step and works with what the step added.
     /// <para>
-    /// Use when a release intentionally raises the floor for a specific operation (e.g. a new
-    /// feature path requires schema ≥ 2) without forcing a full migration to whatever the
-    /// current latest schema is.
+    /// An entity below that schema migrates as for any call, as far as its client version goes. A
+    /// shared entity with nobody subscribed goes on to the server's current version. Where the schema
+    /// still is not reached (a shared entity with a subscriber on an old build, the entity of another
+    /// player who has not updated) the call is refused with <see cref="MetaStateVersionException"/> and
+    /// changes nothing. Server code can migrate the entity anyway: <c>GetServerApi(…,
+    /// allowForcedMigration: true)</c>.
     /// </para>
     /// <para>
     /// Conflicts with <see cref="NoMigrateAttribute"/> on the same method (compile-time error).
@@ -871,12 +868,11 @@ namespace SharedMeta.Core
     /// </para>
     /// <list type="bullet">
     /// <item>From inside any <c>[MetaServiceImpl]</c>: declare the interface as a dependency and
-    /// the generator emits <c>GetI{Iface}Async()</c>, which resolves <see cref="ConfigType"/>
-    /// via <see cref="SharedMeta.Server.Core.IMetaConfigProvider{TConfig}"/> and constructs the
-    /// impl. Server-only — same constraint as multi-config sibling resolution, because config
-    /// materialization is async DI-backed and cannot run during client-side synchronous replay.
-    /// Only callable from methods running <c>Mode = Server</c> / <c>ServerReplace</c> /
-    /// <c>ServerPatch</c>.</item>
+    /// the generator emits <c>GetI{Iface}Async()</c>. It has a real body only in an assembly that
+    /// references SharedMeta.Server.Core and defines <c>SHAREDMETA_SERVER</c>, and only for
+    /// <c>Mode = ServerPatch</c> / <c>ServerReplace</c>; elsewhere it throws. In an ordinary shared
+    /// project declare the config with <see cref="ServiceConfigAttribute"/> on the calling service and
+    /// create the impl with it: <c>new Thing { Config = ... }</c>.</item>
     /// <item>Directly from <c>MetaClient</c>, without subscribing to any entity: the generator
     /// emits a <c>client.GetI{Iface}Async()</c> extension that resolves the config version via a
     /// lightweight non-entity RPC, then materializes it through the registered

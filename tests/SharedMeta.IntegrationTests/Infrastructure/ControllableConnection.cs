@@ -71,6 +71,10 @@ internal sealed class ControllableConnection : IConnection
     private readonly System.Collections.Concurrent.ConcurrentQueue<(string EntityId, ushort StateTypeId)> _subscribes = new();
     public IReadOnlyList<(string EntityId, ushort StateTypeId)> Subscribes => _subscribes.ToArray();
     public string? UnavailableEntityId;
+
+    /// <summary>The server refuses this one for good.</summary>
+    public string? RefusedEntityId;
+
     public bool RejectConnectWith401;
     public ConnectionSessionConnectResult? ForcedSessionConnectResult;
     public bool StartNewFailsOnly;
@@ -189,6 +193,8 @@ internal sealed class ControllableConnection : IConnection
     {
         if (entityId == UnavailableEntityId)
             return new ConnectionSubscribeResult { Success = false, Error = "State failed to load" };
+        if (entityId == RefusedEntityId)
+            return new ConnectionSubscribeResult { Success = false, Error = "Access revoked", IsPermanentFailure = true };
         ThrowIfOffline();
         _subscribes.Enqueue((entityId, stateTypeId));
         var answer = await _inner.SubscribeAsync(entityId, stateTypeId);

@@ -42,11 +42,17 @@ namespace SharedMeta.Core.Transport
             }
         }
 
-        /// <summary>The server answered 410: it does not know the connection id any more.</summary>
+        /// <summary>
+        /// The server will not take the connection id any more: 410, it has forgotten the id, or 403, the
+        /// id belongs to another player than the token.
+        /// </summary>
         protected sealed class GoneException : System.IO.IOException
         {
-            public GoneException() : base("The connection has expired on the server.") { }
+            public GoneException() : base("The server does not accept this connection any more.") { }
         }
+
+        /// <summary>Whether to throw a <see cref="GoneException"/> for this HTTP status.</summary>
+        protected static bool IsGone(int statusCode) => statusCode is 410 or 403;
 
         private readonly string _logName;
         private readonly Endpoints _endpoints;
@@ -71,7 +77,7 @@ namespace SharedMeta.Core.Transport
 
         /// <summary>
         /// Sends a POST and reads the JSON of the answer; null when the answer has no body. Throws
-        /// <see cref="GoneException"/> for a 410, and anything else for any other failure.
+        /// <see cref="GoneException"/> when <see cref="IsGone"/> says so, and anything else for any other failure.
         /// </summary>
         protected abstract Task<TResponse?> SendAsync<TResponse>(PollingRequest request, CancellationToken ct) where TResponse : class;
 
@@ -151,7 +157,7 @@ namespace SharedMeta.Core.Transport
                 if (!_isConnected || connectionId != _connectionId) return;
                 Close();
             }
-            MetaLog.Warning($"[{_logName}] Server returned 410 Gone — connection expired");
+            MetaLog.Warning($"[{_logName}] The server does not accept this connection any more");
             Guarded(() => RaiseDisconnected(TransportDisconnectReason.ServerDisconnect));
         }
 

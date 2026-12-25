@@ -7,7 +7,7 @@
     <LangVersion>latest</LangVersion>
     <PackageId>CoreGame.SharedMeta.Transport.SignalR</PackageId>
     <IsPackable>true</IsPackable>
-    <Description>SignalR WebSocket transport: MetaHub (server) and SignalRConnection (client) with MessagePack binary protocol.</Description>
+    <Description>SignalR WebSocket transport, server side: MetaHub, with the MessagePack binary protocol for it. The client is in CoreGame.SharedMeta.Transport.SignalR.Client.</Description>
     <PackageTags>gamedev;multiplayer;deterministic;meta;shared-logic;signalr;websocket;transport</PackageTags>
   </PropertyGroup>
 
@@ -24,8 +24,6 @@
   </ItemGroup>
 
   <ItemGroup>
-    <!-- Client-side SignalR -->
-    <PackageReference Include="Microsoft.AspNetCore.SignalR.Client" />
     <!-- Server-side SignalR (for MetaHub) -->
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
   </ItemGroup>

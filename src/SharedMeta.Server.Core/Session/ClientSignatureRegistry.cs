@@ -14,15 +14,15 @@ namespace SharedMeta.Server.Core.Session
     /// by walking the local <see cref="MetaServerSignature"/> against the client's
     /// <see cref="MetaClientSignature.KnownMethods"/>: methods the server doesn't have (or
     /// flags <c>GenerateClientApi=false</c>, or whose <c>ArgHash</c> diverges) become
-    /// <see cref="MethodStatus.Rejected"/>; methods whose client version sits below the server's
-    /// <c>MinCompatibleVersion</c> become <see cref="MethodStatus.ForceServerPatch"/>; everything
-    /// else stays <see cref="MethodStatus.Ok"/>. The translation table
+    /// <see cref="MethodStatus.Rejected"/>, and so do methods whose client version sits below the
+    /// server's <c>MinCompatibleVersion</c>; a version the server does not declare, at or above that
+    /// floor, becomes <see cref="MethodStatus.ForceServerPatch"/> when the service can produce patches;
+    /// an exact match stays <see cref="MethodStatus.Ok"/>. The translation table
     /// <c>ServerToClient[serverMethodId] = clientMethodId</c> is built at the same time.
     /// </para>
     /// <para>
-    /// When the host hasn't injected a <see cref="MetaServerSignature"/>, the compute degrades
-    /// to "no restrictions" — empty status array, empty mapping table, no
-    /// <see cref="ClientSignatureAnnotated.ServerSignatureHash"/>.
+    /// Without a <see cref="MetaServerSignature"/> in the host no client method id can be translated,
+    /// so the server refuses every call. The generated <c>ConfigureMeta</c> registers it.
     /// </para>
     /// </summary>
     public class ClientSignatureRegistry : IClientSignatureRegistry
@@ -56,9 +56,15 @@ namespace SharedMeta.Server.Core.Session
 
         public ulong ServerSignatureHash => _serverSignature?.SignatureHash ?? 0UL;
 
+        private static bool Counted(bool hit)
+        {
+            Telemetry.SharedMetaMeters.SignatureCacheLookup.Add(1, new KeyValuePair<string, object?>("result", hit ? "hit" : "miss"));
+            return hit;
+        }
+
         public async Task<bool> IsKnownAsync(ulong signatureHash)
         {
-            if (_annotatedCache.ContainsKey(signatureHash)) return true;
+            if (Counted(_annotatedCache.ContainsKey(signatureHash))) return true;
             return await Manager.IsKnownAsync(signatureHash);
         }
 
@@ -155,7 +161,7 @@ namespace SharedMeta.Server.Core.Session
 
         public async Task<ClientSignatureAnnotated?> TryGetAnnotatedAsync(ulong signatureHash)
         {
-            if (_annotatedCache.TryGetValue(signatureHash, out var cached)) return cached;
+            if (Counted(_annotatedCache.TryGetValue(signatureHash, out var cached))) return cached;
 
             // Local cache miss — rehydrate from per-hash grain. Recompute annotated from the
             // stored signature on first lookup; then it lives in the local cache for the
@@ -171,7 +177,7 @@ namespace SharedMeta.Server.Core.Session
 
         public async Task<ushort[]?> TryGetClientToServerMapAsync(ulong signatureHash)
         {
-            if (_clientToServerCache.TryGetValue(signatureHash, out var cached)) return cached;
+            if (Counted(_clientToServerCache.TryGetValue(signatureHash, out var cached))) return cached;
 
             // Not cached locally — rehydrate from the per-hash grain (which holds the
             // original MetaClientSignature). If missing, signature is unknown to the
@@ -185,7 +191,7 @@ namespace SharedMeta.Server.Core.Session
 
         public async Task<string?[]?> TryGetClientStateTypeNamesAsync(ulong signatureHash)
         {
-            if (_clientStateTypeNamesCache.TryGetValue(signatureHash, out var cached)) return cached;
+            if (Counted(_clientStateTypeNamesCache.TryGetValue(signatureHash, out var cached))) return cached;
 
             var sigGrain = _grainFactory.GetGrain<IClientSignatureGrain>((long)signatureHash);
             var sig = await sigGrain.GetSignatureAsync();
@@ -235,8 +241,7 @@ namespace SharedMeta.Server.Core.Session
 
             if (_serverSignature == null)
             {
-                // No server-side signature wired up — degrade to "no restrictions". Empty
-                // ServerToClient (no broadcasts to translate); statuses all Ok by default.
+                // No ids to translate to: the client's gate lets calls through and the server refuses them.
                 return (new ClientSignatureAnnotated
                 {
                     ClientSignatureHash = signature.SignatureHash,

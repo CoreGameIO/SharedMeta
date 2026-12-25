@@ -252,7 +252,7 @@ namespace SharedMeta.Server
         /// <summary>
         /// Handler for cross-entity method invocations.
         /// Set by the MetaProvider to enable calling other entities.
-        /// Returns CrossEntityCallInfo with EntitySequenceNumber and ResultBytes.
+        /// Returns the target's result and its sequence number after the call.
         /// </summary>
         public EntityCallHandler? EntityCallHandler { get; set; }
 
@@ -307,7 +307,7 @@ namespace SharedMeta.Server
         /// <summary>
         /// Call a method on another entity asynchronously.
         /// Implementation of IServerRecordContext.CallEntityAsync.
-        /// Collects CrossEntityCallInfo as a side effect.
+        /// The call is also recorded, so that the caller's session learns every entity it touched.
         /// </summary>
         public async Task<byte[]> CallEntityAsync(string targetEntityId, ushort methodId, ReadOnlyMemory<byte> argsBytes)
         {

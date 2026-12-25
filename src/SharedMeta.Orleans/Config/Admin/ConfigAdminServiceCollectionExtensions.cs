@@ -110,8 +110,7 @@ namespace SharedMeta.Orleans.Config.Admin
         ///         o.UseBootstrapper&lt;ConfigBootstrapper&gt;();     // project-emitted typed dispatcher
         ///         o.Strategy = ConfigSeedStrategy.LoadIfNew;
         ///     });
-        ///     // Public download URL stays a separate one-liner — lives in
-        ///     // SharedMeta.Transport.SignalR to avoid a circular project ref:
+        ///     // The public download URL is a separate setting:
         ///     services.AddMetaConfigPublicUrl($"http://localhost:{port}");
         /// });
         /// </code>
@@ -155,11 +154,12 @@ namespace SharedMeta.Orleans.Config.Admin
 
             // Bind appsettings "ClientVersion" section into ClientVersionOptions if the
             // host has an IConfiguration in DI (true for any WebApplication / HostBuilder).
-            // Project pre-binds the same section (services.Configure<ClientVersionOptions>(...))
-            // to pre-empt — both registrations compose (last-wins on overlapping keys).
+            // A project that sets the options in code (services.Configure<ClientVersionOptions>(...))
+            // does it after this call: the last registration wins.
             services.AddOptions<ClientVersionOptions>()
-                .Configure<IConfiguration>((cvo, config) =>
+                .Configure<IServiceProvider>((cvo, sp) =>
                 {
+                    if (sp.GetService<IConfiguration>() is not { } config) return;
                     var section = config.GetSection(ClientVersionOptions.SectionName);
                     if (!section.Exists()) return;
                     var current = section[nameof(ClientVersionOptions.Current)];

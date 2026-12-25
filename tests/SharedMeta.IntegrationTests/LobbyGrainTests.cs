@@ -80,6 +80,19 @@ public class LobbyGrainTests
     }
 
     [Fact(Timeout = 30_000)]
+    public async Task WaitingWithoutALimit_SurvivesTheIdleCollection()
+    {
+        var lobby = Lobby();
+        Assert.True((await lobby.RequestMatchAsync($"lobby_i_{Guid.NewGuid():N}", "alice", new MatchRequest { PlayerCount = 2, MaxWaitSeconds = 0 })).Success);
+
+        await Task.Delay(TimeSpan.FromSeconds(5));
+        await _fixture.GrainFactory.GetGrain<IManagementGrain>(0).ForceActivationCollection(TimeSpan.FromSeconds(3));
+        await Task.Delay(500);
+
+        Assert.Equal(1, await lobby.GetQueueLengthAsync());
+    }
+
+    [Fact(Timeout = 30_000)]
     public async Task Cancel_RemovesFromQueue_WithoutCallingBackTheCaller()
     {
         var lobby = Lobby();

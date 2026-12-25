@@ -40,6 +40,7 @@ namespace SharedMeta.Editor
             }
 
             EditorApplication.quitting += OnEditorQuitting;
+            EditorApplication.update += SharedMetaServerRunner.FinishExited;
         }
 
         static bool IsLikelyServerProcess(string processName)
@@ -73,12 +74,12 @@ namespace SharedMeta.Editor
         // --- Persisted settings ---
         string _serverCsprojPath = "";
         string _dotnetArgs = "";
-        string _serverUrl = "http://localhost:5000";
         bool _autoScroll = true;
 
         // --- Static process tracking ---
         static int _trackedPid = -1;
         static Process? _serverProcess;
+        static readonly System.Collections.Concurrent.ConcurrentQueue<Process> s_exited = new();
         static volatile bool _needsRepaint;
         static volatile bool _serverListening;
 
@@ -224,10 +225,8 @@ namespace SharedMeta.Editor
             _dotnetArgs = EditorGUILayout.TextField(_dotnetArgs);
             EditorGUILayout.EndHorizontal();
 
-            // --- Row 3: URL + Status ---
+            // --- Row 3: Status ---
             EditorGUILayout.BeginHorizontal();
-            EditorGUILayout.LabelField("Server URL", GUILayout.Width(100));
-            _serverUrl = EditorGUILayout.TextField(_serverUrl);
             GUILayout.FlexibleSpace();
             DrawStatusIndicator();
             EditorGUILayout.EndHorizontal();
@@ -393,6 +392,7 @@ namespace SharedMeta.Editor
         void StartServer()
         {
             if (IsServerRunning()) return;
+            FinishExited(); // of the previous run
 
             var csproj = ResolveCsprojPath();
             if (!File.Exists(csproj))
@@ -539,15 +539,23 @@ namespace SharedMeta.Editor
             ClearPid();
         }
 
-        void OnProcessExited(object sender, EventArgs e)
+        // Comes on a pool thread, where Application and EditorPrefs may not be used.
+        static void OnProcessExited(object sender, EventArgs e) => s_exited.Enqueue((Process)sender);
+
+        /// <summary>Called on every editor update, with or without an open window.</summary>
+        internal static void FinishExited()
         {
+            // The end of an earlier server can come after that of the current one.
+            var current = false;
+            while (s_exited.TryDequeue(out var process)) current |= process == _serverProcess;
+            if (!current || _serverProcess is not { } exited) return;
             PollLogFile(); // flush remaining output
             int code = -1;
-            try { code = _serverProcess?.ExitCode ?? -1; } catch { }
+            try { code = exited.ExitCode; } catch { }
             AppendLog($"--- Server exited (code {code}) ---", LogType.Warning);
-            _status = ServerStatus.Stopped;
             _serverListening = false;
             ClearPid();
+            _needsRepaint = true;
         }
 
         bool IsServerRunning()
@@ -856,18 +864,27 @@ namespace SharedMeta.Editor
 #else
             try
             {
-                var sigint = Process.Start(new ProcessStartInfo
-                {
-                    FileName = "kill",
-                    Arguments = $"-SIGINT {pid}",
-                    UseShellExecute = false,
-                    CreateNoWindow = true,
-                });
-                sigint?.WaitForExit(1000);
+                SignalProcessTree(pid, "INT");
             }
             catch { }
 #endif
         }
+
+#if !UNITY_EDITOR_WIN
+        // The server is a grandchild (bash, `dotnet run`, the server itself), and a signal goes to one
+        // process only. The list is made before the first signal: orphans no longer lead to their parent.
+        static void SignalProcessTree(int pid, string signal)
+        {
+            var kill = Process.Start(new ProcessStartInfo
+            {
+                FileName = "/bin/bash",
+                Arguments = "-c 'tree() { for c in $(pgrep -P $1); do tree $c; done; echo $1; }; kill -" + signal + " $(tree " + pid + ")'",
+                UseShellExecute = false,
+                CreateNoWindow = true,
+            });
+            kill?.WaitForExit(1000);
+        }
+#endif
 
         /// <summary>
         /// Force-kill the process tree. Used as a fallback when graceful shutdown times out.
@@ -892,14 +909,7 @@ namespace SharedMeta.Editor
 #else
             try
             {
-                var sigkill = Process.Start(new ProcessStartInfo
-                {
-                    FileName = "kill",
-                    Arguments = $"-SIGKILL {pid}",
-                    UseShellExecute = false,
-                    CreateNoWindow = true,
-                });
-                sigkill?.WaitForExit(1000);
+                SignalProcessTree(pid, "KILL");
             }
             catch { }
 #endif
@@ -1020,7 +1030,6 @@ namespace SharedMeta.Editor
             var s = SharedMetaEditorSettings.instance;
             s.serverCsprojPath = _serverCsprojPath;
             s.serverDotnetArgs = _dotnetArgs;
-            s.serverUrl = _serverUrl;
             s.serverAutoScroll = _autoScroll;
             s.Save();
         }
@@ -1031,7 +1040,6 @@ namespace SharedMeta.Editor
             s.MigrateFromEditorPrefsIfNeeded();
             _serverCsprojPath = s.serverCsprojPath;
             _dotnetArgs = s.serverDotnetArgs;
-            _serverUrl = s.serverUrl;
             _autoScroll = s.serverAutoScroll;
             _trackedPid = EditorPrefs.GetInt(PrefPID, -1);
         }

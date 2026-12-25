@@ -65,13 +65,26 @@ namespace SharedMeta.Transport.BestHttp
             => InvokeAsync<ResolveStatelessConfigVersionResponse>(nameof(ResolveStatelessConfigVersion), request);
 
         public Task GracefulDisconnect()
-            => InvokeAsync<object>(nameof(GracefulDisconnect));
+        {
+            var tcs = new TaskCompletionSource<object?>();
+            _hub.Invoke<object>(nameof(GracefulDisconnect))
+                .OnSuccess(_ => tcs.TrySetResult(null))
+                .OnError(error => tcs.TrySetException(
+                    new Exception($"Hub invoke '{nameof(GracefulDisconnect)}' failed: {error.Message}", error)));
+            return tcs.Task;
+        }
 
-        private Task<T> InvokeAsync<T>(string method, params object[] args)
+        private Task<T> InvokeAsync<T>(string method, params object[] args) where T : class
         {
             var tcs = new TaskCompletionSource<T>();
             _hub.Invoke<T>(method, args)
-                .OnSuccess(result => tcs.TrySetResult(result))
+                .OnSuccess(result =>
+                {
+                    // A connection that closes without an error ends its open calls as if they had
+                    // succeeded, with no result. The server never answers with null.
+                    if (result != null) tcs.TrySetResult(result);
+                    else tcs.TrySetException(new System.IO.IOException($"Hub invoke '{method}': the connection closed before the answer came."));
+                })
                 .OnError(error => tcs.TrySetException(
                     new Exception($"Hub invoke '{method}' failed: {error.Message}", error)));
             return tcs.Task;

@@ -230,32 +230,14 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine($"                        switch (methodId)");
             sb.AppendLine($"                        {{");
 
-            // dedup by alias for multi-version coexistence. Lowest-versioned method
-            // wins the case; higher versions emit a #warning explaining the routing limitation.
-            // Replay/cross-entity sibling-bypass currently doesn't carry MethodVersion, so
-            // routing higher versions would require additional wire-format work.
-            var seenAliases = new HashSet<string>();
-            var methodGroups = surface
-                .Where(m => !IsQueryOrSignalMethod(m, compilation))
-                .GroupBy(m => SimplifiedApiClientGenerator.GetMethodAliasInternal(m))
-                .Select(g => g.OrderBy(m => SimplifiedApiClientGenerator.GetMethodVersion(m)).ToList())
-                .ToList();
-
-            foreach (var group in methodGroups)
+            foreach (var method in surface.Where(m => !IsQueryOrSignalMethod(m, compilation)))
             {
-                var method = group[0];  // lowest-versioned
                 var methodName = method.Identifier.Text;
-                var alias = GetMethodAlias(method, methodName);
+                var alias = Utilities.MetaMethodFacts.Alias(method, compilation);
                 var paramCount = method.ParameterList.Parameters.Count;
                 var returnType = method.ReturnType.ToString();
                 bool isAsync = SimplifiedApiClientGenerator.IsAwaitable(returnType);
-                var methodVersion = SimplifiedApiClientGenerator.GetMethodVersion(method);
-
-                if (group.Count > 1)
-                {
-                    var higherVersions = string.Join(", ", group.Skip(1).Select(m => $"v{SimplifiedApiClientGenerator.GetMethodVersion(m)}"));
-                    sb.AppendLine($"#warning SharedMeta 0.22.0 limitation: alias \"{alias}\" has multiple versions ({higherVersions} besides v{methodVersion}). Sibling/replay invocation routes to v{methodVersion} only; per-version routing is a follow-up.");
-                }
+                var methodVersion = Utilities.MetaMethodFacts.Version(method, compilation);
 
                 var idConst = "global::" + namespaceName + ".Generated.GameMethodIds." +
                     SignatureHashGenerator.MakeMethodIdConstName(interfaceName, alias, methodVersion);
@@ -346,8 +328,7 @@ namespace SharedMeta.Generator.Generators
         /// whose MethodId is in some service's set is delivered to that service's ApiClient
         /// (or, for foreign services not subscribed locally, to its EntityReplayDispatcher).
         /// Query and Signal methods are excluded — they don't produce broadcasts.
-        /// Multi-version groups list every version's id (alias collisions still apply at
-        /// replay routing, but the set itself must be exhaustive for the broadcast filter).
+        /// Every version of an alias has its own id here and its own case in the replay dispatcher.
         /// </summary>
         private static void EmitMethodIds(
             StringBuilder sb,
@@ -369,8 +350,8 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("                {");
             foreach (var method in methods)
             {
-                var alias = GetMethodAlias(method, method.Identifier.Text);
-                var version = SimplifiedApiClientGenerator.GetMethodVersion(method);
+                var alias = Utilities.MetaMethodFacts.Alias(method, compilation);
+                var version = Utilities.MetaMethodFacts.Version(method, compilation);
                 var idConst = "global::" + namespaceName + ".Generated.GameMethodIds." +
                     SignatureHashGenerator.MakeMethodIdConstName(interfaceName, alias, version);
                 sb.AppendLine($"                    {idConst},");
@@ -381,26 +362,5 @@ namespace SharedMeta.Generator.Generators
         // Query, Signal and LocalQuery produce no broadcast and no client RPC registration.
         private static bool IsQueryOrSignalMethod(MethodDeclarationSyntax method, Compilation? compilation)
             => Utilities.MetaMethodFacts.DeclaredModeName(method, compilation) is "Query" or "Signal" or "LocalQuery";
-
-        private static string GetMethodAlias(MethodDeclarationSyntax method, string defaultName)
-        {
-            foreach (var attrList in method.AttributeLists)
-            {
-                foreach (var attr in attrList.Attributes)
-                {
-                    if (!attr.Name.ToString().Contains("MetaMethod")) continue;
-                    if (attr.ArgumentList == null) continue;
-                    foreach (var arg in attr.ArgumentList.Arguments)
-                    {
-                        if (arg.NameEquals?.Name.Identifier.Text == "Alias" &&
-                            arg.Expression is LiteralExpressionSyntax lit)
-                        {
-                            return lit.Token.ValueText;
-                        }
-                    }
-                }
-            }
-            return defaultName;
-        }
     }
 }

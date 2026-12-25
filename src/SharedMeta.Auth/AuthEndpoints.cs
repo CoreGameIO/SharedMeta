@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Security.Claims;
+using System.Text.Json;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
@@ -38,7 +39,8 @@ namespace SharedMeta.Auth
             group.MapPost("/refresh", HandleRefresh)
                 .AllowAnonymous();
 
-            // Anonymous: presenting a valid refresh token proves ownership of that session.
+            // Anonymous: the access token may have run out already. The session is found by its random
+            // id inside the refresh token, so an already replaced refresh token ends it too.
             group.MapPost("/logout", HandleLogout)
                 .AllowAnonymous();
 
@@ -95,12 +97,18 @@ namespace SharedMeta.Auth
         private static async Task<IResult> HandleLogin(
             HttpContext ctx,
             IGrainFactory grainFactory,
-            JwtTokenService jwtService)
+            JwtTokenService jwtService,
+            IEnumerable<IExternalAuthValidator> validators)
         {
             SetProvider(ctx, "device");
-            var request = await ctx.Request.ReadFromJsonAsync<LoginRequest>();
+            var request = await ReadBodyAsync<LoginRequest>(ctx);
             if (request == null || string.IsNullOrEmpty(request.DeviceId))
                 return Results.BadRequest(new { error = "DeviceId is required" });
+
+            // Device ids and platform keys are keys of the same grain. A platform user id is no secret
+            // (a SteamID64 is public), so its key may be used only after the platform confirmed it.
+            if (AuthKeys.PlatformOf(request.DeviceId, validators) != null)
+                return Results.BadRequest(new { error = "DeviceId must not be a platform key" });
 
             var grain = grainFactory.GetGrain<IAuthGrain>(request.DeviceId);
             var result = await grain.LoginAsync();
@@ -129,7 +137,7 @@ namespace SharedMeta.Auth
             JwtTokenService jwtService,
             IEnumerable<IExternalAuthValidator> validators)
         {
-            var request = await ctx.Request.ReadFromJsonAsync<PlatformLoginRequest>();
+            var request = await ReadBodyAsync<PlatformLoginRequest>(ctx);
             if (request == null || string.IsNullOrEmpty(request.Platform) || string.IsNullOrEmpty(request.PlatformToken))
                 return Results.BadRequest(new { error = "Platform and PlatformToken are required" });
 
@@ -142,14 +150,14 @@ namespace SharedMeta.Auth
             ExternalAuthResult authResult;
             try
             {
-                authResult = await validator.ValidateAsync(request.PlatformToken);
+                authResult = await ValidateAsync(validator, request.PlatformToken);
             }
             catch (ExternalAuthException)
             {
                 return Results.Unauthorized();
             }
 
-            var authKey = $"{request.Platform.ToLowerInvariant()}:{authResult.PlatformUserId}";
+            var authKey = AuthKeys.ForPlatform(validator.Platform, authResult.PlatformUserId);
             var grain = grainFactory.GetGrain<IAuthGrain>(authKey);
             var result = await grain.LoginAsync();
 
@@ -176,9 +184,10 @@ namespace SharedMeta.Auth
         private static async Task<IResult> HandleRefresh(
             HttpContext ctx,
             IGrainFactory grainFactory,
-            JwtTokenService jwtService)
+            JwtTokenService jwtService,
+            IEnumerable<IExternalAuthValidator> validators)
         {
-            var request = await ctx.Request.ReadFromJsonAsync<RefreshRequest>();
+            var request = await ReadBodyAsync<RefreshRequest>(ctx);
             if (request == null || string.IsNullOrEmpty(request.RefreshToken))
                 return Results.BadRequest(new { error = "RefreshToken is required" });
 
@@ -192,7 +201,8 @@ namespace SharedMeta.Auth
             if (rotation.Outcome != RefreshOutcome.Valid)
                 return Results.Unauthorized();
 
-            var authType = AuthTypeOf(rotation.AuthKey);
+            // The credential that owns the session: "google:123" gives "google", a device id "device".
+            var authType = AuthKeys.PlatformOf(rotation.AuthKey ?? "", validators) ?? "device";
             SetProvider(ctx, authType);
             var accessToken = jwtService.GenerateToken(playerId, authType);
 
@@ -215,7 +225,7 @@ namespace SharedMeta.Auth
             HttpContext ctx,
             IGrainFactory grainFactory)
         {
-            var request = await ctx.Request.ReadFromJsonAsync<RefreshRequest>();
+            var request = await ReadBodyAsync<RefreshRequest>(ctx);
             if (request == null || string.IsNullOrEmpty(request.RefreshToken))
                 return Results.BadRequest(new { error = "RefreshToken is required" });
 
@@ -226,15 +236,6 @@ namespace SharedMeta.Auth
             }
 
             return Results.Ok(new AuthOperationResponse { Success = true });
-        }
-
-        // auth_type claim for a re-issued access token, derived from the credential that owns the
-        // session: "google:123" → "google", a bare deviceId → "device".
-        private static string AuthTypeOf(string? authKey)
-        {
-            if (string.IsNullOrEmpty(authKey)) return "device";
-            int colon = authKey!.IndexOf(':');
-            return colon > 0 ? authKey.Substring(0, colon) : "device";
         }
 
         /// <summary>
@@ -250,7 +251,7 @@ namespace SharedMeta.Auth
             if (playerId == null)
                 return Results.Unauthorized();
 
-            var request = await ctx.Request.ReadFromJsonAsync<LinkAccountRequest>();
+            var request = await ReadBodyAsync<LinkAccountRequest>(ctx);
             if (request == null || string.IsNullOrEmpty(request.Platform) || string.IsNullOrEmpty(request.PlatformToken))
                 return Results.BadRequest(new { error = "Platform and PlatformToken are required" });
 
@@ -263,7 +264,7 @@ namespace SharedMeta.Auth
             ExternalAuthResult authResult;
             try
             {
-                authResult = await validator.ValidateAsync(request.PlatformToken);
+                authResult = await ValidateAsync(validator, request.PlatformToken);
             }
             catch (ExternalAuthException)
             {
@@ -271,7 +272,7 @@ namespace SharedMeta.Auth
                     statusCode: 401);
             }
 
-            var authKey = $"{request.Platform.ToLowerInvariant()}:{authResult.PlatformUserId}";
+            var authKey = AuthKeys.ForPlatform(validator.Platform, authResult.PlatformUserId);
             var grain = grainFactory.GetGrain<IAuthGrain>(authKey);
             var linkResult = await grain.LinkAsync(playerId);
 
@@ -294,33 +295,27 @@ namespace SharedMeta.Auth
             if (playerId == null)
                 return Results.Unauthorized();
 
-            var request = await ctx.Request.ReadFromJsonAsync<UnlinkRequest>();
+            var request = await ReadBodyAsync<UnlinkRequest>(ctx);
             if (request == null || string.IsNullOrEmpty(request.AuthKey))
                 return Results.BadRequest(new { error = "AuthKey is required" });
 
-            // Safety: check that player has more than one key (can't unlink the last one)
-            var index = grainFactory.GetGrain<IAuthIndexGrain>(playerId);
-            var keys = await index.GetKeysAsync();
+            // Asked of the key, not of the index: an unlink that was cut off has already left the index.
+            var grain = grainFactory.GetGrain<IAuthGrain>(request.AuthKey);
+            if (await grain.GetPlayerIdAsync() != playerId)
+                return NotLinked();
 
-            if (keys.Count <= 1)
+            var keys = await grainFactory.GetGrain<IAuthIndexGrain>(playerId).GetKeysAsync();
+            if (!keys.Exists(k => k != request.AuthKey))
                 return Results.Json(
                     new AuthOperationResponse { Success = false, Error = "Cannot unlink the last auth key" },
                     statusCode: 400);
 
-            if (!keys.Contains(request.AuthKey))
-                return Results.Json(
-                    new AuthOperationResponse { Success = false, Error = "Auth key not linked to this player" },
-                    statusCode: 404);
+            if (!await grain.UnlinkAsync(playerId))
+                return NotLinked();
 
-            var grain = grainFactory.GetGrain<IAuthGrain>(request.AuthKey);
-            var success = await grain.UnlinkAsync(playerId);
-
-            if (!success)
-                return Results.Json(new AuthOperationResponse { Success = false, Error = "Unlink failed" },
-                    statusCode: 400);
-
-            // Revoke refresh sessions opened with the unlinked credential.
-            await grainFactory.GetGrain<IRefreshTokenGrain>(playerId).RevokeByAuthKeyAsync(request.AuthKey);
+            static IResult NotLinked() => Results.Json(
+                new AuthOperationResponse { Success = false, Error = "Auth key not linked to this player" },
+                statusCode: 404);
 
             return Results.Ok(new AuthOperationResponse { Success = true });
         }
@@ -355,7 +350,7 @@ namespace SharedMeta.Auth
             if (playerId == null)
                 return Results.Unauthorized();
 
-            var request = await ctx.Request.ReadFromJsonAsync<ResetDeviceRequest>();
+            var request = await ReadBodyAsync<ResetDeviceRequest>(ctx);
             if (request == null || string.IsNullOrEmpty(request.DeviceId))
                 return Results.BadRequest(new { error = "DeviceId is required" });
 
@@ -372,15 +367,34 @@ namespace SharedMeta.Auth
                     new AuthOperationResponse { Success = false, Error = "Device is linked to a different player" },
                     statusCode: 403);
 
-            var unlinkedId = await grain.ForceUnlinkAsync();
-            if (unlinkedId == null)
+            if (!await grain.UnlinkAsync(playerId))
                 return Results.Json(new AuthOperationResponse { Success = false, Error = "Reset failed" },
                     statusCode: 400);
 
-            // Kill any refresh sessions opened with this device so a reset truly logs it out.
-            await grainFactory.GetGrain<IRefreshTokenGrain>(playerId).RevokeByAuthKeyAsync(request.DeviceId);
-
             return Results.Ok(new AuthOperationResponse { Success = true });
+        }
+
+        /// <summary>The request body, or null when it is not the expected JSON: the caller answers 400.</summary>
+        private static async Task<T?> ReadBodyAsync<T>(HttpContext ctx) where T : class
+        {
+            if (!ctx.Request.HasJsonContentType()) return null;
+            try
+            {
+                return await ctx.Request.ReadFromJsonAsync<T>();
+            }
+            catch (JsonException)
+            {
+                return null;
+            }
+        }
+
+        private static async Task<ExternalAuthResult> ValidateAsync(IExternalAuthValidator validator, string token)
+        {
+            var result = await validator.ValidateAsync(token);
+            // All such users would share one account.
+            if (string.IsNullOrWhiteSpace(result.PlatformUserId))
+                throw new ExternalAuthException($"The {validator.Platform} validator returned no user id");
+            return result;
         }
 
         private static string? GetPlayerId(HttpContext ctx)

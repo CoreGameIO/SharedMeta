@@ -16,11 +16,9 @@ namespace SharedMeta.Orleans.Config
     /// list, and its own observer fan-out. There's no global registry grain (intentional —
     /// avoids becoming a hot single-point-of-contention as the number of types grows).</para>
     ///
-    /// <para>Observer references are NOT persisted. Orleans <see cref="IGrainObserver"/>
-    /// references point at a specific silo and become invalid on silo restart. On
-    /// directory-grain reactivation the observer list is empty, and the next
-    /// <c>BroadcastingConfigProvider</c> startup on each silo re-registers via
-    /// <see cref="SubscribeAsync"/>.</para>
+    /// <para>Observer references are NOT persisted: they point at a specific silo, and a new
+    /// activation of this grain starts with none. That is why a subscription has to be repeated:
+    /// <c>BroadcastingConfigProvider</c> does it every minute.</para>
     /// </summary>
     public interface IConfigDirectoryGrain : IGrainWithStringKey
     {
@@ -31,8 +29,7 @@ namespace SharedMeta.Orleans.Config
         /// Record that <paramref name="version"/> has been published (or republished). If the
         /// version is new it's appended to the version list; either way every registered
         /// observer is notified via <see cref="IConfigUpdateObserver.OnConfigPublished"/>.
-        /// Dead observer references (silo restart, GC, network failure) are detected lazily
-        /// during fan-out and pruned.
+        /// The notice is one-way: it is not known whether an observer got it.
         /// </summary>
         Task RecordPublishAsync(MetaConfigVersion version);
 
@@ -47,8 +44,8 @@ namespace SharedMeta.Orleans.Config
         /// Register <paramref name="observer"/> for change notifications and return the
         /// current version snapshot in the same round-trip. Callers (typically
         /// <c>BroadcastingConfigProvider&lt;TConfig&gt;</c>) use the returned snapshot to
-        /// seed their known-versions list. Idempotent — re-registering the same reference
-        /// is a no-op.
+        /// seed their known-versions list. The registration is for five minutes: repeat the
+        /// call with the same reference to stay subscribed, about once a minute.
         /// </summary>
         Task<MetaConfigVersion[]> SubscribeAsync(IConfigUpdateObserver observer);
 

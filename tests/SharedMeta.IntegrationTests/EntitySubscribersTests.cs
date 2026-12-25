@@ -20,7 +20,7 @@ namespace SharedMeta.IntegrationTests;
 /// while anyone is subscribed.
 /// </summary>
 [Collection(TestClusterCollection.Name)]
-public class EntitySubscribersTests
+public class EntitySubscribersTests : IDisposable
 {
     private readonly TestClusterFixture _fixture;
     private readonly string _entityId = $"subscribers_{Guid.NewGuid():N}";
@@ -29,7 +29,13 @@ public class EntitySubscribersTests
     // Nobody registers it, so the silo asks the directory grain every time.
     private readonly ulong _signatureHash = (ulong)Random.Shared.NextInt64(1, long.MaxValue);
 
-    public EntitySubscribersTests(TestClusterFixture fixture) => _fixture = fixture;
+    // The entity goes no further than the server.
+    private readonly IDisposable _serverOnTheNewerVersion;
+
+    public EntitySubscribersTests(TestClusterFixture fixture)
+        => (_fixture, _serverOnTheNewerVersion) = (fixture, fixture.UseCurrentClientVersion("2.0.0"));
+
+    public void Dispose() => _serverOnTheNewerVersion.Dispose();
 
     private IEntityGrain<SharedScopeState> Entity => _fixture.GrainFactory.GetGrain<IEntityGrain<SharedScopeState>>(_entityId);
 

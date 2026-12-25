@@ -40,7 +40,7 @@ namespace SharedMeta.Server.Core.Memory
 
         /// <summary>Rewind tail to zero for the start of a new Handle*Async invocation.
         /// Any outstanding ROMs from the previous call must already have been embedded
-        /// into an outgoing PooledPayload — otherwise this reset trashes their content.</summary>
+        /// into an outgoing payload — otherwise this reset trashes their content.</summary>
         public void Reset() => Offset = 0;
     }
 

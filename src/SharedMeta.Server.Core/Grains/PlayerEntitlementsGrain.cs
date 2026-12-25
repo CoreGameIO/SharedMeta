@@ -41,31 +41,28 @@ namespace SharedMeta.Server.Core.Grains
 
         public async Task<PlayerPermissions> GrantAsync(List<string> permissions)
         {
-            bool changed = false;
+            var next = new List<string>(_state.State.Permissions);
             if (permissions != null)
             {
                 foreach (var p in permissions)
                 {
-                    if (string.IsNullOrEmpty(p) || _state.State.Permissions.Contains(p)) continue;
-                    _state.State.Permissions.Add(p);
-                    changed = true;
+                    if (!string.IsNullOrEmpty(p) && !next.Contains(p)) next.Add(p);
                 }
             }
-            return await CommitAsync(changed);
+            return await CommitAsync(next, changed: next.Count != _state.State.Permissions.Count);
         }
 
         public async Task<PlayerPermissions> RevokeAsync(List<string> permissions)
         {
-            bool changed = false;
+            var next = new List<string>(_state.State.Permissions);
             if (permissions != null)
             {
                 foreach (var p in permissions)
                 {
-                    if (string.IsNullOrEmpty(p)) continue;
-                    changed |= _state.State.Permissions.Remove(p);
+                    if (!string.IsNullOrEmpty(p)) next.Remove(p);
                 }
             }
-            return await CommitAsync(changed);
+            return await CommitAsync(next, changed: next.Count != _state.State.Permissions.Count);
         }
 
         public async Task<PlayerPermissions> SetAsync(List<string> permissions)
@@ -88,18 +85,23 @@ namespace SharedMeta.Server.Core.Grains
                 }
             }
 
-            if (changed) _state.State.Permissions = next;
-            return await CommitAsync(changed);
+            return await CommitAsync(next, changed);
         }
 
         // The generation only moves when the set actually moved, so a no-op grant does not make
         // every live session re-read permissions it already has.
-        private async Task<PlayerPermissions> CommitAsync(bool changed)
+        private async Task<PlayerPermissions> CommitAsync(List<string> next, bool changed)
         {
             if (!changed) return Snapshot();
 
+            var previous = _state.State.Permissions;
+            _state.State.Permissions = next;
             _state.State.Generation++;
-            await _state.WriteStateAsync();
+            await _state.WriteOrUndoAsync(this, () =>
+            {
+                _state.State.Permissions = previous;
+                _state.State.Generation--;
+            });
             return Snapshot();
         }
 

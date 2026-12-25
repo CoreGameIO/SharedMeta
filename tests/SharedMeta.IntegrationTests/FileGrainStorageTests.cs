@@ -1,13 +1,23 @@
+using MemoryPack;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Orleans;
 using Orleans.Runtime;
 using Orleans.Serialization;
 using Orleans.Storage;
+using SharedMeta.Core;
+using SharedMeta.Serialization.MemoryPack;
+using SharedMeta.Server.Core.Grains;
 using SharedMeta.Server.Core.Storage;
 using Xunit;
 
 namespace SharedMeta.IntegrationTests;
+
+[MemoryPackable(GenerateType.VersionTolerant)]
+public partial class PlainFileState : ISharedState
+{
+    [MemoryPackOrder(0)] public int Gold { get; set; }
+}
 
 /// <summary>
 /// File storage keeps grains apart on case-insensitive file systems and enforces ETags from a
@@ -28,6 +38,21 @@ public class FileGrainStorageTests : IDisposable
     public void Dispose()
     {
         try { Directory.Delete(_root, recursive: true); } catch { /* best effort */ }
+    }
+
+    /// <summary>The first state of every tutorial: serialized for the wire, no Orleans attributes.</summary>
+    [Fact]
+    public async Task StateWithoutOrleansAttributes_IsSavedWithTheMetaSerializerOnly()
+    {
+        var saved = new GrainState<EntityGrainState<PlainFileState>> { State = new() { UserState = new PlainFileState { Gold = 7 } } };
+        await Assert.ThrowsAnyAsync<Exception>(() => _storage.WriteStateAsync("s", Id("plain"), saved));
+
+        var storage = new FileGrainStorage(new FileGrainStorageOptions { RootDirectory = _root, UseOrleansSerializer = false },
+            null, new MemoryPackMetaSerializer(), NullLogger<FileGrainStorage>.Instance);
+        await storage.WriteStateAsync("s", Id("plain"), saved);
+        var read = new GrainState<EntityGrainState<PlainFileState>>();
+        await storage.ReadStateAsync("s", Id("plain"), read);
+        Assert.Equal(7, read.State.UserState.Gold);
     }
 
     private static GrainId Id(string key) => GrainId.Create("test", key);
@@ -68,6 +93,21 @@ public class FileGrainStorageTests : IDisposable
         await _storage.ReadStateAsync("s", Id("bob"), current);
         await _storage.ClearStateAsync("s", Id("bob"), new GrainState<string> { ETag = current.ETag });
         await Assert.ThrowsAsync<InconsistentStateException>(() => _storage.WriteStateAsync("s", Id("bob"), current));
+    }
+
+    /// <summary>What every storage provider of Orleans does: no record means a new state.</summary>
+    [Fact]
+    public async Task ClearedOrMissingRecord_LeavesANewState()
+    {
+        var cleared = new GrainState<List<int>> { State = new() { 1, 2 } };
+        await _storage.WriteStateAsync("s", Id("dora"), cleared);
+        await _storage.ClearStateAsync("s", Id("dora"), cleared);
+        Assert.Empty(cleared.State);
+        Assert.False(cleared.RecordExists);
+
+        var missing = new GrainState<List<int>> { State = new() { 3 } };
+        await _storage.ReadStateAsync("s", Id("nobody"), missing);
+        Assert.Empty(missing.State);
     }
 
     [Fact]

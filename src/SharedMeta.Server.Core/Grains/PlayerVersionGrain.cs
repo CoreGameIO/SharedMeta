@@ -3,6 +3,7 @@ using MemoryPack;
 using MessagePack;
 using Orleans;
 using Orleans.Runtime;
+using SharedMeta.Core;
 
 namespace SharedMeta.Server.Core.Grains
 {
@@ -13,6 +14,8 @@ namespace SharedMeta.Server.Core.Grains
         [Id(0), Key(0), MemoryPackOrder(0)] public int MaxMajor { get; set; } = -1;
         /// <summary>Minor component of the highest client version ever connected.</summary>
         [Id(1), Key(1), MemoryPackOrder(1)] public int MaxMinor { get; set; }
+        /// <summary>Highest patch of that minor version. Null on records written before the patch was kept.</summary>
+        [Id(2), Key(2), MemoryPackOrder(2)] public int? MaxPatch { get; set; }
     }
 
     /// <summary>
@@ -34,41 +37,29 @@ namespace SharedMeta.Server.Core.Grains
         public Task<string?> GetMaxClientVersionAsync()
         {
             var s = _state.State;
-            return Task.FromResult<string?>(s.MaxMajor < 0 ? null : $"{s.MaxMajor}.{s.MaxMinor}");
+            return Task.FromResult<string?>(s.MaxMajor < 0 ? null
+                : s.MaxPatch is { } patch ? $"{s.MaxMajor}.{s.MaxMinor}.{patch}"
+                : $"{s.MaxMajor}.{s.MaxMinor}");
         }
 
         public async Task<ClientVersionRecordResult> RecordClientVersionAsync(string clientVersion)
         {
-            if (!TryParseMajorMinor(clientVersion, out int cMaj, out int cMin))
+            if (!MetaConfigVersion.TryParseLenient(clientVersion, out var client))
                 return new ClientVersionRecordResult { Accepted = true };
 
             var s = _state.State;
-            if (s.MaxMajor >= 0)
+            var byBranch = (client.Major, client.Minor).CompareTo((s.MaxMajor, s.MaxMinor));
+            if (byBranch < 0)
+                return new ClientVersionRecordResult { Accepted = false, MaxVersion = $"{s.MaxMajor}.{s.MaxMinor}" };
+
+            if (byBranch > 0 || s.MaxPatch == null || client.Patch > s.MaxPatch)
             {
-                if (cMaj < s.MaxMajor || (cMaj == s.MaxMajor && cMin < s.MaxMinor))
-                    return new ClientVersionRecordResult
-                    {
-                        Accepted = false,
-                        MaxVersion = $"{s.MaxMajor}.{s.MaxMinor}"
-                    };
+                var before = (s.MaxMajor, s.MaxMinor, s.MaxPatch);
+                (s.MaxMajor, s.MaxMinor, s.MaxPatch) = (client.Major, client.Minor, client.Patch);
+                await _state.WriteOrUndoAsync(this, () => (_state.State.MaxMajor, _state.State.MaxMinor, _state.State.MaxPatch) = before);
             }
 
-            if (cMaj > s.MaxMajor || (cMaj == s.MaxMajor && cMin > s.MaxMinor))
-            {
-                s.MaxMajor = cMaj;
-                s.MaxMinor = cMin;
-                await _state.WriteStateAsync();
-            }
-
-            return new ClientVersionRecordResult { Accepted = true, MaxVersion = $"{cMaj}.{cMin}" };
-        }
-
-        private static bool TryParseMajorMinor(string v, out int major, out int minor)
-        {
-            major = minor = 0;
-            var parts = v.Split('.');
-            if (parts.Length < 2) return false;
-            return int.TryParse(parts[0], out major) && int.TryParse(parts[1], out minor);
+            return new ClientVersionRecordResult { Accepted = true, MaxVersion = client.GetBranchKey() };
         }
     }
 }

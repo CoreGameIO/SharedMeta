@@ -59,7 +59,7 @@ namespace SharedMeta.Client
         /// <summary>
         /// Dispatcher tears down the transport and stops automatic recovery. Game shows
         /// a "session lost" UI; further reconnect attempts are user-initiated via
-        /// <c>MetaClient.ConnectAsync()</c>.
+        /// <c>MetaClient.ConnectAsync()</c>, which subscribes the entities that are still open again.
         /// </summary>
         Disconnect = 2,
     }

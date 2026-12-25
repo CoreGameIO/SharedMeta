@@ -160,6 +160,7 @@ namespace SharedMeta.Core.Patch
             // Structural ops section
             if (node.StructuralOps is { Count: > 0 })
             {
+                if (!firstSection) sb.Append(',');
                 NewLine(sb, indent + 1);
                 AppendString(sb, "ops");
                 sb.Append(": [");

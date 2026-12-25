@@ -14,9 +14,10 @@ namespace SharedMeta.Editor
         // ─── Wizard Settings ───────────────────────────────────────────
 
         public string wizardVersion = "";
+        public bool wizardVersionOverridden; // false: the wizard takes the version of the installed package
         public string sharedProjectName = "MyGame.Shared";
         public string sharedStateName = "PlayerProfile";
-        public int transportIndex; // 0 = SignalR, 1 = HTTP Polling
+        public int transportIndex; // 0 = SignalR, 1 = HTTP Polling, 2 = Best HTTP SignalR, 3 = Best HTTP polling
         public int serializerIndex; // 0 = MemoryPack, 1 = MessagePack
         public int serverPort = 5000;
         public bool enableAuth = true;
@@ -24,10 +25,10 @@ namespace SharedMeta.Editor
         public bool useLocalNuget;
         public string localNugetPath = "";
         public string sharedOutputDir = "Assets/Scripts/MyGame.Shared";
-        public string sharedDotnetDir = "../MyGame.Shared";  // legacy, migrated to solutionDir
+        public string sharedDotnetDir = "../MyGame.Shared";  // not used, solutionDir took its place
         public string solutionDir = "../ServerSolution";
         public string serverProjectName = "MyGame.Server";
-        public string serverOutputDir = "../Server";  // legacy, migrated to solutionDir
+        public string serverOutputDir = "../Server";  // not used, solutionDir took its place
         public string clientOutputDir = "Assets/Scripts/Meta";
         public int templateIndex;
         public int wizardMode; // 0 = Interactive, 1 = Classic
@@ -37,7 +38,7 @@ namespace SharedMeta.Editor
 
         public string serverCsprojPath = "";
         public string serverDotnetArgs = "";
-        public string serverUrl = "http://localhost:5000";
+        public string serverUrl = "http://localhost:5000";  // not used
         public bool serverAutoScroll = true;
 
         // ─── API ───────────────────────────────────────────────────────
@@ -56,7 +57,6 @@ namespace SharedMeta.Editor
             // If sharedProjectName is still default and EditorPrefs has a value, migrate
             if (!EditorPrefs.HasKey("SharedMeta_Wizard_SharedName")) return;
 
-            wizardVersion = EditorPrefs.GetString("SharedMeta_Wizard_Version", wizardVersion);
             sharedProjectName = EditorPrefs.GetString("SharedMeta_Wizard_SharedName", sharedProjectName);
             sharedStateName = EditorPrefs.GetString("SharedMeta_Wizard_StateName", sharedStateName);
             transportIndex = EditorPrefs.GetInt("SharedMeta_Wizard_Transport", transportIndex);

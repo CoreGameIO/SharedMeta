@@ -49,31 +49,12 @@ public abstract class MetaProviderBase<TState> : IMetaProvider<TState>, SharedMe
     private readonly List<MetaOperation> _triggerOpPool = new();
     private readonly List<MetaOperation> _pooledTriggerSlice = new();   // reused holder
 
-    private static void ResetMetaOperation(MetaOperation op)
-    {
-        op.MethodId = 0;
-        op.Payload = null;
-        op.CallerId = null;
-        op.ResultBytes = null;
-        op.ReplayPayload = null;
-        op.PatchBytes = null;
-        op.StateBytes = null;
-        op.RandomScrollDelta = 0;
-        op.NamedRandomScrollDeltas = null;
-        op.ServerTimeTicks = 0;
-        op.ExecutedConfigVersions = null;
-        op.DeepDesyncCrc = null;
-        op.Error = null;
-        op.Debug = null;
-        op.Triggers = null;
-    }
-
     private MetaOperation RentTriggerOp(int index)
     {
         while (_triggerOpPool.Count <= index)
             _triggerOpPool.Add(new MetaOperation());
         var op = _triggerOpPool[index];
-        ResetMetaOperation(op);
+        op.Reset();
         return op;
     }
 
@@ -111,7 +92,15 @@ public abstract class MetaProviderBase<TState> : IMetaProvider<TState>, SharedMe
     /// Framework refusals thrown before a method body runs — the entity's state is untouched.
     /// </summary>
     internal static bool IsRejection(Exception ex)
-        => ex is MetaPermissionDeniedException || ex is MetaNotClientCallableException;
+        => ex is MetaPermissionDeniedException or MetaNotClientCallableException or MetaStateVersionException;
+
+    /// <summary>The <c>error_kind</c> of a refusal, or <paramref name="failure"/> for any other exception.</summary>
+    internal static string ErrorKindOf(Exception ex, string failure) => ex switch
+    {
+        MetaPermissionDeniedException => SharedMeta.Core.Diagnostics.MetaCallErrorKinds.PermissionDenied,
+        MetaNotClientCallableException or MetaStateVersionException => SharedMeta.Core.Diagnostics.MetaCallErrorKinds.Rejected,
+        _ => failure,
+    };
 
     // Terminal-output serialization for EntityCallResult.OpBytes / EntityBroadcast.OpBytes —
     // crosses the Orleans grain boundary, so call PackForExternalUsage which encodes "this
@@ -140,7 +129,7 @@ public abstract class MetaProviderBase<TState> : IMetaProvider<TState>, SharedMe
 
     /// <summary>
     /// Handler for cross-entity calls (when a service calls another entity).
-    /// Returns CrossEntityCallInfo with EntitySequenceNumber and ResultBytes.
+    /// Returns the target's result and its sequence number after the call.
     /// The last <c>ushort</c> argument is the server-side global <c>MethodId</c> stamped
     /// by the recorder (<c>0</c> = legacy / unknown, the target grain resolves from strings).
     /// Set via constructor or before Initialize is called.
@@ -345,7 +334,7 @@ public abstract class MetaProviderBase<TState> : IMetaProvider<TState>, SharedMe
         var bytes = context.NamedRandomsBytes;
         if (bytes != null && bytes.Length > 0)
         {
-            // Stored as positional array; treat mismatched length as a code change → reseed missing slots.
+            // Restored by position; the names are not stored. Only a stream past the end gets a seed.
             persisted = context.Serializer.Unpack<MetaRandom[]>(bytes);
         }
 
@@ -409,8 +398,8 @@ public abstract class MetaProviderBase<TState> : IMetaProvider<TState>, SharedMe
     // Single growable byte[] used for ALL intermediate serializations within one
     // Handle*Async invocation (recorder replay, patch tree, state snapshot, per-trigger
     // replay/patch). Lifetime is provider/grain — the buffer is allocated once, grown
-    // on-demand, and reused across calls. PooledPayloadRegistry is NOT involved: it stays
-    // reserved exclusively for outgoing payloads that cross the grain boundary.
+    // on-demand, and reused across calls. Payloads that cross the grain boundary are byte[]
+    // of their own.
     //
     // Growth strategy: when a writer doesn't fit, it allocates a new byte[] and copies its
     // already-written bytes there; the pool's Buffer field is repointed. The OLD byte[]
@@ -729,10 +718,14 @@ public abstract class MetaProviderBase<TState> : IMetaProvider<TState>, SharedMe
         }
     }
 
+    /// <summary>Why the running signal failed: its errors stay in the provider, and the grain counts the outcome.</summary>
+    internal string? SignalErrorKind;
+
     /// <summary>Logs a signal the generated gate refused, and reports it as a failed call.</summary>
     protected void RefuseSignal(RpcCall call, Exception refusal)
     {
         Logger.ProviderCallError(refusal, call.MethodId);
+        SignalErrorKind = ErrorKindOf(refusal, SharedMeta.Core.Diagnostics.MetaCallErrorKinds.Rejected);
         ReportCallFailure(SharedMeta.Server.Core.Diagnostics.MetaDispatchKind.Signal, call, refusal, refusal.Message, rejected: true);
     }
 
@@ -803,8 +796,7 @@ public abstract class MetaProviderBase<TState> : IMetaProvider<TState>, SharedMe
     /// </para>
     /// <para>
     /// <paramref name="schemaCap"/> caps the migration target — when non-null, the framework
-    /// migrates only up to that schema, not beyond. Used to honour
-    /// <c>[MinStateVersion(N)]</c> on the dispatched method.
+    /// migrates only up to that schema, not beyond.
     /// </para>
     /// </summary>
     protected virtual Task<bool> CheckAndRunLazyMigrationAsync(string? callerClientVersion, int? schemaCap = null)
@@ -894,6 +886,22 @@ public abstract class MetaProviderBase<TState> : IMetaProvider<TState>, SharedMe
         _activeConfigPins.Clear();
     }
 
+    internal Dictionary<string, MetaConfigVersion> CopyConfigPins() => new(_activeConfigPins);
+
+    internal void RestoreConfigPins(Dictionary<string, MetaConfigVersion> pins)
+    {
+        _activeConfigPins.Clear();
+        foreach (var (type, version) in pins) _activeConfigPins[type] = version;
+    }
+
+    internal bool HasConfigPins(Dictionary<string, MetaConfigVersion> pins)
+    {
+        if (pins.Count != _activeConfigPins.Count) return false;
+        foreach (var (type, version) in pins)
+            if (!_activeConfigPins.TryGetValue(type, out var active) || active != version) return false;
+        return true;
+    }
+
     /// <summary>
     /// Resolve and set config-version pins from a client app version. Called by EntityGrain
     /// on first subscribe for <see cref="EntityScope.Private"/> and <see cref="EntityScope.Shared"/>
@@ -962,7 +970,18 @@ public abstract class MetaProviderBase<TState> : IMetaProvider<TState>, SharedMe
     /// per-call dispatch path (e.g. on Subscribe). Returns true when the schema advanced.
     /// </summary>
     public Task<bool> RunInitOrMigrateAsync(string? callerClientVersion, int? schemaCap)
-        => CheckAndRunLazyMigrationAsync(callerClientVersion, schemaCap);
+    {
+        ForgetPreviousCaller();
+        return CheckAndRunLazyMigrationAsync(callerClientVersion, schemaCap);
+    }
+
+    // The context is shared with the calls. Init outside of one has nobody behind it.
+    private void ForgetPreviousCaller()
+    {
+        if (MetaContext == null) return;
+        MetaContext.CallerId = null;
+        MetaContext.ServerTimeTicks = DateTime.UtcNow.Ticks;
+    }
 
     /// <summary>
     /// Admin entry point — drives the standard migration pipeline against
@@ -977,6 +996,7 @@ public abstract class MetaProviderBase<TState> : IMetaProvider<TState>, SharedMe
         // Uncapped — admin force-migrate runs the full migration ladder up to the floor.
         // ComputeRequiredStateSchema inside the call resolves floorClientVersion against
         // [MetaConfigVersion] rules to derive the actual schema floor.
+        ForgetPreviousCaller();
         _pinsSuspended = true;
         try
         {
@@ -997,12 +1017,30 @@ public abstract class MetaProviderBase<TState> : IMetaProvider<TState>, SharedMe
     protected virtual bool ShouldSkipMigration(ushort methodId) => false;
 
     /// <summary>
-    /// Per-method migration policy: returns the schema cap declared via
-    /// <c>[MinStateVersion(N)]</c>, or null when uncapped. Generated providers override with
+    /// Per-method migration policy: returns the schema the method needs, declared via
+    /// <c>[MinStateVersion(N)]</c>, or null when it runs on any. Generated providers override with
     /// a <c>switch (methodId)</c> against <c>GameMethodIds</c> constants.
     /// 0.24.0+ Keyed by client-local <c>MethodId</c>.
     /// </summary>
     protected virtual int? GetMethodMinStateVersion(ushort methodId) => null;
+
+    /// <summary>The method needs a newer state schema than the entity has now.</summary>
+    internal bool NeedsNewerSchema(ushort methodId)
+        => GetMethodMinStateVersion(methodId) is { } needed && needed > CurrentStateSchemaVersion;
+
+    /// <summary>The same after a migration as far as <paramref name="clientVersion"/> goes.</summary>
+    internal bool NeedsNewerSchema(ushort methodId, string? clientVersion)
+        => NeedsNewerSchema(methodId)
+           && ComputeSchemaCapForClient(clientVersion) is { } reached && GetMethodMinStateVersion(methodId) > reached;
+
+    private void RefuseOldSchema(RpcCall call, bool refuse)
+    {
+        if (!refuse) return;
+        var entry = ServerSignature?.GetMethodEntry(call.MethodId);
+        throw new MetaStateVersionException(
+            entry == null ? call.MethodId.ToString() : entry.ServiceName + "." + entry.Alias, Context!.EntityId,
+            GetMethodMinStateVersion(call.MethodId)!.Value, CurrentStateSchemaVersion, EffectiveCallerVersion(call));
+    }
 
     /// <summary>
     /// Mode declared on <c>[MetaMethod]</c>, for the modes the server computes differently
@@ -1038,10 +1076,63 @@ public abstract class MetaProviderBase<TState> : IMetaProvider<TState>, SharedMe
     /// </summary>
     protected virtual MetaConfigVersion[] GetSchemaFloorServiceConfigVersionsForClient(int stateSchema, string? clientVersion) => System.Array.Empty<MetaConfigVersion>();
 
-    // Per-method validation (e.g. IsClientCallable guards for [GenerateClientApi=false]) is
-    // emitted inline by the generator as a HandleCallAsync override that runs the switch then
-    // calls base. Conditional: only emitted when at least one method opts out, so projects
-    // with no such methods reach this entry point with zero validation overhead.
+    // A state with [RequirePermission] methods gets a generated override that checks the caller's
+    // permissions and calls this. [GenerateClientApi = false] is checked by the service dispatcher.
+    /// <summary>
+    /// Gives the context the configs the call runs under, after the migration it may cause.
+    /// Every channel comes through here: a call must see the same configs however it was sent.
+    /// </summary>
+    /// <param name="storeMigration">Stores the migrated state at once, whatever becomes of the call. An
+    /// ordinary call leaves it to the entity, which stores it together with the call.</param>
+    private async Task BindCallConfigsAsync(RpcCall call, bool mayMigrate, bool storeMigration = false)
+    {
+        var context = MetaContext!;
+        // One version for the migration and for the configs.
+        var callerVersion = EffectiveCallerVersion(call);
+        // [NoMigrate]: no migration, and the configs come from the schema-floor branch.
+        bool skipMigration = ShouldSkipMigration(call.MethodId);
+        // Private/Shared with an active pin lock the schema to the subscribe-time version: a call
+        // from a newer client cannot advance it.
+        bool pinLocksMigration = ActiveConfigPins.Count > 0 && Scope != EntityScope.Global;
+        if (mayMigrate && !skipMigration && !pinLocksMigration)
+        {
+            var driver = Scope == EntityScope.Global ? ResolveMigrationDriverForGlobal(callerVersion) : callerVersion;
+            // Before the migration: a refused call changes nothing.
+            RefuseOldSchema(call, NeedsNewerSchema(call.MethodId, driver));
+            if (await CheckAndRunLazyMigrationAsync(driver, ComputeSchemaCapForClient(driver)) && storeMigration && SaveStateHandler != null)
+                await SaveStateHandler();
+        }
+        RefuseOldSchema(call, !skipMigration && NeedsNewerSchema(call.MethodId));
+
+        if (skipMigration)
+        {
+            // The floor branch is often one nobody subscribes under, so an async-backed provider has
+            // to fetch it before the sync accessor can read it.
+            await WarmSchemaFloorConfigsAsync(CurrentStateSchemaVersion, callerVersion);
+            // `!`: the floor accessor returns object?[] because a [ServiceConfig] slot with no
+            // registered provider stays null, while MetaContext.Configs is IReadOnlyList<object>.
+            // The disagreement is benign — ServiceConfigLookup.Find skips non-matching entries,
+            // null included — and closing it properly would widen ICrossEntityResolver and
+            // IMetaServiceResolver, a source break for a nullability annotation.
+            context.Configs = GetSchemaFloorServiceConfigsForClient(CurrentStateSchemaVersion, callerVersion)!;
+            context.ConfigVersions = GetSchemaFloorServiceConfigVersionsForClient(CurrentStateSchemaVersion, callerVersion);
+        }
+        else
+        {
+            // The getters below only read a config that is already there. An async-backed provider has
+            // nothing for a version nobody subscribed under, and a publish drops the caches of an
+            // entity that stays active.
+            if (string.IsNullOrEmpty(call.CallerClientVersion))
+                await InitializeConfigsAsync(callerVersion);
+            await WarmConfigCachesAsync(callerVersion);
+            context.Configs = GetCachedServiceConfigsForClient(callerVersion);
+            context.ConfigVersions = GetCachedServiceConfigVersionsForClient(callerVersion);
+        }
+
+        // Service code can branch on it, e.g. a [NoMigrate] method that has to read an old schema.
+        context.Version = CurrentStateSchemaVersion;
+    }
+
     public virtual async ValueTask<HandleCallResult> HandleCallAsync(RpcCall call, bool isClientOriginated = true, bool requirePatchForFanOut = false, long entitySequenceNumber = 0)
     {
         if (MetaContext == null || Context == null)
@@ -1052,80 +1143,18 @@ public abstract class MetaProviderBase<TState> : IMetaProvider<TState>, SharedMe
         // Before migration: a lazy [MetaInit] run belongs to this operation.
         if (entitySequenceNumber != 0) CurrentEntitySequence = entitySequenceNumber;
 
-        // Per-call migration policy. Two caps stack:
-        //   [NoMigrate]            → skip lazy migration AND pin config to schema-floor branch.
-        //   [MinStateVersion(N)]   → migrate only up to N (no further).
-        //   ComputeSchemaCapForClient → migrate only up to caller's resolved config branch
-        //                                (so a 1.x client doesn't trigger a 2.0 migration on
-        //                                 a fresh entity it just activated).
-        // Effective cap = min of the two non-null caps. Per-caller config pins then run
-        // through GetCachedServiceConfigsForClient.
-        // 0.24.0+ Migration-policy virtuals are keyed by the ushort MethodId. Generated
-        // providers emit a switch (methodId) against GameMethodIds constants — no
-        // string-name resolution on the hot path.
-        bool skipMigration = ShouldSkipMigration(call.MethodId);
-        int? schemaCap = null;
-        // Private/Shared with an active pin lock schema to subscribe-time driver: a
-        // cross-entity call from a higher-version client can't advance schema. Global
-        // substitutes the resolver's CurrentClientVersion as the migration driver.
-        bool pinLocksMigration = ActiveConfigPins.Count > 0 && Scope != EntityScope.Global;
-        if (!skipMigration && !pinLocksMigration)
+        MetaContext.CallerId = call.CallerId;
+        MetaContext.ServerTimeTicks = call.ServerTimeTicks;
+        try
         {
-            var methodCap = GetMethodMinStateVersion(call.MethodId);
-            // A server-originated call migrates under the version its configs resolve under below
-            // (the owner's, else the server default) — never under none, which skipped migration
-            // while the configs already came from a newer branch.
-            var migrationDriver = Scope == EntityScope.Global ? ResolveMigrationDriverForGlobal(call.CallerClientVersion) : EffectiveCallerVersion(call);
-            var clientCap = ComputeSchemaCapForClient(migrationDriver);
-            schemaCap = methodCap.HasValue && clientCap.HasValue
-                ? System.Math.Min(methodCap.Value, clientCap.Value)
-                : (methodCap ?? clientCap);
-            await CheckAndRunLazyMigrationAsync(migrationDriver, schemaCap);
+            await BindCallConfigsAsync(call, mayMigrate: true);
         }
-
-        if (skipMigration)
+        catch (MetaStateVersionException) when (entitySequenceNumber != 0)
         {
-            // A config a [MetaStateVersion] gate names is capped below the entity's next threshold
-            // — the call must not see a branch that would require migrating. The floor branch is
-            // often one nobody subscribes under, so an async-backed provider has to fetch it before
-            // the sync accessor can read it.
-            var floorCaller = EffectiveCallerVersion(call);
-            await WarmSchemaFloorConfigsAsync(CurrentStateSchemaVersion, floorCaller);
-            // `!`: the floor accessor returns object?[] because a [ServiceConfig] slot with no
-            // registered provider stays null, while MetaContext.Configs is IReadOnlyList<object>.
-            // The disagreement is benign — ServiceConfigLookup.Find skips non-matching entries,
-            // null included — and closing it properly would widen ICrossEntityResolver and
-            // IMetaServiceResolver, a source break for a nullability annotation.
-            MetaContext.Configs = GetSchemaFloorServiceConfigsForClient(CurrentStateSchemaVersion, floorCaller)!;
-            MetaContext.ConfigVersions = GetSchemaFloorServiceConfigVersionsForClient(CurrentStateSchemaVersion, floorCaller);
+            // The refusal gives the number back, and is recorded after the last applied operation.
+            CurrentEntitySequence = entitySequenceNumber - 1;
+            throw;
         }
-        else
-        {
-            // Per-call config resolution: each call computes against the config branch
-            // appropriate for its caller. Cached internally so it costs O(1) per call.
-            // Server-originated calls have no caller version and resolve against the entity
-            // owner's — one version for every config, so a multi-config entity stays consistent.
-            var callerVersion = EffectiveCallerVersion(call);
-
-            // The sync getters below can only read an already-materialized config; an async-backed
-            // provider (registry round-trip) has nothing cached for a version no one subscribed
-            // under. Warm it first rather than requiring the version to have been seen before —
-            // a config must be resolvable for whatever version the call runs as, not only for
-            // versions that happen to be cached.
-            if (string.IsNullOrEmpty(call.CallerClientVersion))
-                await InitializeConfigsAsync(callerVersion);
-            // Client calls too: subscribe-time warming does not survive a config publish, which
-            // drops this entity's caches while it stays active.
-            await WarmConfigCachesAsync(callerVersion);
-
-            // Each [ServiceConfig] entry is independently versioned/published.
-            MetaContext.Configs = GetCachedServiceConfigsForClient(callerVersion);
-            MetaContext.ConfigVersions = GetCachedServiceConfigVersionsForClient(callerVersion);
-        }
-
-        // Expose current schema version on the context so service code can branch on it
-        // (e.g. inside [NoMigrate] methods that must be schema-tolerant).
-        MetaContext.Version = CurrentStateSchemaVersion;
 
         // Cross-entity calls of the method and of triggers already run. Kept outside the try: a
         // call that fails after another entity committed must still report it, or the caller's
@@ -1136,29 +1165,21 @@ public abstract class MetaProviderBase<TState> : IMetaProvider<TState>, SharedMe
 
         try
         {
-            MetaContext.CallerId = call.CallerId;
-            // Effective, not raw: service code branching on the caller's version must see the same
-            // version the configs around it were resolved against.
-            MetaContext.CallerClientVersion = EffectiveCallerVersion(call);
+            MetaContext.CallerClientVersion = ContextCallerVersion(call);
             MetaContext.IsCrossOptimistic = call.IsCrossOptimistic;
-            MetaContext.ServerTimeTicks = call.ServerTimeTicks;
             MetaContext.IsClientCall = isClientOriginated;
             MetaContext.Random = _optimisticRandom;
             MetaContext.ServerRandom = new MetaRandomRecorder(_serverRandom, MetaContext);
             MetaContext.NamedRandoms = _namedRandomsView;
             MetaContextAccessor.Current = MetaContext;
 
-            // Reclaim arrays referenced by the previous call: named-scroll snapshots/deltas,
-            // any pool-rented replay/patch buffers stashed mid-dispatch, and any outgoing
-            // pool tokens that the previous call's caller forgot to take (safety net — should
-            // be empty in normal flow because EntityGrain Takes everything before returning).
+            // Reclaim the named-scroll snapshots and deltas of the previous call.
             FlushPendingNamedScrollReturns();
             _fanOutPatchedTriggerIds.Clear();
 
             // Rewind the intermediate scratch buffer for this call. Any ROMs the PREVIOUS
-            // call handed out (replay/patch/state/triggers) have already been embedded into
-            // the outgoing PooledPayload during PackBroadcastVariant and shipped — they
-            // mustn't be re-read after this point.
+            // call handed out (replay/patch/state/triggers) have been packed into its outgoing
+            // ops — they mustn't be re-read after this point.
             _scratchPool.Reset();
             // Same for the per-grain GrainScopedSerializer's pool used by implicit Pack(T)
             // calls (dispatcher result, patchable setters going through Context.Serializer).
@@ -1205,9 +1226,9 @@ public abstract class MetaProviderBase<TState> : IMetaProvider<TState>, SharedMe
             // For cross-entity calls, the inner result IS the outgoing payload (the source
             // grain hands it back via CrossEntityCallReturn.ResultBytes). The dispatcher's
             // result bytes are now ROM-over-scratch (GrainScopedSerializer.Pack), which the
-            // next HandleCallAsync entry would invalidate via _scratchPool.Reset(). For
-            // in-silo Orleans hops PooledPayload is [Immutable] and skipped during deep-copy
-            // → the receiver would read stale bytes. .ToArray() here puts the result on a
+            // next HandleCallAsync entry would invalidate via _scratchPool.Reset(). The result
+            // is [Immutable], so an in-silo Orleans hop does not copy it and the receiver would
+            // read stale bytes. .ToArray() here puts the result on a
             // stable byte[] that outlives the source grain's next call.
             if (!isClientOriginated)
                 _outgoingResult = result.ResultBytes.ToArray();
@@ -1274,7 +1295,7 @@ public abstract class MetaProviderBase<TState> : IMetaProvider<TState>, SharedMe
             // Populate pooled response — the originator's RPC reply shape. Carries both
             // ReplayPayload and PatchBytes when both are available; the client picks the
             // applicable form based on its own execution mode for this method.
-            ResetMetaOperation(_pooledResponseOp);
+            _pooledResponseOp.Reset();
             _pooledResponseOp.MethodId = call.MethodId;
             _pooledResponseOp.Payload = call.Payload;
             _pooledResponseOp.ResultBytes = result.ResultBytes;
@@ -1309,7 +1330,7 @@ public abstract class MetaProviderBase<TState> : IMetaProvider<TState>, SharedMe
             // entity when CrossOptimistic), so a recipient only ever sees broadcasts it did not
             // already apply. Blanking CallerId used to exist solely to slip cross-entity
             // broadcasts past a client-side CallerId==PlayerId filter that has been removed.
-            ResetMetaOperation(_pooledBroadcastOp);
+            _pooledBroadcastOp.Reset();
             _pooledBroadcastOp.MethodId = call.MethodId;
             _pooledBroadcastOp.Payload = call.Payload;
             _pooledBroadcastOp.CallerId = call.CallerId;
@@ -1544,7 +1565,7 @@ public abstract class MetaProviderBase<TState> : IMetaProvider<TState>, SharedMe
             // Build an error-only response op so the wire payload is well-formed (client
             // dispatchers always Unpack OpBytes). Error path stays byte[]-backed (Ref=0):
             // hot path is the success branch, error allocations are not on a budget.
-            ResetMetaOperation(_pooledResponseOp);
+            _pooledResponseOp.Reset();
             _pooledResponseOp.MethodId = call.MethodId;
             _pooledResponseOp.Error = ex.Message;
             var errBytes = PackBytes(Context.Serializer, _pooledResponseOp);
@@ -1562,7 +1583,8 @@ public abstract class MetaProviderBase<TState> : IMetaProvider<TState>, SharedMe
             {
                 ResponseBytes = errBytes,
                 Error = ex.Message,
-                Rejected = IsRejection(ex),
+                Rejected = rejected,
+                ErrorKind = ErrorKindOf(ex, SharedMeta.Core.Diagnostics.MetaCallErrorKinds.ProviderError),
                 CrossEntityCalls = committed,
             };
         }
@@ -1572,6 +1594,9 @@ public abstract class MetaProviderBase<TState> : IMetaProvider<TState>, SharedMe
             // otherwise run through the patch-tracked copy into a dead patch tree.
             MetaContext.PatchWrapper = null;
             MetaContext.ClientDebug = null;
+            // Queries and signals share this context and have no such flag of their own. Left set, it
+            // hides the broadcasts of what they call from the caller.
+            MetaContext.IsCrossOptimistic = false;
             MetaContextAccessor.Current = null;
         }
     }
@@ -1593,9 +1618,8 @@ public abstract class MetaProviderBase<TState> : IMetaProvider<TState>, SharedMe
             throw new InvalidOperationException("Provider not initialized.");
 
         // Push nested writer/debug/crossEntityCalls — saves outer state, starts fresh inner op.
-        // Inner-call replay bytes are discarded (matches the CrossEntityCallInfo shape produced
-        // by the real grain-RPC path, which also doesn't ship the target's full replay payload
-        // back through the cross-entity tuple — only ResultBytes does).
+        // Inner-call replay bytes are discarded: a call to another grain does not bring the target's
+        // replay payload back either, only its result.
         var frame = MetaContext.PushNestedOperation();
 
         DispatchResult result;
@@ -1628,13 +1652,11 @@ public abstract class MetaProviderBase<TState> : IMetaProvider<TState>, SharedMe
         };
     }
 
-    // Per-method validation (is-a-query-method, IsClientCallable, IsOpenAccessQuery +
-    // access-policy ladder) is emitted by the generator as a HandleQueryAsync override that
-    // runs an inline switch before delegating to base. Generated only when the project has
-    // at least one query method; base behaviour without an override rejects all calls since
-    // there's nothing to dispatch.
+    // Refuses everything: DispatchCall knows the state's ordinary methods too, and here they would
+    // run without subscription, access policy or permission checks. A state with Query methods gets
+    // a generated override that admits exactly those, checks access and calls RunQueryAsync.
     public virtual ValueTask<QueryCallResponse> HandleQueryAsync(RpcCall call)
-        => RunQueryAsync(call, fromEntity: false);
+        => new(new QueryCallResponse { Error = $"Method id {call.MethodId} is not a query method" });
 
     // Server-internal: another entity's Query call. The generated override admits only query
     // method ids — a mutating method run here would change state with no broadcast and no
@@ -1648,84 +1670,28 @@ public abstract class MetaProviderBase<TState> : IMetaProvider<TState>, SharedMe
         if (MetaContext == null || Context == null)
             return new QueryCallResponse { Error = "Provider not initialized" };
 
-        // 0.24.0+ Migration policy keyed by ushort MethodId — generated overrides switch on
-        // GameMethodIds constants. No name plumbing on the hot path.
-        bool skipMigration = ShouldSkipMigration(call.MethodId);
-        int? schemaCap = null;
-        // Pin locks schema for Private/Shared with an active pin; Global substitutes
-        // CurrentClientVersion as the migration driver instead of the caller's own version.
-        bool pinLocksMigration = ActiveConfigPins.Count > 0 && Scope != EntityScope.Global;
-        // The version this query's configs resolve under (below): migration follows the same one.
-        var queryDriver = Scope == EntityScope.Global
-            ? ResolveMigrationDriverForGlobal(call.CallerClientVersion)
-            : fromEntity ? EffectiveCallerVersion(call) : call.CallerClientVersion;
-        if (!skipMigration && !pinLocksMigration)
-        {
-            var methodCap = GetMethodMinStateVersion(call.MethodId);
-            var clientCap = ComputeSchemaCapForClient(queryDriver);
-            schemaCap = methodCap.HasValue && clientCap.HasValue
-                ? System.Math.Min(methodCap.Value, clientCap.Value)
-                : (methodCap ?? clientCap);
-        }
-
-        // Queries don't go through HandleCallAsync, so the lazy-migration check is duplicated
-        // here. EntityGrain doesn't see LazyMigrationCompleted on the query path, so we
-        // persist inline via SaveStateHandler when migration ran.
-        if (!skipMigration && !pinLocksMigration)
-        {
-            if (await CheckAndRunLazyMigrationAsync(queryDriver, schemaCap) && SaveStateHandler != null)
-                await SaveStateHandler();
-        }
-
-        if (skipMigration)
-        {
-            var floorCaller = fromEntity ? EffectiveCallerVersion(call) : call.CallerClientVersion;
-            await WarmSchemaFloorConfigsAsync(CurrentStateSchemaVersion, floorCaller);
-            // `!`: the floor accessor returns object?[] because a [ServiceConfig] slot with no
-            // registered provider stays null, while MetaContext.Configs is IReadOnlyList<object>.
-            // The disagreement is benign — ServiceConfigLookup.Find skips non-matching entries,
-            // null included — and closing it properly would widen ICrossEntityResolver and
-            // IMetaServiceResolver, a source break for a nullability annotation.
-            MetaContext.Configs = GetSchemaFloorServiceConfigsForClient(CurrentStateSchemaVersion, floorCaller)!;
-            MetaContext.ConfigVersions = GetSchemaFloorServiceConfigVersionsForClient(CurrentStateSchemaVersion, floorCaller);
-        }
-        else
-        {
-            // A cross-entity hop with no client version behind it resolves against the entity
-            // owner's, same as a cross-entity HandleCallAsync.
-            var callerVersion = fromEntity ? EffectiveCallerVersion(call) : call.CallerClientVersion;
-            if (fromEntity && string.IsNullOrEmpty(call.CallerClientVersion))
-                await InitializeConfigsAsync(callerVersion);
-            await WarmConfigCachesAsync(callerVersion);
-            MetaContext.Configs = GetCachedServiceConfigsForClient(callerVersion);
-            MetaContext.ConfigVersions = GetCachedServiceConfigVersionsForClient(callerVersion);
-        }
-
-        MetaContext.Version = CurrentStateSchemaVersion;
+        MetaContext.CallerId = call.CallerId;
+        // A cross-entity query runs inside the caller's operation — share its clock.
+        MetaContext.ServerTimeTicks = fromEntity ? call.ServerTimeTicks : DateTime.UtcNow.Ticks;
+        await BindCallConfigsAsync(call, mayMigrate: true, storeMigration: true);
 
         try
         {
             // Set up minimal context for the query (read-only)
-            MetaContext.CallerId = call.CallerId;
-            MetaContext.CallerClientVersion = fromEntity ? EffectiveCallerVersion(call) : call.CallerClientVersion;
-            // A cross-entity query runs inside the caller's operation — share its clock.
-            MetaContext.ServerTimeTicks = fromEntity ? call.ServerTimeTicks : DateTime.UtcNow.Ticks;
+            MetaContext.CallerClientVersion = ContextCallerVersion(call);
             MetaContext.IsClientCall = !fromEntity;
+            ClearRandomStreams();
             MetaContextAccessor.Current = MetaContext;
             // A query records no replay, but the recorders around cross-entity queries,
             // GetState<T> and [ServerMetaService] bridges still write — into a null writer, as for
             // a signal, instead of failing on a writer with no operation in progress.
             MetaContext.SignalMode = true;
 
-            // Reclaim any pool buffers / outgoing tokens left over from the previous call.
             FlushPendingNamedScrollReturns();
             _scratchPool.Reset();
             (Context.Serializer as Memory.IServerMetaSerializer)?.ResetScratch();
 
             // Dispatch the call — same dispatcher, but no replay/random/broadcast machinery.
-            // result.ResultBytes is byte[]-backed (dispatcher no longer uses PooledPayload
-            // for intermediate dispatcher results); the byte[] survives the EntityGrain →
-            // SessionManager grain hop normally and reaches the client.
             DispatchKind = SharedMeta.Server.Core.Diagnostics.MetaDispatchKind.Query;
             var result = await DispatchCall(call.MethodId, call.Payload);
 
@@ -1748,8 +1714,17 @@ public abstract class MetaProviderBase<TState> : IMetaProvider<TState>, SharedMe
         }
     }
 
-    // Per-method classification (IsQueryMethod / IsSignalMethod / IsOpenAccessQuery /
-    // IsClientCallable) deliberately lives inline in the generator-emitted Handle*Async
+    // The context is shared with the calls. A stream one of them left would be advanced by a query or a
+    // signal without the clients being told, and would be missing on an entity that has just been loaded.
+    private void ClearRandomStreams()
+    {
+        MetaContext!.Random = null;
+        MetaContext.ServerRandom = null;
+        MetaContext.NamedRandoms = null;
+    }
+
+    // Per-method classification (query, signal, open access, callable by a client)
+    // deliberately lives inline in the generator-emitted Handle*Async
     // overrides, not as virtual lookups here — each switch contains exactly the methods it
     // needs to gate, and projects without those gate flavours emit zero validation code.
 
@@ -1757,13 +1732,12 @@ public abstract class MetaProviderBase<TState> : IMetaProvider<TState>, SharedMe
     /// Handle a signal call. Dispatches the method through <see cref="DispatchSignal"/> but skips
     /// replay recording, broadcasts, random state tracking, persistence, and response generation.
     /// Bridges called from inside the signal body are wrapped by their normal Recorder, but the
-    /// Recorder writes into <see cref="NullServerRecordContext"/> — real side-effects still happen,
+    /// Recorder writes into <see cref="NullPayloadWriter"/> — real side-effects still happen,
     /// recording is a no-op.
     /// Errors are caught and logged — they do not propagate back to the client (fire-and-forget).
     /// </summary>
-    // Per-method validation (is-a-signal-method, IsClientCallable, access-policy ladder) is
-    // emitted by the generator as a HandleSignalAsync override that runs before base.
-    // Generated only when the project has at least one signal method.
+    // A state with Signal methods gets a generated override that admits exactly those, checks access
+    // and calls this. [GenerateClientApi = false] is checked by the signal dispatcher.
     public virtual async ValueTask HandleSignalAsync(RpcCall call)
     {
         if (MetaContext == null || Context == null)
@@ -1775,15 +1749,12 @@ public abstract class MetaProviderBase<TState> : IMetaProvider<TState>, SharedMe
         try
         {
             MetaContext.CallerId = call.CallerId;
-            MetaContext.CallerClientVersion = call.CallerClientVersion;
+            MetaContext.CallerClientVersion = ContextCallerVersion(call);
             MetaContext.ServerTimeTicks = DateTime.UtcNow.Ticks;
             MetaContext.IsClientCall = true; // signals always come from clients
-            // A signal reads [ServiceConfig] and config-aware transformers like any call: bind the
-            // caller's configs, or it reads null on a cold grain and the last call's on a warm one.
-            await WarmConfigCachesAsync(call.CallerClientVersion);
-            MetaContext.Configs = GetCachedServiceConfigsForClient(call.CallerClientVersion);
-            MetaContext.ConfigVersions = GetCachedServiceConfigVersionsForClient(call.CallerClientVersion);
-            MetaContext.Version = CurrentStateSchemaVersion;
+            ClearRandomStreams();
+            // Nobody waits for a signal, and it writes nothing: it does not start a migration.
+            await BindCallConfigsAsync(call, mayMigrate: false);
             // Enable signal mode so any bridge Recorder's Writer.Write becomes a no-op
             // (the payload produced during signal execution has no consumer).
             MetaContext.SignalMode = true;
@@ -1798,6 +1769,7 @@ public abstract class MetaProviderBase<TState> : IMetaProvider<TState>, SharedMe
             // Signal is fire-and-forget by contract — log and swallow so the entity grain
             // does not see an exception that would become a transport-level error on the session.
             Logger.ProviderCallError(ex, call.MethodId);
+            SignalErrorKind = ErrorKindOf(ex, SharedMeta.Core.Diagnostics.MetaCallErrorKinds.Exception);
             ReportCallFailure(SharedMeta.Server.Core.Diagnostics.MetaDispatchKind.Signal, call, ex, ex.Message, IsRejection(ex));
         }
         finally
@@ -1836,7 +1808,11 @@ public abstract class MetaProviderBase<TState> : IMetaProvider<TState>, SharedMe
     {
         if (MetaContext == null) return currentVersion;
 
-        await BindConfigsForInitAsync();
+        var version = string.IsNullOrEmpty(MigrationClientVersion) ? RunningClientVersion : MigrationClientVersion;
+        await BindConfigsForInitAsync(version);
+        MetaContext.CallerClientVersion = version;
+        // No client predicts an init, so its calls to other entities reach every client as broadcasts.
+        MetaContext.IsCrossOptimistic = false;
 
         // Set up ServerRandom so [MetaInit] methods can use it
         MetaContext.ServerRandom = new MetaRandomRecorder(_serverRandom, MetaContext);
@@ -1869,9 +1845,8 @@ public abstract class MetaProviderBase<TState> : IMetaProvider<TState>, SharedMe
     /// same resolution a dispatch under that version would see. [MetaStateVersion] steps still
     /// override per step inside <see cref="RunInitAsync"/>.
     /// </summary>
-    private async Task BindConfigsForInitAsync()
+    private async Task BindConfigsForInitAsync(string? version)
     {
-        var version = string.IsNullOrEmpty(MigrationClientVersion) ? OwnerClientVersion : MigrationClientVersion;
         if (!CanResolveConfigsFor(version)) return;
 
         await WarmConfigCachesAsync(version);
@@ -1907,26 +1882,36 @@ public abstract class MetaProviderBase<TState> : IMetaProvider<TState>, SharedMe
     public virtual EntityAccessPolicy AccessPolicy => EntityAccessPolicy.Open;
 
     /// <summary>
-    /// App version of the client this entity belongs to, supplied by <c>EntityGrain</c> from its
-    /// persisted subscribers. Stands in for the caller's version on server-originated calls, which
-    /// have no client behind them.
+    /// The player a <see cref="EntityScope.Private"/> entity belongs to, as told by the service method
+    /// <c>public string? GetOwnerPlayerId()</c>. Null or empty while the state does not know it.
+    /// Generated providers override it, together with <see cref="NamesOwner"/>, when a service of the
+    /// state has the method.
     /// </summary>
-    /// <remarks>
-    /// Acting on a player's entity under the server's own current version would run logic that
-    /// player's build may not have, and could advance state migration past what their client can
-    /// read — so the owner's version is the honest anchor. Every config the call resolves comes
-    /// from this one version, which is what keeps a multi-config entity internally consistent.
-    /// Null when the entity has never had a subscriber; resolution then falls back to the server
-    /// default, since there is no player to be wrong about.
-    /// </remarks>
-    public string? OwnerClientVersion { get; set; }
+    public virtual string? GetOwnerPlayerId() => null;
+
+    /// <summary>A service of the state has <c>GetOwnerPlayerId()</c>.</summary>
+    public virtual bool NamesOwner => false;
 
     /// <summary>
-    /// Version to resolve this call's configs against: the caller's own when a client is behind it
-    /// (or the server API was given an explicit one), otherwise the entity owner's.
+    /// App version the entity runs the current call under: it decides the config branch and how far the
+    /// state migrates, and one version for both keeps a multi-config entity consistent. Set by the
+    /// hosting grain before every call, from the entity's owner or session, so that a caller on a newer
+    /// build cannot migrate the state past what its players read. Null: the caller's own version.
     /// </summary>
+    public string? RunningClientVersion { get; set; }
+
+    /// <summary>
+    /// The caller runs the entity's code on its own client too, so the code sees the version it sees
+    /// there. False for a caller who only sends the call: the code sees <see cref="RunningClientVersion"/>.
+    /// </summary>
+    internal bool CallerKeepsItsVersion { get; set; } = true;
+
+    /// <summary>Version to resolve this call's configs against.</summary>
     protected string? EffectiveCallerVersion(RpcCall call)
-        => string.IsNullOrEmpty(call.CallerClientVersion) ? OwnerClientVersion : call.CallerClientVersion;
+        => string.IsNullOrEmpty(RunningClientVersion) ? call.CallerClientVersion : RunningClientVersion;
+
+    private string? ContextCallerVersion(RpcCall call)
+        => CallerKeepsItsVersion && !string.IsNullOrEmpty(call.CallerClientVersion) ? call.CallerClientVersion : EffectiveCallerVersion(call);
 
     /// <summary>
     /// Per-call resolution of every <c>[ServiceConfig]</c> entry of the state, in

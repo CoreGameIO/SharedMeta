@@ -130,8 +130,9 @@ namespace SharedMeta.Debug.Mux
                 var resp = await _proxy.BatchRpcCall(batchReq).ConfigureAwait(false);
                 foreach (var r in resp.Results)
                 {
-                    if (_pendingByCorrelation.TryRemove(r.CorrelationId, out var tcs))
-                        tcs.TrySetResult(r.Response);
+                    if (!_pendingByCorrelation.TryRemove(r.CorrelationId, out var tcs)) continue;
+                    if (r.Response != null) tcs.TrySetResult(r.Response);
+                    else tcs.TrySetException(new InvalidOperationException("The call failed on the server, see its log."));
                 }
             }
             catch (Exception ex)
@@ -179,8 +180,9 @@ namespace SharedMeta.Debug.Mux
             _hub.Reconnected += OnHubReconnected;
 
 #if DEBUG
+            // A breakpoint in the server must not end the connection. The ping stays as it is: the
+            // server ends a connection it hears nothing from, 30 seconds by default.
             _hub.ServerTimeout = TimeSpan.FromMinutes(30);
-            _hub.KeepAliveInterval = TimeSpan.FromMinutes(15);
 #endif
             await _hub.StartAsync(ct);
             _proxy = new MuxHubProxy(_hub);

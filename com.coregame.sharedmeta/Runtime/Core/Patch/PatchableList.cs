@@ -185,10 +185,11 @@ namespace SharedMeta.Core.Patch
             EmitFullReplace();
         }
 
-        public void RemoveAll(Predicate<T> match)
+        public int RemoveAll(Predicate<T> match)
         {
             var removed = _list.RemoveAll(match);
             if (removed > 0) EmitFullReplace();
+            return removed;
         }
 
         public void Sort()

@@ -19,6 +19,14 @@ namespace SharedMeta.IntegrationTests;
 [MemoryPackable] public partial class VersioningTestConfigUnpublish { [MemoryPackOrder(0)] public int Knob { get; set; } }
 [MemoryPackable] public partial class VersioningTestConfigSyncRepublish { [MemoryPackOrder(0)] public int Knob { get; set; } }
 [MemoryPackable] public partial class VersioningTestConfigNewPublish { [MemoryPackOrder(0)] public int Knob { get; set; } }
+[MemoryPackable] public partial class VersioningTestConfigUnreadable { [MemoryPackOrder(0)] public int Knob { get; set; } }
+[MemoryPackable] public partial class VersioningTestConfigUnreadableAtStart { [MemoryPackOrder(0)] public int Knob { get; set; } }
+[MemoryPackable] public partial class VersioningTestConfigSlowRead { [MemoryPackOrder(0)] public int Knob { get; set; } }
+[MemoryPackable] public partial class VersioningTestConfigFailedPublish { [MemoryPackOrder(0)] public int Knob { get; set; } }
+[MemoryPackable] public partial class VersioningTestConfigRenewal { [MemoryPackOrder(0)] public int Knob { get; set; } }
+[MemoryPackable] public partial class VersioningTestConfigRenewalRead { [MemoryPackOrder(0)] public int Knob { get; set; } }
+[MemoryPackable] public partial class VersioningTestConfigStart { [MemoryPackOrder(0)] public int Knob { get; set; } }
+[MemoryPackable] public partial class VersioningTestConfigLostAnswer { [MemoryPackOrder(0)] public int Knob { get; set; } }
 
 /// <summary>
 /// 0.21.0: grain-backed <see cref="IConfigRegistry"/> + observer-pattern
@@ -217,6 +225,204 @@ public class ConfigVersioningTests
         }, TimeSpan.FromSeconds(10));
     }
 
+    /// <summary>
+    /// Bytes that are not the config never become the latest patch of their branch, and a
+    /// republish with good bytes brings the version back.
+    /// </summary>
+    [Fact(Timeout = 30_000)]
+    public async Task Provider_PublishOfUnreadableBytes_KeepsThePreviousPatch()
+    {
+        var type = typeof(VersioningTestConfigUnreadable);
+        var registry = new GrainConfigRegistry(_fixture.GrainFactory);
+        var good = new MetaConfigVersion(9, 0, 1);
+        var bad = new MetaConfigVersion(9, 0, 2);
+        await registry.PublishAsync(good, new VersioningTestConfigUnreadable { Knob = 1 }, _fixture.Serializer);
+        await using var provider = new BroadcastingConfigProvider<VersioningTestConfigUnreadable>(
+            registry, _fixture.Serializer, _fixture.GrainFactory);
+        await provider.InitializeAsync();
+        var generation = provider.PublishGeneration;
+
+        await registry.PublishAsync(type, bad, new byte[] { 200, 1, 2 });
+        await WaitUntilAsync(() => provider.PublishGeneration > generation, TimeSpan.FromSeconds(10));
+        Assert.Equal(good, provider.ResolveLatestMatching(9, 0));
+
+        await registry.PublishAsync(bad, new VersioningTestConfigUnreadable { Knob = 2 }, _fixture.Serializer);
+        await WaitUntilAsync(() => provider.ResolveLatestMatching(9, 0) == bad, TimeSpan.FromSeconds(10));
+        Assert.Equal(2, provider.GetConfig(bad).Knob);
+    }
+
+    /// <summary>A silo that starts later learns the versions from a list, without reading them.</summary>
+    [Fact(Timeout = 30_000)]
+    public async Task Provider_UnreadableVersionFoundAtStart_IsDroppedByItsFirstRead()
+    {
+        var registry = new GrainConfigRegistry(_fixture.GrainFactory);
+        var good = new MetaConfigVersion(9, 1, 1);
+        var bad = new MetaConfigVersion(9, 1, 2);
+        await registry.PublishAsync(good, new VersioningTestConfigUnreadableAtStart { Knob = 1 }, _fixture.Serializer);
+        await registry.PublishAsync(typeof(VersioningTestConfigUnreadableAtStart), bad, new byte[] { 200, 1, 2 });
+        await using var provider = new BroadcastingConfigProvider<VersioningTestConfigUnreadableAtStart>(
+            registry, _fixture.Serializer, _fixture.GrainFactory);
+        await provider.InitializeAsync();
+        var generation = provider.PublishGeneration;
+
+        await Assert.ThrowsAnyAsync<Exception>(() => provider.GetConfigAsync(bad));
+
+        Assert.Equal(good, provider.ResolveLatestMatching(9, 1));
+        Assert.True(provider.PublishGeneration > generation, "entities that resolved to it keep their choice");
+    }
+
+    /// <summary>What is read must not be kept when a notice about the version came during the read.</summary>
+    [Theory(Timeout = 30_000)]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Provider_VersionWithdrawnDuringARead_IsNotBroughtBack(bool readable)
+    {
+        var version = new MetaConfigVersion(9, 2, 1);
+        var registry = new SlowRegistry(readable
+            ? _fixture.Serializer.Pack(new VersioningTestConfigSlowRead { Knob = 1 }).ToArray()
+            : new byte[] { 200, 1, 2 });
+        var provider = new BroadcastingConfigProvider<VersioningTestConfigSlowRead>(
+            registry, _fixture.Serializer, _fixture.GrainFactory);
+
+        var read = provider.GetConfigAsync(version);
+        await provider.OnConfigUnpublished(version);
+        registry.Answer.SetResult();
+        if (readable) Assert.Equal(1, (await read).Knob);
+        else await Assert.ThrowsAnyAsync<Exception>(() => read);
+
+        Assert.Throws<InvalidOperationException>(() => provider.GetConfig(version));
+        var none = Assert.Throws<InvalidOperationException>(() => provider.ResolveLatestMatching(9, 2));
+        Assert.DoesNotContain("9.2.1", none.Message);
+    }
+
+    /// <summary>The list of versions is older than what the silo learns while it waits for the list.</summary>
+    [Fact(Timeout = 30_000)]
+    public async Task Provider_NoticeDuringTheRenewal_IsNotUndoneByTheOlderList()
+    {
+        var version = new MetaConfigVersion(9, 4, 1);
+        var registry = new SlowRegistry(_fixture.Serializer.Pack(new VersioningTestConfigRenewal { Knob = 1 }).ToArray());
+        registry.Answer.SetResult();
+        await using var provider = new BroadcastingConfigProvider<VersioningTestConfigRenewal>(
+            registry, _fixture.Serializer, _fixture.GrainFactory);
+        await provider.InitializeAsync();
+
+        using (WhileListing<VersioningTestConfigRenewal>(() => provider.OnConfigPublished(version)))
+            await provider.RenewSubscriptionAsync();
+
+        Assert.Equal(version, provider.ResolveLatestMatching(9, 4));
+    }
+
+    /// <summary>Reading a version the silo has missed takes time; notices go on arriving meanwhile.</summary>
+    [Fact(Timeout = 30_000)]
+    public async Task Provider_NoticeWhileTheRenewalReads_IsNotUndoneByTheOlderList()
+    {
+        var republished = new MetaConfigVersion(9, 7, 1);
+        var missed = new MetaConfigVersion(9, 8, 1);
+        var bytes = _fixture.Serializer.Pack(new VersioningTestConfigRenewalRead { Knob = 1 }).ToArray();
+        await new GrainConfigRegistry(_fixture.GrainFactory).PublishAsync(typeof(VersioningTestConfigRenewalRead), missed, bytes);
+        var registry = new SlowRegistry(bytes);
+        registry.Answer.SetResult();
+        await using var provider = new BroadcastingConfigProvider<VersioningTestConfigRenewalRead>(
+            registry, _fixture.Serializer, _fixture.GrainFactory);
+        await provider.InitializeAsync();
+        // The silo has one version the directory withdrew, and lacks one the directory lists.
+        await provider.OnConfigPublished(republished);
+        await provider.OnConfigUnpublished(missed);
+
+        registry.During = v => v == missed ? provider.OnConfigPublished(republished) : Task.CompletedTask;
+        await provider.RenewSubscriptionAsync();
+
+        Assert.Equal(missed, provider.ResolveLatestMatching(9, 8));
+        Assert.Equal(republished, provider.ResolveLatestMatching(9, 7));
+    }
+
+    /// <summary>The notice about the unpublish may never come: the read has already told of it.</summary>
+    [Fact(Timeout = 30_000)]
+    public async Task Provider_KnownVersionGoneFromTheRegistry_IsNotOffered()
+    {
+        var version = new MetaConfigVersion(9, 9, 1);
+        var registry = new SlowRegistry(_fixture.Serializer.Pack(new VersioningTestConfigSlowRead { Knob = 1 }).ToArray());
+        registry.Answer.SetResult();
+        var provider = new BroadcastingConfigProvider<VersioningTestConfigSlowRead>(
+            registry, _fixture.Serializer, _fixture.GrainFactory);
+        await provider.OnConfigPublished(version);
+        Assert.Equal(version, provider.ResolveLatestMatching(9, 9));
+
+        registry.Bytes = null;
+        await provider.OnConfigPublished(version);
+
+        Assert.Throws<InvalidOperationException>(() => provider.ResolveLatestMatching(9, 9));
+    }
+
+    [Fact(Timeout = 30_000)]
+    public async Task Provider_ReadFailedDuringTheStart_VersionIsNotOffered()
+    {
+        var version = new MetaConfigVersion(9, 5, 1);
+        await new GrainConfigRegistry(_fixture.GrainFactory).PublishAsync(typeof(VersioningTestConfigStart), version, new byte[] { 200, 1, 2 });
+        await using var provider = new BroadcastingConfigProvider<VersioningTestConfigStart>(
+            new GrainConfigRegistry(_fixture.GrainFactory), _fixture.Serializer, _fixture.GrainFactory);
+
+        using (WhileListing<VersioningTestConfigStart>(() => Assert.ThrowsAnyAsync<Exception>(() => provider.GetConfigAsync(version))))
+            await provider.InitializeAsync();
+
+        Assert.Throws<InvalidOperationException>(() => provider.ResolveLatestMatching(9, 5));
+    }
+
+    /// <summary>Repeated by the admin, it would find nothing to withdraw, and the silos would keep the version.</summary>
+    [Fact(Timeout = 30_000)]
+    public async Task Directory_UnpublishStoredWithoutAnAnswer_ReachesTheSilos()
+    {
+        var registry = new GrainConfigRegistry(_fixture.GrainFactory);
+        var v1 = new MetaConfigVersion(9, 6, 1);
+        var v2 = new MetaConfigVersion(9, 6, 2);
+        await registry.PublishAsync(v1, new VersioningTestConfigLostAnswer { Knob = 1 }, _fixture.Serializer);
+        await registry.PublishAsync(v2, new VersioningTestConfigLostAnswer { Knob = 2 }, _fixture.Serializer);
+        await using var provider = new BroadcastingConfigProvider<VersioningTestConfigLostAnswer>(
+            registry, _fixture.Serializer, _fixture.GrainFactory);
+        await provider.InitializeAsync();
+        var directory = _fixture.GrainFactory
+            .GetGrain<IConfigDirectoryGrain>(typeof(VersioningTestConfigLostAnswer).FullName!);
+
+        CountingGrainStorage.FailWrites(directory.GetGrainId(), times: 1, stateName: "ConfigDirectory", stored: true);
+        try { await directory.RecordUnpublishAsync(v2); }
+        finally { CountingGrainStorage.StopFailingWrites(directory.GetGrainId()); }
+
+        await WaitUntilAsync(() => provider.ResolveLatestMatching(9, 6) == v1, TimeSpan.FromSeconds(10));
+    }
+
+    private IDisposable WhileListing<TConfig>(Func<Task> action)
+        => LostAnswerFilter.Before(
+            _fixture.GrainFactory.GetGrain<IConfigDirectoryGrain>(typeof(TConfig).FullName!).GetGrainId(),
+            nameof(IConfigDirectoryGrain.SubscribeAsync), _ => action());
+
+    /// <summary>The silos stay subscribed: they hear of the repeated publish and of every later one.</summary>
+    [Fact(Timeout = 30_000)]
+    public async Task Directory_PublishThatWasNotStored_KeepsItsSubscribers()
+    {
+        var registry = new GrainConfigRegistry(_fixture.GrainFactory);
+        var v1 = new MetaConfigVersion(9, 3, 1);
+        var v2 = new MetaConfigVersion(9, 3, 2);
+        await registry.PublishAsync(v1, new VersioningTestConfigFailedPublish { Knob = 1 }, _fixture.Serializer);
+        await using var provider = new BroadcastingConfigProvider<VersioningTestConfigFailedPublish>(
+            registry, _fixture.Serializer, _fixture.GrainFactory);
+        await provider.InitializeAsync();
+        var directory = _fixture.GrainFactory
+            .GetGrain<IConfigDirectoryGrain>(typeof(VersioningTestConfigFailedPublish).FullName!).GetGrainId();
+
+        CountingGrainStorage.FailWrites(directory, times: 1, stateName: "ConfigDirectory");
+        try
+        {
+            await Assert.ThrowsAnyAsync<Exception>(
+                () => registry.PublishAsync(v2, new VersioningTestConfigFailedPublish { Knob = 2 }, _fixture.Serializer));
+        }
+        finally { CountingGrainStorage.StopFailingWrites(directory); }
+        Assert.Equal(new[] { v1 }, await registry.ListVersionsAsync(typeof(VersioningTestConfigFailedPublish)));
+
+        await registry.PublishAsync(v2, new VersioningTestConfigFailedPublish { Knob = 3 }, _fixture.Serializer);
+        await WaitUntilAsync(() => provider.ResolveLatestMatching(9, 3) == v2, TimeSpan.FromSeconds(10));
+        Assert.Equal(3, provider.GetConfig(v2).Knob);
+    }
+
     // ── Helpers ──────────────────────────────────────────────────────────────────────
 
     private static async Task WaitUntilAsync(Func<bool> predicate, TimeSpan timeout)
@@ -239,5 +445,23 @@ public class ConfigVersioningTests
             await Task.Delay(50);
         }
         if (!await predicate()) throw new TimeoutException($"Condition not met within {timeout.TotalSeconds:0.0}s");
+    }
+
+    private sealed class SlowRegistry(byte[] bytes) : IConfigRegistry
+    {
+        public readonly TaskCompletionSource Answer = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public byte[]? Bytes = bytes;
+        public Func<MetaConfigVersion, Task> During = _ => Task.CompletedTask;
+
+        public async Task<byte[]?> GetAsync(Type configType, MetaConfigVersion version)
+        {
+            await Answer.Task;
+            await During(version);
+            return Bytes;
+        }
+
+        public Task<IReadOnlyList<MetaConfigVersion>> ListVersionsAsync(Type configType) => throw new NotSupportedException();
+        public Task PublishAsync(Type configType, MetaConfigVersion version, byte[] configBytes) => throw new NotSupportedException();
+        public Task UnpublishAsync(Type configType, MetaConfigVersion version) => throw new NotSupportedException();
     }
 }

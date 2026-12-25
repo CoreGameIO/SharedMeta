@@ -23,9 +23,10 @@ namespace SharedMeta.Orleans.Config.Admin
     ///
     /// <para>Per <c>[MetaConfig]</c> entry the catalog visits:</para>
     /// <list type="number">
-    /// <item><c>version = await bootstrapper.GetVersionAsync&lt;TConfig&gt;()</c> — <c>null</c> skips the type.</item>
-    /// <item>Strategy gate (<see cref="ConfigSeedStrategy.LoadIfEmpty"/> / <see cref="ConfigSeedStrategy.LoadIfNew"/> / <see cref="ConfigSeedStrategy.LoadAlways"/>) — decides if we need bytes at all.</item>
-    /// <item><c>bytes = await bootstrapper.GetBytesAsync&lt;TConfig&gt;(version)</c> — only if step 2 said yes.</item>
+    /// <item><c>version = await bootstrapper.GetVersionAsync&lt;TConfig&gt;()</c> — <c>null</c> skips the type, an exception stops the start of the host.</item>
+    /// <item>Strategy gate (<see cref="ConfigSeedStrategy.LoadIfEmpty"/> / <see cref="ConfigSeedStrategy.LoadIfNew"/> / <see cref="ConfigSeedStrategy.LoadAlways"/>) — decides if we need bytes at all.
+    /// <see cref="ConfigSeedStrategy.LoadIfHashDiff"/> always needs them: it takes only the branch from the version and compares the bytes with the latest patch published there.</item>
+    /// <item><c>bytes = await bootstrapper.GetBytesAsync&lt;TConfig&gt;(version)</c> — only if step 2 said yes. An exception is logged and skips the type.</item>
     /// <item>Publish via <see cref="ConfigRegistryExtensions.PublishIfChangedAsync"/> + audit row through <see cref="IConfigMetadataGrain"/>.</item>
     /// </list>
     ///
@@ -138,14 +139,14 @@ namespace SharedMeta.Orleans.Config.Admin
                     return;
                 }
 
+                if (!_owner.IsReadable<TConfig>(fullName, seed)) return;
+
                 // LoadAlways is the dev strategy whose point is that an edited file overwrites the
                 // version it reports; every other strategy refuses to change a published version.
                 var outcome = await _owner._registry.PublishIfChangedAsync<TConfig>(version.Value, seed.Bytes,
                     failOnDrift: _owner._options.Strategy != ConfigSeedStrategy.LoadAlways).ConfigureAwait(false);
 
-                // Unchanged wrote nothing: the audit keeps the original publish (who, when, origin).
-                if (outcome != ConfigPublishOutcome.Unchanged)
-                    await _owner.RecordAuditAsync(fullName, version.Value, seed).ConfigureAwait(false);
+                await _owner.RecordAuditAsync(outcome, fullName, version.Value, seed).ConfigureAwait(false);
 
                 log.LogInformation(
                     "ConfigBootstrap: {Name} v{Version} ({Size} B, {Origin}, {Strategy}) → {Outcome}",
@@ -276,6 +277,8 @@ namespace SharedMeta.Orleans.Config.Admin
                 return;
             }
 
+            if (!IsReadable<TConfig>(fullName, seed)) return;
+
             // 3. Highest patch already published in this branch (existing is ascending → last match wins).
             MetaConfigVersion? latestInBranch = null;
             foreach (var v in existing)
@@ -297,6 +300,7 @@ namespace SharedMeta.Orleans.Config.Admin
                     && new ReadOnlySpan<byte>(stored).SequenceEqual(seed.Bytes))
                 {
                     _logger.LogDebug("ConfigBootstrap: {Name} LoadIfHashDiff — content matches v{Version}, no-op", fullName, latestInBranch.Value);
+                    await RecordAuditAsync(ConfigPublishOutcome.Unchanged, fullName, latestInBranch.Value, seed).ConfigureAwait(false);
                     return;
                 }
 
@@ -305,7 +309,7 @@ namespace SharedMeta.Orleans.Config.Admin
             }
 
             await _registry.PublishAsync<TConfig>(target, seed.Bytes).ConfigureAwait(false);
-            await RecordAuditAsync(fullName, target, seed).ConfigureAwait(false);
+            await RecordAuditAsync(ConfigPublishOutcome.PublishedNew, fullName, target, seed).ConfigureAwait(false);
 
             _logger.LogInformation(
                 "ConfigBootstrap: {Name} v{Version} ({Size} B, {Origin}, LoadIfHashDiff) → Published",
@@ -319,9 +323,17 @@ namespace SharedMeta.Orleans.Config.Admin
         private Task<bool> IsBranchHeldAsync(string fullName, MetaConfigVersion version)
             => _grains.GetGrain<IConfigMetadataGrain>(fullName).IsBranchHeldAsync(version.GetBranchKey());
 
+        private bool IsReadable<TConfig>(string fullName, ConfigBootstrapBytes seed) where TConfig : class
+        {
+            if (_sp.GetService<IMetaSerializer>()?.FindProblem<TConfig>(seed.Bytes) is not { } problem) return true;
+            _logger.LogError("ConfigBootstrap: the bytes of {Name} from {Origin} cannot be read as this config: {Problem} — skipping seed",
+                fullName, seed.Origin, problem);
+            return false;
+        }
+
         /// <summary>Record the publish audit row through the per-type metadata grain.</summary>
-        private Task RecordAuditAsync(string fullName, MetaConfigVersion version, ConfigBootstrapBytes seed)
+        private Task RecordAuditAsync(ConfigPublishOutcome outcome, string fullName, MetaConfigVersion version, ConfigBootstrapBytes seed)
             => _grains.GetGrain<IConfigMetadataGrain>(fullName)
-                .RecordPublishAsync(version.ToString(), seed.Bytes.Length, seed.Origin, seed.PublishedBy, seed.Notes);
+                .RecordOutcomeAsync(outcome, version, seed.Bytes.Length, seed.Origin, seed.PublishedBy, seed.Notes);
     }
 }

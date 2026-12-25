@@ -119,7 +119,7 @@ builder.Host.UseOrleans(siloBuilder =>
         // with the MemoryPack-backed one. Per-stack allocation profiling traced ~50% of the
         // total server allocation budget (Strings + Char[] + StringBuilder + serialized Byte[])
         // to Newtonsoft.Json inside MemoryGrainStorage.WriteStateAsync. Switching to a binary
-        // codec eliminates that bucket — see observability/allocation-profile.md, Stack profile #1.
+        // codec eliminates that bucket.
         .AddMemoryGrainStorage("Default", o =>
             o.GrainStorageSerializer = new MemoryPackGrainStorageSerializer())
         .ConfigureServices(services =>
@@ -152,12 +152,12 @@ builder.Host.UseOrleans(siloBuilder =>
         });
 });
 
-// SignalR wire — game grade timeouts.
 builder.Services.AddSignalR(o =>
 {
     o.EnableDetailedErrors = true;
+    // A client stopped at a breakpoint stays connected. KeepAliveInterval keeps its default: a
+    // client gives up on a server it hears nothing from for 30 seconds.
     o.ClientTimeoutInterval = TimeSpan.FromMinutes(30);
-    o.KeepAliveInterval = TimeSpan.FromMinutes(15);
     // 0.23.0+ Allow many concurrent hub-method invocations per connection. Default = 1,
     // which serializes ALL invokes from a single SignalR client at the hub-dispatch level.
     // With the Mux transport carrying 100+ simulated players on one socket, default = 1
@@ -170,43 +170,9 @@ builder.Services.AddSignalR(o =>
   .AddMetaSignalRTelemetry()
   .AddMetaMuxTelemetry();
 
-// Web-host (top-level) ClientVersionPolicy: SignalR's MetaHub resolves IMetaConnectionHandlerFactory
-// from web-host DI, NOT from silo DI — the policy that ConfigureMeta() emits lives in the silo's
-// container and is invisible here. Without this registration the per-connect version gate is OFF
-// and the handler logs "ClientVersionPolicy is null" on every SessionConnect.
-builder.Services.AddSingleton<ClientVersionPolicy>(sp =>
-{
-    var opts = sp.GetService<MetaTransportOptions>();
-    var grainFactory = sp.GetService<IGrainFactory>();
-    return new ClientVersionPolicy(opts?.ServerVersion, opts?.MinClientVersion, opts?.MaxClientVersion, grainFactory);
-});
-
-builder.Services.AddSingleton<IMetaConnectionHandlerFactory>(sp =>
-{
-    var grainFactory = sp.GetRequiredService<IGrainFactory>();
-    var loggerFactory = sp.GetRequiredService<Microsoft.Extensions.Logging.ILoggerFactory>();
-    var entityGrainResolver = sp.GetRequiredService<IEntityGrainResolver>();
-    var transportOptions = sp.GetRequiredService<MetaTransportOptions>();
-    var signatureRegistry = sp.GetService<IClientSignatureRegistry>();
-    var versionPolicy = sp.GetService<ClientVersionPolicy>();
-    // 0.24.0+ MetaConnectionHandler needs the server signature to translate inbound
-    // RpcCall.MethodId (client-local index) into the server's GlobalIndex. Without it
-    // every dispatch falls back to "unknown method" because the c2s-mapped server id
-    // can't be resolved back to a (ServiceName, Alias) for the grain lookup.
-    var serverSignature = sp.GetService<SharedMeta.Core.Transport.MetaServerSignature>();
-    return new MetaConnectionHandlerFactory(
-        grainFactory, entityGrainResolver, loggerFactory,
-        transportOptions: transportOptions,
-        serializer: serializer,
-        versionPolicy: versionPolicy,
-        signatureRegistry: signatureRegistry,
-        serverSignature: serverSignature,
-        // Hand-built factory: the deep desync mode has to be passed explicitly, or the handler
-        // resolves every session against the default mode instead of the configured one.
-        entityGrainOptions: sp.GetService<Microsoft.Extensions.Options.IOptions<EntityGrainOptions>>(),
-        // Same trap for telemetry: omitted, the handler runs on default telemetry options.
-        telemetry: sp.GetService<SharedMetaTelemetry>());
-});
+// The generated ConfigureMeta() registers IMetaConnectionHandlerFactory and ClientVersionPolicy. The silo
+// shares the web host's services, so the hubs find them; a factory built here by hand would miss every
+// dependency it forgets to pass.
 
 builder.Services.AddCors(o => o.AddDefaultPolicy(p => p.AllowAnyOrigin().AllowAnyMethod().AllowAnyHeader()));
 

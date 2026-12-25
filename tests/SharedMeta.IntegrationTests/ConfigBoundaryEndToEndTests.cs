@@ -21,6 +21,7 @@ public class ConfigBoundaryEndToEndTests
     [Fact(Timeout = 60_000)]
     public async Task OldClient_OnSessionPinnedPastTheBoundary_IsForcePatched()
     {
+        using var serverVersion = _fixture.UseCurrentClientVersion("2.0.0");
         var entityId = $"boundary_{Guid.NewGuid():N}";
         var server = new InProcessServer(_fixture.CreateHandlerFactory());
 

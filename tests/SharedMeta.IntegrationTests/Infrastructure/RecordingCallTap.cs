@@ -7,7 +7,7 @@ namespace SharedMeta.IntegrationTests.Infrastructure;
 /// Call tap registered on the test silo. Captures nothing until a test arms it for an entity id
 /// prefix, so the rest of the suite runs through the tap wrappers with the tap idle.
 /// </summary>
-public sealed class RecordingCallTap : IMetaCallTap
+public sealed class RecordingCallTap : IMetaCallTap, IMetaFailureTap
 {
     public static RecordingCallTap Instance { get; } = new();
 
@@ -65,6 +65,18 @@ public sealed class RecordingCallTap : IMetaCallTap
 
     public IReadOnlyList<Record> Records => _records.ToArray();
 
+    /// <summary>Failed calls, with the sequence number the entity was at when they were reported.</summary>
+    public IReadOnlyList<(string Error, bool Rejected, long Sequence)> Failures => _failures.ToArray();
+    private readonly ConcurrentQueue<(string, bool, long)> _failures = new();
+
+    public bool CapturesFailures => _prefix != null;
+
+    public void OnFailure(in MetaTapFailure failure)
+    {
+        if (_prefix is { } prefix && failure.Target.EntityId.StartsWith(prefix, StringComparison.Ordinal))
+            _failures.Enqueue((failure.Error, failure.Rejected, failure.Target.CurrentEntitySequence));
+    }
+
     public bool IsEnabled => _prefix != null;
 
     public bool ShouldCapture(MetaDispatchKind kind, ushort methodId, string entityId)
@@ -118,6 +130,7 @@ public sealed class RecordingCallTap : IMetaCallTap
         ThrowOnBegin = ThrowOnShouldCapture = ThrowOnEnd = DeclineInBegin = false;
         Volatile.Write(ref _endCalls, 0);
         _records.Clear();
+        _failures.Clear();
     }
 
     private sealed class Disarm(RecordingCallTap owner) : IDisposable

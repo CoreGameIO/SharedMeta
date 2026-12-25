@@ -11,8 +11,8 @@ namespace SharedMeta.Generator.Generators
     /// Wrapper overloads of static helpers in <c>partial</c> classes, so a patch-tracked service can
     /// hand a helper its state wrappers and keep the patch exact:
     /// <list type="bullet">
-    ///   <item>a helper that only reads the state it is given gets a pass-through overload — the raw
-    ///     objects go in, nothing is marked;</item>
+    ///   <item>a helper that only reads the state it is given needs none: tracked code hands it the raw
+    ///     objects, and nothing is marked;</item>
     ///   <item>any other helper gets a tracked copy: its body with the state types retyped to the
     ///     wrappers (<see cref="PatchRetyper"/>), so its writes are recorded.</item>
     /// </list>
@@ -193,29 +193,6 @@ namespace SharedMeta.Generator.Generators
             return false;
         }
 
-        // A helper that only reads its state arguments: the raw objects pass through, nothing is marked.
-        private static string PassThrough(IMethodSymbol ms, PatchTypeMap map)
-        {
-            var parameters = new List<string>();
-            var args = new List<string>();
-            foreach (var p in ms.Parameters)
-            {
-                var wrapper = p.RefKind == RefKind.None ? map.WrapperFor(p.Type) : null;
-                var type = wrapper ?? p.Type.ToDisplayString(StatePatchGenerator.FqNullable);
-                var mod = p.RefKind switch { RefKind.Ref => "ref ", RefKind.Out => "out ", RefKind.In => "in ", _ => p.IsParams ? "params " : "" };
-                var thisMod = ms.IsExtensionMethod && p.Ordinal == 0 ? "this " : "";
-                var def = p.HasExplicitDefaultValue ? " = " + DefaultText(p) : "";
-                parameters.Add($"{thisMod}{mod}{type} @{p.Name}{def}");
-                var argMod = p.RefKind switch { RefKind.Ref => "ref ", RefKind.Out => "out ", RefKind.In => "in ", _ => "" };
-                args.Add(argMod + (wrapper == null ? "@" + p.Name : wrapper.EndsWith("?") ? $"@{p.Name}?.Raw" : $"@{p.Name}.Raw"));
-            }
-            var ret = ms.ReturnsVoid ? "void" : ms.ReturnType.ToDisplayString(StatePatchGenerator.FqNullable);
-            var access = SyntaxFacts.GetText(ms.DeclaredAccessibility == Accessibility.NotApplicable ? Accessibility.Private : ms.DeclaredAccessibility);
-            var call = $"{ms.Name}({string.Join(", ", args)})";
-            return $"        /// <summary>Reads its state arguments only: they pass through raw, unmarked.</summary>\n"
-                 + $"        {access} static {ret} {ms.Name}({string.Join(", ", parameters)}) => {call};\n";
-        }
-
         private static string TrackedCopy(MethodDeclarationSyntax method, SemanticModel model, PatchTypeMap map, PatchReadOnlyAnalysis readOnly)
         {
             var rewriter = new PatchRetyper(model, map, retypeSignature: true, readOnly, retypeThisParameter: true, onlyWrittenParameters: true);
@@ -230,12 +207,6 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine("        " + emitted.ToFullString().Trim());
             sb.AppendLine("#line default");
             return sb.ToString();
-        }
-
-        private static string DefaultText(IParameterSymbol p)
-        {
-            var syntax = p.DeclaringSyntaxReferences.FirstOrDefault()?.GetSyntax() as ParameterSyntax;
-            return syntax?.Default?.Value.ToString() ?? "default";
         }
     }
 }

@@ -10,12 +10,17 @@ namespace SharedMeta.Server.Core.Grains
     /// Tracks the highest Major.Minor the player has ever connected with, preventing
     /// downgrade connections that could corrupt a profile migrated to a newer config schema.
     ///
-    /// Patch is intentionally ignored — players can move freely between patches of the same
-    /// minor version.
+    /// A lower patch is not a downgrade: players can move freely between patches of the same minor
+    /// version. The highest one is kept to tell whether the version is below the server's minimum.
+    ///
+    /// Entities of the player run under this version when somebody else calls them.
     /// </summary>
     public interface IPlayerVersionGrain : IGrainWithStringKey
     {
-        /// <summary>Returns the stored max "Major.Minor" version string, or null if none recorded.</summary>
+        /// <summary>
+        /// The highest version the player has connected with, or null if none is recorded. Without the
+        /// patch ("Major.Minor") when it was recorded before the patch was kept.
+        /// </summary>
         Task<string?> GetMaxClientVersionAsync();
 
         /// <summary>

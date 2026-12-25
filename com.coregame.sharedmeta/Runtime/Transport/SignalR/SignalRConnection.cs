@@ -86,18 +86,18 @@ namespace SharedMeta.Transport.SignalR
             hub.On<string>(nameof(IMetaHubClient.EntityDeactivating), entityId => { if (IsCurrent()) MetaLog.Info($"[SignalR] Entity deactivating: {entityId}"); });
             hub.On<string>(nameof(IMetaHubClient.RequireSessionReconnect), reason => { if (IsCurrent()) RaiseRequireSessionReconnect(reason); });
 
-            hub.Closed += exception => { if (IsCurrent()) HandleClosed(exception); return Task.CompletedTask; };
+            hub.Closed += exception => { if (IsCurrent() && !link.IsClosing && link.TryEnd()) HandleClosed(exception, wasAsked: false); return Task.CompletedTask; };
             hub.Reconnecting += exception => { if (IsCurrent()) HandleReconnecting(exception); return Task.CompletedTask; };
             hub.Reconnected += connectionId => { if (IsCurrent()) HandleReconnected(connectionId); return Task.CompletedTask; };
 
 #if DEBUG || UNITY_EDITOR
-            // A breakpoint on either side must not end the connection.
+            // A breakpoint in the server must not end the connection. The ping stays as it is: the
+            // server ends a connection it hears nothing from, 30 seconds by default.
             hub.ServerTimeout = TimeSpan.FromMinutes(30);
-            hub.KeepAliveInterval = TimeSpan.FromMinutes(15);
 #endif
 
             await hub.StartAsync();
-            if (!IsCurrent()) throw new IOException("The connection was closed or replaced while it was starting.");
+            if (!link.TryOpen() || !IsCurrent()) throw new IOException("The connection was closed or replaced while it was starting.");
             _connectionId = hub.ConnectionId ?? Guid.NewGuid().ToString("N").Substring(0, 8);
 
             MetaLog.Info($"[SignalR] Connected with ID: {_connectionId}");
@@ -106,11 +106,25 @@ namespace SharedMeta.Transport.SignalR
         public override async Task DisconnectAsync()
         {
             if (_link is not { } link) return;
+            if (!link.TryClose(out var wasOpen))
+            {
+                await link.Closed;
+                return;
+            }
             try { await link.Hub.StopAsync(); }
             finally
             {
                 await CloseInBackgroundAsync(link.Hub);
-                Forget(link);
+                try
+                {
+                    // Not left to the hub: it reports its end from a task of its own, which may come after this method.
+                    if (wasOpen && ReferenceEquals(link, _link) && link.TryEnd()) HandleClosed(null, wasAsked: true);
+                }
+                finally
+                {
+                    Forget(link);
+                    link.SetClosed();
+                }
             }
         }
 
@@ -143,6 +157,30 @@ namespace SharedMeta.Transport.SignalR
         {
             public readonly HubConnection Hub;
             public readonly IMetaHub Proxy;
+            private const int Starting = 0, Open = 1, Closing = 2;
+            private int _stage = Starting;
+            private int _ended;
+            private readonly TaskCompletionSource<bool> _closed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            /// <summary>The game asked for the end, and <see cref="DisconnectAsync"/> reports it.</summary>
+            public bool IsClosing => Volatile.Read(ref _stage) == Closing;
+
+            /// <summary>False when the game asked for the end before the connection was open.</summary>
+            public bool TryOpen() => Interlocked.CompareExchange(ref _stage, Open, Starting) == Starting;
+
+            /// <summary>True for the one caller that closes the connection; the others wait for <see cref="Closed"/>.</summary>
+            public bool TryClose(out bool wasOpen)
+            {
+                var before = Interlocked.Exchange(ref _stage, Closing);
+                wasOpen = before == Open;
+                return before != Closing;
+            }
+
+            public Task Closed => _closed.Task;
+            public void SetClosed() => _closed.TrySetResult(true);
+
+            /// <summary>True for the one caller that reports the end.</summary>
+            public bool TryEnd() => Interlocked.Exchange(ref _ended, 1) == 0;
 
             public Link(HubConnection hub)
             {
@@ -157,11 +195,11 @@ namespace SharedMeta.Transport.SignalR
             catch (Exception ex) { MetaLog.Debug($"[SignalR] Closing the connection failed (ok): {ex.Message}"); }
         }
 
-        private void HandleClosed(Exception? exception)
+        private void HandleClosed(Exception? exception, bool wasAsked)
         {
-            var reason = exception != null
-                ? TransportDisconnectReason.NetworkError
-                : TransportDisconnectReason.ClientRequested;
+            var reason = wasAsked ? TransportDisconnectReason.ClientRequested
+                : exception != null ? TransportDisconnectReason.NetworkError
+                : TransportDisconnectReason.ServerDisconnect;
 
             if (exception != null)
                 MetaLog.Error($"[SignalR] Connection closed: {reason}", exception);

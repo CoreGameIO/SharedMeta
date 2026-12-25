@@ -43,13 +43,14 @@ namespace SharedMeta.Client
         /// <summary>
         /// Optional listener for client-side connection health (pending request timeouts).
         /// Notified when requests exceed <see cref="ConnectionHealthOptions"/> thresholds.
-        /// Default: null (no monitoring).
+        /// Default: null (nobody is told; unanswered calls are still sent again).
         /// </summary>
         public IConnectionHealthListener? ConnectionHealth { get; set; }
 
         /// <summary>
-        /// Timeout thresholds for client-side connection health monitoring.
-        /// Only used when <see cref="ConnectionHealth"/> is set. Default: 1s soft, 5s hard.
+        /// Timeout thresholds for client-side connection health monitoring, and how often calls
+        /// older than the soft one are sent again (<see cref="ConnectionHealthOptions.RetryIntervalMs"/>).
+        /// Applies with or without <see cref="ConnectionHealth"/>. Default: 1s soft, 5s hard.
         /// </summary>
         public ConnectionHealthOptions? ConnectionHealthOptions { get; set; }
 
@@ -265,8 +266,11 @@ namespace SharedMeta.Client
 
         /// <summary>
         /// 0.31.0+ Connection status changes (Connected / Reconnecting / Reconnected / Disconnected /
-        /// Failed) with an optional detail message. A passthrough of the dispatcher's event so callers
-        /// don't reach into <see cref="Dispatcher"/>. The framework keeps subscriptions alive across a
+        /// WaitingForNetwork / Failed) with an optional detail message. A passthrough of the dispatcher's
+        /// event so callers don't reach into <see cref="Dispatcher"/>. <c>Connected</c> comes with every
+        /// session, also with the ones opened by <see cref="ConnectAsync()"/> and
+        /// <see cref="RestartSessionAsync"/>, before they return. A handler can be called on the
+        /// transport's thread; an exception it throws is logged. The framework keeps subscriptions alive across a
         /// normal transport reconnect (the resolver's API clients survive and their state is refreshed
         /// in place), so you usually don't need to re-acquire anything; subscribe here to re-acquire
         /// services after a hard reset (supersede → <see cref="RestartSessionAsync"/>, or a lost
@@ -347,16 +351,21 @@ namespace SharedMeta.Client
             };
             if (options.ConnectionHealthOptions != null)
                 _dispatcher.ConnectionHealthOptions = options.ConnectionHealthOptions;
-            _dispatcher.OnSessionSuperseded += reason => OnSessionSuperseded?.Invoke(reason);
-            _dispatcher.OnConnectionStatusChanged += (status, detail) => OnConnectionStatusChanged?.Invoke(status, detail);
             if (Metrics != null)
             {
-                _dispatcher.OnConnectionStatusChanged += (status, _) => Metrics.OnConnectionStatus(status);
+                _dispatcher.OnConnectionStatusChanged += (status, _) => { if (!IsUndoingConnect(status)) Metrics.OnConnectionStatus(status); };
+                // Raised instead of a status.
+                _dispatcher.OnSessionSuperseded += _ => Metrics.OnConnectionStatus(SharedMeta.Core.Transport.ConnectionStatus.Disconnected);
                 _dispatcher.BroadcastQueueDelayObserver = Metrics.OnBroadcastQueueDelay;
             }
+#if SHAREDMETA_CLIENT_TELEMETRY
+            _dispatcher.OnConnectionStatusChanged += (status, _) => { if (!IsUndoingConnect(status)) CountTransition(SharedMeta.Client.Telemetry.ConnectionTransitions.NameOf(status)); };
+            _dispatcher.OnSessionSuperseded += _ => CountTransition("disconnected");
+#endif
             _dispatcher.SnapshotPreparer = verdicts => _resolver!.PrepareSubscriptionVerdictsAsync(verdicts);
             _dispatcher.ExecutedConfigsPrefetch = (op, stateTypeName) => _resolver?.PrefetchExecutedConfigs(op, stateTypeName);
             _dispatcher.DropConnectionsHandler = () => _resolver?.ClearAllConnections();
+            _dispatcher.FindConnectionToDrop = key => _resolver?.FindConnectionToDrop(key.EntityId, key.StateTypeName);
             _dispatcher.ImmediateMode = options.ImmediateMode;
             _dispatcher.OfflineOptions = options.Offline;
             _dispatcher.Serializer = Serializer;
@@ -393,6 +402,13 @@ namespace SharedMeta.Client
                     }
                 };
             }
+
+            // The game is told last: a handler that changes the connection reports the next status from
+            // within this one, and the metrics and the log would get the two in the wrong order.
+            _dispatcher.OnSessionSuperseded += reason
+                => ClientDispatcher.NotifyEach(OnSessionSuperseded, h => h(reason), nameof(OnSessionSuperseded));
+            _dispatcher.OnConnectionStatusChanged += (status, detail)
+                => ClientDispatcher.NotifyEach(OnConnectionStatusChanged, h => h(status, detail), nameof(OnConnectionStatusChanged));
 
             _resolver = new MetaServiceResolver(
                 async (entityId, stateTypeName) =>
@@ -490,9 +506,14 @@ namespace SharedMeta.Client
         private async Task ConnectAsync(ConnectAttempt attempt, CancellationToken cancellationToken)
         {
             await WaitForAbandonedConnectAsync(cancellationToken);
+            await RetryWithNewCredentialsAsync(() => ConnectCoreAsync(attempt, cancellationToken), cancellationToken);
+        }
+
+        private async Task RetryWithNewCredentialsAsync(Func<Task> connect, CancellationToken cancellationToken)
+        {
             try
             {
-                await ConnectCoreAsync(attempt, cancellationToken);
+                await connect();
             }
             catch (OperationCanceledException)
             {
@@ -514,7 +535,7 @@ namespace SharedMeta.Client
                 // credentials (SignalR reads the token at the handshake), then retry the session connect.
                 try { await Connection.DisconnectAsync(); } catch { /* best effort */ }
                 cancellationToken.ThrowIfCancellationRequested();
-                await ConnectCoreAsync(attempt, cancellationToken);
+                await connect();
             }
         }
 
@@ -622,13 +643,45 @@ namespace SharedMeta.Client
 
         private ClientBuild CurrentBuild => _dispatcher.BuildOf(ClientAppVersion);
 
+#if SHAREDMETA_CLIENT_TELEMETRY
+        private readonly SharedMeta.Client.Telemetry.ConnectionTransitions _transitions = new();
+
+        private void CountTransition(string to)
+        {
+            if (_transitions.MoveTo(to, out var from))
+                SharedMeta.Client.Telemetry.SharedMetaClientMeters.ConnectionStateTransition.Add(1,
+                    new KeyValuePair<string, object?>("from", from),
+                    new KeyValuePair<string, object?>("to", to));
+        }
+#endif
+
+        // Connects without a session yet. One that fails half way closes the connection it opened: it is
+        // counted as a failed connect, not as a lost connection as well.
+        private int _connectsRunning;
+        private bool IsUndoingConnect(SharedMeta.Core.Transport.ConnectionStatus status)
+            => status == SharedMeta.Core.Transport.ConnectionStatus.Disconnected && Volatile.Read(ref _connectsRunning) > 0;
+
         private async Task ConnectNewSessionAsync(ConnectAttempt attempt, CancellationToken cancellationToken)
         {
-            bool wasWaitingForNetwork = _dispatcher.IsWaitingForNetwork;
+            Interlocked.Increment(ref _connectsRunning);
+            bool opening = true;
+            void Opened()
+            {
+                if (!opening) return;
+                opening = false;
+                Interlocked.Decrement(ref _connectsRunning);
+            }
+            try { await OpenNewSessionAsync(attempt, Opened, cancellationToken); }
+            finally { Opened(); }
+            // The game may lose the connection while it is being told: that one is a lost connection.
+            if (_dispatcher.IsSessionConnected)
+                _dispatcher.ReportRecovered("Connected");
+        }
+
+        private async Task OpenNewSessionAsync(ConnectAttempt attempt, Action opened, CancellationToken cancellationToken)
+        {
 #if SHAREDMETA_CLIENT_TELEMETRY
-            SharedMeta.Client.Telemetry.SharedMetaClientMeters.ConnectionStateTransition.Add(1,
-                new KeyValuePair<string, object?>("from", "disconnected"),
-                new KeyValuePair<string, object?>("to", "connecting"));
+            CountTransition("connecting");
             using var __connActivity = SharedMeta.Client.Telemetry.SharedMetaClientActivities.Source.StartActivity(
                 SharedMeta.Client.Telemetry.SharedMetaClientActivities.SpanClientConnect);
 #endif
@@ -673,27 +726,28 @@ namespace SharedMeta.Client
                 if (!sessionResult.Success)
                     throw new MetaSessionConnectException(sessionResult.FailureReason, sessionResult.Error);
 
+                opened();
                 if (pendingRecovery != null)
                     await _dispatcher.CompleteOnlineBootWalDrainAsync(pendingRecovery);
-                if (wasWaitingForNetwork && _dispatcher.IsSessionConnected)
-                    _dispatcher.ReportRecovered("Connected");
+                // Lost again while the saved calls were sent: reported as such, and the client may be
+                // waiting for the network.
+                if (!_dispatcher.IsSessionConnected) return;
 #if SHAREDMETA_CLIENT_TELEMETRY
-                SharedMeta.Client.Telemetry.SharedMetaClientMeters.ConnectionStateTransition.Add(1,
-                    new KeyValuePair<string, object?>("from", "connecting"),
-                    new KeyValuePair<string, object?>("to", "connected"));
+                CountTransition("connected");
 #endif
+                // Counts connecting → connected itself, so it goes before the status is reported.
                 Metrics?.OnColdConnect(true, ElapsedMs(connectStart));
             }
             catch
             {
                 if (!attempt.IsGivenUp && !_dispatcher.IsSessionConnected && !_dispatcher.IsWaitingForNetwork && Connection.IsConnected)
                 {
+                    Interlocked.Increment(ref _connectsRunning);
                     try { await Connection.DisconnectAsync(); } catch { /* best effort */ }
+                    finally { Interlocked.Decrement(ref _connectsRunning); }
                 }
 #if SHAREDMETA_CLIENT_TELEMETRY
-                SharedMeta.Client.Telemetry.SharedMetaClientMeters.ConnectionStateTransition.Add(1,
-                    new KeyValuePair<string, object?>("from", "connecting"),
-                    new KeyValuePair<string, object?>("to", "failed"));
+                CountTransition("failed");
 #endif
                 Metrics?.OnColdConnect(false, ElapsedMs(connectStart));
                 throw;
@@ -957,7 +1011,9 @@ namespace SharedMeta.Client
 
         /// <summary>
         /// Restart session after supersede. Clears all state, reconnects session.
-        /// After this, re-subscribe to entities as if connecting from scratch.
+        /// After this, re-subscribe to entities as if connecting from scratch. Fails as
+        /// <see cref="ConnectAsync()"/> does: with <see cref="MetaSessionConnectException"/> when the server
+        /// refuses the session, after one more attempt when it rejected the credentials.
         /// <para>
         /// Calls saved in <see cref="OfflineQueueOptions.Storage"/> and not yet confirmed are sent
         /// first, as on <see cref="ConnectAsync()"/> and with the same outcomes: the client can end in
@@ -967,6 +1023,7 @@ namespace SharedMeta.Client
         /// </summary>
         public async Task RestartSessionAsync()
         {
+            await WaitForAbandonedConnectAsync(CancellationToken.None);
             // The client may be opening a session by itself. Without its connection that ends soon.
             if (_dispatcher.IsRecovering) await DisconnectBestEffortAsync();
             using var turn = await BlockRecoveryAsync();
@@ -974,27 +1031,8 @@ namespace SharedMeta.Client
             _resolver.ClearAllConnections();
             _dispatcher.ResetForRestart();
 
-            if (!Connection.IsConnected)
-            {
-                await Connection.ConnectAsync();
-            }
-
-            _dispatcher.PlayerId = PlayerId;
-            await LoadSavedCallsAsync(CancellationToken.None);
-            var pendingRecovery = _dispatcher.GetPendingRecovery();
-            // Empty id + explicit StartNew. Passing a fresh Guid instead made the dispatcher's
-            // mode default pick Resume (any non-empty id resumes), and the server answers
-            // SessionUnknown for an id it has never issued — so this method could not succeed
-            // against a healthy server at all.
-            var sessionResult = await _dispatcher.ConnectSessionAsync(
-                Guid.Empty, 0, ClientAppVersion, SessionConnectMode.StartNew);
-
-            if (!sessionResult.Success)
-            {
-                throw new InvalidOperationException($"Failed to restart session: {sessionResult.Error}");
-            }
-            if (pendingRecovery != null)
-                await _dispatcher.CompleteOnlineBootWalDrainAsync(pendingRecovery);
+            await RetryWithNewCredentialsAsync(
+                () => ConnectNewSessionAsync(new ConnectAttempt(), CancellationToken.None), CancellationToken.None);
         }
 
         /// <summary>
@@ -1037,8 +1075,9 @@ namespace SharedMeta.Client
 
         /// <summary>
         /// Raised after an entity's connection was dropped and its API clients disposed — an
-        /// explicit disconnect, or the session restart that follows a supersede. Nothing
-        /// re-subscribes automatically, so this is where game code restores its entities.
+        /// explicit disconnect, a session restart, or an entity the server does not serve any more:
+        /// it refused to subscribe it again (access revoked), or could not load it ten times in a row.
+        /// Nothing re-subscribes automatically, so this is where game code restores its entities.
         /// Arguments are the entity id and the connection's state type.
         /// </summary>
         public event Action<string, Type>? ConnectionInvalidated

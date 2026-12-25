@@ -86,4 +86,31 @@ public class PatchDiagnosticsGenerationTests
         Assert.Contains(messages, m => m.Contains("Main") && m.Contains("Items"));
         Assert.Contains(messages, m => m.Contains("Pending") && m.Contains("Queue"));
     }
+
+    /// <summary>The generated property of a tracked field hands out the raw object.</summary>
+    [Fact]
+    public void MutableTrackedFields_AreReported()
+    {
+        const string types = """
+                [MessagePack.MessagePackObject] public partial class Item { [MessagePack.Key(0)] public int Id { get; set; } }
+                public struct Pouch { [MessagePack.Key(0)] public List<int> Coins; }
+            """;
+        const string members = """
+                [Tracked, MessagePack.Key(0)] private List<int> _bag = new();
+                [Tracked, MessagePack.Key(1)] private Item _best = new();
+                [Tracked, MessagePack.Key(2)] private int _gold;
+                [Tracked, MessagePack.Key(3)] private string _name = "";
+                [Tracked, MessagePack.Key(4)] private int? _level;
+                [Tracked, MessagePack.Key(5)] private byte[] _blob = new byte[0];
+                [Tracked, MessagePack.Key(6)] private Pouch? _pouch;
+            """;
+        var messages = RunShared(State(types, members, "ServerPatch")).GeneratorDiagnostics
+            .Where(d => d.Id == "SMPATCH003").Select(d => d.GetMessage()).ToList();
+
+        Assert.Equal(3, messages.Count);
+        Assert.Contains(messages, m => m.Contains("_pouch") && m.Contains("Coins"));
+        Assert.Contains(messages, m => m.Contains("_bag"));
+        Assert.Contains(messages, m => m.Contains("_best"));
+        Assert.DoesNotContain(RunShared(State(types, members, "Optimistic")).GeneratorDiagnostics, d => d.Id == "SMPATCH003");
+    }
 }

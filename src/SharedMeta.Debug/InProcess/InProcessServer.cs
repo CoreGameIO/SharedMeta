@@ -71,8 +71,8 @@ namespace SharedMeta.Debug.InProcess
             // Away from the caller's thread: a client's UI thread may be gone before the server is done.
             await Task.Run(async () =>
             {
-                await state.Handler.OnDisconnectedAsync();
-                state.Handler.Dispose();
+                try { await state.Handler.OnDisconnectedAsync(); }
+                finally { state.Handler.Dispose(); }
             });
         }
 
@@ -100,8 +100,7 @@ namespace SharedMeta.Debug.InProcess
                     return;
             }
 
-            state.Connection.SimulateDisconnect();
-            await OnClientDisconnectedAsync(connectionId);
+            await state.Connection.DropAsync();
         }
 
         /// <summary>
@@ -158,7 +157,8 @@ namespace SharedMeta.Debug.InProcess
         public double BroadcastLossProbability { get; set; }
 
         /// <summary>
-        /// Probability (0-1) that the connection will be "dropped" on each operation.
+        /// Probability (0-1) that the connection breaks, on each request of the client and each broadcast.
+        /// The client then sees a network error and the server the end of the connection.
         /// </summary>
         public double DisconnectProbability { get; set; }
 
@@ -172,7 +172,7 @@ namespace SharedMeta.Debug.InProcess
         /// </summary>
         public bool ShouldDropBroadcast()
         {
-            return BroadcastLossProbability > 0 && Random.NextDouble() < BroadcastLossProbability;
+            return Roll(BroadcastLossProbability);
         }
 
         /// <summary>
@@ -180,7 +180,15 @@ namespace SharedMeta.Debug.InProcess
         /// </summary>
         public bool ShouldDisconnect()
         {
-            return DisconnectProbability > 0 && Random.NextDouble() < DisconnectProbability;
+            return Roll(DisconnectProbability);
+        }
+
+        // Several clients share one server, and Random is not made for several threads.
+        private bool Roll(double probability)
+        {
+            if (probability <= 0) return false;
+            var random = Random;
+            lock (random) return random.NextDouble() < probability;
         }
     }
 }

@@ -25,6 +25,7 @@ using SharedMeta.Inspector.Nats;
 
 var builder = WebApplication.CreateBuilder(args);
 builder.Configuration.AddEnvironmentVariables("SHAREDMETA_INSPECTOR_");
+builder.Configuration.AddCommandLine(args);
 var config = builder.Configuration;
 
 // Environment variable names cannot carry '-': every key is also read with '_'.

@@ -280,6 +280,15 @@ public class OfflineJournalTests
         Assert.Equal(4, _storage.Entries.Single().CallCounter);
     }
 
+    /// <summary>The player has made no offline call, and the progress saved for them is still that of the lost session.</summary>
+    [Fact]
+    public void SessionTakenOver_CheckpointsAreDeleted_WithoutASavedCall()
+    {
+        _journal.SaveCheckpoint(new OfflineEntityCheckpoint { EntityId = "e1", StateTypeName = "S" });
+        Assert.Empty(_journal.DeleteAll());
+        Assert.Contains("delete checkpoints", _storage.Log);
+    }
+
     [Fact]
     public void Closed_WritesNothing()
     {
@@ -369,7 +378,7 @@ public class OfflineJournalTests
         public List<OfflineEntityCheckpoint> LoadAllCheckpoints(string playerId) => new();
         public void SaveCheckpoint(string playerId, OfflineEntityCheckpoint checkpoint) { OnSaveCheckpoint?.Invoke(); Write("checkpoint"); }
         public void DeleteCheckpoint(string playerId, string entityId, string stateTypeName) { }
-        public void DeleteAllCheckpoints(string playerId) { }
+        public void DeleteAllCheckpoints(string playerId) => Log.Add("delete checkpoints");
         public void Dispose() { }
     }
 }

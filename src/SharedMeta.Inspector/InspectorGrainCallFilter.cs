@@ -77,7 +77,7 @@ internal sealed class InspectorGrainCallFilter : IOutgoingGrainCallFilter
         var target = targetStateType != null ? MetaInspectorEvent.MakeEntityKey(targetStateType, targetEntityId) : targetEntityId;
 
         var methodLevel = rules.MethodLevel(call.MethodId);
-        var targetLevel = rules.Resolve(methodLevel, targetEntityId, call.CallerId);
+        var targetLevel = rules.Resolve(methodLevel, CallIdOf(call.TraceParent), targetEntityId, call.CallerId);
         var frameLevel = activeFrame != null && activeFrame.EntityKey == source ? activeFrame.Level : InspectorLevel.Off;
         var level = CaptureRules.Max(CaptureRules.Max(targetLevel, rules.EntityLevel(InspectorCallTap.EntityIdOf(source))), frameLevel);
         if (level == InspectorLevel.Off) return context.Invoke();
@@ -168,7 +168,7 @@ internal sealed class InspectorGrainCallFilter : IOutgoingGrainCallFilter
         if (entityId == null || broadcast == null) return context.Invoke();
 
         var rules = _runtime.Rules;
-        var level = rules.Resolve(rules.MethodLevel(broadcast.MethodId), entityId, player);
+        var level = rules.Resolve(rules.MethodLevel(broadcast.MethodId), CallIdOf(null), entityId, player);
         if (level == InspectorLevel.Off) return context.Invoke();
 
         var raw = new RawEvent
@@ -201,7 +201,7 @@ internal sealed class InspectorGrainCallFilter : IOutgoingGrainCallFilter
         var player = context.Request.GetArgument(0) as string;
         var entityId = context.TargetId.Key.ToString();
         var rules = _runtime.Rules;
-        var level = rules.Resolve(rules.AnyMethodLevel ? InspectorLevel.Ids : InspectorLevel.Off, entityId, player);
+        var level = rules.Resolve(rules.AnyMethodLevel ? InspectorLevel.Ids : InspectorLevel.Off, CallIdOf(null), entityId, player);
         if (level == InspectorLevel.Off) return context.Invoke();
         return RecordSubscriptionAsync(context, role, player, StateTypeOfReference(context.Grain), entityId);
     }
@@ -254,6 +254,11 @@ internal sealed class InspectorGrainCallFilter : IOutgoingGrainCallFilter
     }
 
     // ── helpers ────────────────────────────────────────────────────────────────
+
+    // The id StampCausality gives the event.
+    private static string? CallIdOf(string? traceParent)
+        => MetaCallContext.Current is { Trace.IsValid: true } current ? current.CallId
+            : MetaTraceContext.TryParse(traceParent, out var trace) ? trace.TraceIdHex : null;
 
     /// <summary>
     /// The new hop's span is the sender's span: the target's hop names it as parent, which is the

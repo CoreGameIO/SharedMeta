@@ -298,13 +298,13 @@ function schedulePolling() {
 
 async function bootstrapAll() {
   try {
-    const [status, capture, schema, entities, sessions] = await Promise.all([
+    const [status, capture, schema, entities] = await Promise.all([
       mcp.status(),
       mcp.getCaptureConfig(),
       mcp.listMethods(),
       mcp.listEntities(null, 200),
-      mcp.listSessions(),
     ]);
+    const sessions = status.liveAccess ? await mcp.listSessions() : [];
     state.status = status;
     state.capture = capture;
     syncCaptureDraft(capture);
@@ -448,7 +448,7 @@ function updateStatusUi() {
   updateTtlDisplays();
 
   $('m-stored').textContent = s.storedEvents ?? 0;
-  $('m-sessions').textContent = s.openSessions ?? 0;
+  $('m-sessions').textContent = s.openSessions ?? '—';
   $('m-dropped').textContent = s.droppedEvents ?? 0;
 
   const invBadge = $('invoke-allowed-badge');
@@ -1208,9 +1208,11 @@ async function loadStream(silent = false) {
   };
   const gen = ++_reqGen.stream;
   try {
-    const res = await mcp.recentCalls(filter);
+    // Failures have a journal of their own, which ordinary events do not push out.
+    const { kind, errorsOnly, ...common } = filter;
+    const res = kind === 'call_failed' ? await mcp.listFailures(common) : await mcp.recentCalls(filter);
     if (gen !== _reqGen.stream) return;
-    state.streamEvents = res?.events || [];
+    state.streamEvents = res?.failures || res?.events || [];
     renderStreamTable();
   } catch (err) {
     if (gen === _reqGen.stream && !silent) toast(err.message, 'error');
@@ -1320,6 +1322,7 @@ function renderStreamDetail(ev) {
       <div class="kv-title">${escapeHtml(ev.kind)} · ${escapeHtml(ev.callKind || '')}</div>
       <div class="card-actions" style="margin:6px 0;">
         ${ev.callId ? `<button type="button" class="btn btn-xs btn-cyan" id="sd-call-tree">Open Call Tree</button>` : ''}
+        ${ev.callId && ev.kind === 'call_failed' ? `<button type="button" class="btn btn-xs btn-danger" id="sd-failure-chain">Failure Chain</button>` : ''}
         ${stateType && entityId ? `<button type="button" class="btn btn-xs btn-amber" id="sd-timeline">Open Entity Timeline</button>` : ''}
       </div>
       <div class="sd-quick-filters">
@@ -1338,6 +1341,16 @@ function renderStreamDetail(ev) {
   `;
   renderJsonTree(el.querySelector('#sd-json'), ev, { maxDepthExpand: 3 });
   el.querySelector('#sd-call-tree')?.addEventListener('click', () => openCallTree(ev.callId));
+  el.querySelector('#sd-failure-chain')?.addEventListener('click', async () => {
+    // Another event may be shown by the time the answer comes.
+    const host = el.querySelector('#sd-json');
+    try {
+      const chain = await mcp.getFailureChain(ev.callId);
+      if (host.isConnected) renderJsonTree(host, chain, { maxDepthExpand: 3 });
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
   el.querySelector('#sd-timeline')?.addEventListener('click', () => openEntityTimeline(stateType, entityId));
   el.querySelectorAll('[data-qf-field]').forEach(btn => {
     btn.addEventListener('click', () => {
@@ -1494,7 +1507,8 @@ async function loadEntities() {
 
 async function loadSessions() {
   try {
-    const res = await mcp.listSessions();
+    // A standalone inspector does not see sessions.
+    const res = state.status?.liveAccess ? await mcp.listSessions() : [];
     state.sessions = Array.isArray(res) ? res : [];
     renderEntitiesTables();
   } catch (err) {
@@ -1546,7 +1560,7 @@ function renderEntitiesTables() {
   const sessTbody = $('sess-tbody');
   if (sessTbody) {
     if (state.sessions.length === 0) {
-      sessTbody.innerHTML = `<tr><td colspan="5" class="muted-note">No open sessions on this host.</td></tr>`;
+      sessTbody.innerHTML = `<tr><td colspan="5" class="muted-note">${state.status?.liveAccess ? 'No open sessions on this host.' : 'Not available: a standalone inspector does not see sessions.'}</td></tr>`;
     } else {
       sessTbody.innerHTML = state.sessions.map(s => {
         const watched = state.capture?.watchedPlayers?.[s.playerId];
@@ -1961,6 +1975,7 @@ function syncCaptureDraft(capture) {
     level: capture?.level || 'Off',
     sampleRate: capture?.sampleRate ?? 1,
     broadcastPerSubscriber: Boolean(capture?.broadcastPerSubscriber),
+    failures: capture?.failures === 'ArgsResult' ? 'Args' : capture?.failures,
     methodLevels: { ...(capture?.methodLevels || {}) },
     globalTtlMinutes: state.captureDraft?.globalTtlMinutes ?? defaultTtl,
   };
@@ -2037,6 +2052,7 @@ function renderCaptureView({ updateForm = true } = {}) {
     $('cap-sample-rate').value = draft.sampleRate;
     $('cap-sample-val').textContent = `${Math.round(draft.sampleRate * 100)}%`;
     $('cap-broadcast-sub').checked = Boolean(draft.broadcastPerSubscriber);
+    $('cap-failures').value = draft.failures || 'Off';
 
     const saveBtn = $('cap-save-btn');
     if (saveBtn) saveBtn.textContent = state.captureDirty ? 'Apply Settings *' : 'Apply Settings';
@@ -2126,6 +2142,13 @@ $('cap-broadcast-sub').addEventListener('change', (e) => {
   if (saveBtn) saveBtn.textContent = 'Apply Settings *';
 });
 
+$('cap-failures').addEventListener('change', (e) => {
+  ensureCaptureDraft().failures = e.target.value;
+  state.captureDirty = true;
+  const saveBtn = $('cap-save-btn');
+  if (saveBtn) saveBtn.textContent = 'Apply Settings *';
+});
+
 $('cap-rule-add').addEventListener('click', () => {
   const pat = $('cap-rule-pattern').value.trim();
   const lvl = $('cap-rule-level').value;
@@ -2151,6 +2174,7 @@ $('cap-save-btn').addEventListener('click', async () => {
       methodLevels: draft.methodLevels,
       sampleRate: draft.sampleRate,
       broadcastPerSubscriber: draft.broadcastPerSubscriber,
+      failures: draft.failures,
       globalTtlMinutes: draft.level === 'Off' ? 0 : (draft.globalTtlMinutes ?? 15),
     });
     state.capture = updated;

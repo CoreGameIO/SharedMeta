@@ -244,6 +244,23 @@ public class InspectorMcpTests
         Assert.Equal(typeof(ForcePatchFixtureState).FullName, standalone.ResolveStateTypeName(nameof(ForcePatchFixtureState)));
     }
 
+    /// <summary>"No open sessions" from an inspector that cannot see them would be a wrong answer.</summary>
+    [Fact(Timeout = 60_000)]
+    public async Task StandaloneInspector_SaysWhatNeedsASilo()
+    {
+        await using var standalone = new InspectorRuntime();
+        var service = new InspectorService(standalone);
+        var tools = new InspectorTools(service);
+
+        Assert.Contains("silo", Assert.Throws<ModelContextProtocol.McpException>(() => tools.ListSessions()).Message);
+        Assert.Null(service.Status()["openSessions"]);
+        // Not "pass activate=true", which would not help here.
+        Assert.Contains("silo", (await Assert.ThrowsAsync<ModelContextProtocol.McpException>(
+            () => tools.GetEntityState(typeof(ForcePatchFixtureState).FullName!, "never-seen"))).Message);
+
+        Assert.NotNull(_fixture.Service.Status()["openSessions"]);
+    }
+
     // ── helpers ────────────────────────────────────────────────────────────────
 
     private static HttpRequestMessage InitializeRequest(string baseUrl)

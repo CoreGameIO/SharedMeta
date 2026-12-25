@@ -58,7 +58,7 @@ public sealed class InspectorService
             ["evictedEvents"] = _runtime.Store.Evicted,
             ["droppedEvents"] = _runtime.Dropped,
             ["queuedEvents"] = _runtime.Queued,
-            ["openSessions"] = _runtime.Sessions.Snapshot().Count,
+            ["openSessions"] = _runtime.GrainFactory == null ? null : _runtime.Sessions.Snapshot().Count,
             ["invokeAllowed"] = _runtime.Options.AllowInvoke,
             ["liveAccess"] = _runtime.GrainFactory != null,
             ["distribution"] = _runtime.Distribution ?? "none: events and capture settings of this process only",
@@ -92,6 +92,13 @@ public sealed class InspectorService
         events.Reverse(); // newest first
         return includePayloads ? events : events.Select(e => e.Summary()).ToList();
     }
+
+    /// <summary>Client sessions open on this server.</summary>
+    public IReadOnlyList<SessionTracker.SessionInfo> Sessions()
+        => _runtime.GrainFactory != null
+            ? _runtime.Sessions.Snapshot()
+            : throw new InvalidOperationException(
+                "Open sessions are known only to the inspector of a silo; this one is standalone and has events only. Use recent_calls with kind=session_started or session_ended.");
 
     // ── failures ───────────────────────────────────────────────────────────────
 
@@ -647,7 +654,14 @@ public sealed class InspectorService
         return (dot >= 0 ? type.Substring(dot + 1) : type) + ":" + key.Substring(colon + 1);
     }
 
-    private static string Escape(string s) => s.Replace("\"", "'").Replace("\n", " ");
+    // To Mermaid a '#' begins a comment or an entity code, and a ';' ends the statement.
+    private static string Escape(string s)
+    {
+        var sb = new StringBuilder(s.Length);
+        foreach (var c in s)
+            sb.Append(c switch { '"' => "'", '\n' or '\r' => " ", '#' => "#35;", ';' => "#59;", _ => c.ToString() });
+        return sb.ToString();
+    }
 
     /// <summary>
     /// Event fields in camelCase, nulls left out. Payloads keep the game's own member names and
@@ -671,10 +685,10 @@ public sealed class InspectorService
     /// </summary>
     public async Task<JsonObject> LiveStateAsync(string stateType, string entityId, string? path, bool activate)
     {
+        var grain = Grain(stateType, entityId);
         var key = EntityKey(stateType, entityId);
         if (!activate && !_runtime.WasSeen(key))
             throw new InvalidOperationException($"Entity {key} has not been seen by the inspector; pass activate=true to read it anyway (this activates the grain).");
-        var grain = Grain(stateType, entityId);
         var bytes = await grain.GetEntityStateAsync();
         var state = bytes == null ? null : _runtime.DecodeState(_runtime.ResolveStateTypeName(stateType), bytes);
         return new JsonObject
@@ -727,6 +741,7 @@ public sealed class InspectorService
             CallerId = callerId ?? "inspector",
             ServerTimeTicks = DateTime.UtcNow.Ticks,
             CallerClientVersion = callerClientVersion,
+            Options = string.IsNullOrEmpty(callerClientVersion) ? ServerCallOptions.None : ServerCallOptions.ExplicitVersion,
             TraceParent = trace.ToTraceParent(),
         };
 

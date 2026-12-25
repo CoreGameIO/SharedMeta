@@ -82,6 +82,10 @@ public class TestClusterFixture : IAsyncLifetime
     public IDisposable UseOfflineReplayWindow(TimeSpan window)
         => new OptionScope<EntityGrainOptions, TimeSpan>(SiloConfigurator.EntityOptions, o => o.OfflineReplayWindow, (o, v) => o.OfflineReplayWindow = v, window);
 
+    /// <summary>How long a new activation keeps a subscriber that was last active before, until disposed.</summary>
+    public IDisposable UseSubscriberTtl(TimeSpan ttl)
+        => new OptionScope<EntityGrainOptions, TimeSpan>(SiloConfigurator.EntityOptions, o => o.SubscriberTtl, (o, v) => o.SubscriberTtl = v, ttl);
+
     /// <summary>Marks kept by an entity until disposed.</summary>
     public IDisposable UseIdempotencyMaxCallers(int count)
         => new OptionScope<EntityGrainOptions, int>(SiloConfigurator.EntityOptions, o => o.IdempotencyMaxCallers, (o, v) => o.IdempotencyMaxCallers = v, count);
@@ -89,6 +93,27 @@ public class TestClusterFixture : IAsyncLifetime
     /// <summary>Stall limit of every session until disposed.</summary>
     public IDisposable UseMaxStallDuration(TimeSpan limit)
         => new OptionScope<SessionManagerOptions, TimeSpan>(SiloConfigurator.SessionOptions, o => o.MaxStallDuration, (o, v) => o.MaxStallDuration = v, limit);
+
+    /// <summary>Retires every client version below <paramref name="version"/>, until disposed.</summary>
+    public async Task<IAsyncDisposable> UseMinClientVersionAsync(string version)
+    {
+        var policy = GrainFactory.GetGrain<IVersionPolicyGrain>("global");
+        await policy.SetMinClientVersionAsync(version);
+        return new AsyncScope(() => policy.SetMinClientVersionAsync(null));
+    }
+
+    /// <summary>The client version the server counts as current, until disposed.</summary>
+    public IDisposable UseCurrentClientVersion(string version)
+    {
+        var resolver = TestServerConfiguration.ConfigVersionResolver;
+        var scope = new OptionScope<TestConfigVersionResolver, string>([resolver], r => r.CurrentClientVersion, (r, v) => r.CurrentClientVersion = v, version);
+        return scope;
+    }
+
+    private sealed class AsyncScope(Func<Task> end) : IAsyncDisposable
+    {
+        public async ValueTask DisposeAsync() => await end();
+    }
 
     private sealed class OptionScope<TOptions, TValue> : IDisposable
     {
@@ -260,6 +285,16 @@ public class TestClusterFixture : IAsyncLifetime
                         SharedMeta.Server.Core.Grains.EntitySubscriptionStorage.ProviderName,
                         (sp, _) => new LosableSubscriptionStorage(
                             sp.GetRequiredKeyedService<global::Orleans.Storage.IGrainStorage>("Default")));
+
+                    // The config registry behind IConfigAdminGrain.
+                    SharedMeta.Orleans.Config.ConfigVersioningExtensions.AddSharedMetaConfigVersioning(services);
+
+                    // Reads the bounds from the grain every time, so a test that raises the minimum
+                    // sees it at once.
+                    services.AddSingleton(sp => new ClientVersionPolicy(grainFactory: sp.GetRequiredService<IGrainFactory>())
+                    {
+                        RefreshInterval = TimeSpan.Zero,
+                    });
 
                     // Configure test meta services
                     services.ConfigureTestMeta();

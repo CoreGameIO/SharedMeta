@@ -3,6 +3,7 @@ using MemoryPack;
 using MessagePack;
 using Orleans;
 using Orleans.Runtime;
+using SharedMeta.Server.Core.Transport;
 
 namespace SharedMeta.Server.Core.Grains
 {
@@ -32,8 +33,10 @@ namespace SharedMeta.Server.Core.Grains
 
         public async Task SetMinClientVersionAsync(string? version)
         {
-            _state.State.MinClientVersion = version;
-            await _state.WriteStateAsync();
+            var next = ClientVersionBound.RequireMin(version);
+            var previous = _state.State.MinClientVersion;
+            _state.State.MinClientVersion = next;
+            await _state.WriteOrUndoAsync(this, () => _state.State.MinClientVersion = previous);
         }
 
         public Task<string?> GetMaxClientVersionAsync()
@@ -41,8 +44,10 @@ namespace SharedMeta.Server.Core.Grains
 
         public async Task SetMaxClientVersionAsync(string? version)
         {
-            _state.State.MaxClientVersion = version;
-            await _state.WriteStateAsync();
+            var next = ClientVersionBound.RequireMax(version);
+            var previous = _state.State.MaxClientVersion;
+            _state.State.MaxClientVersion = next;
+            await _state.WriteOrUndoAsync(this, () => _state.State.MaxClientVersion = previous);
         }
     }
 }

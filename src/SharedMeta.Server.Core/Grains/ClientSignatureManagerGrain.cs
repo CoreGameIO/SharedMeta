@@ -37,7 +37,7 @@ namespace SharedMeta.Server.Core.Grains
         {
             if (_state.State.KnownHashes.Add(signatureHash))
             {
-                await _state.WriteStateAsync();
+                await _state.WriteOrUndoAsync(this, () => _state.State.KnownHashes.Remove(signatureHash));
             }
         }
     }

@@ -259,7 +259,7 @@ namespace SharedMeta.Server.Core.Telemetry
     /// is success.
     /// <para>
     /// Outcome tag is set via <see cref="MarkResult"/> with one of
-    /// <c>success | needs_signature_registration | rejected | error</c>; defaults to
+    /// <c>success | success_rebind | rejected | error</c>; defaults to
     /// <c>rejected</c> so an early-return without an explicit mark surfaces as a rejected
     /// session.
     /// </para>
@@ -280,7 +280,7 @@ namespace SharedMeta.Server.Core.Telemetry
         public static SessionConnectMeasurement Start(Activity? activity)
             => new SessionConnectMeasurement(activity, Stopwatch.GetTimestamp());
 
-        /// <summary>Set the outcome tag — one of <c>success | needs_signature_registration | rejected | error</c>.</summary>
+        /// <summary>Set the outcome tag — one of <c>success | success_rebind | rejected | error</c>.</summary>
         public void MarkResult(string result) => _result = result;
 
         public void Dispose()
@@ -295,7 +295,7 @@ namespace SharedMeta.Server.Core.Telemetry
     }
 
     /// <summary>
-    /// Measurement wrapper for <c>EntityGrain.PersistIfNeededImpl</c> — duration histogram
+    /// Measurement wrapper for a write of an entity state — duration histogram
     /// keyed by state-type plus the span. No success/error split since write failures
     /// already escalate via the IPersistentState pipeline.
     /// </summary>

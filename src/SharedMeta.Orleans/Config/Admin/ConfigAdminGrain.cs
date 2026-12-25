@@ -27,6 +27,7 @@ namespace SharedMeta.Orleans.Config.Admin
     {
         private readonly IConfigRegistry _registry;
         private readonly IConfigCatalog _catalog;
+        private readonly IMetaSerializer _serializer;
         private readonly MetaTransportOptions? _transport;
         private readonly DefaultClientVersionService? _localVersionService;
         private readonly ILogger<ConfigAdminGrain> _logger;
@@ -34,12 +35,14 @@ namespace SharedMeta.Orleans.Config.Admin
         public ConfigAdminGrain(
             IConfigRegistry registry,
             IConfigCatalog catalog,
+            IMetaSerializer serializer,
             MetaTransportOptions? transport = null,
             DefaultClientVersionService? localVersionService = null,
             ILogger<ConfigAdminGrain>? logger = null)
         {
             _registry = registry;
             _catalog = catalog;
+            _serializer = serializer;
             _transport = transport;
             _localVersionService = localVersionService;
             _logger = logger ?? NullLogger<ConfigAdminGrain>.Instance;
@@ -94,8 +97,7 @@ namespace SharedMeta.Orleans.Config.Admin
         {
             if (bytes is null) throw new ArgumentNullException(nameof(bytes));
             var v = StrictVersion(version);
-            var canonical = v.ToString();
-            var op = new UploadHandler(_registry, GrainFactory, v, bytes, origin ?? "", publishedBy ?? "", notes, failOnDrift, _logger);
+            var op = new UploadHandler(_registry, GrainFactory, _serializer, v, bytes, origin ?? "", publishedBy ?? "", notes, failOnDrift, _logger);
             var found = await _catalog.TryDispatchAsync(name, op, CancellationToken.None);
             if (!found || op.Overview is null)
                 throw new InvalidOperationException($"Config '{name}' is not registered.");
@@ -230,6 +232,7 @@ namespace SharedMeta.Orleans.Config.Admin
         {
             private readonly IConfigRegistry _registry;
             private readonly IGrainFactory _grains;
+            private readonly IMetaSerializer _serializer;
             private readonly MetaConfigVersion _version;
             private readonly byte[] _bytes;
             private readonly string _origin;
@@ -240,20 +243,20 @@ namespace SharedMeta.Orleans.Config.Admin
 
             public ConfigOverview? Overview { get; private set; }
 
-            public UploadHandler(IConfigRegistry registry, IGrainFactory grains, MetaConfigVersion version, byte[] bytes,
+            public UploadHandler(IConfigRegistry registry, IGrainFactory grains, IMetaSerializer serializer, MetaConfigVersion version, byte[] bytes,
                 string origin, string publishedBy, string? notes, bool failOnDrift, ILogger logger)
             {
-                _registry = registry; _grains = grains; _version = version; _bytes = bytes;
+                _registry = registry; _grains = grains; _serializer = serializer; _version = version; _bytes = bytes;
                 _origin = origin; _publishedBy = publishedBy; _notes = notes; _failOnDrift = failOnDrift; _logger = logger;
             }
 
             public async Task HandleAsync<TConfig>(string fullName, string displayName, CancellationToken ct) where TConfig : class
             {
+                if (_serializer.FindProblem<TConfig>(_bytes) is { } problem)
+                    throw new ArgumentException($"{displayName} v{_version}: the uploaded bytes cannot be read as this config: {problem}");
                 var outcome = await _registry.PublishIfChangedAsync<TConfig>(_version, _bytes, _failOnDrift);
-                // Nothing was written: the audit row keeps who published these bytes and when.
-                if (outcome != ConfigPublishOutcome.Unchanged)
-                    await _grains.GetGrain<IConfigMetadataGrain>(fullName)
-                        .RecordPublishAsync(_version.ToString(), _bytes.Length, _origin, _publishedBy, _notes);
+                await _grains.GetGrain<IConfigMetadataGrain>(fullName)
+                    .RecordOutcomeAsync(outcome, _version, _bytes.Length, _origin, _publishedBy, _notes);
                 _logger.LogInformation(
                     "ConfigAdmin: upload {Name} v{Version} ({Bytes} B, origin={Origin}, by={By}) → {Outcome}",
                     fullName, _version, _bytes.Length, _origin, _publishedBy, outcome);

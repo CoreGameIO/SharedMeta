@@ -40,7 +40,7 @@ namespace SharedMeta.Client.Telemetry
         private long _windowStartUtcTicks;
         private long _windowStartTimestamp;
         private long _lastAttemptTimestamp;
-        private string _connectionState = "disconnected";
+        private readonly ConnectionTransitions _connection = new ConnectionTransitions();
         private long _reconnectStartTimestamp;
         private int _disposed;
 
@@ -130,15 +130,7 @@ namespace SharedMeta.Client.Telemetry
         /// <summary>Dispatcher status change (background reconnect, restart, loss).</summary>
         internal void OnConnectionStatus(ConnectionStatus status)
         {
-            string state = status switch
-            {
-                ConnectionStatus.Connected => "connected",
-                ConnectionStatus.Reconnecting => "reconnecting",
-                ConnectionStatus.Reconnected => "reconnected",
-                ConnectionStatus.Disconnected => "disconnected",
-                ConnectionStatus.WaitingForNetwork => "waiting_for_network",
-                _ => "failed",
-            };
+            string state = ConnectionTransitions.NameOf(status);
             lock (_connectionLock)
             {
                 // Recovery runs from the first Reconnecting to Connected or Failed, whatever comes
@@ -163,9 +155,8 @@ namespace SharedMeta.Client.Telemetry
 
         private void Transition(string to)
         {
-            if (_connectionState == to) return;
-            _transitions.Add(1, _connectionState, to);
-            _connectionState = to;
+            if (_connection.MoveTo(to, out var from))
+                _transitions.Add(1, from, to);
         }
 
         // ── Reporting ────────────────────────────────────────────────────────────
@@ -562,6 +553,29 @@ namespace SharedMeta.Client.Telemetry
         public void Add(long delta, string? tag0, string? tag1) => _metric.Add(delta, 2, tag0, tag1, null, null);
         public void Add(long delta, string? tag0, string? tag1, string? tag2) => _metric.Add(delta, 3, tag0, tag1, tag2, null);
         public void Add(long delta, string? tag0, string? tag1, string? tag2, string? tag3) => _metric.Add(delta, 4, tag0, tag1, tag2, tag3);
+    }
+
+    /// <summary>The connection state of one client, as metrics name it.</summary>
+    internal sealed class ConnectionTransitions
+    {
+        private string _state = "disconnected";
+
+        public static string NameOf(ConnectionStatus status) => status switch
+        {
+            ConnectionStatus.Connected => "connected",
+            ConnectionStatus.Reconnecting => "reconnecting",
+            ConnectionStatus.Reconnected => "reconnected",
+            ConnectionStatus.Disconnected => "disconnected",
+            ConnectionStatus.WaitingForNetwork => "waiting_for_network",
+            _ => "failed",
+        };
+
+        /// <summary>False when the state is already <paramref name="to"/>: nothing to count.</summary>
+        public bool MoveTo(string to, out string from)
+        {
+            from = System.Threading.Interlocked.Exchange(ref _state, to);
+            return from != to;
+        }
     }
 
     /// <summary>Hands every finished call to two observers; one failing does not stop the other.</summary>

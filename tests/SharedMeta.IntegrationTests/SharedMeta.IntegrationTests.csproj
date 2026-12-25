@@ -35,6 +35,9 @@
     <ProjectReference Include="..\..\src\SharedMeta.Inspector.Nats\SharedMeta.Inspector.Nats.csproj" />
     <!-- Auth -->
     <ProjectReference Include="..\..\src\SharedMeta.Auth\SharedMeta.Auth.csproj" />
+    <ProjectReference Include="..\..\src\SharedMeta.Auth.Apple\SharedMeta.Auth.Apple.csproj" />
+    <ProjectReference Include="..\..\src\SharedMeta.Auth.Google\SharedMeta.Auth.Google.csproj" />
+    <ProjectReference Include="..\..\src\SharedMeta.Auth.Steam\SharedMeta.Auth.Steam.csproj" />
     <!-- 0.21.0 versioned config subsystem — grain-backed registry + observer provider -->
     <ProjectReference Include="..\..\src\SharedMeta.Orleans\SharedMeta.Orleans.csproj" />
     <!-- HTTP polling transport. Its connection id is client-chosen and travels in a plain

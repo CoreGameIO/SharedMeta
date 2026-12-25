@@ -8,9 +8,19 @@ using Xunit.Abstractions;
 
 namespace SharedMeta.IntegrationTests;
 
+/// <summary>Runs only when asked for: the numbers mean nothing next to other tests.</summary>
+public sealed class BenchmarkFactAttribute : FactAttribute
+{
+    public BenchmarkFactAttribute()
+    {
+        if (Environment.GetEnvironmentVariable("SHAREDMETA_BENCHMARKS") != "1")
+            Skip = "Benchmark. Set SHAREDMETA_BENCHMARKS=1 to run it.";
+    }
+}
+
 /// <summary>
 /// Allocation-focused load benchmarks. Run with:
-///   dotnet test --filter "FullyQualifiedName~AllocationBenchmarks" --logger:"console;verbosity=detailed"
+///   SHAREDMETA_BENCHMARKS=1 dotnet test -c Release --filter "FullyQualifiedName~AllocationBenchmarks" --logger:"console;verbosity=detailed"
 ///
 /// Uses in-process transport so the numbers reflect only server-side + client-dispatcher work
 /// (no socket / serializer-on-wire noise). Reported figures are the steady-state allocation
@@ -36,7 +46,7 @@ public class AllocationBenchmarks
         _output = output;
     }
 
-    [Fact(Skip = "Benchmark — run explicitly via --filter \"FullyQualifiedName~AllocationBenchmarks\"", Timeout = 120_000)]
+    [BenchmarkFact(Timeout = 120_000)]
     public async Task Rpc_Hot_Path()
     {
         const int warmupRpcs = 100;
@@ -62,7 +72,7 @@ public class AllocationBenchmarks
         ReportRate(stats, measuredRpcs, "RPC");
     }
 
-    [Fact(Skip = "Benchmark — run explicitly via --filter \"FullyQualifiedName~AllocationBenchmarks\"", Timeout = 180_000)]
+    [BenchmarkFact(Timeout = 180_000)]
     public async Task Broadcast_Fanout()
     {
         const int warmupRpcs = 50;
@@ -108,7 +118,7 @@ public class AllocationBenchmarks
         }
     }
 
-    [Fact(Skip = "Benchmark — run explicitly via --filter \"FullyQualifiedName~AllocationBenchmarks\"", Timeout = 120_000)]
+    [BenchmarkFact(Timeout = 120_000)]
     public async Task Resume_Reclaim()
     {
         const int warmupResumes = 5;

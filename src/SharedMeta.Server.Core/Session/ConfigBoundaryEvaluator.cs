@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using System.Linq;
 using SharedMeta.Core;
 using SharedMeta.Core.Transport;
 
@@ -48,6 +49,26 @@ namespace SharedMeta.Server.Core.Session
             IReadOnlyDictionary<string, MetaConfigVersion> clientCode,
             List<string>? triggeredRequirements = null)
         {
+            var result = ComputeAffectedServices(boundaries, methods, pinned, clientCode, out var triggered);
+            foreach (var b in triggered) triggeredRequirements?.Add(RequirementOf(b));
+            return result;
+        }
+
+        internal static string RequirementOf(ConfigBoundaryEntry boundary)
+            => $"{boundary.ConfigTypeFullName} >= {boundary.MinConfigVersion}";
+
+        /// <summary>For the server's log: the requirement with the developer's explanation.</summary>
+        internal static string Describe(IEnumerable<ConfigBoundaryEntry> boundaries)
+            => string.Join("; ", boundaries.Select(b => string.IsNullOrEmpty(b.Reason) ? RequirementOf(b) : $"{RequirementOf(b)} ({b.Reason})"));
+
+        internal static List<string> ComputeAffectedServices(
+            IReadOnlyList<ConfigBoundaryEntry> boundaries,
+            IReadOnlyList<ServerMethodEntry> methods,
+            IReadOnlyDictionary<string, MetaConfigVersion> pinned,
+            IReadOnlyDictionary<string, MetaConfigVersion> clientCode,
+            out List<ConfigBoundaryEntry> triggered)
+        {
+            triggered = new List<ConfigBoundaryEntry>();
             var result = new List<string>();
             if (boundaries == null || boundaries.Count == 0) return result;
 
@@ -75,7 +96,7 @@ namespace SharedMeta.Server.Core.Session
 
                 triggeredConfigs ??= new HashSet<string>(System.StringComparer.Ordinal);
                 triggeredConfigs.Add(b.ConfigTypeFullName);
-                triggeredRequirements?.Add($"{b.ConfigTypeFullName} >= {b.MinConfigVersion}");
+                triggered.Add(b);
             }
             if (triggeredConfigs == null) return result;
 

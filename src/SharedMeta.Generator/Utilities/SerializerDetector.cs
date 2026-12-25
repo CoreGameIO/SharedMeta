@@ -114,14 +114,5 @@ namespace SharedMeta.Generator.Utilities
 
             return DetectedSerializer.Generic;
         }
-
-        /// <summary>
-        /// Check if MemoryPack is available in the compilation.
-        /// </summary>
-        public static bool HasMemoryPack(Compilation compilation)
-        {
-            return compilation.ReferencedAssemblyNames
-                .Any(a => a.Name == MemoryPackAssemblyName);
-        }
     }
 }

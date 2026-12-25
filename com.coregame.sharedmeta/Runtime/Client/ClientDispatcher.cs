@@ -149,6 +149,29 @@ namespace SharedMeta.Client
         public event Action<ConnectionStatus, string?>? OnConnectionStatusChanged;
         public event Action<string>? OnSessionSuperseded;
 
+        // What the game was told last.
+        private ConnectionStatus? _lastStatus;
+
+        private void RaiseStatus(ConnectionStatus status, string? detail)
+        {
+            lock (_lock) _lastStatus = status;
+            NotifyEach(OnConnectionStatusChanged, h => h(status, detail), nameof(OnConnectionStatusChanged));
+        }
+
+        /// <summary>
+        /// Calls every handler of an event of the game. They run between the steps of a recovery, often on
+        /// the transport's thread: one that throws must not stop it, nor keep the others from hearing.
+        /// </summary>
+        internal static void NotifyEach<THandler>(THandler? handlers, Action<THandler> notify, string eventName) where THandler : Delegate
+        {
+            if (handlers == null) return;
+            foreach (var handler in handlers.GetInvocationList())
+            {
+                try { notify((THandler)handler); }
+                catch (Exception ex) { MetaLog.Error($"[ClientDispatcher] {eventName} handler threw: {ex.Message}", ex); }
+            }
+        }
+
         public IConnection Connection => _connection;
 
         /// <summary>Current session ID.</summary>
@@ -188,8 +211,40 @@ namespace SharedMeta.Client
         /// <see cref="ProcessPendingBroadcasts"/>; a reply to this client's own call is still
         /// delivered on arrival, together with the broadcasts sequenced before it, so awaiting a
         /// call never depends on the game loop.
+        /// <para>
+        /// Pending calls are then watched by a timer instead of <see cref="ProcessPendingBroadcasts"/>:
+        /// <see cref="IConnectionHealthListener"/> and <see cref="IOfflineSyncListener"/> are called on
+        /// a thread of the pool.
+        /// </para>
         /// </summary>
-        public bool ImmediateMode { get; set; }
+        public bool ImmediateMode
+        {
+            get => _immediateMode;
+            set
+            {
+                lock (_lock)
+                {
+                    _immediateMode = value;
+                    if (value && !_disposed) _healthTimer ??= StartHealthTimer(new WeakReference<ClientDispatcher>(this));
+                    else StopHealthTimerLocked();
+                }
+            }
+        }
+
+        private volatile bool _immediateMode;
+        private Timer? _healthTimer;
+        private int _checkingHealth;
+        private const int HealthTimerIntervalMs = 250;
+
+        // Holds no reference to the dispatcher: one that was forgotten without Dispose can be collected.
+        private static Timer StartHealthTimer(WeakReference<ClientDispatcher> dispatcher)
+            => new(_ => { if (dispatcher.TryGetTarget(out var d)) d.CheckConnectionHealth(); }, null, HealthTimerIntervalMs, HealthTimerIntervalMs);
+
+        private void StopHealthTimerLocked()
+        {
+            _healthTimer?.Dispose();
+            _healthTimer = null;
+        }
 
         /// <summary>
         /// Optional listener for server-side stall notifications. Set by <c>MetaClient</c>
@@ -853,20 +908,46 @@ namespace SharedMeta.Client
         public PlayerPermissions? Permissions { get; private set; }
 
         /// <summary>
-        /// Replaces the session's permission set. Ignores an update that is not newer, so two
+        /// Replaces the session's permission set. Ignores an update older than the current one, so two
         /// pushes racing cannot leave the older set in place.
         /// </summary>
         public void ApplyPermissions(PlayerPermissions? permissions)
         {
             if (permissions == null) return;
-            if (Permissions != null && permissions.Generation < Permissions.Generation) return;
-
-            Permissions = permissions;
-            PermissionsChanged?.Invoke(permissions);
+            lock (_lock)
+            {
+                // Without a session the known set is that of an earlier one, whose numbers do not
+                // compare with those of the one being opened.
+                if ((IsSessionConnected || _permissionsPushed) && permissions.Generation < Permissions?.Generation) return;
+                Permissions = permissions;
+                _permissionsPushed = true;
+            }
+            NotifyEach(PermissionsChanged, h => h(permissions), nameof(PermissionsChanged));
         }
 
-        /// <summary>Raised when the server pushed a new permission set — the signal to refresh gated UI.</summary>
+        // Whether the known set was pushed since the session last began to open.
+        private bool _permissionsPushed;
+
+        /// <summary>
+        /// Raised when the server pushed a new permission set, or a reconnect brought one with other
+        /// permissions — the signal to refresh gated UI.
+        /// </summary>
         public event Action<PlayerPermissions>? PermissionsChanged;
+
+        /// <summary>
+        /// Takes the set of the connect answer, which is authoritative for the session it opens: its
+        /// generation can be lower (another silo, restored state). Only a push received since the session
+        /// was asked for can be newer than the answer.
+        /// </summary>
+        /// <returns>Whether the player's permissions are others than before.</returns>
+        private bool TakePermissionsLocked(PlayerPermissions? answered)
+        {
+            var current = Permissions;
+            if (_permissionsPushed && current?.Generation > answered?.Generation) return false;
+            Permissions = answered;
+            return current != null && answered != null
+                && !new HashSet<string>(current.Names ?? Array.Empty<string>()).SetEquals(answered.Names ?? Array.Empty<string>());
+        }
 
         public void ApplyDeepDesyncVerdict(bool active)
         {
@@ -970,6 +1051,7 @@ namespace SharedMeta.Client
             {
                 if (_turn.IsRevoked) throw new InvalidOperationException(SessionLifecycle.TakenOverMeanwhile);
                 turn = _turn.Current;
+                _permissionsPushed = false;
                 opening = _session.BeginOpening(sessionId, isNew: effectiveMode == SessionConnectMode.StartNew, _connection.ConnectionId);
                 _lastAcknowledgedSequence = lastAcknowledgedSequence;
                 _clientAppVersion = clientAppVersion;
@@ -1028,14 +1110,6 @@ namespace SharedMeta.Client
                     if (_disposed) throw new ObjectDisposedException(nameof(ClientDispatcher));
                     _session.Refused();
                 }
-                // If session connect fails completely, fail all pending requests
-                if (result.IsNewSession)
-                {
-                    List<PendingRequest> refused;
-                    lock (_lock) refused = _calls.TakeSession();
-                    foreach (var pending in refused)
-                        pending.Fail(new InvalidOperationException($"Session connect failed: {result.Error}"));
-                }
                 return new SessionConnectResult
                 {
                     Success = false,
@@ -1044,15 +1118,10 @@ namespace SharedMeta.Client
                 };
             }
 
-            // Assigned rather than routed through ApplyPermissions: a reconnect can legitimately
-            // hand back a lower generation (different silo, restored state), and the connect answer
-            // is authoritative for the session it opens.
-            Permissions = result.Permissions;
-
             var annotated = await NegotiateSignatureAsync(result, signatureHash);
 
             List<PendingRequest>? orphaned = null;
-            bool cancelled, wasAllowed;
+            bool cancelled, wasAllowed, permissionsChanged = false;
             lock (_lock)
             {
                 if (_disposed) throw new ObjectDisposedException(nameof(ClientDispatcher));
@@ -1060,7 +1129,11 @@ namespace SharedMeta.Client
                 _session.EnsureUsable(opening, sessionEnds, _connection.IsConnected);
                 cancelled = cancellationToken.IsCancellationRequested;
                 wasAllowed = _offlineAllowed;
-                if (!cancelled) orphaned = CommitSessionLocked(result, sessionEnds, annotated);
+                if (!cancelled)
+                {
+                    orphaned = CommitSessionLocked(result, sessionEnds, annotated);
+                    permissionsChanged = TakePermissionsLocked(result.Permissions);
+                }
                 asked = asked.InEra(_copies.Era);
             }
 
@@ -1069,6 +1142,9 @@ namespace SharedMeta.Client
                 await LeaveUnwantedSessionAsync();
                 cancellationToken.ThrowIfCancellationRequested();
             }
+
+            if (permissionsChanged) NotifyEach(PermissionsChanged, h => h(result.Permissions!), nameof(PermissionsChanged));
+            EndReportedStall();
 
             // Said once per session, because both halves of the answer are only knowable here: the
             // server owns the verdict, the build owns the coverage, and either one alone looks like
@@ -1558,10 +1634,18 @@ namespace SharedMeta.Client
 
         /// <summary>
         /// Check pending request ages against timeout thresholds and notify listener on transitions.
-        /// Called from ProcessPendingBroadcasts (game-loop thread). Measures the calls under lock,
-        /// computes status and calls listener outside lock (same pattern as broadcast delivery).
+        /// Called from ProcessPendingBroadcasts (game-loop thread) and, in immediate mode, by a timer.
+        /// Measures the calls under lock, computes status and calls listener outside lock (same pattern
+        /// as broadcast delivery).
         /// </summary>
         private void CheckConnectionHealth()
+        {
+            if (Interlocked.Exchange(ref _checkingHealth, 1) == 1) return;
+            try { CheckConnectionHealthOnce(); }
+            finally { Volatile.Write(ref _checkingHealth, 0); }
+        }
+
+        private void CheckConnectionHealthOnce()
         {
             PendingCallAges ages;
             bool isWaitingForNetwork;
@@ -1570,6 +1654,7 @@ namespace SharedMeta.Client
 
             lock (_lock)
             {
+                if (_disposed) return;
                 ages = _calls.Ages(now);
                 isWaitingForNetwork = _networkWait != null;
                 sessionConnected = IsSessionConnected;
@@ -1605,7 +1690,11 @@ namespace SharedMeta.Client
                 {
                     _lastRetryTime = now;
                     List<long> ids;
-                    lock (_lock) { ids = _calls.InSession.Select(p => p.RequestId).ToList(); }
+                    lock (_lock)
+                    {
+                        if (_disposed) return;
+                        ids = _calls.InSession.Select(p => p.RequestId).ToList();
+                    }
                     if (ids.Count > 0)
                     {
                         LogDiag($"AUTO_RETRY {ages.Total} pending, oldest={ages.OldestMs}ms, ids=[{string.Join(",", ids)}]");
@@ -1620,13 +1709,18 @@ namespace SharedMeta.Client
             }
 
             // Notify connection health listener on status transitions
-            var listener = ConnectionHealthListener;
-            if (listener != null && newStatus != _lastHealthStatus)
+            bool statusChanged;
+            lock (_lock)
             {
+                if (_disposed) return;
+                statusChanged = newStatus != _lastHealthStatus;
                 _lastHealthStatus = newStatus;
+            }
+            if (statusChanged)
+            {
                 try
                 {
-                    listener.OnConnectionHealthChanged(newStatus, oldestHealthMs, healthCount);
+                    ConnectionHealthListener?.OnConnectionHealthChanged(newStatus, oldestHealthMs, healthCount);
                 }
                 catch (Exception ex)
                 {
@@ -1644,9 +1738,15 @@ namespace SharedMeta.Client
                     BlockingPendingCount = ages.Blocking,
                     IsWaitingForNetwork = isWaitingForNetwork,
                 };
-                if (!syncState.Equals(_lastOfflineSyncState))
+                bool syncChanged;
+                lock (_lock)
                 {
+                    if (_disposed) return;
+                    syncChanged = !syncState.Equals(_lastOfflineSyncState);
                     _lastOfflineSyncState = syncState;
+                }
+                if (syncChanged)
+                {
                     try
                     {
                         syncListener.OnOfflineSyncStateChanged(syncState);
@@ -1675,14 +1775,7 @@ namespace SharedMeta.Client
             if (notice.Permissions is { } permissions)
             {
                 LogDiag($"PERMISSIONS gen={permissions.Generation} count={permissions.Names?.Length ?? 0}");
-                try
-                {
-                    ApplyPermissions(permissions);
-                }
-                catch (Exception ex)
-                {
-                    MetaLog.Error($"[ClientDispatcher] PermissionsChanged handler threw: {ex.Message}", ex);
-                }
+                ApplyPermissions(permissions);
             }
 
             if (notice.SubscriptionLost is { } lost)
@@ -1692,17 +1785,31 @@ namespace SharedMeta.Client
             {
                 // Informational — client auto-retry already handles resending.
                 LogDiag($"STALL stage={stall.Stage} missing=#{stall.OldestMissingRequestId} stashed={stall.StashedCount} elapsed={stall.ElapsedMilliseconds}ms");
-                try
-                {
-                    if (stall.Stage == Core.Transport.StallStage.Recovered)
-                        SessionHealthListener?.OnSessionRecovered(stall);
-                    else
-                        SessionHealthListener?.OnSessionStalled(stall);
-                }
-                catch (Exception ex)
-                {
-                    MetaLog.Error($"[ClientDispatcher] SessionHealthListener threw: {ex.Message}", ex);
-                }
+                Volatile.Write(ref _reportedStall, stall.Stage == StallStage.Recovered ? null : stall);
+                ReportStall(stall);
+            }
+        }
+
+        // The last one the game was told of and that is not over yet.
+        private StallNotification? _reportedStall;
+
+        /// <summary>A stall ends with its session, or with the reconnect to it; the server says nothing then.</summary>
+        private void EndReportedStall()
+        {
+            if (Interlocked.Exchange(ref _reportedStall, null) is not { } stall) return;
+            ReportStall(new StallNotification { Stage = StallStage.Recovered, ElapsedMilliseconds = stall.ElapsedMilliseconds });
+        }
+
+        private void ReportStall(StallNotification stall)
+        {
+            try
+            {
+                if (stall.Stage == StallStage.Recovered) SessionHealthListener?.OnSessionRecovered(stall);
+                else SessionHealthListener?.OnSessionStalled(stall);
+            }
+            catch (Exception ex)
+            {
+                MetaLog.Error($"[ClientDispatcher] SessionHealthListener threw: {ex.Message}", ex);
             }
         }
 
@@ -2030,7 +2137,8 @@ namespace SharedMeta.Client
             {
                 if (!_broadcastHandlers.TryGetValue(op.EntityId, out var handlers))
                 {
-                    MetaLog.Warning($"[ClientDispatcher] No handlers for entityId={op.EntityId}, registered entities: {string.Join(", ", _broadcastHandlers.Keys)}");
+                    // Usual right after an unsubscribe: the server had sent it already.
+                    MetaLog.Debug($"[ClientDispatcher] Broadcast for entityId={op.EntityId}, which is not open here; dropped.");
                     return;
                 }
 
@@ -2097,8 +2205,11 @@ namespace SharedMeta.Client
                 }
             }
 
+            // Nothing brings the session back by itself.
+            if (!shouldWaitForNetwork) EndReportedStall();
+
             // Keep pending requests - they will be re-sent on reconnect
-            OnConnectionStatusChanged?.Invoke(ConnectionStatus.Disconnected, reason.ToString());
+            RaiseStatus(ConnectionStatus.Disconnected, reason.ToString());
 
             if (shouldWaitForNetwork)
             {
@@ -2116,7 +2227,7 @@ namespace SharedMeta.Client
             // or ClientRequested via DisconnectAsync — stay Disconnected only.
             if (transportGaveUp)
             {
-                OnConnectionStatusChanged?.Invoke(
+                RaiseStatus(
                     ConnectionStatus.Failed,
                     $"Transport reconnect exhausted ({reason})");
             }
@@ -2124,18 +2235,28 @@ namespace SharedMeta.Client
 
         private void EnterWaitingForNetwork(string? detail)
         {
-            CancellationToken probeToken;
+            CancellationToken probeToken = default;
+            bool begins;
             lock (_lock)
             {
-                if (_session.IsTakenOver || _disposed || _networkWait != null) return;
-                // Its API clients are gone, so the game can only open entities from their checkpoints.
-                if (_startingOver && !IsSessionConnected) _isColdOfflineMode = true;
-                _networkWait = new CancellationTokenSource();
-                probeToken = _networkWait.Token;
+                if (_session.IsTakenOver || _disposed) return;
+                begins = _networkWait == null;
+                // The wait goes on, but a connection lost during a probe was reported as a disconnect.
+                if (!begins && _lastStatus == ConnectionStatus.WaitingForNetwork) return;
+                if (begins)
+                {
+                    // Its API clients are gone, so the game can only open entities from their checkpoints.
+                    if (_startingOver && !IsSessionConnected) _isColdOfflineMode = true;
+                    _networkWait = new CancellationTokenSource();
+                    probeToken = _networkWait.Token;
+                }
+                // The transport and the probe report the same drop, each on its own thread.
+                _lastStatus = ConnectionStatus.WaitingForNetwork;
             }
 
             MetaLog.Info($"[ClientDispatcher] Entering WaitingForNetwork: {detail}");
-            OnConnectionStatusChanged?.Invoke(ConnectionStatus.WaitingForNetwork, detail);
+            RaiseStatus(ConnectionStatus.WaitingForNetwork, detail);
+            if (!begins) return;
 
             var intervalMs = OfflineOptions?.NetworkWaitProbeIntervalMs ?? 15_000;
             if (intervalMs > 0)
@@ -2276,7 +2397,7 @@ namespace SharedMeta.Client
                 _turn.NoteLostConnection();
                 if (_session.IsTakenOver) return; // nothing to connect again
             }
-            OnConnectionStatusChanged?.Invoke(ConnectionStatus.Reconnecting, null);
+            RaiseStatus(ConnectionStatus.Reconnecting, null);
         }
 
         private void HandleTransportReconnected()
@@ -2290,7 +2411,7 @@ namespace SharedMeta.Client
                 ExitWaitingForNetworkLocked();
                 if (_session.IsTakenOver) return;
             }
-            OnConnectionStatusChanged?.Invoke(ConnectionStatus.Reconnected, "Re-establishing session...");
+            RaiseStatus(ConnectionStatus.Reconnected, "Re-establishing session...");
             TriggerRecovery("transport-reconnected", RecoveryRequest.Dial);
         }
 
@@ -2354,7 +2475,7 @@ namespace SharedMeta.Client
                 if (!_session.EndedByServer() || _session.IsTakenOver || _disposed) return;
             }
             MetaLog.Info($"[ClientDispatcher] RequireSessionReconnect from server: {reason}");
-            OnConnectionStatusChanged?.Invoke(ConnectionStatus.Reconnecting, reason);
+            RaiseStatus(ConnectionStatus.Reconnecting, reason);
             TriggerRecovery("server-push", RecoveryRequest.Resume);
         }
 
@@ -2437,7 +2558,7 @@ namespace SharedMeta.Client
         {
             if (IsOver) return;
             IReadOnlyList<EntityKey>? owed;
-            lock (_lock) owed = _session.Id == Guid.Empty ? _session.Owed : null;
+            lock (_lock) owed = _session.Id == Guid.Empty ? NeededByNewSessionLocked() : null;
             if (owed != null)
             {
                 await RecoverViaReconnectAsync(owed);
@@ -2517,7 +2638,8 @@ namespace SharedMeta.Client
                 _reconnectFailure = failure;
                 _startingOver = false;
             }
-            OnConnectionStatusChanged?.Invoke(ConnectionStatus.Failed, detail);
+            EndReportedStall();
+            RaiseStatus(ConnectionStatus.Failed, detail);
         }
 
         // A Restart interrupted by the network is finished by what follows: a plain Resume, or a connect
@@ -2529,7 +2651,7 @@ namespace SharedMeta.Client
                 if (_startingOver) detail = "Session restarted";
                 _startingOver = false;
             }
-            OnConnectionStatusChanged?.Invoke(ConnectionStatus.Connected, detail);
+            RaiseStatus(ConnectionStatus.Connected, detail);
         }
 
         /// <summary>
@@ -2706,6 +2828,7 @@ namespace SharedMeta.Client
 
             foreach (var pending in toFail)
                 pending.Fail(new SessionLostException($"Session lost: {reason}"));
+            EndReportedStall();
         }
 
         // Against a server that recognises repeated calls; with any other none does.
@@ -2719,6 +2842,35 @@ namespace SharedMeta.Client
         /// </summary>
         public Action? DropConnectionsHandler { get; set; }
 
+        /// <summary>
+        /// Finds the game's connection to one entity. What it returns drops that connection, unless
+        /// another one has replaced it, and tells the game. Set by <c>MetaClient</c>.
+        /// </summary>
+        internal Func<EntityKey, Action?>? FindConnectionToDrop { get; set; }
+
+        // The server does not serve these any more, and no later session asks for them. Not told, the game
+        // would go on showing a state that never changes.
+        private async Task DropGivenUpAsync(IReadOnlyCollection<EntityKey> entities)
+        {
+            if (entities.Count == 0 || FindConnectionToDrop is not { } find) return;
+            try
+            {
+                if (!ImmediateMode) await new GameThreadAwaitable(_gameContext);
+                foreach (var key in entities)
+                {
+                    // Found first: a connection opened again by the game meanwhile is there only after
+                    // its entity is marked as open, so what is found now and not open was given up.
+                    if (find(key) is not { } drop) continue;
+                    lock (_lock) if (_disposed || _copies.IsOpen(key)) continue;
+                    drop();
+                }
+            }
+            catch (Exception ex)
+            {
+                MetaLog.Error($"[ClientDispatcher] Dropping {string.Join(", ", entities.Select(k => k.EntityId))} failed: {ex.Message}", ex);
+            }
+        }
+
         private async Task RestartAfterSessionLossAsync(string reason)
         {
             lock (_lock)
@@ -2727,7 +2879,7 @@ namespace SharedMeta.Client
                 _session.Owe(Array.Empty<EntityKey>());
                 ExitWaitingForNetworkLocked();
             }
-            OnConnectionStatusChanged?.Invoke(ConnectionStatus.Disconnected, "Session restart requested");
+            RaiseStatus(ConnectionStatus.Disconnected, "Session restart requested");
             try { await _connection.DisconnectAsync(); } catch { /* best effort */ }
 
             // What follows runs game code, and the transport's thread may have brought us here.
@@ -3486,6 +3638,7 @@ namespace SharedMeta.Client
                         lock (_lock) _copies.Forget(key);
                         fetched.Remove(key);
                         DropCallsToRefusedEntity(key, sub.Error ?? "Entity subscribe refused");
+                        _ = DropGivenUpAsync(new[] { key });
                         continue;
                     }
                     // Silo restart, Orleans timeout, storage error — or any refusal by a server
@@ -3507,15 +3660,6 @@ namespace SharedMeta.Client
         {
             if (entities.Count == 0) return false;
             lock (_lock) return _calls.InSession.Any(p => p.Wait == SendWait.Resubscribe && entities.Contains(p.Key));
-        }
-
-        // The server holds no subscription for these. Claimed on the next Resume they would fail the
-        // whole reclaim and send the session into recovery again.
-        private void DropSubscriptions(List<EntityKey> entities)
-        {
-            if (entities.Count == 0) return;
-            lock (_lock)
-                foreach (var key in entities) _copies.Forget(key);
         }
 
         private void ReloadLostSubscription(SubscriptionLostNotice lost)
@@ -3589,11 +3733,20 @@ namespace SharedMeta.Client
                             if (!_copies.NeedsReload(key)) continue;
                             attempts.TryGetValue(key, out var attempt);
                             attempts[key] = ++attempt;
-                            if (attempt >= LostSubscriptionReloadAttempts) givenUp.Add(key);
-                            else longestWait = Math.Max(longestWait, attempt);
+                            if (attempt < LostSubscriptionReloadAttempts)
+                            {
+                                longestWait = Math.Max(longestWait, attempt);
+                                continue;
+                            }
+                            // The server holds no subscription for it. Claimed on the next Resume it would
+                            // fail the whole reclaim and send the session into recovery again.
+                            _copies.Forget(key);
+                            givenUp.Add(key);
                         }
                     }
-                    DropSubscriptions(givenUp);
+                    if (givenUp.Count > 0)
+                        MetaLog.Error($"[ClientDispatcher] Giving up {string.Join(", ", givenUp.Select(k => k.EntityId))} after {LostSubscriptionReloadAttempts} attempts to reload; the game has to open it again");
+                    _ = DropGivenUpAsync(givenUp);
                     if (longestWait == 0) continue;
                     var delayMs = ConnectionHealthOptions.RetryIntervalMs > 0 ? ConnectionHealthOptions.RetryIntervalMs : 1000;
                     await Task.Delay(delayMs * Math.Min(longestWait, 5), token);
@@ -3655,7 +3808,8 @@ namespace SharedMeta.Client
             foreach (var pending in pendingToFail)
                 pending.Fail(new InvalidOperationException($"Session terminated: {reason}"));
 
-            if (!_disposed) OnSessionSuperseded?.Invoke(reason);
+            EndReportedStall();
+            if (!_disposed) NotifyEach(OnSessionSuperseded, h => h(reason), nameof(OnSessionSuperseded));
         }
 
         private RpcCallRequest? TryBuildRequestForSend(PendingRequest pending, out Guid sessionId)
@@ -3664,7 +3818,7 @@ namespace SharedMeta.Client
             lock (_lock)
             {
                 sessionId = _session.Id;
-                if (!_calls.CanSend(pending)) return null;
+                if (_disposed || !_calls.CanSend(pending)) return null;
                 _calls.MarkSent(pending);
                 ack = _lastAcknowledgedSequence;
                 if (ack > _lastSentAck)
@@ -3720,6 +3874,7 @@ namespace SharedMeta.Client
                         handlers.RemoveAt(i);
                         break;
                     }
+                    if (handlers.Count == 0) _broadcastHandlers.Remove(entityId);
                 }
             }
         }
@@ -3779,6 +3934,7 @@ namespace SharedMeta.Client
                 _lastOfflineSyncState = default;
             }
 
+            EndReportedStall();
             foreach (var pending in pendingToFail)
                 pending.Fail(new InvalidOperationException(reason));
         }
@@ -3856,7 +4012,7 @@ namespace SharedMeta.Client
             foreach (var entry in dropped)
                 NotifyWalEntryDropped(entry.EntityId, entry.MethodId, reason);
             if (wasWaiting)
-                OnConnectionStatusChanged?.Invoke(ConnectionStatus.Disconnected, reason);
+                RaiseStatus(ConnectionStatus.Disconnected, reason);
             return dropped.Count;
         }
 
@@ -3875,6 +4031,7 @@ namespace SharedMeta.Client
             {
                 // From here on calls are refused, so the journal has everything it will ever get.
                 _disposed = true;
+                StopHealthTimerLocked();
                 terminated = _session.IsTakenOver;
             }
             Journal.Close(keepFiles: !terminated);
@@ -3994,14 +4151,18 @@ namespace SharedMeta.Client
         }
 
         /// <summary>
-        /// The entities to subscribe once a new session is up, or null when no offline start, saved
-        /// call or interrupted recovery waits for one.
+        /// The entities to subscribe once a new session is up, or null when nothing waits for one: no
+        /// offline start, saved call or interrupted recovery, and no entity the game still has open.
         /// </summary>
         internal IReadOnlyList<EntityKey>? GetPendingRecovery()
         {
-            lock (_lock)
-                return _session.Owed?.ToList();
+            lock (_lock) return NeededByNewSessionLocked();
         }
+
+        // Nothing is owed after a recovery that the game declined or that failed for good, but the game
+        // keeps its API clients. Not subscribed, their calls would be refused and no broadcast would come.
+        private IReadOnlyList<EntityKey>? NeededByNewSessionLocked()
+            => _session.Owed?.ToList() ?? (_copies.Open.Count > 0 || _calls.Count > 0 ? _copies.Open.ToList() : null);
 
         /// <summary>
         /// Resumes the session lost with the network, queue included. The caller blocks other
@@ -4145,6 +4306,8 @@ namespace SharedMeta.Client
 
         private void DropCallsToRefusedEntity(EntityKey key, string reason)
         {
+            // Refused for good, it must not open offline either, least of all with the calls dropped here.
+            Journal.DeleteCheckpoint(key.EntityId, key.StateTypeName);
             List<PendingRequest> dropped;
             lock (_lock)
             {

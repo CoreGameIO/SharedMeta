@@ -9,8 +9,12 @@ namespace SharedMeta.Core.Diagnostics
         Superseded,
         StashOverflow,
         Stall,
+        /// <summary>HTTP polling: the client stopped asking.</summary>
         InactivityTimeout,
+        /// <summary>The server is shutting down.</summary>
         ServerClose,
+        /// <summary>For hosts that end sessions themselves. The framework refuses an unsupported version
+        /// before the session starts.</summary>
         VersionRejected,
         /// <summary>The session, or what it had to tell the client, was lost with a silo.</summary>
         Lost,
@@ -33,6 +37,7 @@ namespace SharedMeta.Core.Diagnostics
     {
         public const string Rejected            = "rejected";
         public const string PermissionDenied    = "permission_denied";
+        /// <summary>Reserved: the framework reports such a call as <see cref="ProviderError"/>.</summary>
         public const string NotSubscribed       = "not_subscribed";
         public const string SessionNotConnected = "session_not_connected";
         public const string SessionSuperseded   = "session_superseded";

@@ -145,7 +145,8 @@ namespace SharedMeta.Generator.Generators
             try
             {
                 var rootInfo = AnalyzeType(stateSymbol, subTypes, visited);
-                if (rootInfo == null || rootInfo.Fields.Count == 0) return null;
+                // An empty state still has a wrapper and an applier: the code of its services names them.
+                if (rootInfo == null || rootInfo.Fields.Count == 0 && (stateSymbol.IsAbstract || stateSymbol.IsGenericType)) return null;
 
                 result.RootType = rootInfo;
                 result.SubTypes = subTypes;
@@ -180,16 +181,8 @@ namespace SharedMeta.Generator.Generators
 
             foreach (var member in MembersWithBases(typeSymbol).OfType<IPropertySymbol>())
             {
-                if (member.DeclaredAccessibility != Accessibility.Public) continue;
-                if (member.IsStatic) continue;
-                if (member.GetMethod == null || member.SetMethod == null) continue;
-
-                var idAttr = FindIdAttribute(member);
-                if (idAttr == null) continue;
-                if (HasMemoryPackIgnore(member)) continue;
-
-                var rawValue = idAttr.ConstructorArguments[0].Value!;
-                var fieldId = rawValue is uint u ? (int)u : (int)rawValue;
+                if (!IsPatchedProperty(member)) continue;
+                var fieldId = OrdinalOf(member)!.Value;
                 var fieldInfo = AnalyzeField(member, fieldId, subTypes, visited);
                 info.Fields.Add(fieldInfo);
             }
@@ -197,19 +190,11 @@ namespace SharedMeta.Generator.Generators
             // Also check private fields with [Tracked] attribute — these have generated public properties
             foreach (var member in MembersWithBases(typeSymbol).OfType<IFieldSymbol>())
             {
-                if (member.IsStatic) continue;
-                if (member.DeclaredAccessibility != Accessibility.Private) continue;
-                if (!member.GetAttributes().Any(a =>
-                    a.AttributeClass?.Name == "TrackedAttribute" &&
-                    a.AttributeClass.ContainingNamespace.ToDisplayString() == "SharedMeta.Core"))
-                    continue;
-                if (!member.Name.StartsWith("_") || member.Name.Length < 2) continue;
+                if (!IsPatchedField(member)) continue;
+                var fieldId = OrdinalOf(member)!.Value;
 
-                var idAttr = FindIdAttribute(member);
-                if (idAttr == null) continue;
-
-                var rawValue = idAttr.ConstructorArguments[0].Value!;
-                var fieldId = rawValue is uint u2 ? (int)u2 : (int)rawValue;
+                if (SharedState(member.Type) is { } shared)
+                    ReportUntracked(member, $"its generated property hands out {shared} raw");
 
                 // Derive generated property name: _health → Health
                 var propName = char.ToUpperInvariant(member.Name[1]) + member.Name.Substring(2);
@@ -711,17 +696,32 @@ namespace SharedMeta.Generator.Generators
             return null;
         }
 
-        private static void ReportUntracked(IPropertySymbol prop, string why)
+        private static void ReportUntracked(ISymbol member, string why)
         {
             if (_ctx == null) return;
-            var location = prop.Locations.FirstOrDefault() ?? Location.None;
-            _ctx.Info.Diagnostics.Add(Diagnostic.Create(UntrackedInPlace, location, prop.ContainingType.Name, prop.Name, why));
+            var location = member.Locations.FirstOrDefault() ?? Location.None;
+            _ctx.Info.Diagnostics.Add(Diagnostic.Create(UntrackedInPlace, location, member.ContainingType.Name, member.Name, why));
+        }
+
+        // What code holding a value of this type could change in place, or null when a write needs an
+        // assignment.
+        private static string? SharedState(ITypeSymbol type)
+        {
+            if (type is IArrayTypeSymbol { ElementType.SpecialType: SpecialType.System_Byte }) return null;
+            if (IsMutableCollection(type)) return $"the collection '{type.ToDisplayString()}'";
+            if (type is not INamedTypeSymbol named || named.SpecialType == SpecialType.System_String) return null;
+            if (named.OriginalDefinition.SpecialType == SpecialType.System_Nullable_T) return SharedState(named.TypeArguments[0]);
+            if (named.IsValueType)
+                return SharedReferenceMember(named) is { } member
+                    ? $"struct '{named.ToDisplayString()}' with '{member}', a mutable reference that every copy shares,"
+                    : null;
+            return named.TypeKind is TypeKind.Class or TypeKind.Interface ? $"the object '{named.ToDisplayString()}'" : null;
         }
 
         /// <summary>
         /// Find a serialization ordinal attribute on a property.
         /// Checks (in order): Orleans [Id(n)], MessagePack [Key(n)], MemoryPack [MemoryPackOrder(n)].
-        /// All use the same int constructor pattern for the ordinal.
+        /// A MessagePack key that is a name is no ordinal: a patch addresses members by number.
         /// </summary>
         internal static AttributeData? FindIdAttribute(ISymbol symbol)
         {
@@ -729,6 +729,7 @@ namespace SharedMeta.Generator.Generators
             {
                 var name = attr.AttributeClass?.Name;
                 var ns = attr.AttributeClass?.ContainingNamespace.ToDisplayString();
+                if (attr.ConstructorArguments.Length == 0 || attr.ConstructorArguments[0].Value is not (int or uint)) continue;
 
                 // Orleans [Id(n)]
                 if (name == "IdAttribute" && ns == "Orleans")
@@ -744,6 +745,48 @@ namespace SharedMeta.Generator.Generators
             }
             return null;
         }
+
+        /// <summary>The number of a serialized member; null when it has none.</summary>
+        internal static int? OrdinalOf(ISymbol member) => FindIdAttribute(member)?.ConstructorArguments[0].Value switch
+        {
+            int i => i,
+            uint u => (int)u,
+            _ => null,
+        };
+
+        // Tells the projects that reference the state that its wrapper follows nothing.
+        private const string NoFieldsMarker = "__NoFields";
+
+        /// <summary>
+        /// Whether the state has a member a patch can address. For a state from another assembly its
+        /// wrapper is asked for, its private [Tracked] fields are not visible from here.
+        /// </summary>
+        internal static bool HasPatchedMembers(INamedTypeSymbol state, Compilation compilation)
+        {
+            if (MembersWithBases(state).Any(IsPatchedProperty) || MembersWithBases(state).Any(IsPatchedField)) return true;
+            var ns = state.ContainingNamespace is { IsGlobalNamespace: false } n ? n.ToDisplayString() + "." : "";
+            return compilation.GetTypeByMetadataName(ns + GeneratedName(state) + "PatchWrapper") is { } wrapper
+                   && wrapper.GetMembers(NoFieldsMarker).IsEmpty;
+        }
+
+        /// <summary>The type has data members, and none of them has a number.</summary>
+        internal static bool LacksOrdinals(INamedTypeSymbol type)
+        {
+            var data = MembersWithBases(type).Where(m => !m.IsStatic && !CanonicalHashGenerator.IsNotSerialized(m) && m
+                is IPropertySymbol { DeclaredAccessibility: Accessibility.Public, IsIndexer: false, GetMethod: not null, SetMethod: not null }
+                or IFieldSymbol { DeclaredAccessibility: Accessibility.Public, IsReadOnly: false, IsConst: false }).ToList();
+            return data.Count > 0 && data.All(m => OrdinalOf(m) == null);
+        }
+
+        private static bool IsPatchedProperty(ISymbol member)
+            => member is IPropertySymbol { DeclaredAccessibility: Accessibility.Public, IsStatic: false, GetMethod: not null, SetMethod: not null }
+               && OrdinalOf(member) != null && !HasMemoryPackIgnore(member);
+
+        private static bool IsPatchedField(ISymbol member)
+            => member is IFieldSymbol { DeclaredAccessibility: Accessibility.Private, IsStatic: false } field
+               && field.Name.Length > 1 && field.Name[0] == '_'
+               && OrdinalOf(member) != null
+               && field.GetAttributes().Any(a => a.AttributeClass?.ToDisplayString() == "SharedMeta.Core.TrackedAttribute");
 
         internal static bool HasMemoryPackIgnore(ISymbol prop)
         {
@@ -846,6 +889,7 @@ namespace SharedMeta.Generator.Generators
 
             sb.AppendLine("// <auto-generated/>");
             sb.AppendLine("#pragma warning disable CS8602 // Dereference of a possibly null reference");
+            sb.AppendLine("#pragma warning disable CS1522 // Empty switch block: a type without members");
             sb.AppendLine("#nullable enable");
             sb.AppendLine("using System;");
             sb.AppendLine("using System.Collections.Generic;");
@@ -941,6 +985,11 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine($"{indent}{{");
 
             // Fields
+            if (typeInfo.Fields.Count == 0)
+            {
+                sb.AppendLine($"{ii}[System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]");
+                sb.AppendLine($"{ii}public const bool {NoFieldsMarker} = true;");
+            }
             sb.AppendLine($"{ii}private readonly {stateType} _state;");
             sb.AppendLine($"{ii}private PatchNode? _node;");
             sb.AppendLine($"{ii}private readonly SharedMeta.Core.Patch.IPatchNodeOwner? _owner;");
@@ -1735,46 +1784,6 @@ namespace SharedMeta.Generator.Generators
             sb.AppendLine($"{ii}    __ResolveNode()?.AssignChild({field.FieldId}).MarkTerminal(_serializer.Pack(value));");
             sb.AppendLine($"{ii}    {fieldVar} = null;");
             sb.AppendLine($"{ii}}}");
-        }
-
-        private static bool HasAnyTrackedFields(PatchGenerationInfo info)
-        {
-            if (info.RootType.Fields.Any(f => f.IsTracked)) return true;
-            return info.SubTypes.Any(st => st.Fields.Any(f => f.IsTracked));
-        }
-
-        private static int GetStableHash(string s)
-        {
-            unchecked
-            {
-                int hash = (int)2166136261;
-                foreach (var c in s)
-                    hash = (hash ^ c) * 16777619;
-                return hash;
-            }
-        }
-
-        private static string GetChangeValueExpr(string typeFullName, string varExpr)
-        {
-            switch (typeFullName)
-            {
-                case "int":
-                case "System.Int32":
-                case "long":
-                case "System.Int64":
-                case "float":
-                case "System.Single":
-                case "double":
-                case "System.Double":
-                case "bool":
-                case "System.Boolean":
-                case "string":
-                case "System.String":
-                case "string?":
-                    return $"ChangeValue.From({varExpr})";
-                default:
-                    return $"ChangeValue.FromObject({varExpr})";
-            }
         }
 
         // ---- Applier Generation ----
