@@ -3,8 +3,8 @@
 > Single source of truth for architectural decisions, chosen technologies, and their rationale.
 > Maintained alongside the codebase. Check this document when evaluating consistency of new changes.
 
-**Current version:** 0.57.0  
-**Last updated:** 2026-12-25 (version history: 0.57.0; sections on 0.42–0.57 changes not yet written up)
+**Current version:** 0.57.1  
+**Last updated:** 2026-12-26 (version history: 0.57.1; sections on 0.42–0.57 changes not yet written up)
 
 ---
 

@@ -4144,14 +4144,14 @@ builder.Host.UseSerilog((ctx, config) => config
 
 ```xml
 <ItemGroup>
-  <PackageReference Include="CoreGame.SharedMeta.Core" Version="0.57.0" />
-  <PackageReference Include="CoreGame.SharedMeta.Client" Version="0.57.0" />
-  <PackageReference Include="CoreGame.SharedMeta.Serialization.MemoryPack" Version="0.57.0" />
-  <PackageReference Include="CoreGame.SharedMeta.Transport.SignalR.Client" Version="0.57.0" />
-  <PackageReference Include="CoreGame.SharedMeta.Generator" Version="0.57.0"
+  <PackageReference Include="CoreGame.SharedMeta.Core" Version="0.57.1" />
+  <PackageReference Include="CoreGame.SharedMeta.Client" Version="0.57.1" />
+  <PackageReference Include="CoreGame.SharedMeta.Serialization.MemoryPack" Version="0.57.1" />
+  <PackageReference Include="CoreGame.SharedMeta.Transport.SignalR.Client" Version="0.57.1" />
+  <PackageReference Include="CoreGame.SharedMeta.Generator" Version="0.57.1"
                     PrivateAssets="all" OutputItemType="analyzer" />
   <!-- Optional: MessagePack protocol for SignalR (better performance) -->
-  <!-- <PackageReference Include="CoreGame.SharedMeta.Transport.SignalR.MessagePack" Version="0.57.0" /> -->
+  <!-- <PackageReference Include="CoreGame.SharedMeta.Transport.SignalR.MessagePack" Version="0.57.1" /> -->
 </ItemGroup>
 ```
 

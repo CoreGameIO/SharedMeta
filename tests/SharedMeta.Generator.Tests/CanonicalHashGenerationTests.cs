@@ -125,4 +125,48 @@ public class CanonicalHashGenerationTests
         Assert.DoesNotContain(silenced.GeneratorDiagnostics, x => x.Id == "SMHASH001");
         Assert.Contains("AddCanonicalHash(ref h)", silenced.File("GenTest.HStateCanonicalHash.g.cs"));
     }
+
+    [Fact]
+    public void ArrayArgumentOfAnUnrelatedAttribute_DoesNotStopTheGenerator()
+    {
+        var result = RunShared(State("""
+                public class TagsAttribute : System.Attribute { public TagsAttribute(params string[] tags) { } }
+            """, """
+                [Tags("a", "b"), MessagePack.Key(0)] public int Value { get; set; }
+            """));
+
+        Assert.True(result.Errors.Count == 0, result.ErrorText);
+        Assert.DoesNotContain(result.GeneratorDiagnostics, x => x.Id == "CS8785");
+        Assert.Contains("Value", result.File("GenTest.HStateCanonicalHash.g.cs"));
+    }
+
+    [Fact]
+    public void StructFromAnotherAssembly_WithACompilerNullableArray_DoesNotStopTheGenerator()
+    {
+        // Stands in for the formatter MemoryPack nests in a type: mixed nullability in the generic base
+        // makes the compiler emit Nullable(byte[]) on it.
+        const string configs = """
+            #nullable enable
+            namespace Configs
+            {
+                public abstract class Formatter<T, TContext> { }
+                [MessagePack.MessagePackObject]
+                public partial struct Fp2
+                {
+                    [MessagePack.Key(0)] public int X;
+                    public sealed class Fp2Formatter : Formatter<string, string?> { }
+                }
+            }
+            """;
+        var result = RunMulti(new[] { configs }, consumerSource: State("", """
+                [MessagePack.Key(0)] public int Value { get; set; }
+                [MessagePack.Key(1)] public Configs.Fp2 Position { get; set; }
+            """));
+
+        Assert.Contains(
+            result.Output.GetTypeByMetadataName("Configs.Fp2+Fp2Formatter")!.GetAttributes(),
+            a => a.ConstructorArguments.Any(c => c.Kind == TypedConstantKind.Array));
+        Assert.DoesNotContain(result.GeneratorDiagnostics, x => x.Id == "CS8785");
+        Assert.True(result.Errors.Count == 0, result.ErrorText);
+    }
 }

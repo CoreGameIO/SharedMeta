@@ -6,28 +6,28 @@ Quick-start reference for projects using the SharedMeta framework.
 
 ### NuGet Packages
 
-Use one version for all `CoreGame.SharedMeta.*` packages (examples below show 0.57.0).
+Use one version for all `CoreGame.SharedMeta.*` packages (examples below show 0.57.1).
 
 Shared project (game logic):
 ```xml
-<PackageReference Include="CoreGame.SharedMeta.Core" Version="0.57.0" />
-<PackageReference Include="CoreGame.SharedMeta.Generator" Version="0.57.0" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
+<PackageReference Include="CoreGame.SharedMeta.Core" Version="0.57.1" />
+<PackageReference Include="CoreGame.SharedMeta.Generator" Version="0.57.1" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
 ```
 
 Server project:
 ```xml
-<PackageReference Include="CoreGame.SharedMeta.Server" Version="0.57.0" />
-<PackageReference Include="CoreGame.SharedMeta.Server.Core" Version="0.57.0" />
-<PackageReference Include="CoreGame.SharedMeta.Orleans" Version="0.57.0" />
-<PackageReference Include="CoreGame.SharedMeta.Transport.SignalR" Version="0.57.0" />
-<PackageReference Include="CoreGame.SharedMeta.Serialization.MemoryPack" Version="0.57.0" />
+<PackageReference Include="CoreGame.SharedMeta.Server" Version="0.57.1" />
+<PackageReference Include="CoreGame.SharedMeta.Server.Core" Version="0.57.1" />
+<PackageReference Include="CoreGame.SharedMeta.Orleans" Version="0.57.1" />
+<PackageReference Include="CoreGame.SharedMeta.Transport.SignalR" Version="0.57.1" />
+<PackageReference Include="CoreGame.SharedMeta.Serialization.MemoryPack" Version="0.57.1" />
 ```
 
 Client project (.NET console, Godot) — client-only transport packages, no ASP.NET Core / Orleans:
 ```xml
-<PackageReference Include="CoreGame.SharedMeta.Client" Version="0.57.0" />
-<PackageReference Include="CoreGame.SharedMeta.Transport.SignalR.Client" Version="0.57.0" />
-<PackageReference Include="CoreGame.SharedMeta.Serialization.MemoryPack" Version="0.57.0" />
+<PackageReference Include="CoreGame.SharedMeta.Client" Version="0.57.1" />
+<PackageReference Include="CoreGame.SharedMeta.Transport.SignalR.Client" Version="0.57.1" />
+<PackageReference Include="CoreGame.SharedMeta.Serialization.MemoryPack" Version="0.57.1" />
 ```
 
 ### Unity (UPM)

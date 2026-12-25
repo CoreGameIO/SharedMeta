@@ -729,18 +729,13 @@ namespace SharedMeta.Generator.Generators
             {
                 var name = attr.AttributeClass?.Name;
                 var ns = attr.AttributeClass?.ContainingNamespace.ToDisplayString();
-                if (attr.ConstructorArguments.Length == 0 || attr.ConstructorArguments[0].Value is not (int or uint)) continue;
+                var isOrdinal = name == "IdAttribute" && ns == "Orleans"
+                                || name == "KeyAttribute" && ns == "MessagePack"
+                                || name == "MemoryPackOrderAttribute" && ns == "MemoryPack";
 
-                // Orleans [Id(n)]
-                if (name == "IdAttribute" && ns == "Orleans")
-                    return attr;
-
-                // MessagePack [Key(n)]
-                if (name == "KeyAttribute" && ns == "MessagePack")
-                    return attr;
-
-                // MemoryPack [MemoryPackOrderAttribute(n)]
-                if (name == "MemoryPackOrderAttribute" && ns == "MemoryPack")
+                // The name goes first: TypedConstant.Value throws for an array argument, and the
+                // compiler itself puts such an attribute, Nullable(byte[]), on members read from metadata.
+                if (isOrdinal && attr.ConstructorArguments.Length > 0 && attr.ConstructorArguments[0].Value is int or uint)
                     return attr;
             }
             return null;

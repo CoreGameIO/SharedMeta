@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.57.1] - 2026-12-26
+
+Fixes a generator crash in 0.57.0. Only the generator changed.
+
+### Fixed
+
+- The generator stopped with CS8785 (`TypedConstant is an array`) and produced no code when a state, or a type in it, had a member with an array in an attribute argument. MemoryPack types from another assembly could cause it too.
+
 ## [0.57.0] - 2026-12-25
 
 An entity runs under the client version of its owner or its members, whoever calls it, so a release can migrate players gradually. Closes two security holes and fixes a large number of defects found in an audit of the codebase. Read Changed before you update. Rebuild Shared and Server projects.

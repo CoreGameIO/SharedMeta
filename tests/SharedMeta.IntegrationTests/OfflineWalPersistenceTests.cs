@@ -1796,10 +1796,13 @@ public class OfflineWalPersistenceTests : IDisposable
         await api.RecordProgressAsync(33);
         await client.SaveOfflineCheckpointsAsync();
         Assert.NotEmpty(storage.LoadAllCheckpoints(playerId));
+        // Comes last: the call is reported as lost before the checkpoints are deleted.
+        var ended = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        client.OnSessionSuperseded += _ => ended.TrySetResult();
         conn.ForceRpcSuperseded = true;
         conn.NetworkAvailable = true;
         _ = client.TryReconnectNowAsync();
-        await WaitUntilAsync(() => listener.Dropped.Count > 0);
+        await ended.Task;
         // It holds the call that was just reported as lost.
         Assert.Empty(storage.LoadAllCheckpoints(playerId));
 
