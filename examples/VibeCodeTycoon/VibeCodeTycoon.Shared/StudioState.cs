@@ -51,6 +51,14 @@ public partial class StudioState : ISharedState
     [MemoryPackOrder(26)] public long PausedAt { get; set; }
     /// <summary>Length of all the pauses that ended.</summary>
     [MemoryPackOrder(27)] public long PausedSec { get; set; }
+    /// <summary>The room the player is in, empty = none.</summary>
+    [MemoryPackOrder(28), SuppressDefaultInitialization] public string RoomCode { get; set; } = "";
+    /// <summary>
+    /// Countdowns and pauses of the race in the room. Each is kept with its beginning, which can be in the future:
+    /// the clock is then right for any moment, also for that of a call that arrives late.
+    /// </summary>
+    [MemoryPackOrder(29), SuppressDefaultInitialization] public List<Hold> Holds { get; set; } = new();
+    [MemoryPackOrder(30), SuppressDefaultInitialization] public List<RoomInvite> Invites { get; set; } = new();
 }
 
 /// <summary>
@@ -168,8 +176,14 @@ public partial class RaceState
     /// <summary>Strategy of this race, 0 = started before there were any.</summary>
     [MemoryPackOrder(11)] public int ApproachId { get; set; }
     [MemoryPackOrder(12)] public int TokensSpent { get; set; }
+    /// <summary>The room this race is run in, empty = against the rivals of the league.</summary>
+    [MemoryPackOrder(13), SuppressDefaultInitialization] public string RoomCode { get; set; } = "";
+    /// <summary><see cref="RoomState.RaceNumber"/>.</summary>
+    [MemoryPackOrder(14)] public int RoomRace { get; set; }
 
+    /// <summary>In a room the race goes on until the room gives the place, a moment after <see cref="EndedAt"/>.</summary>
     [MemoryPackIgnore] public bool IsRunning => Number > 0 && Place == 0;
+    [MemoryPackIgnore] public bool IsInRoom => RoomCode != "";
 }
 
 /// <summary>What <see cref="LogEntry.Arg"/> and <see cref="LogEntry.Arg2"/> mean is told for each kind.</summary>
@@ -211,6 +225,8 @@ public enum LogKind
     Break = 17,
     /// <summary>Desk. Not a decision either.</summary>
     Burnout = 18,
+    /// <summary>Only in a room.</summary>
+    GiveUp = 19,
 }
 
 /// <summary>One thing a studio did, with its speed before and after (<see cref="StudioRules.Pace"/>).</summary>
@@ -228,7 +244,7 @@ public partial class LogEntry
     [MemoryPackOrder(6)] public int PaceAfter { get; set; }
 }
 
-/// <summary>What a friend sees when visiting a studio.</summary>
+/// <summary>What a friend sees when visiting a studio, and the others in a room all the time.</summary>
 [MemoryPackable(GenerateType.VersionTolerant)]
 public partial class StudioView
 {
@@ -246,4 +262,9 @@ public partial class StudioView
     [MemoryPackOrder(10)] public bool Released { get; set; }
     [MemoryPackOrder(11)] public long SkillBuffUntil { get; set; }
     [MemoryPackOrder(12)] public bool IsPaused { get; set; }
+    /// <summary>Races against people, where help is not allowed.</summary>
+    [MemoryPackOrder(13)] public bool IsInRoomRace { get; set; }
+    [MemoryPackOrder(14), SuppressDefaultInitialization] public HeroState Hero { get; set; } = new();
+    [MemoryPackOrder(15)] public int ApproachId { get; set; }
+    [MemoryPackOrder(16)] public int TokensSpent { get; set; }
 }

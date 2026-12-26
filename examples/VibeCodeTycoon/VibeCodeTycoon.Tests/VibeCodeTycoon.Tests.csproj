@@ -9,6 +9,7 @@
 
   <ItemGroup>
     <PackageReference Include="Microsoft.NET.Test.Sdk" />
+    <PackageReference Include="Microsoft.Orleans.Server" />
     <PackageReference Include="xunit" />
     <PackageReference Include="xunit.runner.visualstudio">
       <PrivateAssets>all</PrivateAssets>
@@ -19,6 +20,11 @@
   <ItemGroup>
     <ProjectReference Include="..\..\..\src\SharedMeta.Client\SharedMeta.Client.csproj" />
     <ProjectReference Include="..\..\..\src\SharedMeta.Serialization.MemoryPack\SharedMeta.Serialization.MemoryPack.csproj" />
+    <!-- For the tests that need a server: ConfigureMeta() is generated here as in the server project. -->
+    <ProjectReference Include="..\..\..\src\SharedMeta.Generator\SharedMeta.Generator.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
+    <ProjectReference Include="..\..\..\src\SharedMeta.Server\SharedMeta.Server.csproj" />
+    <ProjectReference Include="..\..\..\src\SharedMeta.Orleans\SharedMeta.Orleans.csproj" />
+    <ProjectReference Include="..\..\..\src\SharedMeta.Debug\SharedMeta.Debug.csproj" />
     <ProjectReference Include="..\VibeCodeTycoon.Shared\VibeCodeTycoon.Shared.csproj" />
   </ItemGroup>
 

@@ -38,12 +38,13 @@ public abstract class GameComponent : ComponentBase
     protected int FatigueTier(int fatigue) => fatigue < C.Balance.BurnoutFrom / 2 ? 0 : fatigue < C.Balance.BurnoutFrom ? 1
         : fatigue < (C.Balance.BurnoutFrom + 100) / 2 ? 2 : 3;
 
-    protected static string TeamArt(Team t) => t.Rival is { } rival ? Art("rival-" + rival.Key) : "img/icon-192.png";
+    private static readonly string[] PersonArt = ["player-1", "player-2", "player-3"];
+    protected static string TeamArt(Team t) => t.Person != null ? Art(PersonArt[(t.Seat - 1) % PersonArt.Length]) : t.Rival is { } rival ? Art("rival-" + rival.Key) : "img/icon-192.png";
 
     /// <summary>The strategy of a race, null for a race from before there were strategies.</summary>
     protected ApproachDef? ApproachOf(StudioState studio) => C.Approach(studio.Race.ApproachId);
 
-    protected string TeamName(Team t) => t.Rival is { } rival ? L[rival.Name] : L.Ui("raceYou");
+    protected string TeamName(Team t) => t.Rival is { } rival ? L[rival.Name] : t.Person ?? L.Ui("raceYou");
     protected static string Clock(int seconds) => $"{seconds / 60}:{seconds % 60:00}";
     /// <summary>A minute of the race is an hour in the studio.</summary>
     protected string Hours(int seconds) => $"{seconds / 60} {L.Ui("unitHour")} {seconds % 60:00} {L.Ui("unitMin")}";

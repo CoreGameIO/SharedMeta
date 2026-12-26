@@ -7,6 +7,7 @@
         {
             <button class="chip-btn" data-league="@league.Id" aria-pressed="@(_league == league.Id ? "true" : "false")" @onclick="() => _league = league.Id">@league.Id · @L[league.Name]</button>
         }
+        <button class="chip-btn" data-league="@RaceResult.RoomLeague" aria-pressed="@(_league == RaceResult.RoomLeague ? "true" : "false")" @onclick="() => _league = RaceResult.RoomLeague"><Icon Name="friends" /> @L.Ui("roomBoard")</button>
         <button class="chip-btn" data-league="0" aria-pressed="@(_league == 0 ? "true" : "false")" @onclick="() => _league = 0">@L.Pick("Все лиги + соперники", "All leagues + rivals")</button>
     </div>
     <div class="team-chips" role="group" aria-label="@L.Ui("boardTitle")">
@@ -67,7 +68,7 @@
     private DateTime _askedAt;
     private bool _loading;
 
-    protected override void OnInitialized() => _league = Math.Max(1, State.Race.League);
+    protected override void OnInitialized() => _league = State.Race.IsInRoom ? RaceResult.RoomLeague : Math.Max(1, State.Race.League);
 
     private bool IsMine(RaceResult r) => r.RivalId == 0 && r.PlayerId == S.PlayerId;
 

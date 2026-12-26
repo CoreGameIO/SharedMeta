@@ -1,0 +1,114 @@
+@inherits GameComponent
+
+@if (!S.IsInRoom) return;
+
+@if (S.IsInRoomRace)
+{
+    @if (!S.IsOnline)
+    {
+        <div class="notice problem" data-notice="room-offline">
+            <Icon Name="plane" />
+            @L.Pick("Связи с комнатой нет, а гонка идёт. Играй дальше: всё отправится, как только появится сеть. Но места комната раздаёт в том порядке, в котором узнаёт о релизах.",
+                    "The room cannot hear you, but the race goes on. Keep playing: everything is sent once there is a network. The room gives the places in the order it hears of the releases, though.")
+        </div>
+    }
+    else if (S.Room is { } r && r.Racer(S.PlayerId) is { Place: 0 })
+    {
+        if (RoomRules.IsPauseAsked(r, C, S.ServerNow))
+        {
+            var left = Math.Max(0, r.PauseAskedAt + C.Rooms.PauseAnswerSec - S.ServerNow);
+            <div class="notice" data-vote="@(r.Agreed.Contains(S.PlayerId) ? "given" : "open")">
+                <Icon Name="pause" />
+                @if (r.Agreed.Contains(S.PlayerId))
+                {
+                    <span>@L.Ui("roomPauseWaiting") @left@L.Pick("с", "s")</span>
+                }
+                else
+                {
+                    <span><b>@string.Format(L.Ui("roomPauseAsked"), r.PauseAskedBy)</b> @left@L.Pick("с", "s")</span>
+                    <button class="btn small primary" data-action="agree-pause" @onclick="() => AnswerAsync(true)">@L.Ui("roomPauseAgree")</button>
+                    <button class="btn small" data-action="refuse-pause" @onclick="() => AnswerAsync(false)">@L.Ui("roomPauseRefuse")</button>
+                }
+            </div>
+        }
+        else if (S.ServerNow < r.PauseFrom)
+        {
+            <div class="notice" data-vote="agreed"><Icon Name="pause" /> <b>@string.Format(L.Ui("roomPauseSoon"), r.PauseFrom - S.ServerNow)</b></div>
+        }
+        else if (r.PauseRefusedBy != "" && S.ServerNow - r.PauseRefusedAt < 5)
+        {
+            <div class="notice problem" data-vote="refused"><Icon Name="pause" /> @r.PauseRefusedBy: @L.Ui("roomPauseRefused")</div>
+        }
+    }
+}
+else
+{
+    <section class="room card" data-room="@State.RoomCode">
+        <header>
+            <b><Icon Name="friends" /> @L.Ui("roomTitle")</b>
+            <span class="pill" title="@L.Ui("roomCodeLabel")"><b class="mono" data-room-code>@State.RoomCode.ToUpperInvariant()</b></span>
+            <button class="btn small" data-action="copy-link" @onclick="S.CopyRoomLinkAsync"><Icon Name="link" /> @L.Ui("roomCopyLink")</button>
+            <button class="btn small" data-action="invite" @onclick="OnInvite">@L.Ui("roomInvite")</button>
+            <button class="btn small room-leave" data-action="leave-room" disabled="@(!S.IsOnline)" @onclick="() => S.AskStudioAsync(api => api.LeaveRoomAsync())">@L.Ui("roomLeave")</button>
+        </header>
+        @if (!S.IsOnline)
+        {
+            <p class="notice problem"><Icon Name="plane" /> <b>@L.Ui("labelNeedsInternet")</b></p>
+        }
+        else if (S.Room is { } room && room.Member(S.PlayerId) is { } me)
+        {
+            var racing = RoomRules.IsRacing(room, S.ServerNow);
+            <ul class="seats">
+                @for (var i = 0; i < RoomRules.MaxPlayers; i++)
+                {
+                    var member = i < room.Members.Count ? room.Members[i] : null;
+                    <li class="@(member == null ? "free" : member.IsReady ? "ready" : "")" data-seat="@member?.PlayerId">
+                        @if (member == null)
+                        {
+                            <span class="muted">@L.Pick("Свободно", "Free seat")</span>
+                        }
+                        else
+                        {
+                            <b>@(member == me ? $"{member.PlayerId} ({L.Ui("raceYou")})" : member.PlayerId)</b>
+                            <ApproachTag L="L" Def="C.Approach(member.ApproachId)" />
+                            <small>@(RoomRules.IsAway(member, S.ServerNow) ? L.Ui("roomAway")
+                                    : racing && room.Racer(member.PlayerId) is { Place: 0 } ? L.Pick("Ещё в гонке", "Still racing")
+                                    : member.IsReady ? L.Ui("roomReady") : L.Ui("roomNotReady"))</small>
+                        }
+                    </li>
+                }
+            </ul>
+            <div class="row wrap">
+                @if (!me.IsReady && !racing)
+                {
+                    <div class="team-chips" role="group" aria-label="@L.Ui("strategyTitle")">
+                        @foreach (var a in C.Approaches)
+                        {
+                            <button class="chip-btn" data-approach="@a.Id" title="@L[a.Name]" aria-label="@L[a.Name]" aria-pressed="@(me.ApproachId == a.Id ? "true" : "false")" @onclick="() => S.AskRoomAsync(api => api.ChooseApproachAsync(a.Id))"><Icon Name="@a.Key" /></button>
+                        }
+                    </div>
+                }
+                <span class="room-status" data-room-status>@Status(room, me, racing)</span>
+                <button class="btn @(me.IsReady ? "" : "primary")" data-action="ready" disabled="@(racing || room.Members.Count < RoomRules.MinPlayers)" @onclick="() => S.AskRoomAsync(api => api.SetReadyAsync(!me.IsReady))">
+                    @L.Ui(me.IsReady ? "roomNotReady" : room.RaceNumber > 0 ? "roomRematch" : "roomReady")
+                </button>
+            </div>
+        }
+        else
+        {
+            <p class="muted">@L.Pick("Открываем дверь…", "Opening the door…")</p>
+        }
+    </section>
+}
+
+@code {
+    [Parameter] public EventCallback OnInvite { get; set; }
+
+    private Task AnswerAsync(bool agree) => S.AskRoomAsync(api => api.AnswerPauseAsync(agree));
+
+    private string Status(RoomState room, RoomMember me, bool racing)
+        => racing ? L.Ui("roomRacing")
+            : room.Members.Count < RoomRules.MinPlayers ? (room.IsPublic ? L.Pick("Ищем соперников. Можно пока играть соло.", "Looking for opponents. You can play solo meanwhile.") : L.Ui("roomWaiting"))
+            : room.StartsAt > 0 ? string.Format(L.Ui("roomStartsIn"), Math.Max(0, room.StartsAt - S.ServerNow))
+            : me.IsReady ? L.Ui("roomWaitingReady") : "";
+}

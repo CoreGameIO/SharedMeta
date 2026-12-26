@@ -7,24 +7,7 @@
         <p>@L.Ui("raceIntro")</p>
         <h3 class="dialog-part">@L.Ui("strategyTitle")</h3>
         <p class="muted">@L.Ui("strategyChoose")</p>
-        <div class="approaches" role="radiogroup" aria-label="@L.Ui("strategyTitle")">
-            @foreach (var a in C.Approaches)
-            {
-                <button class="approach" role="radio" data-approach="@a.Id" aria-checked="@(_approachId == a.Id ? "true" : "false")" @onclick="() => _approachId = a.Id">
-                    <img src="img/approach-@(a.Key).webp" alt="" />
-                    <b><Icon Name="@a.Key" /> @L[a.Name]</b>
-                    <span>@L[a.Desc]</span>
-                    <span><b>+</b> @L[a.Strength]</span>
-                    <span><b>−</b> @L[a.Weakness]</span>
-                    <span class="chips">
-                        @foreach (var (text, good) in ApproachText.Of(a, L, C))
-                        {
-                            <i class="chip @(good ? "" : "missing")">@text</i>
-                        }
-                    </span>
-                </button>
-            }
-        </div>
+        <ApproachPicker S="S" @bind-Value="_approachId" />
         <button class="btn primary wide start-race" data-action="start-race" @onclick="StartAsync">@L.Ui("raceStart"): @L[C.Approach(_approachId)!.Name]</button>
         <h3 class="dialog-part">@L.Ui("raceRivals")</h3>
         <div class="versus" data-race-start>
@@ -51,20 +34,28 @@ else if (S.Race is { } race)
 {
     var won = State.Race.Place == 1;
     var standings = race.Standings.ToList();
-    if (!won || State.ReleasedAt == 0)
+    if (race.League != null && (!won || State.ReleasedAt == 0))
     {
         // Given up: the rivals finish without the player.
         standings = standings.Where(t => !t.IsPlayer || State.ReleasedAt > 0).Concat(standings.Where(t => t.IsPlayer && State.ReleasedAt == 0)).ToList();
     }
     var first = standings[0];
-    var speaker = won ? standings.First(t => !t.IsPlayer) : first;
-    <Dialog Title="@($"{L.Ui("racePlace" + State.Race.Place)} · {L[race.League.Name]}")" Class="result" OnClose="OnClose">
+    // People speak for themselves.
+    var speaker = race.League == null ? null : won ? standings.First(t => !t.IsPlayer) : first;
+    <Dialog Title="@($"{L.Ui("racePlace" + State.Race.Place)} · {(race.League is { } league ? L[league.Name] : L.Ui("roomTitle"))}")" Class="result" OnClose="OnClose">
         <div class="verdict @(won ? "won" : "")" data-race-result="@State.Race.Place">
-            <img src="@(won ? "img/model-gigavibe-ultra.webp" : TeamArt(speaker))" alt="" />
+            <img src="@(won ? "img/model-gigavibe-ultra.webp" : TeamArt(first))" alt="" />
             <div>
-                <b>@L.Ui(won ? "raceWonBody" : "raceLostBody")</b>
-                <span>@TeamName(speaker): «@L[won ? speaker.Rival!.LoseLine : speaker.Rival!.WinLine]»</span>
-                <span class="stamp @(LeagueChange > 0 ? "mint" : LeagueChange < 0 ? "vermilion" : "")">@L.Ui(LeagueChange > 0 ? "raceLeagueUp" : LeagueChange < 0 ? "raceLeagueDown" : "raceLeagueSame")</span>
+                @if (speaker?.Rival is { } rival)
+                {
+                    <b>@L.Ui(won ? "raceWonBody" : "raceLostBody")</b>
+                    <span>@TeamName(speaker): «@L[won ? rival.LoseLine : rival.WinLine]»</span>
+                    <span class="stamp @(LeagueChange > 0 ? "mint" : LeagueChange < 0 ? "vermilion" : "")">@L.Ui(LeagueChange > 0 ? "raceLeagueUp" : LeagueChange < 0 ? "raceLeagueDown" : "raceLeagueSame")</span>
+                }
+                else
+                {
+                    <b>@L.Ui(won ? "roomResultWon" : "roomResultLost")</b>
+                }
                 @if (State.ReleasedAt > 0)
                 {
                     <span><Icon Name="karma" /> +@C.Balance.PlaceKarma[Math.Min(State.Race.Place, C.Balance.PlaceKarma.Length) - 1] @L.Ui("resKarma")</span>
@@ -81,7 +72,7 @@ else if (S.Race is { } race)
                     <tr class="@(team.IsPlayer ? "mine" : "")">
                         <td class="mono">@(i + 1)</td>
                         <td><i class="key" style="background:@team.Color"></i> @TeamName(team)<ApproachTag L="L" Def="ApproachOf(team.Studio)" /></td>
-                        <td class="mono">@(time is { } t ? Hours(t) : "—")@if (i > 0 && time is { } later && first.ReleasedAfter is { } best) { <small>+@Hours(later - best)</small> }</td>
+                        <td class="mono">@(time is { } t ? Hours(t) : "—")@if (i > 0 && time is { } later && first.ReleasedAfter is { } best && later > best) { <small>+@Hours(later - best)</small> }</td>
                         <td class="mono">@L.Num(team.Studio.Race.TokensSpent)</td>
                         <td>
                             @foreach (var e in new[] { team.BestDecision, team.WorstDecision }.OfType<LogEntry>())
@@ -97,7 +88,14 @@ else if (S.Race is { } race)
         <div class="row wrap">
             <button class="btn wide" data-action="compare" @onclick="OnCompare">@L.Ui("raceCompare")</button>
             <button class="btn wide" data-action="leaderboard" @onclick="OnBoard">@L.Ui("boardTitle")</button>
-            <button class="btn wide primary" data-action="next-race" @onclick="OnNext">@L.Ui("raceNext")</button>
+            @if (S.IsInRoom)
+            {
+                <button class="btn wide primary" data-action="rematch" @onclick="RematchAsync">@L.Ui("roomRematch")</button>
+            }
+            else
+            {
+                <button class="btn wide primary" data-action="next-race" @onclick="OnNext">@L.Ui("raceNext")</button>
+            }
         </div>
     </Dialog>
 }
@@ -110,13 +108,19 @@ else if (S.Race is { } race)
     [Parameter] public EventCallback OnBoard { get; set; }
     [Parameter] public EventCallback OnStarted { get; set; }
 
-    private const int ForBeginners = 3;
     private int _approachId;
 
     // The last one again, unless this is the first race.
-    protected override void OnInitialized() => _approachId = ApproachOf(State)?.Id ?? ForBeginners;
+    protected override void OnInitialized() => _approachId = ApproachOf(State)?.Id ?? ApproachPicker.ForBeginners;
 
     private int LeagueChange => State.Race.NextLeague - State.Race.League;
+
+    // The others may be racing still: the room bar then says who.
+    private async Task RematchAsync()
+    {
+        if (S.Room is { } room && !RoomRules.IsRacing(room, S.ServerNow)) await S.AskRoomAsync(api => api.SetReadyAsync(true));
+        await OnClose.InvokeAsync();
+    }
 
     private async Task StartAsync()
     {

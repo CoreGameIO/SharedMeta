@@ -13,6 +13,9 @@ public partial class RaceResult
     [MemoryPackOrder(1)] public int RivalId { get; set; }
     [MemoryPackOrder(2)] public int ApproachId { get; set; }
     [MemoryPackOrder(3)] public int League { get; set; }
+    /// <summary><see cref="League"/> of a race against people.</summary>
+    public const int RoomLeague = 100;
+
     /// <summary>From the start of the race to the release. The page shows a minute as an hour of work.</summary>
     [MemoryPackOrder(4)] public int Seconds { get; set; }
     [MemoryPackOrder(5)] public int TokensSpent { get; set; }
@@ -23,7 +26,7 @@ public partial class RaceResult
         PlayerId = playerId,
         RivalId = rivalId,
         ApproachId = studio.Race.ApproachId,
-        League = studio.Race.League,
+        League = studio.Race.IsInRoom ? RoomLeague : studio.Race.League,
         Seconds = (int)(studio.ReleasedAt - studio.Race.StartedAt),
         TokensSpent = studio.Race.TokensSpent,
         ReleasedAt = studio.ReleasedAt,

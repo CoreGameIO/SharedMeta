@@ -1,0 +1,71 @@
+@inherits GameComponent
+
+@* The way into a room: with strangers, a new one for friends, or one with a code. *@
+<Dialog Title="@L.Ui("roomTitle")" OnClose="OnClose" Class="room-dialog">
+    <img class="room-art" src="img/room-lobby.webp" alt="" />
+    <p>@L.Ui("roomIntro")</p>
+    @if (State.Race.IsRunning)
+    {
+        <p class="notice problem" data-notice="solo-lost"><Icon Name="warning" /> @L.Ui("roomSoloLost")</p>
+    }
+    @if (!S.IsOnline)
+    {
+        <p class="notice problem"><Icon Name="plane" /> <b>@L.Ui("labelNeedsInternet")</b></p>
+    }
+    <h3 class="dialog-part">@L.Ui("strategyTitle")</h3>
+    <div class="team-chips" role="group" aria-label="@L.Ui("strategyTitle")">
+        @foreach (var a in C.Approaches)
+        {
+            <button class="chip-btn" data-approach="@a.Id" aria-pressed="@(_approachId == a.Id ? "true" : "false")" @onclick="() => _approachId = a.Id"><Icon Name="@a.Key" /> @L[a.Name]</button>
+        }
+    </div>
+    <p class="muted">@L[C.Approach(_approachId)!.Desc]</p>
+
+    <form class="row" @onsubmit="JoinAsync" @onsubmit:preventDefault>
+        <input class="code" aria-label="@L.Ui("roomCodeLabel")" placeholder="@L.Ui("roomCodeLabel")" maxlength="5" autocomplete="off" @bind="_code" @bind:event="oninput" />
+        <button class="btn @(Code != null ? "primary" : "")" data-action="join-room" disabled="@(_busy || !S.IsOnline || !RoomRules.IsValidCode(Typed))">@L.Ui("roomJoin")</button>
+    </form>
+    <div class="room-ways">
+        <div>
+            <button class="btn wide @(Code == null ? "primary" : "")" data-action="quick-match" disabled="@(_busy || !S.IsOnline)" @onclick="() => EnterAsync(api => api.QuickMatchAsync(_approachId))">@L.Ui("roomQuick")</button>
+            <small>@L.Ui("roomQuickHint")</small>
+        </div>
+        <div>
+            <button class="btn wide" data-action="create-room" disabled="@(_busy || !S.IsOnline)" @onclick="() => EnterAsync(api => api.CreateRoomAsync(_approachId))">@L.Ui("roomCreate")</button>
+            <small>@L.Ui("roomCreateHint")</small>
+        </div>
+    </div>
+</Dialog>
+
+@code {
+    /// <summary>From a link or an invitation.</summary>
+    [Parameter] public string? Code { get; set; }
+    [Parameter] public EventCallback OnClose { get; set; }
+
+    private int _approachId;
+    private string _code = "";
+    private bool _busy;
+
+    private string Typed => _code.Trim().ToLowerInvariant();
+
+    protected override void OnInitialized()
+    {
+        _approachId = ApproachOf(State)?.Id ?? ApproachPicker.ForBeginners;
+        _code = Code?.ToUpperInvariant() ?? "";
+    }
+
+    private Task JoinAsync() => EnterAsync(api => api.JoinRoomAsync(Typed, _approachId));
+
+    private async Task EnterAsync(Func<VibeCodeTycoon.Shared.Client.StudioServiceApiClient, Task<ActionResult>> way)
+    {
+        _busy = true;
+        try
+        {
+            if (await S.AskStudioAsync(way)) await OnClose.InvokeAsync();
+        }
+        finally
+        {
+            _busy = false;
+        }
+    }
+}

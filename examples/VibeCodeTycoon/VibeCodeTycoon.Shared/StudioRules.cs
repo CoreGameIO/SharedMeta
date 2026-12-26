@@ -329,9 +329,18 @@ public static class StudioRules
 
     /// <summary>
     /// The studio's own clock: server time without the pauses. Every time stored in the studio is by it, except
-    /// the days and moments of friends' helps.
+    /// those of friends' helps and of rooms.
     /// </summary>
-    public static long Clock(StudioState s, long serverNow) => (s.PausedAt > 0 ? s.PausedAt : serverNow) - s.PausedSec;
+    public static long Clock(StudioState s, long serverNow)
+    {
+        var now = s.PausedAt > 0 ? s.PausedAt : serverNow;
+        var clock = now - s.PausedSec;
+        foreach (var hold in s.Holds) clock -= Math.Max(0, Math.Min(now, hold.To) - hold.From);
+        return clock;
+    }
+
+    /// <summary>The room holds the race: a countdown or a pause.</summary>
+    public static bool IsHeld(StudioState s, long serverNow) => s.Holds.Any(h => h.From <= serverNow && serverNow < h.To);
 
     public static long DayOf(long now) => now / 86_400;
 

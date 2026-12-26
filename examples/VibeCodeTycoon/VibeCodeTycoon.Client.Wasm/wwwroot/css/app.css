@@ -131,6 +131,26 @@ input { font: 500 16px var(--ui); min-width: 0; flex: 1; padding: 8px 10px; min-
 .race > header > .btn:first-of-type { margin-left: auto; }
 .race > header > .stamp + .btn { margin-left: auto; }
 .lanes { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px 18px; }
+.room { padding: 8px 14px 10px; display: grid; gap: 8px; background: var(--mint-tint); }
+.room > header { display: flex; align-items: center; gap: 8px 12px; flex-wrap: wrap; }
+.room > header > b { font-size: 15px; }
+.room-leave { margin-left: auto; }
+.room .team-chips { margin: 0; }
+.room-status { flex: 1; min-width: 180px; font-weight: 600; font-size: 13px; }
+.seats { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+.seats li { display: grid; gap: 2px; align-content: center; min-height: 58px; padding: 6px 10px; border: 2px solid var(--ink); border-radius: 10px; background: var(--card); overflow: hidden; }
+.seats b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.seats li.free { border-style: dashed; background: none; }
+.seats li.ready { box-shadow: inset 6px 0 0 #23A36F; padding-left: 14px; }
+.room-art { display: block; width: 100%; aspect-ratio: 5 / 2; object-fit: cover; border: 2px solid var(--ink); border-radius: 10px; margin-bottom: 10px; }
+.room-dialog .muted { margin: 8px 0 12px; }
+.hold-art { display: block; width: 100%; aspect-ratio: 16 / 9; object-fit: cover; border: 2px solid var(--ink); border-radius: 10px; margin-bottom: 10px; }
+.room-ways { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 12px; }
+.room-ways small { display: block; margin-top: 6px; color: var(--ink-soft); }
+input.code { font-family: var(--mono); text-transform: uppercase; }
+input.code::placeholder { text-transform: none; }
+.paused .btn { margin-top: 10px; }
+.count { font-size: 72px; font-weight: 800; text-align: center; margin: 4px 0; }
 .lane { display: grid; grid-template-columns: 16px 30px minmax(0, 150px) minmax(60px, 1fr) 84px 92px; gap: 8px; align-items: center; min-height: 34px; padding: 0 6px; text-align: left; font: 600 13px var(--ui); color: var(--ink); background: none; border: 0; border-radius: 8px; cursor: pointer; }
 .lane:hover { background: var(--muted); }
 .lane.mine { background: var(--mustard-tint); }
@@ -401,6 +421,8 @@ input { font: 500 16px var(--ui); min-width: 0; flex: 1; padding: 8px 10px; min-
     .lane img { width: 24px; height: 24px; }
     .race { padding: 6px 8px; gap: 4px; }
     .race-hint { display: none; }
+    .room { padding: 8px; }
+    .seats, .room-ways { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .approaches { grid-template-columns: minmax(0, 1fr); }
     .board th, .board td { padding: 6px 4px; }
     .race > header > .btn { min-height: 34px; }

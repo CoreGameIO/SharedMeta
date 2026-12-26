@@ -57,7 +57,7 @@ else if (S.Race is { } race)
                             <img src="@AgentArt(agent)" alt="@L[agent.Name]" />
                             <small>@L.Ui("labelLevel")@desk.AgentLevel · @L[C.Model(desk.ModelId)!.Name]</small>
                             var worker = StudioRules.Worker(shown.Studio, C, desk);
-                            var rests = StudioRules.IsResting(worker, Now);
+                            var rests = StudioRules.IsResting(worker, shown.Now);
                             // One hero is shown once, where they are.
                             @if (worker == desk || shown.Studio.Desks[shown.Studio.Hero.Desk] == desk)
                             {

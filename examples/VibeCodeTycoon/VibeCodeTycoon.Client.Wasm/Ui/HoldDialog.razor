@@ -1,0 +1,34 @@
+@inherits GameComponent
+
+@* The room holds the race: the countdown before it, or a pause everybody agreed to. *@
+@if (S.Hold is { } hold)
+{
+    var left = (int)(hold.To - S.ServerNow);
+    @if (Now == State.Race.StartedAt)
+    {
+        <Dialog Title="@L.Ui("roomGetReady")" Class="paused">
+            <p class="count mono" data-hold="start">@left</p>
+            <p>@string.Join(" · ", S.Race!.Teams.Select(TeamName))</p>
+            <p class="muted">@L.Ui("roomNoHelp")</p>
+        </Dialog>
+    }
+    else
+    {
+        <Dialog Title="@L.Ui("roomPausedTitle")" Class="paused">
+            <img class="hold-art" src="img/room-pause.webp" alt="" />
+            <p data-hold="pause">@L.Ui("roomPausedBody")</p>
+            <p class="mono">@string.Format(L.Ui("roomPauseEnds"), Clock(left))</p>
+            @if (S.Room is { } room && S.IsOnline)
+            {
+                @if (left > C.Rooms.PauseLeadSec && !room.Agreed.Contains(S.PlayerId))
+                {
+                    <button class="btn primary wide" data-action="go-on" @onclick="() => S.AskRoomAsync(api => api.GoOnAsync())">@L.Ui("roomGoOn")</button>
+                }
+                else if (left > C.Rooms.PauseLeadSec)
+                {
+                    <p><b>@L.Ui("roomGoOnWaiting")</b>: @string.Join(", ", room.Racers.Where(r => RoomRules.HasVote(room, r, S.ServerNow) && !room.Agreed.Contains(r.PlayerId)).Select(r => r.PlayerId))</p>
+                }
+            }
+        </Dialog>
+    }
+}

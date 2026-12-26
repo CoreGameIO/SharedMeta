@@ -39,6 +39,8 @@ public sealed class Loc
         ActionResult.NotEnoughTokens => Pick("Не хватает токенов", "Not enough tokens"),
         ActionResult.NotEnoughKarma => Pick("Не хватает кармы", "Not enough karma"),
         ActionResult.NotReady => Pick("Ещё не готово", "Not ready yet"),
+        ActionResult.RoomFull => Ui("roomFull"),
+        ActionResult.RoomGone => Ui("roomGone"),
         ActionResult.LimitReached => Pick("Этому другу ты так сегодня уже помогал", "You already gave this friend that help today"),
         _ => Pick("Сейчас так нельзя", "Not possible right now"),
     };

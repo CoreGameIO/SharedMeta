@@ -76,7 +76,7 @@ else
     [Parameter] public string? Shown { get; set; }
 
     // To the last release once the race is over, and never less than two minutes.
-    private int End => Math.Max(120, State.Race.IsRunning ? Race.Seconds : Race.Teams.Max(t => t.ReleasedAfter ?? Race.Seconds));
+    private int End => Math.Max(120, State.Race.IsRunning ? Race.Seconds : Race.Teams.Max(t => t.ReleasedAfter ?? (Race.League == null ? t.Log.LastOrDefault()?.At : null) ?? Race.Seconds));
     private int Step => End > 16 * 60 ? 5 : End > 6 * 60 ? 2 : 1;
     private int Max => Math.Max(C.Release.FeaturesReq, Race.Teams.Max(t => t.FeaturesAt(End)));
     private int HoverAt => Math.Clamp(((_column * 2 + 1) * Width / (2 * Columns) - Left) * End / (Width - Left - Right), 0, End);

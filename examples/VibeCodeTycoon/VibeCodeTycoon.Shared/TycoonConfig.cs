@@ -13,7 +13,7 @@ namespace VibeCodeTycoon.Shared;
 public class TycoonConfig
 {
     /// <summary>Also keys the offline data: a new version sends the old WAL before it starts.</summary>
-    public const string AppVersion = "1.4.0";
+    public const string AppVersion = "1.5.0";
 
     public Balance Balance { get; set; } = new();
     public List<ModelDef> Models { get; set; } = new();
@@ -29,6 +29,7 @@ public class TycoonConfig
     public List<RivalDef> Rivals { get; set; } = new();
     /// <summary>From the easiest to the hardest.</summary>
     public List<LeagueDef> Leagues { get; set; } = new();
+    public RoomBalance Rooms { get; set; } = new();
     /// <summary>In the order of <see cref="MilestoneDef.Features"/>.</summary>
     public List<MilestoneDef> Milestones { get; set; } = new();
     public List<BenchmarkPrize> BenchmarkPrizes { get; set; } = new();
@@ -380,6 +381,22 @@ public class RivalStrategy
 }
 
 public enum TicketFocus { Features, Cash, Safe }
+
+/// <summary>Of races between people, see <see cref="RoomService"/>.</summary>
+public class RoomBalance
+{
+    /// <summary>How long quick match waits for more people once there are two.</summary>
+    public int QuickWaitSec { get; set; }
+    public int StartCountdownSec { get; set; }
+    /// <summary>From the last "yes" to the pause, and from the last "go on" to its end.</summary>
+    public int PauseLeadSec { get; set; }
+    public int PauseAnswerSec { get; set; }
+    public int PauseMaxSec { get; set; }
+    /// <summary>In one race, 0 = no limit. Those that were refused count too.</summary>
+    public int PausesPerPlayer { get; set; }
+    /// <summary>Of the other people in the room.</summary>
+    public string[] PlayerColors { get; set; } = [];
+}
 
 public class LeagueDef
 {

@@ -1,0 +1,27 @@
+@inherits GameComponent
+
+<div class="approaches" role="radiogroup" aria-label="@L.Ui("strategyTitle")">
+    @foreach (var a in C.Approaches)
+    {
+        <button class="approach" role="radio" data-approach="@a.Id" aria-checked="@(Value == a.Id ? "true" : "false")" @onclick="() => ValueChanged.InvokeAsync(a.Id)">
+            <img src="img/approach-@(a.Key).webp" alt="" />
+            <b><Icon Name="@a.Key" /> @L[a.Name]</b>
+            <span>@L[a.Desc]</span>
+            <span><b>+</b> @L[a.Strength]</span>
+            <span><b>−</b> @L[a.Weakness]</span>
+            <span class="chips">
+                @foreach (var (text, good) in ApproachText.Of(a, L, C))
+                {
+                    <i class="chip @(good ? "" : "missing")">@text</i>
+                }
+            </span>
+        </button>
+    }
+</div>
+
+@code {
+    public const int ForBeginners = 3;
+
+    [Parameter] public int Value { get; set; }
+    [Parameter] public EventCallback<int> ValueChanged { get; set; }
+}

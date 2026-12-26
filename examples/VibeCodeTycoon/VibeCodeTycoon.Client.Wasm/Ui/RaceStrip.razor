@@ -6,21 +6,32 @@
     var standings = race.Standings.ToList();
     <section class="race card" data-race="@(State.Race.IsRunning ? "running" : "ended")" data-place="@State.Race.Place">
         <header>
-            <b>@L[race.League.Name]</b>
+            <b>@(race.League is { } league ? L[league.Name] : $"{L.Ui("roomTitle")} · {State.Race.RoomCode.ToUpperInvariant()}")</b>
             <ApproachTag L="L" Def="ApproachOf(State)" />
             <span class="pill" title="@($"{L.Ui("raceTime")}. {L.Ui("boardHint")}")"><Icon Name="clock" /> @Hours(race.Seconds)</span>
             <span class="pill" title="@L.Ui("labelTokensSpent")" data-tokens-spent="@State.Race.TokensSpent"><Icon Name="tokens" /> @(State.Race.TokensSpent > 0 ? "−" : "")@L.Num(State.Race.TokensSpent)</span>
-            @if (State.Race.IsRunning)
+            @if (State.Race is { IsRunning: true, EndedAt: > 0 })
+            {
+                <span class="muted">@L.Pick("Комната считает места…", "The room is working out the places…")</span>
+            }
+            else if (State.Race.IsRunning)
             {
                 <span class="muted race-hint">@(race.Teams.Any(t => t.ReleasedAfter != null) ? L.Ui("adviceKeepGoing") : L.Pick($"Релиз на {goal} фичах. Кто первый?", $"Release at {goal} features. Who is first?"))</span>
                 @if (_sure)
                 {
-                    <button class="btn small red" data-action="give-up-sure" @onclick="GiveUpAsync">@L.Pick("Точно, 4-е место", "Yes, take 4th")</button>
+                    <button class="btn small red" data-action="give-up-sure" @onclick="GiveUpAsync">@(State.Race.IsInRoom ? L.Pick("Точно, сдаюсь", "Yes, give up") : L.Pick("Точно, 4-е место", "Yes, take 4th"))</button>
                     <button class="btn small" @onclick="() => _sure = false">@L.Pick("Играем", "Play on")</button>
                 }
                 else
                 {
+                    @if (State.Race.IsInRoom)
+                    {
+                        <button class="btn small" data-action="ask-pause" disabled="@(!CanAskPause)" title="@(PausesLeft == 0 ? L.Ui("roomNoPausesLeft") : null)" @onclick="() => S.AskRoomAsync(api => api.AskPauseAsync())"><Icon Name="pause" /> @L.Ui("roomPauseAsk")</button>
+                    }
+                    else
+                    {
                     <button class="btn small" data-action="pause" @onclick="() => S.DoAsync(api => api.PauseRaceAsync())"><Icon Name="pause" /> @L.Pick("Пауза", "Pause")</button>
+                    }
                     <button class="btn small" data-action="give-up" @onclick="() => _sure = true">@L.Ui("raceGiveUp")</button>
                 }
             }
@@ -28,7 +39,14 @@
             {
                 <span class="stamp @(State.Race.Place == 1 ? "mint" : "vermilion")">@L.Ui("racePlace" + State.Race.Place)</span>
                 <button class="btn small" data-action="compare" @onclick="() => OnOpen.InvokeAsync(null)">@L.Ui("raceCompare")</button>
-                <button class="btn small primary" data-action="next-race" @onclick="OnStart">@L.Ui("raceNext")</button>
+                @if (!S.IsInRoom)
+                {
+                    <button class="btn small primary" data-action="next-race" @onclick="OnStart">@L.Ui("raceNext")</button>
+                }
+            }
+            @if (!S.IsInRoom)
+            {
+                <button class="btn small" data-action="rooms" @onclick="OnRooms"><Icon Name="friends" /> @L.Pick("С людьми", "With people")</button>
             }
         </header>
         <div class="lanes">
@@ -48,7 +66,7 @@
                         }
                     </span>
                     <span class="lane-count mono">@(released is { } at ? "1.0 · " + Clock(at) : $"{team.Studio.Features}/{goal}")</span>
-                    <span class="lane-speed mono" title="@L.Ui("raceSpeedHint")">@(released == null ? $"{Speed(StudioRules.Pace(team.Studio, C, Now))} {L.Ui("raceSpeedUnit")}" : "")</span>
+                    <span class="lane-speed mono" title="@L.Ui("raceSpeedHint")">@(released == null && team.Studio.Desks.Count > 0 ? $"{Speed(StudioRules.Pace(team.Studio, C, team.Now))} {L.Ui("raceSpeedUnit")}" : "")</span>
                 </button>
             }
         </div>
@@ -60,15 +78,23 @@ else
         <header>
             <b>@L.Ui("raceTitle")</b>
             <button class="btn small primary" data-action="next-race" @onclick="OnStart">@L.Ui("raceStart")</button>
+            @if (!S.IsInRoom)
+            {
+                <button class="btn small" data-action="rooms" @onclick="OnRooms"><Icon Name="friends" /> @L.Pick("С людьми", "With people")</button>
+            }
         </header>
     </section>
 }
 
 @code {
     [Parameter] public EventCallback OnStart { get; set; }
+    [Parameter] public EventCallback OnRooms { get; set; }
     [Parameter] public EventCallback<string?> OnOpen { get; set; }
 
     private bool _sure;
+
+    private int PausesLeft => S.Room?.Racer(S.PlayerId) is { } me ? RoomRules.PausesLeft(me, C) : 0;
+    private bool CanAskPause => S.IsOnline && PausesLeft > 0 && !RoomRules.IsPauseAsked(S.Room!, C, S.ServerNow) && !RoomRules.IsPauseSet(S.Room!, S.ServerNow);
 
     private async Task GiveUpAsync()
     {

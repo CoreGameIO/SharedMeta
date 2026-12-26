@@ -19,17 +19,19 @@ namespace VibeCodeTycoon.Shared;
 /// </list>
 /// The rivals of a race run this very class, see <see cref="RaceTrack"/>.
 /// </summary>
-[MetaServiceImpl(typeof(IStudioService), typeof(StudioState), typeof(IStudioService), typeof(ILeaderboardService))]
+[MetaServiceImpl(typeof(IStudioService), typeof(StudioState), typeof(IStudioService), typeof(ILeaderboardService), typeof(IRoomService), typeof(IRoomDirectoryService))]
 public partial class StudioService : IStudioService
 {
     private const int HelpLogSize = 10;
     private const int RaceLogSize = 500;
     private const int ResultsSize = 20;
+    private const int InvitesSize = 3;
 
     private long ServerNow => Context.ServerTimeTicks / TimeSpan.TicksPerSecond;
     /// <summary>By the studio's own clock, which stands still during a pause.</summary>
     private long Now => StudioRules.Clock(State, ServerNow);
-    private bool IsPaused => State.PausedAt > 0;
+    private bool IsPaused => State.PausedAt > 0 || StudioRules.IsHeld(State, ServerNow);
+    private bool IsInRoomRace => State.Race is { IsRunning: true, IsInRoom: true };
     private Balance B => Config.Balance;
 
     [MetaInit]
@@ -84,6 +86,12 @@ public partial class StudioService : IStudioService
     {
         var seed = Context.Random!.Next(int.MaxValue);
         if (State.Race.IsRunning || Config.Approach(approachId) == null) return ActionResult.NotPossible;
+        OpenRace(approachId, seed);
+        return ActionResult.Ok;
+    }
+
+    private void OpenRace(int approachId, int seed)
+    {
         var last = State.Race;
         State.Race = new RaceState
         {
@@ -97,13 +105,19 @@ public partial class StudioService : IStudioService
             ApproachId = approachId,
         };
         OpenFreshStudio();
-        return ActionResult.Ok;
     }
 
     public ActionResult GiveUpRace()
     {
         if (IsPaused) return ActionResult.NotPossible;
         if (!State.Race.IsRunning) return ActionResult.NotPossible;
+        if (State.Race.IsInRoom)
+        {
+            if (State.Race.EndedAt > 0) return ActionResult.NotPossible;
+            State.Race.EndedAt = Now;
+            Log(LogKind.GiveUp, Pace());
+            return ActionResult.Ok;
+        }
         FinishRace(Config.League(State.Race.League)!.RivalIds.Length + 1);
         return ActionResult.Ok;
     }
@@ -111,14 +125,14 @@ public partial class StudioService : IStudioService
     /// <summary>The rivals follow the studio's clock, so they stop too.</summary>
     public ActionResult PauseRace()
     {
-        if (!State.Race.IsRunning || IsPaused) return ActionResult.NotPossible;
+        if (!State.Race.IsRunning || State.Race.IsInRoom || IsPaused) return ActionResult.NotPossible;
         State.PausedAt = ServerNow;
         return ActionResult.Ok;
     }
 
     public ActionResult ResumeRace()
     {
-        if (!IsPaused) return ActionResult.NotPossible;
+        if (State.PausedAt == 0) return ActionResult.NotPossible;
         State.PausedSec += Math.Max(0, ServerNow - State.PausedAt);
         State.PausedAt = 0;
         return ActionResult.Ok;
@@ -148,6 +162,11 @@ public partial class StudioService : IStudioService
         State.Results.Add(mine);
         if (State.Results.Count > ResultsSize) State.Results.RemoveAt(0);
         if (!Context.IsServer) return;
+        if (State.Race.IsInRoom)
+        {
+            GetILeaderboardService(LeaderboardService.EntityId).Submit([mine]);
+            return;
+        }
         var rivals = RaceTrack.Finished(State, Config).Rivals.Where(r => r.State.ReleasedAt > 0).Select(r => RaceResult.Of(r.State, "", r.Def.Id));
         GetILeaderboardService(LeaderboardService.EntityId).Submit([mine, .. rivals]);
     }
@@ -160,6 +179,13 @@ public partial class StudioService : IStudioService
             var index = race.MilestonesAt.Count;
             var milestone = Config.Milestones[index];
             if (State.Features < milestone.Features) return;
+            if (race.IsInRoom)
+            {
+                // Only the room knows who was first: the rest of the prize comes with ReachRoomMilestone.
+                race.MilestonesAt.Add(Now);
+                State.Cash += milestone.LaterCash;
+                continue;
+            }
             var ahead = TeamsAhead(index);
             race.MilestonesAt.Add(Now);
             State.Cash += ahead == 0 ? milestone.FirstCash : milestone.LaterCash;
@@ -173,8 +199,8 @@ public partial class StudioService : IStudioService
     private void Log(LogKind kind, int paceBefore, int arg = 0, int arg2 = 0)
     {
         var race = State.Race;
-        if (!race.IsRunning || race.Log.Count >= RaceLogSize) return;
-        race.Log.Add(new LogEntry
+        if (!race.IsRunning) return;
+        var entry = new LogEntry
         {
             At = (int)Math.Max(0, Now - race.StartedAt),
             Kind = kind,
@@ -183,7 +209,9 @@ public partial class StudioService : IStudioService
             Features = State.Features,
             PaceBefore = paceBefore,
             PaceAfter = kind == LogKind.Merge ? paceBefore : Pace(),
-        });
+        };
+        if (race.Log.Count < RaceLogSize) race.Log.Add(entry);
+        if (race.IsInRoom && Context.IsServer) GetIRoomService(RoomRules.EntityId(race.RoomCode)).Report(Context.EntityId!, race.RoomRace, GetView(), entry);
     }
 
     // ── Tickets ─────────────────────────────────────────────────────
@@ -554,12 +582,19 @@ public partial class StudioService : IStudioService
     {
         if (IsPaused) return ActionResult.NotPossible;
         if (StudioRules.Goal(State, Config) is not { } o || o.Id != objectiveId) return ActionResult.NotPossible;
+        if (IsInRoomRace && State.Race.EndedAt > 0) return ActionResult.NotPossible;
         if (!StudioRules.IsObjectiveMet(State, o)) return ActionResult.NotReady;
 
         Pay(o);
         if (!o.IsEndGoal) return ActionResult.Ok;
         State.ReleasedAt = Now;
         if (!State.Race.IsRunning) return ActionResult.Ok;
+        if (State.Race.IsInRoom)
+        {
+            State.Race.EndedAt = Now;
+            PublishResults();
+            return ActionResult.Ok;
+        }
         FinishRace(1 + TeamsAhead(Config.Milestones.Count));
         // A race started before there were strategies did not count its tokens.
         if (CountTeamsAhead == null && State.Race.ApproachId > 0) PublishResults();
@@ -598,6 +633,10 @@ public partial class StudioService : IStudioService
             TicketsMerged = State.TicketsMerged,
             Released = State.ReleasedAt > 0,
             IsPaused = IsPaused,
+            IsInRoomRace = IsInRoomRace,
+            Hero = State.Hero,
+            ApproachId = State.Race.ApproachId,
+            TokensSpent = State.Race.TokensSpent,
             SkillBuffUntil = State.SkillBuffUntil,
             Mcps = State.Mcps,
             // Without the roll: it tells how the ticket will end.
@@ -623,7 +662,7 @@ public partial class StudioService : IStudioService
     public ActionResult HelpFriend(string friendId, int helpId)
     {
         var self = Context.EntityId!;
-        if (!StudioRules.IsValidPlayerId(friendId) || friendId == self || Config.Help(helpId) is not { } help)
+        if (!StudioRules.IsValidPlayerId(friendId) || friendId == self || IsInRoomRace || Config.Help(helpId) is not { } help)
             return ActionResult.NotPossible;
 
         var now = ServerNow;
@@ -645,7 +684,8 @@ public partial class StudioService : IStudioService
 
     public void ReceiveHelp(string fromId, int helpId)
     {
-        if (Config.Help(helpId) is not { } help) return;
+        // People race on equal terms, whoever their friends are.
+        if (IsInRoomRace || Config.Help(helpId) is not { } help) return;
         var now = Now;
         var pace = Pace();
 
@@ -691,6 +731,7 @@ public partial class StudioService : IStudioService
 
     public BenchmarkOutcome RunBenchmark()
     {
+        if (IsInRoomRace) return new BenchmarkOutcome { Result = ActionResult.NotPossible };
         if (State.Karma < B.BenchmarkKarmaCost) return new BenchmarkOutcome { Result = ActionResult.NotEnoughKarma };
         State.Karma -= B.BenchmarkKarmaCost;
 
@@ -709,6 +750,126 @@ public partial class StudioService : IStudioService
         AddDebt(-prize.DebtReduce);
         ExtendSkillBuff(prize.SkillBuffSec);
         return new BenchmarkOutcome { PrizeIndex = index, ModelUnlocked = unlocked };
+    }
+
+    // ── Rooms ───────────────────────────────────────────────────────
+
+    public async Task<ActionResult> CreateRoom(int approachId)
+    {
+        var code = RoomRules.NewCode(Context.ServerRandom!);
+        await LeaveRoom();
+        return await EnterRoom(code, approachId, RoomEntry.Create);
+    }
+
+    public async Task<ActionResult> JoinRoom(string code, int approachId)
+    {
+        if (!RoomRules.IsValidCode(code)) return ActionResult.RoomGone;
+        if (code != State.RoomCode) await LeaveRoom();
+        return await EnterRoom(code, approachId, RoomEntry.Join);
+    }
+
+    public async Task<ActionResult> QuickMatch(int approachId)
+    {
+        await LeaveRoom();
+        var directory = GetIRoomDirectoryService(RoomDirectoryService.EntityId);
+        var code = "";
+        // The room may have filled up or started since the directory heard of it.
+        for (var attempt = 0; attempt < 5; attempt++)
+        {
+            code = await directory.FindRoomAsync(code);
+            if (await EnterRoom(code, approachId, RoomEntry.Quick) == ActionResult.Ok) return ActionResult.Ok;
+        }
+        return ActionResult.RoomFull;
+    }
+
+    private async Task<ActionResult> EnterRoom(string code, int approachId, RoomEntry entry)
+    {
+        var result = await GetIRoomService(RoomRules.EntityId(code)).EnterAsync(Context.EntityId!, approachId, entry);
+        if (result == ActionResult.Ok) State.RoomCode = code;
+        if (result is ActionResult.Ok or ActionResult.RoomGone) State.Invites.RemoveAll(i => i.RoomCode == code);
+        return result;
+    }
+
+    public async Task<ActionResult> LeaveRoom()
+    {
+        if (State.RoomCode == "") return ActionResult.NotPossible;
+        var room = State.RoomCode;
+        State.RoomCode = "";
+        await GetIRoomService(RoomRules.EntityId(room)).LeaveAsync(Context.EntityId!);
+        return ActionResult.Ok;
+    }
+
+    public ActionResult InviteFriend(string friendId)
+    {
+        if (State.RoomCode == "" || !StudioRules.IsValidPlayerId(friendId) || friendId == Context.EntityId) return ActionResult.NotPossible;
+        GetIStudioService(friendId).ReceiveInvite(Context.EntityId!, State.RoomCode);
+        return ActionResult.Ok;
+    }
+
+    // One from each friend, or somebody could fill the page with them.
+    public void ReceiveInvite(string fromId, string roomCode)
+    {
+        if (roomCode == State.RoomCode) return;
+        State.Invites.RemoveAll(i => i.FromId == fromId || i.RoomCode == roomCode);
+        State.Invites.Add(new RoomInvite { FromId = fromId, RoomCode = roomCode, At = ServerNow });
+        if (State.Invites.Count > InvitesSize) State.Invites.RemoveAt(0);
+    }
+
+    public ActionResult ForgetInvite(string roomCode)
+        => State.Invites.RemoveAll(i => i.RoomCode == roomCode) > 0 ? ActionResult.Ok : ActionResult.NotPossible;
+
+    public void LoseRoom(string roomCode)
+    {
+        if (State.RoomCode == roomCode) State.RoomCode = "";
+    }
+
+    public void StartRoomRace(string roomCode, int roomRace, int approachId, long startsAt)
+    {
+        if (State.RoomCode != roomCode) return;
+        ResumeRace();
+        EndHolds();
+        var now = ServerNow;
+        foreach (var hold in State.Holds) State.PausedSec += hold.To - hold.From;
+        State.Holds.Clear();
+        State.Holds.Add(new Hold { From = Math.Min(now, startsAt), To = startsAt });
+        OpenRace(approachId, 0);
+        State.Race.RoomCode = roomCode;
+        State.Race.RoomRace = roomRace;
+    }
+
+    public void SetRoomPause(string roomCode, int roomRace, long from, long to)
+    {
+        if (!IsRoomRace(roomCode, roomRace)) return;
+        State.Holds.RemoveAll(h => h.From == from);
+        State.Holds.Add(new Hold { From = from, To = to });
+    }
+
+    public void ReachRoomMilestone(string roomCode, int roomRace, int milestone, int ahead)
+    {
+        if (!IsRoomRace(roomCode, roomRace)) return;
+        var prize = Config.Milestones[milestone];
+        if (ahead == 0) State.Cash += prize.FirstCash - prize.LaterCash;
+        Log(LogKind.Milestone, Pace(), milestone, ahead);
+    }
+
+    public void FinishRoomRace(string roomCode, int roomRace, int place)
+    {
+        if (!IsRoomRace(roomCode, roomRace)) return;
+        var race = State.Race;
+        if (race.EndedAt == 0) race.EndedAt = Now;
+        race.Place = place;
+        if (State.ReleasedAt > 0) State.Karma += B.PlaceKarma[Math.Min(place, B.PlaceKarma.Length) - 1];
+        // The others may be on a pause still.
+        EndHolds();
+    }
+
+    private bool IsRoomRace(string roomCode, int roomRace) => IsInRoomRace && State.Race.RoomCode == roomCode && State.Race.RoomRace == roomRace;
+
+    private void EndHolds()
+    {
+        var now = ServerNow;
+        State.Holds.RemoveAll(h => h.From >= now);
+        foreach (var hold in State.Holds) hold.To = Math.Min(hold.To, now);
     }
 
     // ── Helpers ─────────────────────────────────────────────────────

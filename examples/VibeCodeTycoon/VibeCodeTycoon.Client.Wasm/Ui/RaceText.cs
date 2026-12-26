@@ -29,6 +29,7 @@ public static class RaceText
             LogKind.Help => $"{l.Ui("logHelp")}: {l[c.Help(e.Arg)!.Name]}",
             LogKind.Milestone => $"{l.Ui(e.Arg2 == 0 ? "raceMilestoneFirst" : "raceMilestoneLate")}: {l[c.Milestones[e.Arg].Name]}",
             LogKind.Release => l.Ui("logRelease"),
+            LogKind.GiveUp => l.Pick("Студия сдалась", "The studio gave up"),
             LogKind.DebtTier => $"{l.Ui("resTechDebt")}: {l.Ui("debtTier" + e.Arg)}",
             _ => "",
         };

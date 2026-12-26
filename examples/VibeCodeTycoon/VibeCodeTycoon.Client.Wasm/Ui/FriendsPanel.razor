@@ -28,6 +28,10 @@
             }
         </div>
         <h3>@L.Ui("btnHelpFriend")</h3>
+        @if (NoHelp)
+        {
+            <p class="notice" data-notice="no-help">@L.Ui("roomNoHelp")</p>
+        }
         @foreach (var help in C.Helps)
         {
             var left = StudioRules.HelpsLeft(State, help, view.PlayerId, S.ServerNow);
@@ -37,7 +41,7 @@
                     <span>@L[help.Desc]</span>
                     <span class="mono">@L.Pick("тебе", "you get") +@help.HelperKarma @L.Pick("кармы", "karma"), +@help.HelperTokens @L.Pick("ток.", "tok") · @L.Ui("labelDailyLimit") @left/@help.DailyLimit</span>
                 </div>
-                <button class="btn primary" disabled="@(_busy || !S.IsOnline || left <= 0)" title="@(S.IsOnline ? null : L.Ui("labelNeedsInternet"))" @onclick="() => HelpAsync(help)">@L.Ui("btnHelpFriend")</button>
+                <button class="btn primary" disabled="@(_busy || !S.IsOnline || left <= 0 || NoHelp)" title="@(S.IsOnline ? null : L.Ui("labelNeedsInternet"))" @onclick="() => HelpAsync(help)">@L.Ui("btnHelpFriend")</button>
             </div>
         }
         <button class="btn wide" @onclick="() => _view = null">@L.Ui("btnBackToStudio")</button>
@@ -51,6 +55,10 @@ else
         {
             <div class="item" data-friend="@friend">
                 <div><b>@friend</b></div>
+                @if (S.IsInRoom && S.Room?.Member(friend) == null)
+                {
+                    <button class="btn primary" data-action="invite-friend" disabled="@(_busy || !S.IsOnline || _invited.Contains(friend))" @onclick="() => InviteAsync(friend)">@L.Ui(_invited.Contains(friend) ? "roomInvited" : "roomInvite")</button>
+                }
                 <button class="btn" disabled="@(_busy || !S.IsOnline)" title="@(S.IsOnline ? null : L.Ui("labelNeedsInternet"))" @onclick="() => VisitAsync(friend)">
                     @(S.IsOnline ? L.Ui("btnVisitFriend") : L.Ui("labelNeedsInternet"))
                 </button>
@@ -77,7 +85,7 @@ else
         {
             <p class="muted">@L.Pick("Карму дают за помощь друзьям. Приз выбирает сервер, поэтому только онлайн.", "Karma comes from helping friends. The server picks the prize, so this is online only.")</p>
         }
-        <button class="btn wide cobalt" data-action="benchmark" disabled="@(_busy || !S.IsOnline || State.Karma < C.Balance.BenchmarkKarmaCost)" @onclick="BenchmarkAsync">
+        <button class="btn wide cobalt" data-action="benchmark" disabled="@(_busy || !S.IsOnline || S.IsInRoomRace || State.Karma < C.Balance.BenchmarkKarmaCost)" @onclick="BenchmarkAsync">
             @(S.IsOnline ? L.Ui("btnRollBenchmark") : L.Ui("labelNeedsInternet")) · <Icon Name="karma" /> @C.Balance.BenchmarkKarmaCost
         </button>
     </section>
@@ -90,6 +98,14 @@ else
     private BenchmarkOutcome? _prize;
     private string _newFriend = "";
     private bool _busy;
+
+    private readonly HashSet<string> _invited = new();
+    private bool NoHelp => S.IsInRoomRace || _view is { IsInRoomRace: true };
+
+    private Task InviteAsync(string friend) => BusyAsync(async () =>
+    {
+        if (await S.AskStudioAsync(api => api.InviteFriendAsync(friend))) _invited.Add(friend);
+    });
 
     private string NewFriend => _newFriend.Trim().ToLowerInvariant();
     private bool CanAdd => StudioRules.IsValidPlayerId(NewFriend) && NewFriend != S.PlayerId && !_friends.Contains(NewFriend);

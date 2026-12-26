@@ -37,7 +37,7 @@ public sealed record Toast(long Id, string Text, bool IsProblem, DateTime Until)
 /// One player's connection to the game: boot from the saved data, airplane mode, saving, and what the
 /// page shows about it. The game itself is <see cref="Api"/> and <see cref="State"/>.
 /// </summary>
-public sealed class GameSession : IOfflineSyncListener, IDesyncDiagnostics
+public sealed partial class GameSession : IOfflineSyncListener, IDesyncDiagnostics
 {
     private const string AirplaneKey = "vct:airplane";
     private const int PumpMs = 100;
@@ -111,6 +111,7 @@ public sealed class GameSession : IOfflineSyncListener, IDesyncDiagnostics
 
     private RaceView? _race;
     private long _raceSeenAt = -1;
+    private int _raceSeenNumber;
 
     /// <summary>The race as it is this second, null before the first one.</summary>
     public RaceView? Race
@@ -119,6 +120,15 @@ public sealed class GameSession : IOfflineSyncListener, IDesyncDiagnostics
         {
             if (State.Race.Number == 0) return null;
             var at = State.Race.IsRunning ? Now : -State.Race.Number;
+            if (State.Race.IsInRoom)
+            {
+                // The others race on after the player's release. Once the room has the next race, what was seen last stays.
+                if (_race == null || _race.Teams[0].Studio != State || IsRoomOfRace || _raceSeenNumber != State.Race.Number)
+                    _race = new RaceView(State, Config, Now, IsRoomOfRace ? Room : null, PlayerId);
+                _raceSeenAt = long.MinValue;
+                _raceSeenNumber = State.Race.Number;
+                return _race;
+            }
             if (_race == null || at != _raceSeenAt || _race.Teams[0].Studio != State) _race = new RaceView(State, Config, Now);
             _raceSeenAt = at;
             return _race;
@@ -167,8 +177,11 @@ public sealed class GameSession : IOfflineSyncListener, IDesyncDiagnostics
         _client.Resolver.RegisterConfigProvider<TycoonConfig>(new StaticConfigProvider<TycoonConfig>(TycoonConfig.Bundled));
         _client.Resolver.RegisterAllServices();
         _client.OnConnectionStatusChanged += OnConnectionStatus;
-        _client.ConnectionInvalidated += (_, _) =>
+        _client.ConnectionInvalidated += (_, stateType) =>
         {
+            // Comes for a room the player has left, too: the studio stays open then.
+            if (stateType == typeof(RoomState)) _roomApi = null;
+            if (stateType != typeof(StudioState)) return;
             _studioClosed = true;
             _mayOpenStudio = false;
         };
@@ -292,6 +305,7 @@ public sealed class GameSession : IOfflineSyncListener, IDesyncDiagnostics
         if (_studioClosed && _mayOpenStudio && !_openingStudio) _ = ReopenStudioAsync();
         UpdateLamp(now);
         FindNewHelps();
+        KeepRoom(now);
 
         if (!_restartCounted && _boot == OfflineConnectResult.Offline)
         {
@@ -498,7 +512,8 @@ public sealed class GameSession : IOfflineSyncListener, IDesyncDiagnostics
     public void SwitchPlayer(string? playerId)
     {
         Save();
-        _navigation.NavigateTo(playerId == null ? _navigation.BaseUri + "?choose" : $"{_navigation.BaseUri}?player={playerId}", forceLoad: true);
+        var room = InvitedTo is { } code ? "&room=" + code : "";
+        _navigation.NavigateTo($"{_navigation.BaseUri}?{(playerId == null ? "choose" : "player=" + playerId)}{room}", forceLoad: true);
     }
 
     // ── Friends list and helps ──────────────────────────────────────

@@ -25,7 +25,17 @@
             <button class="btn small" @onclick="S.MarkHelpsSeen">@L.Pick("Спасибо!", "Thanks!")</button>
         </div>
     }
-    <RaceStrip S="S" OnStart="() => _dialog = RaceDialogKind.Start" OnOpen="OpenTeam" />
+    @foreach (var invite in State.Invites.Where(i => i.RoomCode != State.RoomCode && S.ServerNow - i.At < InviteShownSec))
+    {
+        <div class="notice gift" data-invite="@invite.RoomCode">
+            <Icon Name="friends" />
+            <b>@string.Format(L.Ui("roomInviteNotice"), invite.FromId)</b>
+            <button class="btn small primary" data-action="accept-invite" @onclick="() => OpenRooms(invite.RoomCode)">@L.Ui("roomAccept")</button>
+            <button class="btn small" data-action="decline-invite" @onclick="() => S.DoAsync(api => api.ForgetInviteAsync(invite.RoomCode))">@L.Ui("roomDecline")</button>
+        </div>
+    }
+    <RoomBar S="S" OnInvite="@(() => _tab = "friends")" />
+    <RaceStrip S="S" OnStart="() => _dialog = RaceDialogKind.Start" OnOpen="OpenTeam" OnRooms="() => OpenRooms(null)" />
     <GoalStrip S="S" />
     <AdviserStrip S="S" OnPick="desk => _pickingFor = desk" />
     @if (C.Event(State.PendingEventId) is { } e)
@@ -78,7 +88,11 @@
 {
     <DeskSetup S="S" Index="_settingUp" OnClose="() => _settingUp = -1" />
 }
-@if (_dialog is { } dialog)
+@if (_rooms)
+{
+    <RoomDialog S="S" Code="@_roomCode" OnClose="CloseRooms" />
+}
+else if (_dialog is { } dialog)
 {
     <RaceDialog S="S" Kind="dialog" OnClose="() => _dialog = null" OnNext="() => _dialog = RaceDialogKind.Start" OnCompare="() => OpenTeam(null)" OnBoard="OpenBoard" OnStarted="BackToDesks" />
 }
@@ -90,6 +104,7 @@
         <button class="btn primary wide" data-action="resume" @onclick="ResumeAsync">@L.Pick("Продолжить", "Resume")</button>
     </Dialog>
 }
+<HoldDialog S="S" />
 @if (_debug)
 {
     <DebugPanel S="S" OnClose="() => _debug = false" />
@@ -107,13 +122,19 @@
     private int _pickingFor = -1;
     private int _settingUp = -1;
     private bool _debug;
+
+    private const int InviteShownSec = 15 * 60;
+    private bool _rooms;
+    private string? _roomCode;
+    private int _roomRace;
     private readonly int[] _lastTicket = new int[16];
 
     private RaceDialogKind? _dialog;
     private string? _shownTeam;
     private bool _board;
     private bool _wasRunning;
-    private int _news = -1;
+    /// <summary>What was told already, null before the first look at a race.</summary>
+    private HashSet<(string Team, LogKind Kind, int Arg)>? _news;
     private int _goalsPaid;
 
     protected override void OnInitialized()
@@ -121,10 +142,33 @@
         if (State.Race.Number == 0) _dialog = RaceDialogKind.Start;
         _goalsPaid = State.ObjectivesClaimed;
         _wasRunning = State.Race.IsRunning;
+        _roomRace = RoomRaceNumber;
+        if (S.InvitedTo is { } code && code != State.RoomCode) OpenRooms(code);
+    }
+
+    private int RoomRaceNumber => State.Race.IsInRoom ? State.Race.Number : 0;
+
+    private void OpenRooms(string? code) => (_rooms, _roomCode) = (true, code);
+
+    private void CloseRooms()
+    {
+        _rooms = false;
+        S.ForgetLink();
+        // Whoever came for the people does not need the dialog of the first solo race.
+        if (S.IsInRoom) _dialog = null;
     }
 
     protected override void OnParametersSet()
     {
+        if (RoomRaceNumber > _roomRace)
+        {
+            // The room started a race, whatever the player was looking at.
+            _roomRace = RoomRaceNumber;
+            (_rooms, _pickingFor, _settingUp) = (false, -1, -1);
+            _wasRunning = true;
+            _news = [];
+            BackToDesks();
+        }
         if (_wasRunning && !State.Race.IsRunning) _dialog = RaceDialogKind.Result;
         _wasRunning = State.Race.IsRunning;
         TellNews();
@@ -136,20 +180,22 @@
     {
         if (S.Race is not { } race || !State.Race.IsRunning)
         {
-            _news = -1;
+            _news = null;
             return;
         }
         var all = race.Teams.SelectMany(t => t.Log.Where(e => e.Kind is LogKind.Milestone or LogKind.Release).Select(e => (Team: t, Entry: e))).ToList();
-        if (_news >= 0 && all.Count > _news)
+        if (_news == null)
         {
-            foreach (var (team, e) in all.OrderBy(n => n.Entry.At).Skip(_news))
-            {
-                var what = e.Kind == LogKind.Release ? L.Ui("raceReleased")
-                    : $"{L[C.Milestones[e.Arg].Name]}{(e.Arg2 == 0 ? L.Pick(", первые", ", first") : "")}, +${(e.Arg2 == 0 ? C.Milestones[e.Arg].FirstCash : C.Milestones[e.Arg].LaterCash)}";
-                S.Say($"{TeamName(team)}: {what}", isProblem: !team.IsPlayer);
-            }
+            _news = all.Select(n => (n.Team.Key, n.Entry.Kind, n.Entry.Arg)).ToHashSet();
+            return;
         }
-        _news = all.Count;
+        // News from a room may come late: somebody was offline.
+        foreach (var (team, e) in all.OrderBy(n => n.Entry.At).Where(n => _news.Add((n.Team.Key, n.Entry.Kind, n.Entry.Arg))))
+        {
+            var what = e.Kind == LogKind.Release ? L.Ui("raceReleased")
+                : $"{L[C.Milestones[e.Arg].Name]}{(e.Arg2 == 0 ? L.Pick(", первые", ", first") : "")}, +${(e.Arg2 == 0 ? C.Milestones[e.Arg].FirstCash : C.Milestones[e.Arg].LaterCash)}";
+            S.Say($"{TeamName(team)}: {what}", isProblem: !team.IsPlayer);
+        }
     }
 
     private void TellPaidGoals()

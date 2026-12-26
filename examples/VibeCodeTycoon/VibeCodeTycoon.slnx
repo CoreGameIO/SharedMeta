@@ -8,6 +8,7 @@
     <Project Path="../../src/SharedMeta.Auth/SharedMeta.Auth.csproj" />
     <Project Path="../../src/SharedMeta.Client/SharedMeta.Client.csproj" />
     <Project Path="../../src/SharedMeta.Core/SharedMeta.Core.csproj" />
+    <Project Path="../../src/SharedMeta.Debug/SharedMeta.Debug.csproj" />
     <Project Path="../../src/SharedMeta.Generator/SharedMeta.Generator.csproj" />
     <Project Path="../../src/SharedMeta.Orleans/SharedMeta.Orleans.csproj" />
     <Project Path="../../src/SharedMeta.Serialization.MemoryPack/SharedMeta.Serialization.MemoryPack.csproj" />
