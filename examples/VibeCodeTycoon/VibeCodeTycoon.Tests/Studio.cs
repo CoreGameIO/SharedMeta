@@ -16,7 +16,10 @@ public sealed class Studio
     public const long Start = 1_800_000_000;
     public static TycoonConfig C => TycoonConfig.Bundled;
     public StudioState State { get; }
-    public long Now { get; set; } = Start;
+    /// <summary>Server time.</summary>
+    public long Wall { get; set; } = Start;
+    /// <summary>By the studio's clock.</summary>
+    public long Now { get => StudioRules.Clock(State, Wall); set => Wall = value + State.PausedSec; }
 
     /// <summary>Every action made, with its time: what a client would keep in its journal.</summary>
     public List<(long At, string Name, Func<StudioService, ActionResult> Action, ActionResult Result)> Journal { get; } = new();
@@ -36,12 +39,12 @@ public sealed class Studio
     }
 
     /// <summary>The same studio as the server has it: the client and the server draw the same randoms.</summary>
-    public Studio Copy() => new(Clone(State), Clone(_random)) { Now = Now };
+    public Studio Copy() => new(Clone(State), Clone(_random)) { Wall = Wall };
 
     public ActionResult Do(string name, Func<StudioService, ActionResult> action)
     {
         var result = Run(action);
-        Journal.Add((Now, name, action, result));
+        Journal.Add((Wall, name, action, result));
         return result;
     }
 
@@ -59,7 +62,7 @@ public sealed class Studio
         {
             EntityId = "alice",
             CallerId = "alice",
-            ServerTimeTicks = Now * TimeSpan.TicksPerSecond,
+            ServerTimeTicks = Wall * TimeSpan.TicksPerSecond,
             Random = _random,
             Configs = [C],
         };
@@ -148,6 +151,11 @@ public static class Bot
         int desk = random.Next(5), n = random.Next(1, 7), pending = s.State.PendingEventId;
         var fix = (HallucinationFix)random.Next(2);
         var pay = random.Next(2) == 0;
+        if (s.State.PausedAt > 0)
+        {
+            if (pay) s.TryDo("resume", x => x.ResumeRace());
+            return;
+        }
         switch (random.Next(16))
         {
             case 0: s.TryDo("unlock desk", x => x.UnlockDesk(desk)); break;
@@ -162,6 +170,7 @@ public static class Bot
             case 9: s.TryDo("resolve", x => x.ResolveHallucination(desk, fix).Result); break;
             case 11: s.TryDo("break", x => x.TakeBreak(desk)); break;
             case 12: s.TryDo("run", x => x.GoTo(desk)); break;
+            case 13: s.TryDo("pause", x => x.PauseRace()); break;
             case 10: s.TryDo("event", x => x.ResolveEvent(pending, pay)); break;
             default: Bot.Play(s); break;
         }

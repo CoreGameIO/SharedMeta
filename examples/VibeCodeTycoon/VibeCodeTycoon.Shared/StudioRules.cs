@@ -327,6 +327,12 @@ public static class StudioRules
             && s.TotalDebtFixes >= o.TotalDebtFixesReq
             && s.TechDebt <= o.MaxTechDebt;
 
+    /// <summary>
+    /// The studio's own clock: server time without the pauses. Every time stored in the studio is by it, except
+    /// the days and moments of friends' helps.
+    /// </summary>
+    public static long Clock(StudioState s, long serverNow) => (s.PausedAt > 0 ? s.PausedAt : serverNow) - s.PausedSec;
+
     public static long DayOf(long now) => now / 86_400;
 
     public static int HelpsLeft(StudioState s, HelpDef help, string friendId, long now)

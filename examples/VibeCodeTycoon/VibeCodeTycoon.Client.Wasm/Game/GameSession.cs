@@ -86,7 +86,9 @@ public sealed class GameSession : IOfflineSyncListener, IDesyncDiagnostics
     public StudioState State => Api!.State;
     public TycoonConfig Config => TycoonConfig.Bundled;
     /// <summary>Server time, estimated while offline.</summary>
-    public long Now => _client.ServerTimeTicks / TimeSpan.TicksPerSecond;
+    public long ServerNow => _client.ServerTimeTicks / TimeSpan.TicksPerSecond;
+    /// <summary>By the studio's clock, which stands still during a pause.</summary>
+    public long Now => StudioRules.Clock(State, ServerNow);
 
     public SyncLamp Lamp { get; private set; } = SyncLamp.Offline;
     public int LampPhrase { get; private set; }

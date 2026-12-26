@@ -93,7 +93,7 @@ public class StudioTests(ITestOutputHelper output)
     {
         var random = new Random(seed);
         var client = Studio.New((uint)seed, 1 + seed % 4);
-        for (var i = random.Next(400); i > 0; i--) { Bot.Play(client); client.Now++; }
+        for (var i = random.Next(400); i > 0; i--) { Bot.Play(client); client.Wall++; }
 
         var server = client.Copy();
         client.Journal.Clear();
@@ -101,12 +101,12 @@ public class StudioTests(ITestOutputHelper output)
         {
             Bot.PlayWildly(client, random);
             AssertSane(client.State);
-            client.Now += random.Next(4);
+            client.Wall += random.Next(4);
         }
         // The help comes while the client is away, so before all of its actions.
         foreach (var help in helps)
         {
-            server.Now += random.Next(200);
+            server.Wall += random.Next(200);
             server.Help(help);
         }
         return (client, server);
@@ -117,7 +117,7 @@ public class StudioTests(ITestOutputHelper output)
         var results = new List<(string, ActionResult, ActionResult)>();
         foreach (var (at, name, action, result) in client.Journal)
         {
-            server.Now = at;
+            server.Wall = at;
             results.Add((name, result, server.Run(action)));
             AssertSane(server.State);
         }

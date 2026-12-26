@@ -14,6 +14,7 @@
             <span class="pill"><Icon Name="tokens" /> @view.Tokens/@view.TokenCap</span>
             <span class="pill"><Icon Name="debt" /> @view.TechDebt%</span>
             <span class="pill"><Icon Name="features" /> @view.Features</span>
+            @if (view.IsPaused) { <span class="pill"><Icon Name="pause" /> @L.Pick("Пауза", "Paused")</span> }
             @if (view.Released) { <span class="stamp mint">1.0</span> }
         </div>
         <div class="mini-desks">
@@ -29,7 +30,7 @@
         <h3>@L.Ui("btnHelpFriend")</h3>
         @foreach (var help in C.Helps)
         {
-            var left = StudioRules.HelpsLeft(State, help, view.PlayerId, Now);
+            var left = StudioRules.HelpsLeft(State, help, view.PlayerId, S.ServerNow);
             <div class="item" data-help="@help.Id">
                 <div>
                     <b>@L[help.Name]</b>
@@ -85,6 +86,7 @@ else
 @code {
     private List<string> _friends = new();
     private StudioView? _view;
+    private long _seenAt;
     private BenchmarkOutcome? _prize;
     private string _newFriend = "";
     private bool _busy;
@@ -109,14 +111,19 @@ else
         finally { _busy = false; }
     }
 
-    private Task VisitAsync(string friend) => BusyAsync(async () => _view = await S.VisitAsync(friend));
+    // The friend's studio has a clock of its own.
+    private long FriendNow => _view!.Now + (_view.IsPaused ? 0 : S.ServerNow - _seenAt);
+
+    private Task VisitAsync(string friend) => BusyAsync(async () => Show(await S.VisitAsync(friend)));
+
+    private void Show(StudioView? view) => (_view, _seenAt) = (view, S.ServerNow);
 
     private Task HelpAsync(HelpDef help) => BusyAsync(async () =>
     {
         var friend = _view!.PlayerId;
         if (!await S.HelpAsync(friend, help.Id)) return;
         S.Say($"{L[help.Name]} → {friend}");
-        _view = await S.VisitAsync(friend) ?? _view;
+        if (await S.VisitAsync(friend) is { } view) Show(view);
     });
 
     private Task BenchmarkAsync() => BusyAsync(async () =>
@@ -128,9 +135,9 @@ else
     {
         DeskStatus.Locked => L.Ui("stateLocked"),
         DeskStatus.Hallucinated => L.Ui("stateHallucinated"),
-        DeskStatus.Working when StudioRules.IsReady(desk, Now) => L.Ui("stateDone"),
-        DeskStatus.Working => $"#{desk.TicketId} {StudioRules.RemainingSec(desk, Now)}{L.Pick("с", "s")}, {desk.RiskPct}%",
-        _ when StudioRules.IsResting(desk, Now) => L.Ui(desk.BurntOut ? "stateBurnout" : "stateResting"),
+        DeskStatus.Working when StudioRules.IsReady(desk, FriendNow) => L.Ui("stateDone"),
+        DeskStatus.Working => $"#{desk.TicketId} {StudioRules.RemainingSec(desk, FriendNow)}{L.Pick("с", "s")}, {desk.RiskPct}%",
+        _ when StudioRules.IsResting(desk, FriendNow) => L.Ui(desk.BurntOut ? "stateBurnout" : "stateResting"),
         _ => $"{L.Ui("stateIdle")}, {desk.ContextPct}%",
     };
 

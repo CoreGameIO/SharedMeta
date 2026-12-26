@@ -26,7 +26,10 @@ public partial class StudioService : IStudioService
     private const int RaceLogSize = 500;
     private const int ResultsSize = 20;
 
-    private long Now => Context.ServerTimeTicks / TimeSpan.TicksPerSecond;
+    private long ServerNow => Context.ServerTimeTicks / TimeSpan.TicksPerSecond;
+    /// <summary>By the studio's own clock, which stands still during a pause.</summary>
+    private long Now => StudioRules.Clock(State, ServerNow);
+    private bool IsPaused => State.PausedAt > 0;
     private Balance B => Config.Balance;
 
     [MetaInit]
@@ -99,8 +102,25 @@ public partial class StudioService : IStudioService
 
     public ActionResult GiveUpRace()
     {
+        if (IsPaused) return ActionResult.NotPossible;
         if (!State.Race.IsRunning) return ActionResult.NotPossible;
         FinishRace(Config.League(State.Race.League)!.RivalIds.Length + 1);
+        return ActionResult.Ok;
+    }
+
+    /// <summary>The rivals follow the studio's clock, so they stop too.</summary>
+    public ActionResult PauseRace()
+    {
+        if (!State.Race.IsRunning || IsPaused) return ActionResult.NotPossible;
+        State.PausedAt = ServerNow;
+        return ActionResult.Ok;
+    }
+
+    public ActionResult ResumeRace()
+    {
+        if (!IsPaused) return ActionResult.NotPossible;
+        State.PausedSec += Math.Max(0, ServerNow - State.PausedAt);
+        State.PausedAt = 0;
         return ActionResult.Ok;
     }
 
@@ -171,6 +191,7 @@ public partial class StudioService : IStudioService
     public ActionResult StartTicket(int desk, int ticketId)
     {
         var roll = Context.Random!.Next(100);
+        if (IsPaused) return ActionResult.NotPossible;
         if (Desk(desk) is not { Status: DeskStatus.Idle, AgentId: > 0 } d) return ActionResult.NotPossible;
         if (!IsAttended(desk) || StudioRules.IsResting(d, Now)) return ActionResult.NotReady;
         if (Config.Ticket(ticketId) is not { } ticket || !StudioRules.IsTicketUnlocked(State, ticket)) return ActionResult.NotPossible;
@@ -195,6 +216,7 @@ public partial class StudioService : IStudioService
         var eventRoll = Context.Random!.Next(100);
         var eventPick = Context.Random!.Next(100);
         var burnoutRoll = Context.Random!.Next(100);
+        if (IsPaused) return Failed(ActionResult.NotPossible);
         if (Desk(desk) is not { Status: DeskStatus.Working } d) return Failed(ActionResult.NotPossible);
         if (!IsAttended(desk) || !StudioRules.IsReady(d, Now)) return Failed(ActionResult.NotReady);
 
@@ -236,6 +258,7 @@ public partial class StudioService : IStudioService
 
     public TicketOutcome ResolveHallucination(int desk, HallucinationFix fix)
     {
+        if (IsPaused) return Failed(ActionResult.NotPossible);
         if (Desk(desk) is not { } d) return Failed(ActionResult.NotPossible);
         // A friend reviewed the ticket while this player was offline and rewriting it: they get the better deal.
         var reviewed = d is { Status: DeskStatus.Working, Reviewed: true };
@@ -295,6 +318,7 @@ public partial class StudioService : IStudioService
 
     public ActionResult UnlockDesk(int desk)
     {
+        if (IsPaused) return ActionResult.NotPossible;
         if (Desk(desk) is not { Status: DeskStatus.Locked } d) return ActionResult.NotPossible;
         if (StudioRules.DeskCost(State, Config, desk) is not { } cost) return ActionResult.NotPossible;
         if (!TrySpendCash(cost)) return ActionResult.NotEnoughCash;
@@ -309,6 +333,7 @@ public partial class StudioService : IStudioService
 
     public ActionResult HireAgent(int desk, int agentId)
     {
+        if (IsPaused) return ActionResult.NotPossible;
         if (Desk(desk) is not { Status: DeskStatus.Idle } d || d.AgentId == agentId) return ActionResult.NotPossible;
         if (Config.Agent(agentId) is not { } agent || !StudioRules.Approach(State, Config).AgentIds.Contains(agentId)) return ActionResult.NotPossible;
         if (!IsAttended(desk)) return ActionResult.NotReady;
@@ -325,6 +350,7 @@ public partial class StudioService : IStudioService
 
     public ActionResult UpgradeAgent(int desk)
     {
+        if (IsPaused) return ActionResult.NotPossible;
         // At work too: the ticket in progress keeps its time and risk.
         if (Desk(desk) is not { AgentId: > 0 } d) return ActionResult.NotPossible;
         if (StudioRules.AgentUpgradeCost(State, Config, d) is not { } cost) return ActionResult.NotPossible;
@@ -338,6 +364,7 @@ public partial class StudioService : IStudioService
 
     public ActionResult UnlockModel(int modelId)
     {
+        if (IsPaused) return ActionResult.NotPossible;
         if (Config.Model(modelId) is not { } model || State.UnlockedModels.Contains(modelId)) return ActionResult.NotPossible;
         if (!TrySpendCash(StudioRules.ModelCost(State, Config, model))) return ActionResult.NotEnoughCash;
         var pace = Pace();
@@ -356,6 +383,7 @@ public partial class StudioService : IStudioService
 
     public ActionResult EquipModel(int desk, int modelId)
     {
+        if (IsPaused) return ActionResult.NotPossible;
         if (Desk(desk) is not { Status: DeskStatus.Idle } d || !State.UnlockedModels.Contains(modelId)) return ActionResult.NotPossible;
         if (d.ModelId == modelId) return ActionResult.Ok;
         if (!IsAttended(desk)) return ActionResult.NotReady;
@@ -367,6 +395,7 @@ public partial class StudioService : IStudioService
 
     public ActionResult UpgradeMcp(int mcpId)
     {
+        if (IsPaused) return ActionResult.NotPossible;
         if (StudioRules.McpUpgradeCost(State, Config, mcpId) is not { } cost) return ActionResult.NotPossible;
         if (!TrySpendCash(cost)) return ActionResult.NotEnoughCash;
         var pace = Pace();
@@ -381,6 +410,7 @@ public partial class StudioService : IStudioService
 
     public ActionResult CompactContext(int desk)
     {
+        if (IsPaused) return ActionResult.NotPossible;
         if (Desk(desk) is not { Status: DeskStatus.Idle, ContextPct: > 0 } d) return ActionResult.NotPossible;
         if (!IsAttended(desk)) return ActionResult.NotReady;
         if (!TrySpendTokens(StudioRules.CompactCost(Config, d))) return ActionResult.NotEnoughTokens;
@@ -394,6 +424,7 @@ public partial class StudioService : IStudioService
 
     public ActionResult TakeBreak(int desk)
     {
+        if (IsPaused) return ActionResult.NotPossible;
         if (Desk(desk) is not { } d) return ActionResult.NotPossible;
         var worker = StudioRules.Worker(State, Config, d);
         // The computers of a solo studio go on without their hero.
@@ -406,6 +437,7 @@ public partial class StudioService : IStudioService
 
     public ActionResult GoTo(int desk)
     {
+        if (IsPaused) return ActionResult.NotPossible;
         var hero = State.Hero;
         var approach = StudioRules.Approach(State, Config);
         if (!approach.IsSolo || hero.Desk == desk || Desk(desk) is null or { Status: DeskStatus.Locked }) return ActionResult.NotPossible;
@@ -428,6 +460,7 @@ public partial class StudioService : IStudioService
 
     public ActionResult FixTechDebt()
     {
+        if (IsPaused) return ActionResult.NotPossible;
         if (State.TechDebt == 0) return ActionResult.NotPossible;
         if (!TrySpendCash(StudioRules.FixDebtCost(State, Config))) return ActionResult.NotEnoughCash;
         var pace = Pace();
@@ -440,6 +473,7 @@ public partial class StudioService : IStudioService
 
     public ActionResult UseBoost(int boostId)
     {
+        if (IsPaused) return ActionResult.NotPossible;
         if (Config.Boost(boostId) is not { } boost) return ActionResult.NotPossible;
         var now = Now;
         if (now < State.BoostReadyAt[boostId - 1]) return ActionResult.NotReady;
@@ -487,6 +521,7 @@ public partial class StudioService : IStudioService
     public ActionResult ResolveEvent(int eventId, bool payForIt)
     {
         var stallRoll = Context.Random!.Next(1000);
+        if (IsPaused) return ActionResult.NotPossible;
         if (State.PendingEventId != eventId || Config.Event(eventId) is not { } e) return ActionResult.NotPossible;
 
         var choice = payForIt ? e.ChoiceA : e.ChoiceB;
@@ -517,6 +552,7 @@ public partial class StudioService : IStudioService
 
     public ActionResult ClaimObjective(int objectiveId)
     {
+        if (IsPaused) return ActionResult.NotPossible;
         if (StudioRules.Goal(State, Config) is not { } o || o.Id != objectiveId) return ActionResult.NotPossible;
         if (!StudioRules.IsObjectiveMet(State, o)) return ActionResult.NotReady;
 
@@ -561,6 +597,7 @@ public partial class StudioService : IStudioService
             Features = State.Features,
             TicketsMerged = State.TicketsMerged,
             Released = State.ReleasedAt > 0,
+            IsPaused = IsPaused,
             SkillBuffUntil = State.SkillBuffUntil,
             Mcps = State.Mcps,
             // Without the roll: it tells how the ticket will end.
@@ -589,7 +626,7 @@ public partial class StudioService : IStudioService
         if (!StudioRules.IsValidPlayerId(friendId) || friendId == self || Config.Help(helpId) is not { } help)
             return ActionResult.NotPossible;
 
-        var now = Now;
+        var now = ServerNow;
         if (StudioRules.HelpsLeft(State, help, friendId, now) <= 0) return ActionResult.LimitReached;
         if (State.HelpDay != StudioRules.DayOf(now))
         {
@@ -627,7 +664,7 @@ public partial class StudioService : IStudioService
 
         Log(LogKind.Help, pace, helpId);
         State.HelpsReceived++;
-        State.HelpLog.Add(new HelpReceived { FromId = fromId, HelpId = helpId, At = now });
+        State.HelpLog.Add(new HelpReceived { FromId = fromId, HelpId = helpId, At = ServerNow });
         if (State.HelpLog.Count > HelpLogSize) State.HelpLog.RemoveAt(0);
     }
 

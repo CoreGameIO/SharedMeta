@@ -63,7 +63,7 @@ cd .tmp/tycoon-publish && dotnet VibeCodeTycoon.Server.dll
 
 | Methods | Mode | Offline |
 |---|---|---|
-| The race and its strategy, running to a computer, tickets, desks, breaks, agents, models, MCP, boosts, events, goals | `Optimistic`, `Idempotent` | Applied at once, saved in the journal, sent later |
+| The race and its strategy, the pause, running to a computer, tickets, desks, breaks, agents, models, MCP, boosts, events, goals | `Optimistic`, `Idempotent` | Applied at once, saved in the journal, sent later |
 | Visiting a friend | `Query`, `OpenAccess` | Needs the server |
 | Helping a friend, the benchmark | `Server` | Needs the server: it involves another player or a secret random |
 | Receiving help | `Notification` | Sent by the helper's studio; the friend need not be online |
@@ -92,6 +92,13 @@ rules.
 
 `VibeCodeTycoon.Tests` races simulated players of six skills with every strategy in every league, which shows at
 once what a change of the balance does to the odds. [BALANCE.md](BALANCE.md) has the tables.
+
+## The studio's own clock
+
+Closing the tab does not stop the race: tickets and rivals follow the time, not the page. **Pause** does. A studio
+keeps when it was paused and for how long, and `StudioRules.Clock` takes that away from the server's time. All its
+times are by that clock, and the rivals are played up to it, so a pause stops everything without moving a single
+stored time. It works offline, and a race with a pause in it ends the same to the last byte as one without.
 
 ## A leaderboard for offline races
 

@@ -4,7 +4,7 @@ using SharedMeta.Core;
 namespace VibeCodeTycoon.Shared;
 
 /// <summary>
-/// One player's studio. All times are whole seconds of server time.
+/// One player's studio. All times are whole seconds of its own clock, see <see cref="StudioRules.Clock"/>.
 /// </summary>
 [MemoryPackable(GenerateType.VersionTolerant)]
 [SharedState]
@@ -47,6 +47,10 @@ public partial class StudioState : ISharedState
     [MemoryPackOrder(24), SuppressDefaultInitialization] public List<RaceResult> Results { get; set; } = new();
     /// <summary>The one person of a solo studio. Not used by the others.</summary>
     [MemoryPackOrder(25), SuppressDefaultInitialization] public HeroState Hero { get; set; } = new();
+    /// <summary>Server time of the pause that is on now, 0 = none.</summary>
+    [MemoryPackOrder(26)] public long PausedAt { get; set; }
+    /// <summary>Length of all the pauses that ended.</summary>
+    [MemoryPackOrder(27)] public long PausedSec { get; set; }
 }
 
 /// <summary>
@@ -134,6 +138,7 @@ public partial class HelpReceived
 {
     [MemoryPackOrder(0)] public string FromId { get; set; } = "";
     [MemoryPackOrder(1)] public int HelpId { get; set; }
+    /// <summary>Server time.</summary>
     [MemoryPackOrder(2)] public long At { get; set; }
 }
 
@@ -228,6 +233,7 @@ public partial class LogEntry
 public partial class StudioView
 {
     [MemoryPackOrder(0)] public string PlayerId { get; set; } = "";
+    /// <summary>By the clock of this studio.</summary>
     [MemoryPackOrder(1)] public long Now { get; set; }
     [MemoryPackOrder(2)] public long Cash { get; set; }
     [MemoryPackOrder(3)] public int Tokens { get; set; }
@@ -239,4 +245,5 @@ public partial class StudioView
     [MemoryPackOrder(9)] public int TicketsMerged { get; set; }
     [MemoryPackOrder(10)] public bool Released { get; set; }
     [MemoryPackOrder(11)] public long SkillBuffUntil { get; set; }
+    [MemoryPackOrder(12)] public bool IsPaused { get; set; }
 }

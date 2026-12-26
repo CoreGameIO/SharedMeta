@@ -20,6 +20,7 @@
                 }
                 else
                 {
+                    <button class="btn small" data-action="pause" @onclick="() => S.DoAsync(api => api.PauseRaceAsync())"><Icon Name="pause" /> @L.Pick("Пауза", "Pause")</button>
                     <button class="btn small" data-action="give-up" @onclick="() => _sure = true">@L.Ui("raceGiveUp")</button>
                 }
             }

@@ -13,7 +13,7 @@ namespace VibeCodeTycoon.Shared;
 public class TycoonConfig
 {
     /// <summary>Also keys the offline data: a new version sends the old WAL before it starts.</summary>
-    public const string AppVersion = "1.3.0";
+    public const string AppVersion = "1.4.0";
 
     public Balance Balance { get; set; } = new();
     public List<ModelDef> Models { get; set; } = new();

@@ -82,6 +82,14 @@
 {
     <RaceDialog S="S" Kind="dialog" OnClose="() => _dialog = null" OnNext="() => _dialog = RaceDialogKind.Start" OnCompare="() => OpenTeam(null)" OnBoard="OpenBoard" OnStarted="BackToDesks" />
 }
+@if (State.PausedAt > 0)
+{
+    <Dialog Title="@L.Pick("Пауза", "Paused")" Class="paused" OnClose="ResumeAsync">
+        <p>@L.Pick("Всё стоит: тикеты, усталость, токены и соперники. Вкладку можно закрыть — гонка дождётся.",
+                "Everything stands still: tickets, fatigue, tokens and the rivals. You can close the tab, the race will wait.")</p>
+        <button class="btn primary wide" data-action="resume" @onclick="ResumeAsync">@L.Pick("Продолжить", "Resume")</button>
+    </Dialog>
+}
 @if (_debug)
 {
     <DebugPanel S="S" OnClose="() => _debug = false" />
@@ -196,6 +204,8 @@
             return L.Phrase(broken ? C.HallucinationPhrases : working ? C.WorkPhrases : C.IdlePhrases, turn);
         }
     }
+
+    private Task ResumeAsync() => S.DoAsync(api => api.ResumeRaceAsync());
 
     private async Task StartAsync(int desk, int ticketId)
     {

@@ -86,6 +86,9 @@ public interface IStudioService : IMetaService
     [MetaMethod(Mode = ExecutionMode.Optimistic)] ActionResult StartRace(int approachId);
     /// <summary>Ends the race with the last place.</summary>
     [MetaMethod(Mode = ExecutionMode.Optimistic)] ActionResult GiveUpRace();
+    /// <summary>Stops the clock of the studio and its rivals. Nothing can be done in the race until <see cref="ResumeRace"/>.</summary>
+    [MetaMethod(Mode = ExecutionMode.Optimistic)] ActionResult PauseRace();
+    [MetaMethod(Mode = ExecutionMode.Optimistic)] ActionResult ResumeRace();
 
     /// <summary>A visit: anyone may look at any studio, nobody subscribes to it.</summary>
     [MetaMethod(Mode = ExecutionMode.Query, OpenAccess = true)] StudioView GetView();
