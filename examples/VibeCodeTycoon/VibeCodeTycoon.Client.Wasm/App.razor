@@ -15,13 +15,27 @@
             <section class="card gate-card">
                 <img src="img/icon-192.png" alt="" width="96" height="96" />
                 <h1>@L.Ui("gameTitle")</h1>
-                <p>@L.Pick("Кто сегодня вайбкодит? Пароля нет: это демо.", "Who is vibe coding today? No password: this is a demo.")</p>
-                <div class="row wrap center">
-                    @foreach (var name in new[] { "alice", "bob", "carol" })
-                    {
-                        <button class="btn" @onclick="() => S.SwitchPlayer(name)">@name</button>
-                    }
-                </div>
+                <p>@L.Pick("Кто сегодня вайбкодит? Пароля нет: имя закрепится за этим браузером.", "Who is vibe coding today? No password: the name will belong to this browser.")</p>
+                @if (_ownNames.Count > 0)
+                {
+                    <small>@L.Pick("Твои студии", "Your studios")</small>
+                    <div class="row wrap center" data-names="own">
+                        @foreach (var name in _ownNames)
+                        {
+                            <button class="btn" @onclick="() => S.SwitchPlayer(name)">@name</button>
+                        }
+                    </div>
+                }
+                @if (_freeNames.Count > 0)
+                {
+                    <small>@L.Pick("Свободные имена", "Free names")</small>
+                    <div class="row wrap center" data-names="free">
+                        @foreach (var name in _freeNames)
+                        {
+                            <button class="btn" @onclick="() => S.SwitchPlayer(name)">@name</button>
+                        }
+                    </div>
+                }
                 <form class="row" @onsubmit="ChooseTyped" @onsubmit:preventDefault>
                     <input aria-label="@L.Pick("Имя игрока", "Player name")" placeholder="@L.Pick("или своё имя", "or your own name")" maxlength="24" @bind="_typed" @bind:event="oninput" />
                     <button class="btn primary" disabled="@(!StudioRules.IsValidPlayerId(Typed))">@L.Pick("Играть", "Play")</button>
@@ -69,12 +83,24 @@
         </main>
         break;
 
+    case SessionPhase.NameTaken:
+        <main class="gate">
+            <section class="card gate-card" data-screen="name-taken">
+                <img src="img/agent-reviewer.webp" alt="" width="160" height="160" />
+                <h1>@L.Pick($"Имя {S.PlayerId} уже занято", $"The name {S.PlayerId} is taken")</h1>
+                <p>@L.Pick("Студия принадлежит браузеру, в котором её открыли первым. Если это твоя, вернись в тот браузер. Или начни новую под другим именем.",
+                        "A studio belongs to the browser that opened it first. If it is yours, go back to that browser. Or start a new one under another name.")</p>
+                <button class="btn primary" @onclick="() => S.SwitchPlayer(null)">@L.Pick("Выбрать другое имя", "Choose another name")</button>
+            </section>
+        </main>
+        break;
+
     case SessionPhase.Superseded:
         <main class="gate">
             <section class="card gate-card" data-screen="superseded">
                 <img src="img/agent-reviewer.webp" alt="" width="160" height="160" />
                 <h1>@L.Pick("Игра продолжилась в другом месте", "The game went on somewhere else")</h1>
-                <p>@L.Pick("Этот игрок подключился из другой вкладки или с другого устройства.", "This player connected from another tab or device.")</p>
+                <p>@L.Pick("Этот игрок подключился из другой вкладки.", "This player connected from another tab.")</p>
                 <button class="btn primary" @onclick="S.Reload">@L.Pick("Продолжить здесь", "Continue here")</button>
             </section>
         </main>
@@ -88,6 +114,7 @@
 @code {
     private DotNetObjectReference<App>? _self;
     private string _typed = "";
+    private List<string> _ownNames = [], _freeNames = [];
 
     private string Typed => _typed.Trim().ToLowerInvariant();
 
@@ -98,7 +125,13 @@
         await Js.InvokeVoidAsync("tycoon.watchPage", _self);
 
         var player = PlayerFromAddress();
-        if (player != null) await S.OpenAsync(player);
+        if (player != null)
+        {
+            await S.OpenAsync(player);
+            return;
+        }
+        _ownNames = BrowserLogin.Names((IJSInProcessRuntime)Js);
+        _freeNames = await BrowserLogin.FreeNamesAsync(Navigation.BaseUri);
     }
 
     private string? PlayerFromAddress()

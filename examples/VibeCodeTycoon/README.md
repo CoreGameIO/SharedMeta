@@ -8,9 +8,11 @@ action arrives on the server exactly once.
 dotnet run --project examples/VibeCodeTycoon/VibeCodeTycoon.Server
 ```
 
-Open <http://localhost:5200/?player=alice>. For a friend, open `?player=bob` in another window. A player is
-just a name: the demo has no authentication. Needs the .NET 10 SDK. Studios are saved in
-`VibeCodeTycoon.Server/data`.
+Open <http://localhost:5200/?player=alice>. For a friend, open `?player=bob` in another window. Needs
+the .NET 10 SDK. Studios are saved in `VibeCodeTycoon.Server/data`.
+
+There is no password. A name belongs to the browser that opened it first, see
+[Who is who](#who-is-who-without-a-password).
 
 ## Try it
 
@@ -25,7 +27,8 @@ just a name: the demo has no authentication. Needs the .NET 10 SDK. Studios are 
    sends the queue, and the page opens the studio again.
 7. Open the **Race** tab: what each rival decided, and what it did to the speed of their studio. It works offline
    too.
-8. Finish a race offline, then go online: the release appears in the **Leaderboard**, by hours and by tokens spent.
+8. Finish a race offline, then go online: the release appears in the **Leaderboard**: the
+   players of each league, by hours and by tokens spent, or everybody together with the rivals.
 
 The bug button shows the queue, the journal, desyncs and the log.
 
@@ -49,6 +52,7 @@ cd .tmp/tycoon-publish && dotnet VibeCodeTycoon.Server.dll
 | Client setup, start from saved data, sync state | `VibeCodeTycoon.Client.Wasm/Game/GameSession.cs` |
 | Opening the game again after a lost session | `ReopenStudioAsync` in the same file |
 | `IOfflineStorage` over `localStorage`, one tab at a time | `VibeCodeTycoon.Client.Wasm/Offline/BrowserOfflineStorage.cs` |
+| Login without a password: a key per browser | `VibeCodeTycoon.Server/PlayerKeys.cs`, `VibeCodeTycoon.Client.Wasm/Game/BrowserLogin.cs` |
 | Airplane mode for any transport | `VibeCodeTycoon.Client.Wasm/Offline/SwitchableConnection.cs` |
 | Solo: one person, several computers (`GoTo`), flow (`BreakFlow`) | `VibeCodeTycoon.Shared/StudioService.cs`, `ApproachDef` in `TycoonConfig.cs` |
 | The adviser: what to do or buy next | `VibeCodeTycoon.Shared/Adviser.cs` |
@@ -94,7 +98,24 @@ once what a change of the balance does to the odds. [BALANCE.md](BALANCE.md) has
 The client never sends a result. The call that merges the last ticket runs again on the server, and there the studio
 itself notifies the leaderboard, so a result is what the server computed, not what a client claims. A race finished
 offline gets there with the rest of the queue, exactly once. The leaderboard keeps the best release of every team
-with every strategy, so a repeated notification changes nothing either.
+with every strategy in every league, so a repeated notification changes nothing either.
+
+## Who is who without a password
+
+A browser makes itself a random key on the first visit and keeps it in `localStorage`. It logs in with a name and the
+key. The first key to come with a name owns it: the server stores its hash, and answers 403 to any other. The owner
+gets a SharedMeta token, and the server takes the player from the token, never from what the client says. Offline
+nothing is checked: the page plays from its own data and logs in when the network is back.
+
+- The start page offers the names of this browser and a few that nobody has yet.
+- One browser may own several names, so Alice and Bob can be two windows of it.
+- Clearing the site's data loses the key, and the studio with it. There is no recovery. **Reset** in the bug panel
+  keeps the key.
+- On a public address serve the page over HTTPS, or the key can be read on the way. Nothing limits how many names one
+  visitor takes.
+
+A game with accounts would use SharedMeta's device or platform login instead (`MapMetaAuth`, see `docs/GUIDE.md`,
+Authentication). It gives players random ids, and names become a part of the state.
 
 ## Writing logic for a late replay
 

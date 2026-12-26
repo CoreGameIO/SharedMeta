@@ -1,7 +1,14 @@
 @inherits GameComponent
 
-@* What it took to build the product: the best release of every team with every strategy. *@
+@* What it took to build the product: the players of a league, or all teams with the rivals. *@
 <section data-board="@(_view != null ? "server" : "local")">
+    <div class="team-chips" role="group" aria-label="@L.Pick("Лига", "League")">
+        @foreach (var league in C.Leagues)
+        {
+            <button class="chip-btn" data-league="@league.Id" aria-pressed="@(_league == league.Id ? "true" : "false")" @onclick="() => _league = league.Id">@league.Id · @L[league.Name]</button>
+        }
+        <button class="chip-btn" data-league="0" aria-pressed="@(_league == 0 ? "true" : "false")" @onclick="() => _league = 0">@L.Pick("Все лиги + соперники", "All leagues + rivals")</button>
+    </div>
     <div class="team-chips" role="group" aria-label="@L.Ui("boardTitle")">
         <button class="chip-btn" data-order="hours" aria-pressed="@(_order == LeaderboardOrder.Hours ? "true" : "false")" @onclick="() => _order = LeaderboardOrder.Hours"><Icon Name="clock" /> @L.Ui("boardByHours")</button>
         <button class="chip-btn" data-order="tokens" aria-pressed="@(_order == LeaderboardOrder.Tokens ? "true" : "false")" @onclick="() => _order = LeaderboardOrder.Tokens"><Icon Name="tokens" /> @L.Ui("boardByTokens")</button>
@@ -44,7 +51,7 @@
     }
     else if (!_loading || !S.IsOnline)
     {
-        <p class="muted">@L.Ui("boardEmpty")</p>
+        <p class="muted">@(_league == 0 ? L.Ui("boardEmpty") : L.Pick("В этой лиге ещё никто не дошёл до релиза.", "Nobody has released in this league yet."))</p>
     }
     <p class="muted">@L.Ui("boardHint")</p>
 </section>
@@ -52,12 +59,15 @@
 @code {
     private static readonly TimeSpan Refresh = TimeSpan.FromSeconds(5);
 
+    private int _league;
     private LeaderboardOrder _order;
     private int _approachId;
     private LeaderboardView? _view;
-    private (LeaderboardOrder, int) _viewOf;
+    private (int, LeaderboardOrder, int) _viewOf;
     private DateTime _askedAt;
     private bool _loading;
+
+    protected override void OnInitialized() => _league = Math.Max(1, State.Race.League);
 
     private bool IsMine(RaceResult r) => r.RivalId == 0 && r.PlayerId == S.PlayerId;
 
@@ -66,7 +76,9 @@
         => _view is { } view
             ? view.Mine == null ? view.Top : [.. view.Top, view.Mine]
             : State.Results.Where(r => _approachId == 0 || r.ApproachId == _approachId)
+                .Where(r => _league == 0 || r.League == _league)
                 .OrderBy(r => _order == LeaderboardOrder.Tokens ? r.TokensSpent : r.Seconds)
+                .Take(_league == 0 ? int.MaxValue : 1)
                 .Select((r, i) => new LeaderboardRow { Rank = i + 1, Result = r }).ToList();
 
     protected override void OnParametersSet() => _ = LoadAsync();
@@ -80,7 +92,7 @@
     // The page is drawn twice a second. The board is asked for when it shows something else, and now and then.
     private async Task LoadAsync()
     {
-        var wanted = (_order, _approachId);
+        var wanted = (_league, _order, _approachId);
         if (!S.IsOnline)
         {
             _view = null;
@@ -90,7 +102,7 @@
         if (_view == null && DateTime.UtcNow - _askedAt < TimeSpan.FromSeconds(1)) return;
         _loading = true;
         _askedAt = DateTime.UtcNow;
-        var view = await S.GetLeaderboardAsync(wanted._order, wanted._approachId);
+        var view = await S.GetLeaderboardAsync(wanted._league, wanted._order, wanted._approachId);
         _loading = false;
         (_view, _viewOf) = (view, wanted);
         StateHasChanged();

@@ -21,6 +21,8 @@ public enum SessionPhase
     NeedsNetwork,
     /// <summary>Another tab holds this player's offline data.</summary>
     OtherTab,
+    /// <summary>The name belongs to another browser.</summary>
+    NameTaken,
     Playing,
     /// <summary>The player connected somewhere else.</summary>
     Superseded,
@@ -144,10 +146,12 @@ public sealed class GameSession : IOfflineSyncListener, IDesyncDiagnostics
     {
         var airplane = _js.Invoke<string?>("localStorage.getItem", AirplaneKey) == "1";
         var hub = new Uri(new Uri(_navigation.BaseUri), "meta").ToString();
-        _connection = new SwitchableConnection(new SignalRConnection(hub), online: !airplane);
+        var login = BrowserLogin.For(_js, _navigation.BaseUri, PlayerId, OnNameTaken);
+        _connection = new SwitchableConnection(new SignalRConnection(hub, login.GetTokenAsync), online: !airplane);
         _client = new MetaClient(_connection, _serializer, new MetaClientOptions
         {
             PlayerId = PlayerId,
+            AccessTokenSource = login,
             ClientAppVersion = TycoonConfig.AppVersion,
             ClientSignature = GameServiceDiscoveryBase.ClientSignature,
             Diagnostics = this,
@@ -171,6 +175,13 @@ public sealed class GameSession : IOfflineSyncListener, IDesyncDiagnostics
         _leaderboard = new LeaderboardServiceQueryApi(_connection, _serializer);
     }
 
+    // No more dialling: a page left open here would take the name as soon as it became free.
+    private void OnNameTaken()
+    {
+        SetPhase(SessionPhase.NameTaken);
+        _ = _connection.GoOfflineAsync();
+    }
+
     /// <summary>
     /// Offline first: with saved data the studio opens at once and the network is looked for in the
     /// background. Without it the first state has to come from the server.
@@ -190,12 +201,14 @@ public sealed class GameSession : IOfflineSyncListener, IDesyncDiagnostics
 
             await OpenStudioAsync();
             _bootedAt = DateTime.UtcNow;
+            BrowserLogin.Remember(_js, PlayerId);
             _catchingUp = !_client.IsSessionConnected;
             SetPhase(SessionPhase.Playing);
         }
         catch (Exception ex)
         {
             AddLog($"Could not start: {ex.Message}");
+            if (Phase == SessionPhase.NameTaken) return;
             Problem = _boot == OfflineConnectResult.RequiresOnlineDrainForUpgrade
                 ? _loc.Pick("Игра обновилась. Прогресс, сделанный офлайн, сохранён и отправится, как только появится сеть.",
                     "The game was updated. Your offline progress is safe and will be sent once there is a network.")
@@ -409,12 +422,14 @@ public sealed class GameSession : IOfflineSyncListener, IDesyncDiagnostics
     public Task<StudioView?> VisitAsync(string friendId) => AskServerAsync(() => _queries.EntityApi(friendId).GetViewAsync());
 
     /// <summary>Null when the server cannot be asked now. Silent: the page asks again by itself.</summary>
-    public async Task<LeaderboardView?> GetLeaderboardAsync(LeaderboardOrder order, int approachId)
+    /// <param name="league">0 = all leagues, with the rivals.</param>
+    public async Task<LeaderboardView?> GetLeaderboardAsync(int league, LeaderboardOrder order, int approachId)
     {
         if (!IsOnline) return null;
         try
         {
-            return await _leaderboard.EntityApi(LeaderboardService.EntityId).GetTopAsync(order, approachId, PlayerId);
+            var board = _leaderboard.EntityApi(LeaderboardService.EntityId);
+            return await (league == 0 ? board.GetTopAsync(order, approachId, PlayerId) : board.GetLeagueTopAsync(league, order, approachId, PlayerId));
         }
         catch (Exception ex)
         {

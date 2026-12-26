@@ -53,7 +53,7 @@ public partial class LeaderboardView
     [MemoryPackOrder(1)] public LeaderboardRow? Mine { get; set; }
 }
 
-/// <summary>One for all players. Each list has the best release of every team with every strategy, best first.</summary>
+/// <summary>One for all players. Each list has the best release of every team with every strategy in every league, best first.</summary>
 [MemoryPackable(GenerateType.VersionTolerant)]
 [SharedState]
 [EntityScope(EntityScope.Global)]
@@ -72,6 +72,11 @@ public interface ILeaderboardService : IMetaService
     /// <param name="approachId">0 = all strategies.</param>
     /// <param name="playerId">Whose own place to add.</param>
     [MetaMethod(Mode = ExecutionMode.Query, OpenAccess = true)] LeaderboardView GetTop(LeaderboardOrder order, int approachId, string playerId);
+
+    /// <summary>The players of one league without the rivals, each with their best release.</summary>
+    /// <param name="approachId">0 = all strategies.</param>
+    /// <param name="playerId">Whose own place to add.</param>
+    [MetaMethod(Mode = ExecutionMode.Query, OpenAccess = true)] LeaderboardView GetLeagueTop(int league, LeaderboardOrder order, int approachId, string playerId);
 }
 
 [MetaServiceImpl(typeof(ILeaderboardService), typeof(LeaderboardState))]
@@ -80,6 +85,7 @@ public partial class LeaderboardService : ILeaderboardService
     /// <summary>The only leaderboard there is.</summary>
     public const string EntityId = "world";
 
+    /// <summary>In each league: the slow releases of beginners must not be pushed out by those of experts.</summary>
     private const int Kept = 1_000;
     private const int Shown = 10;
 
@@ -95,7 +101,7 @@ public partial class LeaderboardService : ILeaderboardService
 
     private static void Place(List<RaceResult> list, RaceResult result, Func<RaceResult, (int, int)> cost)
     {
-        var old = list.FindIndex(r => r.IsSameTeam(result) && r.ApproachId == result.ApproachId);
+        var old = list.FindIndex(r => r.IsSameTeam(result) && r.ApproachId == result.ApproachId && r.League == result.League);
         if (old >= 0)
         {
             if (cost(list[old]).CompareTo(cost(result)) <= 0) return;
@@ -103,13 +109,21 @@ public partial class LeaderboardService : ILeaderboardService
         }
         var index = list.FindIndex(r => cost(r).CompareTo(cost(result)) > 0);
         list.Insert(index < 0 ? list.Count : index, result);
-        if (list.Count > Kept) list.RemoveAt(Kept);
+        if (list.Count(r => r.League == result.League) > Kept) list.RemoveAt(list.FindLastIndex(r => r.League == result.League));
     }
 
     public LeaderboardView GetTop(LeaderboardOrder order, int approachId, string playerId)
+        => View(Sorted(order, approachId).DistinctBy(r => (r.PlayerId, r.RivalId, r.ApproachId)), playerId);
+
+    public LeaderboardView GetLeagueTop(int league, LeaderboardOrder order, int approachId, string playerId)
+        => View(Sorted(order, approachId).Where(r => r.RivalId == 0 && r.League == league).DistinctBy(r => r.PlayerId), playerId);
+
+    private IEnumerable<RaceResult> Sorted(LeaderboardOrder order, int approachId)
+        => (order == LeaderboardOrder.Tokens ? State.ByTokens : State.ByHours).Where(r => approachId == 0 || r.ApproachId == approachId);
+
+    private static LeaderboardView View(IEnumerable<RaceResult> results, string playerId)
     {
-        var rows = (order == LeaderboardOrder.Tokens ? State.ByTokens : State.ByHours)
-            .Where(r => approachId == 0 || r.ApproachId == approachId)
+        var rows = results
             .Select((r, i) => new LeaderboardRow { Rank = i + 1, Result = r })
             .ToList();
         var mine = rows.Find(r => r.Result.RivalId == 0 && r.Result.PlayerId == playerId);

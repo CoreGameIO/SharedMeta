@@ -1,4 +1,5 @@
 using Orleans.Configuration;
+using SharedMeta.Auth;
 using SharedMeta.Core;
 using SharedMeta.Serialization.MemoryPack;
 using SharedMeta.Server.Core;
@@ -6,6 +7,7 @@ using SharedMeta.Server.Core.Grains;
 using SharedMeta.Server.Core.Storage;
 using SharedMeta.Server.Core.Transport;
 using SharedMeta.Transport.SignalR;
+using VibeCodeTycoon.Server;
 using VibeCodeTycoon.Shared;
 using VibeCodeTycoon.Shared.Server;
 
@@ -29,9 +31,13 @@ builder.Services.AddSingleton(new MetaTransportOptions
     ServerVersion = TycoonConfig.AppVersion,
     MinClientVersion = "1.0.0",
     MaxClientVersion = "1.x.*",
-    // Demo: the player is whoever the page says. A real game authenticates (see docs/GUIDE.md, Authentication).
-    RequireAuthentication = false,
+    RequireAuthentication = true,
+    // This check asks SharedMeta's own login, which this server does not use. A token is only given out for a
+    // name that has an owner.
+    ValidatePlayerIdentity = false,
 });
+var data = Path.Combine(builder.Environment.ContentRootPath, "data");
+builder.Services.AddMetaAuth(o => o.SecretKey = PlayerKeys.SigningKey(data));
 
 builder.Host.UseOrleans(silo => silo
     .UseLocalhostClustering(siloPort: 11111 + port - 5000, gatewayPort: 30000 + port - 5000)
@@ -42,7 +48,7 @@ builder.Host.UseOrleans(silo => silo
     })
     .AddFileGrainStorage("Default", o =>
     {
-        o.RootDirectory = Path.Combine(builder.Environment.ContentRootPath, "data");
+        o.RootDirectory = data;
         o.UseOrleansSerializer = false;
     })
     .ConfigureServices(services =>
@@ -63,9 +69,13 @@ builder.Services.AddCors(o => o.AddDefaultPolicy(policy => policy
 var app = builder.Build();
 
 app.UseCors();
+app.UseAuthentication();
+app.UseAuthorization();
 app.UseBlazorFrameworkFiles();
 app.UseStaticFiles();
 app.MapHub<MetaHub>("/meta");
+app.MapPlayerLogin();
+app.MapFreeNames();
 app.MapFallbackToFile("index.html");
 
 app.Logger.LogInformation("VibeCode Tycoon: http://localhost:{Port}  (friends: ?player=alice, ?player=bob)", port);

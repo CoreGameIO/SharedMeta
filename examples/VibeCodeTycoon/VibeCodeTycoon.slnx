@@ -5,6 +5,7 @@
   <Project Path="VibeCodeTycoon.Tests/VibeCodeTycoon.Tests.csproj" />
   <Folder Name="/SharedMeta/">
     <Project Path="../../src/Orleans.Stubs/Orleans.Stubs.csproj" />
+    <Project Path="../../src/SharedMeta.Auth/SharedMeta.Auth.csproj" />
     <Project Path="../../src/SharedMeta.Client/SharedMeta.Client.csproj" />
     <Project Path="../../src/SharedMeta.Core/SharedMeta.Core.csproj" />
     <Project Path="../../src/SharedMeta.Generator/SharedMeta.Generator.csproj" />
